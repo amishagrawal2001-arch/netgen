@@ -2,22 +2,47 @@
 # DPDK tx_worker launcher + stream sync for OSTG.
 from __future__ import annotations
 
+import json
+import math
 import os
 import platform
 import re
 import select
 import shlex
+import shutil
 import signal
 import subprocess
 import logging
+import threading
 import time
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 
 LOG = logging.getLogger("dpdk_tx_worker")
 
 # Where install_dpdk.sh puts netgen's DPDK when the usual place has one of
 # somebody else. pkg-config doesn't look there by itself.
 OWN_DPDK_PC_DIR = f"/opt/netgen-dpdk/lib/{platform.machine()}-linux-gnu/pkgconfig"
+
+
+# Linux doesn't know a card any more while DPDK has it. The server notes its
+# name before: {address: {"name", "speed_mbps", ...}} ...
+BIND_HISTORIES = (
+    "/var/lib/netgen-server/admin_bind_history.json",
+    "/tmp/netgen_admin_bind_history.json",
+)
+# ... and for the cards that are bound again when the server starts,
+# {"binds": [{"pci", "iface_name", ...}]}.
+BIND_REGISTRY = "/etc/netgen/dpdk-interfaces.json"
+
+# DPDK makes a folder here for each program that it starts.
+DPDK_RUN_DIR = "/var/run/dpdk"
+
+# DPDK can use these cards only after they are bound (Intel, Broadcom). An
+# NVIDIA card sends with DPDK while Linux has it.
+VENDORS_TO_BIND = ("0x8086", "0x14e4")
+
+# The first tx_worker builds a frame in one buffer of this size.
+ONE_BUFFER = 2048
 
 
 def pkg_config_env() -> Dict[str, str]:
@@ -33,12 +58,9 @@ def resolve_dpdk_ld_library_path(current_ld_path: str = "") -> str:
     """Discover DPDK library directories and prepend them to
     ``current_ld_path`` (":"-joined), returning the merged value.
 
-    v0.5.253 (audit DPDK-5): extracted from ``run_stream``'s body so
-    ``dpdk_tx_worker_multi.py`` can call it too — pre-fix the multi-
-    instance launcher inherited only ``os.environ.copy()`` and died
-    with ``error while loading shared libraries: librte_ethdev.so.XX``
-    on any host where DPDK libs weren't on the default search path
-    (e.g. srv06 after ``install_dpdk.sh``).
+    Without it tx_worker dies with ``error while loading shared
+    libraries: librte_ethdev.so.XX`` on any host where the DPDK libs
+    aren't on the default search path (e.g. after ``install_dpdk.sh``).
 
     Returns "" if nothing was found AND ``current_ld_path`` was empty
     — caller decides whether to LOG.warning or silently proceed.
@@ -162,23 +184,30 @@ def should_use_dpdk(stream_data: Dict[str, Any]) -> bool:
     return False
 
 
-def dpdk_compatibility_check(stream_data: Dict[str, Any]) -> Optional[str]:
+def dpdk_compatibility_check(stream_data: Dict[str, Any],
+                             long_frames: Optional[bool] = None) -> Optional[str]:
     """Return None if the stream can run through the tx_worker C binary,
     or a short human-readable reason string explaining why it can't.
 
     The tx_worker today supports:
-      * L3: IPv4 only (no IPv6)
-      * L4: UDP only (no TCP / ICMP / IGMP / …)
+      * L3: IPv4 only (no IPv6, no ARP)
+      * L4: UDP only (no TCP / ICMP / IGMP / RoCEv2 / UEC …)
       * Single 802.1Q tag OR untagged (no 802.1ad QinQ)
       * No MPLS / SR-MPLS label stack (only kernel-emitted MPLS works)
+      * No PCAP file
+      * Frames up to 2,048 bytes, until a newer program is installed
+
+    What it sends in a simpler way than asked is in dpdk_leaves_out().
 
     Anything outside that envelope silently falls back to Scapy inside the
     launcher — which means the operator sees DPDK enabled in the dialog
     but the wire-side runs at Scapy speed and they wonder why. We surface
     the reason here so the start response can hand it back to the GUI.
 
-    Pure function: takes the stream dict as the server stores it, returns
-    None or a string. No I/O.
+    Takes the stream dict as the server stores it, returns None or a string.
+    ``long_frames``: whether the server's tx_worker sends frames above 2,048
+    bytes ("tx_worker_long_frames" in /api/dpdk/status). None looks at the one
+    on this computer.
     """
     if not isinstance(stream_data, dict):
         return None
@@ -195,6 +224,8 @@ def dpdk_compatibility_check(stream_data: Dict[str, Any]) -> Optional[str]:
     # Some streams encode the L4 inside protocol_selection['L4'] as
     # "UDP" / "TCP" / "ICMP" / "Any". "Any" is treated as UDP for
     # compatibility (the tx_worker default), so it's OK.
+    if l4 == "NONE":
+        return "DPDK tx_worker is UDP-only; this stream has no UDP"
     if l4 and l4 not in ("UDP", "ANY", ""):
         return f"DPDK tx_worker is UDP-only; this stream uses {l4}"
 
@@ -202,9 +233,20 @@ def dpdk_compatibility_check(stream_data: Dict[str, Any]) -> Optional[str]:
     l3 = str(_get("L3") or _get("l3") or "IPv4").strip().upper()
     if l3 in ("IPV6", "IP6"):
         return "DPDK tx_worker is IPv4-only; IPv6 streams fall back to Scapy"
+    if l3 == "ARP":
+        return "DPDK tx_worker is IPv4-only; ARP streams fall back to Scapy"
+
+    # ── PCAP ────────────────────────────────────────────────────────
+    pcap = stream_data.get("pcap_stream") or ps.get("pcap_stream") or {}
+    if isinstance(pcap, dict) and (pcap.get("pcap_enabled") or pcap.get("enabled")):
+        return "DPDK tx_worker can't send a PCAP file; Scapy sends it"
 
     # ── MPLS / SR-MPLS not supported (kernel-side MPLS works, but
     #    tx_worker can't build MPLS headers itself) ──────────────────
+    # The window keeps a label for every stream; L2 says if it is sent.
+    if str(_get("L2") or "").strip().upper() == "MPLS":
+        return ("DPDK tx_worker doesn't build MPLS headers; "
+                "MPLS streams fall back to Scapy")
     mpls_labels = _get("mpls_labels") or stream_data.get("mpls_labels")
     if mpls_labels:
         # Accept both "16001,16002" and [16001, 16002]; both are truthy
@@ -235,7 +277,108 @@ def dpdk_compatibility_check(stream_data: Dict[str, Any]) -> Optional[str]:
         except (TypeError, ValueError):
             pass
 
+    # ── Frame size ──────────────────────────────────────────────────
+    size = _frame_size(stream_data)
+    if long_frames is None and size > ONE_BUFFER:
+        long_frames = sends_long_frames()
+    if size > ONE_BUFFER and not long_frames:
+        return (f"The DPDK program on this server can't send frames above "
+                f"{ONE_BUFFER:,} bytes; this stream has {size:,}")
+
     return None
+
+
+def dpdk_leaves_out(stream_data: Dict[str, Any]) -> List[str]:
+    """What tx_worker doesn't do for this stream, although Scapy would: short
+    names for the user. It still sends; what it can't send at all is in
+    dpdk_compatibility_check()."""
+    if not isinstance(stream_data, dict):
+        return []
+    ps = stream_data.get("protocol_selection") or {}
+    pd = stream_data.get("protocol_data") or {}
+
+    def _fields(name):
+        fields = pd.get(name)
+        return fields if isinstance(fields, dict) else {}
+
+    def _number(value, default):
+        try:
+            return int(str(value).strip())
+        except ValueError:
+            return default
+
+    def _is(value, default):
+        """Whether a field is empty or has its default value."""
+        return str(value or "").strip().lower() in ("", default)
+
+    ipv4, udp, vlan, mac = map(_fields, ("ipv4", "udp", "vlan", "mac"))
+    out = []
+
+    sizes = str(ps.get("frame_type") or stream_data.get("frame_type") or "")
+    if sizes in ("Random", "IMIX"):
+        out.append(f"{sizes} frame sizes (each frame has "
+                   f"{_frame_size(stream_data):,} bytes)")
+    if _number(ipv4.get("ipv4_ttl"), 64) != 64:
+        out.append("TTL")
+
+    mode = ipv4.get("tos_dscp_mode")
+    if mode == "DSCP":
+        marked = not _is(ipv4.get("ipv4_dscp"), "cs0") and \
+            _number(ipv4.get("ipv4_dscp"), 1) != 0
+    elif mode == "Custom":
+        marked = _number(ipv4.get("ipv4_custom_tos"), 0) != 0
+    else:
+        marked = not _is(ipv4.get("ipv4_tos"), "routine")
+    if marked or (mode != "Custom"
+                  and not _is(ipv4.get("ipv4_ecn"), "not-ect")):
+        out.append("DSCP/ToS")
+    if ipv4.get("ipv4_df"):
+        out.append("Don't Fragment")
+    if ipv4.get("ipv4_mf") or _number(ipv4.get("ipv4_fragment_offset"), 0):
+        out.append("fragments")
+    if _number(ipv4.get("ipv4_identification"), 0):
+        out.append("IP identification")
+
+    if _resolve_l2_l3_l4(stream_data)["vlan_id"] is not None:
+        if _number(vlan.get("vlan_priority"), 0) or \
+                _number(vlan.get("vlan_cfi_dei"), 0):
+            out.append("VLAN priority")
+        overrides = stream_data.get("override_settings") or {}
+        if overrides.get("override_vlan_tpid") and str(
+                vlan.get("vlan_tpid") or "81 00").replace(" ", "") != "8100":
+            out.append("VLAN TPID")
+        if vlan.get("vlan_increment") and \
+                _number(vlan.get("vlan_increment_count"), 1) > 1:
+            out.append("VLAN increment")
+
+    if any(not _is(mac.get(f"mac_{end}_mode"), "fixed")
+           for end in ("source", "destination")):
+        out.append("MAC address increment")
+    # tx_worker counts up by one.
+    changes = [ipv4.get(f"ipv4_{end}_mode") for end in ("source", "destination")]
+    if any(str(m or "").lower() in ("decrement", "random") for m in changes):
+        out.append("Random or Decrement of the IP address (it counts up)")
+    counts = _resolve_count_flags(stream_data)
+    for fields, names, what in (
+            (ipv4, {"--src-ip-count": "ipv4_source_increment_step",
+                    "--dst-ip-count": "ipv4_destination_increment_step"},
+             "IP address step"),
+            (udp, {"--src-port-count": "udp_source_port_step",
+                   "--dst-port-count": "udp_destination_port_step"},
+             "UDP port step")):
+        if any(flag in counts and _number(fields.get(key), 1) != 1
+               for flag, key in names.items()):
+            out.append(f"{what} (it is 1)")
+
+    payload = str(ps.get("Payload") or stream_data.get("Payload") or "")
+    data = _fields("payload_data").get("payload_data")
+    if payload in ("Pattern", "From File") or str(data or "").strip():
+        out.append("payload")
+    preset = str(udp.get("udp_preset") or "").lower()
+    if udp.get("udp_bootp_enabled") or "dhcp" in preset or \
+            preset.startswith("bootp"):
+        out.append("DHCP content")
+    return out
 
 
 def resolve_actual_tx_cores(stream_data: Dict[str, Any],
@@ -252,29 +395,34 @@ def resolve_actual_tx_cores(stream_data: Dict[str, Any],
     the chosen value in its response — operators no longer have to
     grep journalctl to find out whether their ``TX Cores: 1`` setting
     was overridden by the auto-pick. v0.2.77.
+
+    Raises ValueError for a rate that can't be used.
     """
-    explicit = _user_specified_tx_cores(stream_data)
-    tx_cores = _resolve_tx_cores(stream_data)
-    frame_size = 64
-    try:
-        ps = stream_data.get("protocol_selection") or {}
-        fs = (ps.get("frame_size")
-              or stream_data.get("frame_size") or 64)
-        frame_size = int(fs)
-    except (TypeError, ValueError):
-        frame_size = 64
+    frame_size = _frame_size(stream_data)
     # v0.5.253 (audit DPDK-2): plumb iface + frame_size into
     # _resolve_target_pps so Load-% math uses the real link speed.
     pps = _resolve_target_pps(stream_data, iface=interface, frame_size=frame_size)
-    if pps == 0 and not explicit and interface:
-        auto = _auto_tx_cores_for_line_rate(interface, frame_size)
-        if auto > tx_cores:
-            return auto, True
-    return tx_cores, False
+    return _tx_cores_for(stream_data, interface, pps, frame_size)
 
 
-def resolve_engine(stream_data: Dict[str, Any]) -> "tuple[str, Optional[str]]":
-    """Synchronous pre-flight engine decision.
+def _tx_cores_for(stream_data, interface, pps, frame_size) -> "tuple[int, bool]":
+    """(number of TX cores, whether netgen picked it)"""
+    tx_cores = _resolve_tx_cores(stream_data)
+    if pps == 0:
+        if interface and not _user_specified_tx_cores(stream_data):
+            auto = _auto_tx_cores_for_line_rate(interface, frame_size)
+            if auto > tx_cores:
+                return auto, True
+        return tx_cores, False
+    # tx_worker shares the rate out. A core that gets 0 of it sends as fast
+    # as it can.
+    return min(tx_cores, pps), False
+
+
+def resolve_engine(stream_data: Dict[str, Any],
+                   interface: Optional[str] = None) -> "tuple[str, Optional[str]]":
+    """Synchronous pre-flight engine decision. With the TX port it is final:
+    some ports can't be used with DPDK.
 
     Returns ``(engine, fallback_reason)``:
       * ``("dpdk", None)``  — user opted in AND the stream is compatible
@@ -289,9 +437,34 @@ def resolve_engine(stream_data: Dict[str, Any]) -> "tuple[str, Optional[str]]":
     if not should_use_dpdk(stream_data):
         return "scapy", None
     reason = dpdk_compatibility_check(stream_data)
+    if reason is None and interface:
+        reason = why_not_on_port(interface)
     if reason is None:
         return "dpdk", None
     return "scapy", reason
+
+
+def unknown_card(interface: str) -> str:
+    """The text for a port of which nobody knows the card."""
+    return (f"netgen doesn't know which card {interface} is; bind it with "
+            f"Setup DPDK, or give it back to Linux")
+
+
+def why_not_on_port(interface: str) -> Optional[str]:
+    """Why DPDK can't send on this port, or None. Without the address of the
+    card, tx_worker would take the first card that it finds."""
+    from utils import dpdk_bind_safety
+    bdf = _iface_to_bdf(interface)
+    if not bdf:
+        if os.path.exists(f"{dpdk_bind_safety.SYS_NET}/{interface}"):
+            return (f"DPDK can't use {interface}: it isn't a network card "
+                    f"of its own")
+        return unknown_card(interface)
+    if _pci_vendor(bdf) in VENDORS_TO_BIND and \
+            not dpdk_bind_safety.held_by_dpdk(bdf):
+        return (f"DPDK can't use {interface} yet: "
+                f"bind it first with Setup DPDK")
+    return None
 
 
 def run_stream(
@@ -306,7 +479,8 @@ def run_stream(
 ) -> int:
     """
     Launch the DPDK tx_worker for this stream and keep StreamTracker in sync.
-    Returns the tx_worker exit code (0 on success).
+    Returns the tx_worker exit code (0 on success). When it could not send,
+    the stream gets the reason as "last_error".
 
     Required tracker methods:
       - update_tx_by_id(interface, stream_id)
@@ -334,11 +508,18 @@ def run_stream(
     missing = [k for k in ("src_mac", "dst_mac", "src_ip", "dst_ip") if not fields.get(k)]
     if missing:
         LOG.error("[dpdk] missing required fields: %s", missing)
+        _tell(tracker, interface, stream_id, "The stream has no "
+              + " and no ".join(_FIELD_NAMES[k] for k in missing))
         return 2
 
     # Pick device & NUMA
+    reason = why_not_on_port(interface)
+    if reason:
+        LOG.error("[dpdk] stream '%s' not started: %s", stream_name, reason)
+        _tell(tracker, interface, stream_id, reason)
+        return 4
     bdf = _iface_to_bdf(interface)
-    numa = _bdf_numa_node(bdf) if bdf else 0
+    numa = _bdf_numa_node(bdf)
 
     # Resolve target rate first — needed below to decide whether to
     # auto-bump tx_cores for Line Rate streams.
@@ -346,34 +527,33 @@ def run_stream(
     # scales off the real link speed, not the historical 1 GbE baseline.
     vlan_id = fields["vlan_id"]
     frame_size = int(fields["frame_size"] or 64)
-    pps = _resolve_target_pps(stream_data, iface=interface, frame_size=frame_size)
+    try:
+        pps = _resolve_target_pps(stream_data, iface=interface, frame_size=frame_size)
+    except ValueError as e:
+        LOG.error("[dpdk] stream '%s' not started: %s", stream_name, e)
+        _tell(tracker, interface, stream_id, str(e))
+        return 5
 
     # Multi-queue scaling: tx_cores TX queues = tx_cores worker threads.
     # EAL needs (1 main + tx_cores workers) lcores total.
-    explicit_tx_cores = _user_specified_tx_cores(stream_data)
-    tx_cores = _resolve_tx_cores(stream_data)
-    if pps == 0 and not explicit_tx_cores:
+    tx_cores, auto_picked = _tx_cores_for(stream_data, interface, pps, frame_size)
+    if auto_picked:
         # User picked "Line Rate" without overriding tx_cores. Derive a
         # value from the interface speed so a single-queue worker doesn't
         # cap the rate well below the link's actual capacity (e.g. 49 Gbps
         # on a 400G link). Same calibrated math as /api/dpdk/recommend.
-        auto = _auto_tx_cores_for_line_rate(interface, frame_size)
-        if auto > tx_cores:
-            LOG.info(
-                "[dpdk] Line Rate auto-picked tx_cores=%d for %s (frame=%dB, "
-                "link-derived); set 'TX Cores (queues)' explicitly to override.",
-                auto, interface, frame_size,
-            )
-            tx_cores = auto
-    needed_lcores = 1 + tx_cores
-    corelist = (dpdk_corelist
-                or str(stream_data.get("dpdk_corelist") or "")
-                or _pick_corelist_on_node(numa, count=needed_lcores))
+        LOG.info(
+            "[dpdk] Line Rate auto-picked tx_cores=%d for %s (frame=%dB, "
+            "link-derived); set 'TX Cores (queues)' explicitly to override.",
+            tx_cores, interface, frame_size,
+        )
 
     # Resolve tx_worker binary (env → packaged → relative fallbacks)
     bin_path = tx_worker_bin or _resolve_tx_worker_bin()
     if not bin_path or not os.path.exists(bin_path):
         LOG.error("[dpdk] tx_worker binary not found at %s", bin_path)
+        _tell(tracker, interface, stream_id, "The DPDK program tx_worker is "
+              "not on this server. Install DPDK first.")
         return 3
     try:
         os.chmod(bin_path, 0o755)
@@ -394,44 +574,20 @@ def run_stream(
     file_prefix = _file_prefix(stream_id, interface)
     LOG.debug("[dpdk] using file-prefix: %s", file_prefix)
 
-    # Detect if this is a Broadcom BNXT NIC and apply workarounds for ULP initialization issues
-    is_broadcom = False
-    if bdf:
-        # Check vendor ID to detect Broadcom NICs (vendor ID 14e4)
-        try:
-            vendor_file = f"/sys/bus/pci/devices/{bdf}/vendor"
-            if os.path.exists(vendor_file):
-                with open(vendor_file, "r") as f:
-                    vendor_id = f.read().strip()
-                    if vendor_id == "0x14e4":  # Broadcom
-                        is_broadcom = True
-                        LOG.info("[dpdk] Broadcom BNXT NIC detected (PCI: %s), applying ULP workarounds", bdf)
-                        
-                        # Workaround 1: Try to reset the device before DPDK initialization
-                        # This can help clear any stale state that causes ULP allocation failures
-                        try:
-                            reset_file = f"/sys/bus/pci/devices/{bdf}/reset"
-                            if os.path.exists(reset_file):
-                                LOG.debug("[dpdk] Attempting PCI device reset for Broadcom NIC")
-                                with open(reset_file, "w") as rf:
-                                    rf.write("1")
-                                time.sleep(0.5)  # Brief pause after reset
-                                LOG.debug("[dpdk] PCI device reset completed")
-                        except Exception as e:
-                            LOG.debug("[dpdk] PCI reset not available or failed: %s", e)
-                        
-                        # Workaround 2: Some BNXT PMDs support device parameters via -a option
-                        # Format: -a <BDF>,param1=value1,param2=value2
-                        # However, we'll try without parameters first and let the error handler suggest alternatives
-        except Exception as e:
-            LOG.debug("[dpdk] Vendor detection failed: %s", e)
-    
+    # A Broadcom card can still have resources of its last user, and then the
+    # start of DPDK fails. DPDK has it here, see why_not_on_port(): a reset
+    # would cut Linux off.
+    if _pci_vendor(bdf) == "0x14e4":
+        _reset_card(bdf)
+
+    corelist = _take_cores(
+        stream_id, 1 + tx_cores, numa,
+        dpdk_corelist or str(stream_data.get("dpdk_corelist") or ""))
+
     # Build command
-    cmd = [bin_path, "-l", str(corelist), "-n", mem_channels, "--file-prefix", file_prefix]
-    
-    if bdf:
-        # On mlx5 you should *not* bind to vfio; passing -a <BDF> with kernel driver is fine.
-        cmd += ["-a", bdf]
+    # On mlx5 you should *not* bind to vfio; passing -a <BDF> with kernel driver is fine.
+    cmd = [bin_path, "-l", str(corelist), "-n", mem_channels,
+           "--file-prefix", file_prefix, "-a", bdf]
     cmd += ["--",
             "--src-mac", fields["src_mac"], "--dst-mac", fields["dst_mac"],
             "--src-ip", str(fields["src_ip"]), "--dst-ip", str(fields["dst_ip"]),
@@ -476,13 +632,6 @@ def run_stream(
     # Helpful defaults if user didn't set them
     child_env.setdefault("RTE_DISABLE_MEMPOOL_OPS", "1")   # avoids missing shared objs on some hosts
 
-    # v0.5.253 (audit DPDK-5): LD_LIBRARY_PATH discovery hoisted out
-    # of the launcher body into `resolve_dpdk_ld_library_path()` so
-    # the multi-instance launcher (dpdk_tx_worker_multi.py) can call
-    # the same code. Pre-fix, multi-instance skipped this entirely
-    # and died with "error while loading shared libraries:
-    # librte_ethdev.so.XX" on any host where DPDK libs weren't on
-    # the default search path (e.g. srv06 after install_dpdk.sh).
     current_ld_path = child_env.get("LD_LIBRARY_PATH", "")
     merged = resolve_dpdk_ld_library_path(current_ld_path)
     if merged:
@@ -546,13 +695,17 @@ def run_stream(
     # so we can killpg() the entire group on shutdown — defensive against
     # tx_worker spawning helper subprocesses that otherwise survive as
     # orphans when their parent dies.
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=child_env,
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=child_env,
+            start_new_session=True,
+        )
+    except Exception:
+        _give_back_cores(stream_id)
+        raise
 
     # Parse "STAT ..." lines to sync StreamTracker
     # Match: "STAT stream=... tx=123 drop=0 ... tx_cores=2 ..." or
@@ -563,6 +716,7 @@ def run_stream(
     # Track if we've seen any output (to detect immediate failures)
     seen_output = False
     error_lines = []
+    no_link = False     # what tx_worker said last
 
     # v0.3.2: stdout reader switched from `for line in proc.stdout:`
     # (blocking iteration, can park the thread indefinitely if DPDK
@@ -580,12 +734,14 @@ def run_stream(
         """Inner dispatch — extracted so both the poll-based main
         loop AND the drain-on-exit path can use the same routing
         logic for EAL / STAT / generic-error lines."""
-        nonlocal seen_output
+        nonlocal seen_output, no_link
         line = raw_line.rstrip()
         if not line:
             return
         seen_output = True
         if line.startswith("EAL:"):
+            if _is_eal_error(line):
+                error_lines.append(line)
             if "No free" in line and "hugepages" in line:
                 LOG.error("[dpdk] %s", line)
                 LOG.error("[dpdk] Hugepages not configured. Configure hugepages using:")
@@ -609,11 +765,17 @@ def run_stream(
                 tracker.update_tx_by_id(interface, stream_id, count=delta)
             tracker.worker_dropped(interface, stream_id, int(m.group(3)),
                                    int(m.group(4) or 0))
+            # Newer programs add this to the STAT line.
+            if line.startswith("STAT ") and no_link != ("link=down" in line):
+                no_link = not no_link
+                _tell(tracker, interface, stream_id,
+                      f"{interface} has no link, so the packets are lost. "
+                      f"Check the cable and the other side." if no_link else None)
             LOG.debug("[dpdk] STAT: stream=%s tx_abs=%s current=%s delta=%s",
                       stream_id, tx_abs, current, delta)
             return
         line_lower = line.lower()
-        if any(k in line_lower for k in (
+        if line_lower.lstrip().startswith("cause:") or any(k in line_lower for k in (
             "error", "failed", "fail", "cannot", "unable",
             "invalid", "not found", "missing",
         )):
@@ -788,6 +950,10 @@ def run_stream(
         except Exception as e:
             LOG.debug("[dpdk] orphan-reaper for stream_id=%s: %s", stream_id, e)
 
+        _give_back_cores(stream_id)
+        if proc.poll() is not None:
+            remove_run_dir(file_prefix)
+
     rc = proc.returncode if proc.returncode is not None else 0
     
     # Check for BNXT ULP errors - return special code for automatic fallback
@@ -814,6 +980,9 @@ def run_stream(
     else:
         LOG.info("[dpdk] stream '%s' (id=%s) finished successfully, rc=%s", stream_name, stream_id, rc)
     
+    if rc != 0 and not is_broadcom_ulp_error and not stop_event.is_set():
+        _tell(tracker, interface, stream_id, why_it_ended("tx_worker", error_lines, rc))
+
     # Return special exit code 100 for Broadcom ULP errors (triggers automatic Scapy fallback)
     if is_broadcom_ulp_error:
         return 100
@@ -832,6 +1001,53 @@ def _safe_get_tx(tracker, interface: str, stream_id: str) -> int:
         return int(tracker.get_tx_count_by_id(interface, stream_id))
     except Exception:
         return 0
+
+_FIELD_NAMES = {"src_mac": "source MAC address", "dst_mac": "destination MAC address",
+                "src_ip": "source IPv4 address", "dst_ip": "destination IPv4 address"}
+
+
+def _tell(tracker, interface: str, stream_id: str, text: Optional[str]) -> None:
+    """Keep with the stream why it doesn't send; the statistics show it."""
+    try:
+        tracker.set_stream_field(interface, stream_id, "last_error", text)
+    except Exception as e:
+        LOG.debug("[dpdk] reason for stream_id=%s not kept: %s", stream_id, e)
+
+
+def _is_eal_error(line: str) -> bool:
+    """For a line of DPDK itself. The last one before a program ends, "Error -
+    exiting with code: 1", has no reason; that follows in "Cause: ..."."""
+    line = line.lower()
+    return "exiting with code" not in line and any(
+        word in line for word in ("error", "failed", "cannot", "no free", "no available"))
+
+
+def why_it_ended(program: str, lines: List[str], rc: Optional[int]) -> str:
+    """Why a DPDK program ended, from what it wrote, for the user."""
+    lines = [line.strip() for line in lines]
+    causes = [line[len("Cause:"):].strip() for line in lines
+              if line.lower().startswith("cause:")]
+    said = [line for line in lines if not line.lower().startswith("cause:")
+            and "exiting with code" not in line.lower()]
+    text = "; ".join(causes[-1:] + said[-1:] if causes else said[-2:])[:400] \
+        or f"exit code {rc}"
+    everything = " ".join(lines).lower()
+    hint = ""
+    if any(sign in everything for sign in (
+            "mbuf_pool", "mempool create", "hugepage", "hugetlbfs")):
+        hint = " There are not enough free hugepages."
+    elif any(sign in everything for sign in (
+            "no dpdk port", "no ethernet port", "no dpdk-attached port")):
+        hint = " The port is not ready for DPDK; use Setup DPDK."
+    return f"{program} ended: {text}{'' if text[-1] in '.?!' else '.'}{hint}"
+
+
+def remove_run_dir(file_prefix: str) -> None:
+    """The folder of a program that has ended. DPDK leaves it there, and each
+    start has a new name."""
+    if file_prefix and os.sep not in file_prefix:
+        shutil.rmtree(os.path.join(DPDK_RUN_DIR, file_prefix), ignore_errors=True)
+
 
 def _resolve_duration_seconds(stream_data: Dict[str, Any]) -> Optional[int]:
     # Honor tx_duration first (new style)
@@ -937,48 +1153,68 @@ def _resolve_tx_worker_bin() -> str:
     # give a helpful path anyway
     return os.path.abspath(os.path.join(os.getcwd(), "resources", "dpdk", "tx_worker", "build", "tx_worker"))
 
-def _iface_to_bdf(iface: str) -> Optional[str]:
-    """Turn 'enp13s0f0np0' into '0000:0d:00.0' via sysfs, falling back
-    to the admin bind-history JSON when the iface has already been
-    bound to vfio-pci (kernel netdev is gone).
-
-    v0.5.253 (audit DPDK-4): pre-fix a vfio-bound iface returned
-    ``None``, and the caller then dropped the ``-a <bdf>`` EAL arg —
-    ``RTE_ETH_FOREACH_DEV`` grabbed whichever DPDK port EAL enumerated
-    first, so on a host with >=2 vfio-bound NICs the stream went out
-    an arbitrary interface. The admin bind-history JSON records the
-    original iface name at bind time; we consult it as a fallback.
-    """
+def _read_json(path: str):
     try:
-        from utils.dpdk_bind_safety import pci_of_iface
-        bdf = pci_of_iface(iface)
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _cards_named(iface: str) -> list:
+    """[(address, note)] of the cards that had this name when they were bound.
+    One that DPDK has now comes first."""
+    notes = []
+    for path in BIND_HISTORIES:
+        history = _read_json(path)
+        if isinstance(history, dict):
+            notes += history.items()
+    saved = _read_json(BIND_REGISTRY)
+    if isinstance(saved, dict):
+        notes += [(note.get("pci"), {**note, "name": note.get("iface_name")})
+                  for note in saved.get("binds") or [] if isinstance(note, dict)]
+    iface = str(iface or "").strip()
+    found = [(bdf, note) for bdf, note in notes
+             if bdf and iface and isinstance(note, dict)
+             and str(note.get("name") or "").strip() == iface]
+    from utils.dpdk_bind_safety import held_by_dpdk
+    return sorted(found, key=lambda card: not held_by_dpdk(card[0]))
+
+
+def _iface_to_bdf(iface: str) -> Optional[str]:
+    """Turn 'enp13s0f0np0' into '0000:0d:00.0': as Linux has it, else as noted
+    when the card was bound to DPDK, by the admin page or by the client."""
+    from utils.nic_counters import iface_to_pci_bdf
+    try:
+        bdf = iface_to_pci_bdf(iface)
         if bdf:
             return bdf
     except Exception:
         pass
-    # sysfs miss — try admin bind-history (kept in sync by the /api/dpdk/bind
-    # endpoint). Two candidate paths, same shape as run_tgen_server.
-    for path in (
-        "/var/lib/netgen-server/admin_bind_history.json",
-        "/tmp/netgen_admin_bind_history.json",
-    ):
-        try:
-            if not os.path.exists(path):
-                continue
-            import json as _json
-            with open(path, "r") as f:
-                history = _json.load(f) or {}
-            if not isinstance(history, dict):
-                continue
-            # history is {bdf: {"name": <pre-bind iface name>, ...}}.
-            for bdf, entry in history.items():
-                if not isinstance(entry, dict):
-                    continue
-                if str(entry.get("name") or "").strip() == str(iface).strip():
-                    return bdf
-        except Exception as _e:
-            LOG.debug("[dpdk] bind-history lookup for %s failed: %s", iface, _e)
-    return None
+    return next((bdf for bdf, _note in _cards_named(iface)), None)
+
+
+def _pci_vendor(bdf: str) -> str:
+    from utils import dpdk_bind_safety
+    try:
+        with open(f"{dpdk_bind_safety.SYS_PCI}/{bdf}/vendor") as f:
+            return f.read().strip().lower()
+    except OSError:
+        return ""
+
+
+def _reset_card(bdf: str) -> None:
+    from utils import dpdk_bind_safety
+    path = f"{dpdk_bind_safety.SYS_PCI}/{bdf}/reset"
+    if not (dpdk_bind_safety.held_by_dpdk(bdf) and os.path.exists(path)):
+        return
+    try:
+        with open(path, "w") as f:
+            f.write("1")
+        time.sleep(0.5)
+    except OSError as e:
+        LOG.debug("[dpdk] reset of %s failed: %s", bdf, e)
+
 
 def _bdf_numa_node(bdf: str) -> int:
     try:
@@ -990,16 +1226,58 @@ def _bdf_numa_node(bdf: str) -> int:
         pass
     return 0
 
-def _pick_corelist_on_node(numa_node: int, count: int = 2) -> str:
+# Each tx_worker keeps its cores fully busy: {stream id: its cores}.
+_sender_cores: Dict[str, set] = {}
+_sender_cores_lock = threading.Lock()
+
+
+def parse_cores(corelist: str) -> set:
+    """The cores in a list for EAL -l, like "2,4-6"."""
+    cores = set()
+    for part in str(corelist or "").split(","):
+        first, _, last = part.strip().partition("-")
+        if first.isdigit():
+            cores.update(range(int(first), int(last if last.isdigit() else first) + 1))
+    return cores
+
+
+def cores_of_senders() -> set:
+    """The cores of all tx_workers that run now."""
+    with _sender_cores_lock:
+        return set().union(*_sender_cores.values())
+
+
+def _take_cores(stream_id: str, count: int, numa: int, asked: str) -> str:
+    """Cores for a tx_worker, as a list for EAL -l: those that were asked for,
+    else some that no other sender or receiver has."""
+    from utils.dpdk_rx_manager import cores_of_receivers
+    of_receivers = cores_of_receivers()
+    with _sender_cores_lock:
+        _sender_cores.pop(stream_id, None)
+        corelist = asked or _pick_corelist_on_node(
+            numa, count, set().union(of_receivers, *_sender_cores.values()))
+        _sender_cores[stream_id] = parse_cores(corelist)
+    return corelist
+
+
+def _give_back_cores(stream_id: str) -> None:
+    with _sender_cores_lock:
+        _sender_cores.pop(stream_id, None)
+
+
+def _pick_corelist_on_node(numa_node: int, count: int = 2,
+                           taken: Optional[set] = None) -> str:
     """
     Pick `count` distinct CPUs on the requested NUMA node, comma-joined for EAL -l.
     Falls back to a sensible default ('0,2,4,6,...' truncated to count) if lscpu fails.
+    CPUs in `taken` come last: they are shared only when the node has no others.
 
     The first core in the returned list is the EAL main lcore; the remaining
     (count - 1) become tx_worker worker lcores driving N TX queues.
     """
     if count < 2:
         count = 2
+    taken = taken or set()
     try:
         out = subprocess.check_output(["lscpu", "-e=CPU,NODE"], text=True)
         cores = []
@@ -1010,11 +1288,13 @@ def _pick_corelist_on_node(numa_node: int, count: int = 2) -> str:
             cpu, node = parts
             if str(node) == str(numa_node):
                 cores.append(int(cpu))
-        if len(cores) >= count:
-            return ",".join(str(c) for c in cores[:count])
+        cores.sort(key=lambda cpu: cpu in taken)
+        if len([cpu for cpu in cores if cpu not in taken]) < count and taken:
+            LOG.warning("[dpdk] node %s has too few free cores for %d; some are "
+                        "shared with another DPDK stream", numa_node, count)
         if len(cores) >= 2:
-            # not enough on this node — use what we have
-            return ",".join(str(c) for c in cores)
+            # Fewer than asked when the node has no more.
+            return ",".join(str(c) for c in cores[:count])
     except Exception:
         pass
     # Generic even-numbered fallback (avoids HT siblings on most x86 layouts)
@@ -1056,7 +1336,7 @@ def _resolve_l2_l3_l4(stream_data: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             try:
                 x = int(s, 10)
-                if x > 0:
+                if 0 < x < 65536:
                     return x
             except Exception:
                 pass
@@ -1087,16 +1367,7 @@ def _resolve_l2_l3_l4(stream_data: Dict[str, Any]) -> Dict[str, Any]:
     # protocol_selection got `--size 64` on the wire while the pps math
     # (and auto-tx-cores calc) used the real size — same class of bug
     # as v0.5.121 (VLAN under protocol_selection).
-    ps = stream_data.get("protocol_selection", {}) or {}
-    frame_size = 64
-    for _src in (stream_data.get("frame_size"), ps.get("frame_size")):
-        if _src in (None, ""):
-            continue
-        try:
-            frame_size = int(_src)
-            break
-        except Exception:
-            pass
+    frame_size = _frame_size(stream_data)
 
     return dict(
         src_mac=src_mac, dst_mac=dst_mac,
@@ -1104,6 +1375,27 @@ def _resolve_l2_l3_l4(stream_data: Dict[str, Any]) -> Dict[str, Any]:
         udp_sport=udp_sport, udp_dport=udp_dport,
         vlan_id=vlan_id, frame_size=frame_size,
     )
+
+def _frame_size(stream_data: Dict[str, Any]) -> int:
+    ps = stream_data.get("protocol_selection") or {}
+    for value in (stream_data.get("frame_size"), ps.get("frame_size")):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            pass
+    return 64
+
+
+def sends_long_frames() -> bool:
+    """Whether the installed tx_worker can send frames that don't fit into one
+    buffer. Such a program has to tell the card about them, and the name of
+    that function is in the file."""
+    try:
+        with open(_resolve_tx_worker_bin(), "rb") as f:
+            return b"rte_eth_dev_set_mtu" in f.read()
+    except Exception:       # there may be no program at all
+        return False
+
 
 def _user_specified_tx_cores(stream_data: Dict[str, Any]) -> bool:
     """Return True iff the stream JSON has an explicit dpdk_tx_cores
@@ -1136,13 +1428,7 @@ def _auto_tx_cores_for_line_rate(interface: str, frame_size: int) -> int:
     try:
         if not interface:
             return 1
-        p = f"/sys/class/net/{interface}/speed"
-        if not os.path.exists(p):
-            return 1
-        try:
-            link_mbps = int(open(p).read().strip())
-        except Exception:
-            return 1
+        link_mbps = _read_link_speed_mbps(interface)
         if link_mbps <= 0:
             return 1
         # L1 bytes per frame = frame_size + 20 (preamble + IFG)
@@ -1240,7 +1526,9 @@ def _resolve_target_pps(stream_data: Dict[str, Any],
                         iface: Optional[str] = None,
                         frame_size: Optional[int] = None) -> int:
     """
-    Convert your rate selection into a numeric PPS for tx_worker (0 = flood).
+    Convert your rate selection into a numeric PPS for tx_worker. Only
+    "Line Rate" gives 0, which is as fast as the card can. Raises ValueError,
+    with a text for the user, for a rate that can't be used.
     Supports:
       - Packets Per Second (PPS)
       - Bit Rate (bps/Mbps)
@@ -1258,18 +1546,27 @@ def _resolve_target_pps(stream_data: Dict[str, Any],
     ps = stream_data.get("protocol_selection", {}) or {}
     tr = stream_data.get("tx_rate", {}) or {}
 
-    def pick_num(*vals, default=0):
-        for v in vals:
-            if v is None:
-                continue
-            s = str(v).strip()
-            if not s:
-                continue
-            try:
-                return int(float(s))
-            except Exception:
-                pass
-        return default
+    def rate(name, key, short):
+        """The value of the field, as a number above 0."""
+        value = next((v for v in (rc.get(key), stream_data.get(key), ps.get(key),
+                                  tr.get(short))
+                      if v is not None and str(v).strip()), None)
+        if value is None:
+            raise ValueError(f"The stream has no {name}. Enter a number above 0.")
+        try:
+            number = float(str(value).strip())
+        except ValueError:
+            number = 0
+        if not (number > 0 and math.isfinite(number)):
+            raise ValueError(f"{name} '{value}' can't be used. "
+                             f"Enter a number above 0.")
+        return number
+
+    def pps_for(bits_per_second):
+        return at_least_one(bits_per_second / ((_frame_size(stream_data) + 20) * 8))
+
+    def at_least_one(pps):
+        return max(1, round(pps))       # 0 would be line rate
 
     rtype = (rc.get("stream_rate_type")
              or stream_data.get("stream_rate_type")
@@ -1277,59 +1574,36 @@ def _resolve_target_pps(stream_data: Dict[str, Any],
              or tr.get("mode")
              or "Packets Per Second (PPS)")
     rtype_l = str(rtype).strip().lower()
-    if rtype_l == "bit rate":
-        rtype_l = "bit rate (mbps)"
 
     if rtype_l in ("line rate", "line-rate", "linerate", "line"):
         return 0  # flood (worker decides)
 
     if rtype_l in ("packets per second (pps)", "pps"):
-        return pick_num(rc.get("stream_pps_rate"),
-                        stream_data.get("stream_pps_rate"),
-                        ps.get("stream_pps_rate"),
-                        tr.get("pps"),
-                        default=0)
+        return at_least_one(rate("PPS", "stream_pps_rate", "pps"))
 
-    if rtype_l in ("bit rate (mbps)", "mbps", "bitrate"):
-        br_mbps = pick_num(rc.get("stream_bit_rate"),
-                           stream_data.get("stream_bit_rate"),
-                           ps.get("stream_bit_rate"),
-                           tr.get("mbps"),
-                           default=0)
-        frame_size = pick_num(stream_data.get("frame_size"), ps.get("frame_size"), default=64)
-        bps = br_mbps * 1_000_000
-        bytes_per_packet = max(frame_size + 20, 1)
-        return int(bps / (bytes_per_packet * 8))
+    if rtype_l in ("bit rate", "bit rate (mbps)", "mbps", "bitrate"):
+        return pps_for(rate("Bit Rate", "stream_bit_rate", "mbps") * 1_000_000)
 
     if rtype_l in ("bit rate (bps)", "bps"):
-        br_bps = pick_num(rc.get("stream_bit_rate"),
-                          stream_data.get("stream_bit_rate"),
-                          ps.get("stream_bit_rate"),
-                          tr.get("bps"),
-                          default=0)
-        frame_size = pick_num(stream_data.get("frame_size"), ps.get("frame_size"), default=64)
-        bytes_per_packet = max(frame_size + 20, 1)
-        return int(br_bps / (bytes_per_packet * 8))
+        return pps_for(rate("Bit Rate", "stream_bit_rate", "bps"))
 
     if rtype_l in ("load (%)", "load", "percent"):
-        load = pick_num(rc.get("stream_load_percentage"),
-                        stream_data.get("stream_load_percentage"),
-                        ps.get("stream_load_percentage"),
-                        tr.get("percent"),
-                        default=0)
+        load = rate("Load (%)", "stream_load_percentage", "percent")
+        if not iface:
+            return at_least_one(1_250_000 * load / 100)
         # v0.5.253 (audit DPDK-2): scale off the interface's actual
-        # line-rate PPS when we know it. `_compute_line_pps` reads
-        # `/sys/class/net/<iface>/speed` and returns 1 Mpps as a safe
-        # fallback if that read fails. Only callers that omit `iface`
-        # (legacy: unit tests, hand-rolled callers) get the old 1 GbE
-        # baseline.
-        if iface:
-            fs = int(frame_size) if (frame_size and frame_size > 0) else 64
-            base_pps = _compute_line_pps(iface, fs)
-            return int((base_pps * load) / 100)
-        return int((1_250_000 * load) / 100)
+        # line-rate PPS. Only callers that omit `iface` (legacy: unit
+        # tests, hand-rolled callers) get the old 1 GbE baseline.
+        fs = int(frame_size) if (frame_size and frame_size > 0) else 64
+        line_pps = _compute_line_pps(iface, fs)
+        if not line_pps:
+            raise ValueError(
+                f"Load (%) can't be used on {iface}: netgen doesn't know the "
+                f"speed of its link. Use PPS or Bit Rate.")
+        return at_least_one(line_pps * load / 100)
 
-    return 0
+    raise ValueError(f"The rate type '{rtype}' is not known.")
+
 
 def _file_prefix(stream_id: str, iface: str) -> str:
     """
@@ -1345,21 +1619,28 @@ def _file_prefix(stream_id: str, iface: str) -> str:
     ifx = re.sub(r"[^A-Za-z0-9_]+", "_", str(iface))
     return f"txw_{short}_{ifx}_{os.getpid()}_{int(time.time()*1000)}"
 
-# (Optional helpers if you later choose to convert "line" to numeric PPS)
 def _read_link_speed_mbps(iface: str) -> int:
+    """In Mbit/s, or 0 when nobody knows it. Linux can't say it for a card that
+    DPDK has; then it is the one from before the card was bound."""
+    from utils import dpdk_bind_safety
     try:
-        p = f"/sys/class/net/{iface}/speed"
-        if os.path.exists(p):
-            v = int(open(p).read().strip())
-            if v > 0:
-                return v
-    except Exception:
-        pass
+        with open(f"{dpdk_bind_safety.SYS_NET}/{iface}/speed") as f:
+            speeds = [f.read()]
+    except OSError:
+        speeds = [note.get("speed_mbps") for _bdf, note in _cards_named(iface)]
+    for speed in speeds:
+        try:
+            if int(speed) > 0:
+                return int(speed)
+        except (TypeError, ValueError):
+            pass
     return 0
 
+
 def _compute_line_pps(iface: str, frame_size_bytes: int) -> int:
+    """0 when the speed of the link is not known."""
     speed = _read_link_speed_mbps(iface)  # e.g., 100000 for 100G
     if speed <= 0:
-        return 1_000_000  # safe fallback
+        return 0
     l1_bytes = max(64, int(frame_size_bytes)) + 20  # preamble+IFG approx
     return max(1, int((speed * 1_000_000) // (l1_bytes * 8)))

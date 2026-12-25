@@ -305,6 +305,7 @@ def test_the_dpdk_sender_says_what_it_dropped(monkeypatch, tmp_path):
     monkeypatch.setattr(gen.StreamTracker, "worker_dropped", lambda _s, *a: said.append(a))
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: types.SimpleNamespace(
         returncode=1, stdout="", stderr=""))
+    monkeypatch.setattr(end.dpdk, "_iface_to_bdf", lambda port: "0000:01:00.0")
     binary = tmp_path / "tx_worker"
     binary.write_text(end.WORKER.format(
         python=sys.executable, seconds=0.2, at_end="").replace(
@@ -362,7 +363,7 @@ def test_not_known_when_a_dpdk_receiver_counts(stats, numbers, monkeypatch):
     said, died = [None], [False]
     monkeypatch.setitem(manager.registry()._handles, ONE, types.SimpleNamespace(
         latest=lambda: said[0], has_died=lambda: died[0], is_running=lambda: not died[0],
-        final=lambda: None, spec=None))
+        final=lambda: None, spec=None, rate=lambda: None, trouble=lambda: None))
     assert ask().get("seq_missing") is None, "it has not said a count yet"
     died[0] = True
     assert ask()["seq_missing"] == 10, "it is gone, and the kernel counts"

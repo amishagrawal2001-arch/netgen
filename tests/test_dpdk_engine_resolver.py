@@ -183,7 +183,7 @@ def test_actual_tx_cores_returns_user_value_when_explicit():
     """If the operator set dpdk_tx_cores, honour it — don't auto-pick
     on top."""
     cores, auto = resolve_actual_tx_cores(
-        {**_base_stream(), "dpdk_tx_cores": 4},
+        {**_base_stream(), "stream_rate_type": "Line Rate", "dpdk_tx_cores": 4},
         interface="ens1f0",
     )
     assert cores == 4
@@ -193,7 +193,7 @@ def test_actual_tx_cores_returns_user_value_when_explicit():
 def test_actual_tx_cores_returns_default_one_when_not_line_rate():
     """No explicit value, pps != 0 (specific rate) → keep default 1."""
     cores, auto = resolve_actual_tx_cores(
-        {**_base_stream(), "tx_rate_pps": 1000},
+        {**_base_stream(), "stream_pps_rate": 1000},
         interface="ens1f0",
     )
     assert cores == 1
@@ -202,7 +202,8 @@ def test_actual_tx_cores_returns_default_one_when_not_line_rate():
 
 def test_actual_tx_cores_handles_missing_interface_gracefully():
     """No iface name → can't read link speed → fall back to 1, not auto."""
-    cores, auto = resolve_actual_tx_cores(_base_stream(), interface="")
+    cores, auto = resolve_actual_tx_cores(
+        _base_stream(stream_rate_type="Line Rate"), interface="")
     assert cores == 1
     assert auto is False
 
@@ -210,7 +211,8 @@ def test_actual_tx_cores_handles_missing_interface_gracefully():
 def test_actual_tx_cores_handles_unknown_interface_speed():
     """Real iface name but no /sys/class/net/.../speed file → 1, not auto."""
     cores, auto = resolve_actual_tx_cores(
-        _base_stream(), interface="totally_made_up_iface_xyz",
+        _base_stream(stream_rate_type="Line Rate"),
+        interface="totally_made_up_iface_xyz",
     )
     assert cores == 1
     assert auto is False
