@@ -2877,7 +2877,7 @@ class DevicesTab(QWidget):
                     device["protocols"] = []
                 if "VXLAN" not in device["protocols"]:
                     device["protocols"].append("VXLAN")
-                edited(device, "VXLAN")
+                edited(device, "VXLAN", [tunnel.get("vni") for tunnel in generated_tunnels])
                 
                 # Update device table to reflect changes immediately
                 self.update_device_table(self.main_window.all_devices)
@@ -2942,7 +2942,7 @@ class DevicesTab(QWidget):
                     device["protocols"] = []
                 if "VXLAN" not in device["protocols"]:
                     device["protocols"].append("VXLAN")
-                edited(device, "VXLAN")
+                edited(device, "VXLAN", [vxlan_config.get("vni")])
         
         # Refresh device table first to ensure device data is updated
         self.update_device_table(self.main_window.all_devices)

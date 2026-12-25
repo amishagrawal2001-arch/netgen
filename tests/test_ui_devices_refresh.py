@@ -140,3 +140,27 @@ def test_a_row_of_before_an_apply_is_outdated_also_after_an_edit_during_it():
     apply_begins(device)
     edited(device, "BGP")
     assert apply_ended(device, True) and device["_needs_apply"] and device["_applied_at"]
+
+
+def test_a_device_follows_its_server_again_after_its_new_tunnels_are_deleted():
+    out = run_devices(HELP + '''
+box = _tab.AddVxlanDialog
+box.exec_ = lambda self: self.Accepted
+SERVERS[0].answers[("POST", "/api/device/vxlan/remove")] = {"success": True}
+def add(vni, count):
+    box.get_values = lambda self: dict(vni=vni, vlan_id=100, udp_port=4789, local_ip="10.0.1.1", remote_peers=["10.0.8.1"],
+        increment=dict(enabled=count > 1, vni_increment=1, count=count))
+    select("a1"); d.prompt_add_vxlan(); pump(.3)
+def delete(vni):
+    table = d.vxlan_table
+    table.selectRow(next(r for r in range(table.rowCount()) if table.item(r, 0).data(Qt.UserRole)["vni"] == vni))
+    d.vxlan_handler.delete_selected_vxlan_tunnels(); pump(.3)
+    marks.append(device("a1").get("_needs_apply"))
+marks = []
+add(5000, 1); add(6000, 2); delete(5000); delete(6001); delete(6000)
+has(SERVERS[0], row("a1", bgp_config=BGP, protocols=["BGP"])); refresh()
+say(marks=marks, said=[title for kind, title, _ in BOXES if kind != "question"], shown=[r[0] for r in rows(d.bgp_table)])
+''', 'has(SERVERS[0], row("a1")); has(SERVERS[1])')
+    assert out["said"] == ["Success"] * 3
+    assert out["marks"] == ["VXLAN/6000 VXLAN/6001", "VXLAN/6000", None]
+    assert set(out["shown"]) == {"a1"}

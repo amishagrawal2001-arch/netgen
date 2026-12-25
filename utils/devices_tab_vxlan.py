@@ -26,6 +26,7 @@ from PyQt5.QtWidgets import (
 
 from utils.device_db_snapshot import FRESH_SEC
 from utils.devices_tab_rows import device_key, keeps_view
+from utils.pending_apply import applied
 from utils.qicon_loader import qicon
 from utils.server_errors import request_error_reason, response_reason
 
@@ -1083,6 +1084,8 @@ class VXLANHandler:
                         
                         # Remove tunnel from local device data
                         self._remove_tunnel_from_local_device(device_id, device_name, vni)
+                        if device:
+                            applied(device, "VXLAN", [vni])
                         
                         # Collect row for removal (remove in reverse order later)
                         rows_to_remove.append(tunnel_info["row"])

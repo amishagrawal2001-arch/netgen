@@ -4,6 +4,7 @@ leaves the device alone; without it the change is overwritten.
 
 True is set by whatever changes the device. When only protocols were changed it
 names them, "BGP/ipv4 OSPF/ipv6": the Apply of that protocol is enough then.
+A VXLAN tunnel is named by its VNI in place of a family: "VXLAN/5000".
 No Qt: also used by workers.
 """
 from __future__ import annotations
