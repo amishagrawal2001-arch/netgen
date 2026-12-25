@@ -11,6 +11,8 @@ Multithreaded traffic generator with optional DPDK/tx_worker backend.
   L2/L3/L4 selector (DPDK path) so rx_count increases for both engines.
 """
 
+import functools
+import hashlib
 import re
 import time
 import logging
@@ -536,12 +538,34 @@ def _build_sig_pattern(stream_id: str):
     Pure function — extracted from ``start_rx_counter`` so the
     pattern can have its own tests without spinning up the sniffer.
     Returns a compiled bytes regex. Its groups are the queue and the
-    number; there is no number when the end of the mark is cut off.
+    number; there is no number when the end of the mark is cut off. The third
+    group is the number of a short mark, see _short_name().
     """
     return re.compile(
         rb"\[" + re.escape(stream_id.encode())
         + rb"(?:/q(\d+))?#(?:(\d+)\])?"
+        + rb"|" + re.escape(_short_name(stream_id)) + rb"([\x00-\xff]{5})"
     )
+
+
+# A frame of 64 bytes has no room for the whole mark. Then these 3 bytes stand
+# there, 6 for the stream and 5 for the number.
+_SHORT, _SHORT_LENGTH = b"\xa7NG", 14
+
+
+@functools.lru_cache(maxsize=1024)
+def _short_name(stream_id: str) -> bytes:
+    return _SHORT + hashlib.blake2b(stream_id.encode(), digest_size=6).digest()
+
+
+def _number_in(mark):
+    """(queue, number) in what _build_sig_pattern() found, or None"""
+    if mark is None:
+        return None
+    queue, number, short = mark.groups()
+    if short is not None:
+        return None, int.from_bytes(short, "big")
+    return None if number is None else (queue, int(number))
 
 
 # The mark of any stream, see _build_sig_pattern.
@@ -572,6 +596,8 @@ def _is_ours(frame: bytes, payload_of, own_starts):
     # one 0. A RoCEv2 frame has a checksum of 4 bytes after it.
     payload = payload_of()
     for end in (payload, payload[:-4]):
+        if end[-_SHORT_LENGTH:].startswith(_SHORT):
+            return False        # the caller has looked for our own
         mark = end[max(end.rfind(b"["), 0):-1]
         if mark.startswith(b"[") and end.endswith(b"\0") and b"\0" not in mark:
             if not is_own(mark):
@@ -580,10 +606,11 @@ def _is_ours(frame: bytes, payload_of, own_starts):
     return None
 
 
-def _write_mark(pkt, sig: bytes):
+def _write_mark(pkt, sig: bytes, short: bytes):
     """Write the mark over the padding of a frame that has its size already,
-    as tx_worker does: cut to what fits, and then ended with one 0. Without
-    room there is no mark, and the addresses tell whose packet it is."""
+    or the short one at its end. When that does not fit either, the mark is cut
+    and ended with one 0, as tx_worker does. Without room there is no mark, and
+    the addresses tell whose packet it is."""
     from scapy.layers.inet import UDP
     from scapy.packet import Raw
     last = pkt.lastlayer()
@@ -594,7 +621,9 @@ def _write_mark(pkt, sig: bytes):
     if load[2:4] == b"\xff\xff" and UDP in pkt and pkt[UDP].dport == 4791:
         start = max(start, 12)      # a RoCEv2 header can end with zeros
     room = len(load) - start
-    if len(sig) > room:
+    if len(sig) > room >= len(short):
+        sig = short.rjust(room, b"\0")
+    elif len(sig) > room:
         sig = sig[:max(room - 1, 0)]
     last.load = load[:start] + sig.ljust(room, b"\0")
     return pkt
@@ -609,7 +638,7 @@ def _append_sig_with_seq(pkt, stream_id: str, seq: int, keep_size=False):
 
     sig = f"[{stream_id}#{seq}]".encode()
     if keep_size:
-        return _write_mark(pkt, sig)
+        return _write_mark(pkt, sig, _short_name(stream_id) + seq.to_bytes(5, "big"))
 
     # Check if packet has BTH (RoCEv2) - if so, append signature after BTH
     try:
@@ -1157,8 +1186,8 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
 
     def on_pkt(_pkt, sniffer_no=0):
         # Per-seq dedup so the dual-sniff doesn't inflate rx_count.
-        mark = this.mark
-        if mark is None or mark.group(2) is None:
+        seq = _number_in(this.mark)
+        if seq is None:
             numbers.all_numbered = False
             # Both sniffers get a tagged packet. Without a number only the
             # one that has more of them counts.
@@ -1168,8 +1197,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
                     return
         else:
             # Each queue of tx_worker counts from 0.
-            queue, number = mark.group(1), int(mark.group(2))
-            seq = (queue, number)
+            queue, number = seq
             with numbers.lock:
                 if seq in _seen_seqs_set:
                     return  # already counted from the other sniffer

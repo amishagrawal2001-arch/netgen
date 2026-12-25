@@ -17,6 +17,7 @@ TAGGED = {"VLAN": "Tagged", "protocol_data": {
     **STREAM["protocol_data"], "vlan": {"vlan_id": "100"}}}
 TCP = {"L4": "TCP", "protocol_data": {**STREAM["protocol_data"], "tcp": {
     "tcp_source_port": "1234", "tcp_destination_port": "80", "tcp_flags": "ACK"}}}
+SEL = {"l4": "tcp", "sport": 1234, "dport": 80}
 
 
 @pytest.fixture
@@ -60,7 +61,7 @@ def test_the_size_is_the_same_with_and_without_the_loss(on_wire, more, size):
 def test_the_checksums_are_those_of_the_new_payload(on_wire, more, size):
     from scapy.all import IP, TCP as Tcp, UDP, Ether
     for frame in on_wire(frame_size=size, **more)[:3]:
-        assert b"[" + ONE[:8].encode() in frame
+        assert b"[" + ONE.encode() + b"#" in frame or gen._short_name(ONE) in frame
         again = Ether(frame)
         for layer in (IP, UDP, Tcp):
             if layer in again:
@@ -74,9 +75,6 @@ def test_the_payload_of_the_user_stays(on_wire):
     frame = on_wire(frame_size=128, protocol_data=more)[0]
     assert frame[42:62] == bytes.fromhex("deadbeef" * 5)
     assert frame[62:].startswith(b"[" + ONE.encode() + b"#0]")
-
-
-SEL = {"l4": "tcp", "sport": 1234, "dport": 80}
 
 
 @pytest.mark.parametrize("more, selector", [
@@ -119,12 +117,52 @@ def test_a_short_rocev2_frame_goes_to_the_gid(on_wire):
     assert selector["src_ip"] == sent.src and selector["dst_ip"] in (None, sent.dst)
 
 
+@pytest.mark.parametrize("more", [{}, TAGGED, {"L4": "ICMP"}], ids=["udp", "tagged", "icmp"])
+def test_the_loss_of_the_smallest_frames_is_exact(on_wire, numbers, more):    # noqa: F811
+    """64 bytes is what the window proposes. A healthy stream showed "≤ 10 %"
+    while it ran, because the packets had no number."""
+    from scapy.all import Ether
+    vlan = {"vlan_id": 100} if more is TAGGED else {}
+    frames = {name: on_wire(stream_id=name, frame_size=64, **more) for name in (ONE, TWO)}
+    assert {len(f) for f in frames[ONE] + frames[TWO]} == {60}
+    (one, count_one, knows_one), (two, count_two, knows_two) = numbers(ONE, **vlan), numbers(TWO, **vlan)
+    came = [f for n, f in enumerate(frames[ONE]) if n not in (7, 50, 51)]
+    for frame in came + frames[TWO]:
+        for sniffer in (one, two):
+            sniffer.gets(Ether(frame))
+    assert (count_one(), knows_one()) == (197, (200, 3))
+    assert (count_two(), knows_two()) == (200, (200, 0))
+
+
+def test_whole_and_short_marks_in_one_stream(on_wire, numbers):    # noqa: F811
+    from scapy.all import Ether
+    small, large = on_wire(frame_size=64), on_wire(frame_size=128)
+    sniffer, count, knows = numbers(ONE)
+    for frame in small[:90] + large[95:]:
+        sniffer.gets(Ether(frame))
+    assert count() == 195 and knows() == (200, 5)
+
+
+def test_padding_after_a_short_mark(on_wire, numbers):    # noqa: F811
+    """A switch that takes the tag off fills the frame up again."""
+    from scapy.all import Dot1Q, Ether
+    frames = on_wire(frame_size=64, **TAGGED)
+    sniffer, count, knows = numbers(ONE)
+    other, count_other, _knows = numbers(TWO)
+    for frame in frames:
+        frame = frame[:12] + frame[16:] + bytes(4)
+        assert len(frame) == 60 and Dot1Q not in Ether(frame)
+        sniffer.gets(Ether(frame))
+        other.gets(Ether(frame))
+    assert count() == 200 and knows() == (200, 0) and count_other() == 0
+
+
 def test_a_cut_mark_has_no_number(on_wire, numbers):    # noqa: F811
     """Not known is right, a number without its end would be wrong."""
     from scapy.all import Ether
-    frames = on_wire(frame_size=85)
-    sniffer, count, knows = numbers(TWO)
-    frames = [f.replace(ONE.encode(), TWO.encode()) for f in frames]
+    frames = on_wire(frame_size=70, **TCP)
+    assert all(b"[" + ONE[:10].encode() + b"\0" in f for f in frames)
+    sniffer, count, knows = numbers(ONE, **SEL)
     for frame in frames:
         sniffer.gets(Ether(frame))
     assert count() == 200 and knows() == UNKNOWN
