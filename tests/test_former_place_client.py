@@ -230,6 +230,8 @@ def test_shift_selects_from_the_device_that_was_clicked(env, monkeypatch, moves)
     env.tab.update_device_table()
     assert selected(env) == (["dev3"] if moves else ["dev3", "dev4"])
     QTest.keyClick(table, *((Qt.Key_Up,) if moves else (Qt.Key_Down,)), Qt.ShiftModifier)
+    # Qt goes on taking it for held down, in the tests after this one too
+    QTest.keyRelease(table, Qt.Key_Shift)
     assert selected(env) == (["dev6", "dev3"] if moves else ["dev3", "dev4", "dev5"])
 
 

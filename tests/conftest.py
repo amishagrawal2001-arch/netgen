@@ -34,6 +34,21 @@ if not os.environ.get("NETGEN_TEST_DOCKER"):
         ContainerCollection.run = ContainerCollection.create = _no_container
 
 
+@pytest.fixture(autouse=True)
+def _modules_put_back():
+    """Some tests load utils.frr_docker again with a made-up docker. The tests
+    after them patched one of the two modules, and the server used the other."""
+    names = ("docker", "docker.errors", "utils.frr_docker")
+    before = {name: sys.modules[name] for name in names if name in sys.modules}
+    yield
+    for name, module in before.items():
+        if sys.modules.get(name) is not module:
+            sys.modules[name] = module
+            package, _, attribute = name.rpartition(".")
+            if package:
+                setattr(sys.modules[package], attribute, module)
+
+
 # ──────────────────────────────────────────────────────────── path fixtures
 @pytest.fixture
 def project_root():
