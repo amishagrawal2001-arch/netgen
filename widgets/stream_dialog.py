@@ -1731,14 +1731,15 @@ min/avg/p50/p99/max latency over a rolling sample window.</p>
       <td>Optional. UDP destination port to filter. Default 4791.</td></tr>
 </table>
 
-<p>The sampler is started lazily on first query for an iface and stays
-running until <code>/api/latency/stop</code> is called or the server
-restarts. The 10000-sample rolling window slides forward as new
-NLAT-tagged frames arrive.</p>
+<p>The sampler is started lazily on first query for an iface. It ends when
+nobody has asked for 30 seconds, or with <code>/api/latency/stop</code>.
+The 10000-sample rolling window slides forward as new NLAT-tagged frames
+arrive. Of a fast stream it reads about 2,000 packets a second.</p>
 
-<div class="warn"><b>Same-host loopback gives accurate one-way numbers.</b>
-Cross-host requires PTP- or NTP-synced clocks for absolute accuracy —
-without that, only relative drift across the window is meaningful.</div>
+<div class="warn"><b>One server must send and receive the stream.</b>
+The time is that of its own clock, which can't be compared with the clock
+of another server. The DPDK receiver does not measure latency: count with
+Scapy to see it.</div>
 
 <h3>10b. Stop a sampler</h3>
 
@@ -4318,8 +4319,8 @@ real RDMA bandwidth or latency.</p>
 
 <h3>Latency timestamping</h3>
 <p><strong>NLAT</strong> — 16-byte header (<code>magic 0x4e4c4154</code>
-+ <code>tx_ns</code>) prepended to the UDP payload. Both Scapy and
-DPDK backends embed it; the receiver decodes it for one-way latency
++ <code>tx_ns</code>) at the start of the UDP payload of streams that DPDK
+sends. The server that receives them decodes it for one-way latency
 samples (p50 / p95 / p99 reported in the stats dock + RFC 2544
 results).</p>
 
@@ -6077,10 +6078,16 @@ class AddStreamDialog(QDialog):
         self.enable_timestamps_checkbox = QCheckBox("Timestamps (one-way latency)")
         self.enable_timestamps_checkbox.setToolTip(
             "Each packet carries the time when it was sent, and the server measures the latency\n"
-            "(minimum, average, p50, p99 and maximum). Exact when one server sends and receives;\n"
-            "two servers need clocks that are synchronised with PTP.\n"
+            "(minimum, average, p50, p99 and maximum). One server must send and receive: the\n"
+            "clocks of two servers can't be compared.\n"
             "Needs frames of at least 60 bytes.")
+        self.enable_timestamps_checkbox.toggled.connect(self._refresh_latency_hint)
         grid.addWidget(self.enable_timestamps_checkbox, 2, 1, 1, 4)
+        self._latency_hint = self._hint()
+        self._latency_hint.setText(
+            "Latency stays empty: the DPDK receiver does not measure it. Count with Scapy to see it.")
+        self._latency_hint.hide()
+        grid.addWidget(self._latency_hint, 3, 1, 1, 4)
         layout.addWidget(self.dpdk_params_group)
 
     def _add_rdma_group(self, layout):
@@ -8948,6 +8955,12 @@ class AddStreamDialog(QDialog):
                                timeout=3.0)
         return self._advice.get(port)
 
+    def _refresh_latency_hint(self, *_):
+        self._latency_hint.setVisible(
+            self.enable_timestamps_checkbox.isChecked()
+            and self.flow_tracking_checkbox.isChecked()
+            and self.rx_engine_combo.currentData() == "dpdk")
+
     def _refresh_rx_engine_advice(self):
         """Count with DPDK only where a DPDK stream is measured and the server
         recommends it; a line says when the user chose otherwise."""
@@ -8968,6 +8981,7 @@ class AddStreamDialog(QDialog):
             quiet = self.rx_engine_combo.blockSignals(True)
             self.rx_engine_combo.setCurrentIndex(self.rx_engine_combo.findData(current))
             self.rx_engine_combo.blockSignals(quiet)
+        self._refresh_latency_hint()
         if recommended in (None, current):
             self._rx_engine_advice_label.hide()
             return

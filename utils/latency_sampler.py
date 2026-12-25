@@ -38,16 +38,19 @@ Two usage modes:
 2.  **CLI**: `python3 -m utils.latency_sampler --iface enp181s0f0np0`
     prints stats every second.
 
-Implementation deliberately uses scapy + libpcap rather than DPDK
-RX. That tops out around ~1 Mpps on a modern host but it's enough
-for latency sampling — you don't need every frame, you need a
-statistically meaningful sample.
+It reads from a plain Linux socket rather than with DPDK. Linux notes when
+each packet came, so the result does not contain the time that the packet
+waited for this program. It reads only a part of a fast stream: you don't
+need every frame, you need a statistically meaningful sample.
 """
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import logging
 import re
+import socket
 import struct
 import sys
 import threading
@@ -63,6 +66,15 @@ LOG = logging.getLogger("latency_sampler")
 NLAT_MAGIC = 0x4e4c4154  # "NLAT"
 NLAT_HDR_LEN = 16
 NLAT_STRUCT = ">IIQ"     # magic, reserved, tx_ns
+_MAGIC_BYTES = NLAT_MAGIC.to_bytes(4, "big")
+
+# It shares the processor with the streams that Scapy sends. So it reads at
+# most AT_ONCE packets, then it pauses: 2,000 packets a second are enough.
+AT_ONCE, PAUSE_S = 100, 0.05
+FRAME_BYTES = 512           # the header and the signature are at the front
+IDLE_S = 30                 # it ends when nobody has asked for so long
+RETRY_S = 10                # so long it says why it could not start
+_SO_ATTACH_FILTER, _SO_TIMESTAMPNS = 26, 35
 
 # v0.3.5: per-stream attribution regex. The same signature the v0.3.4
 # RX sniffer matches against (Scapy: `[<sid>#<seq>]`, DPDK:
@@ -165,8 +177,11 @@ class LatencySampler:
     """
 
     def __init__(self, iface: str, udp_port: Optional[int] = 4791,
-                 window_size: int = 10000):
+                 window_size: int = 10000, idle_s: Optional[float] = IDLE_S):
         self.iface = iface
+        self.idle_s = idle_s      # None: until stop()
+        self.asked_at = time.monotonic()
+        self._ended_at: Optional[float] = None
         self.udp_port = udp_port  # None = all UDP
         # v0.5.260 (audit latency-5): expose sampler lifecycle to
         # `.stats()` callers. Pre-fix a sampler that died on start
@@ -174,7 +189,7 @@ class LatencySampler:
         # returned clean zeros forever with no signal — operator
         # couldn't tell "sampler running, no NLAT frames arriving"
         # from "sampler already dead". Now `status` is one of
-        # "starting" / "running" / "iface_not_found" / "scapy_missing"
+        # "starting" / "running" / "iface_not_found" / "stopped"
         # / "crashed:<msg>", surfaced in every stats() response.
         self.status: str = "starting"
         self.stats_obj = LatencyStats()
@@ -207,9 +222,26 @@ class LatencySampler:
         # v0.5.260 (audit latency-5): fold `status` into the response
         # so callers can tell a healthy sampler with no traffic from
         # a dead sampler returning zeros.
+        self.keep()
         out = self.stats_obj.snapshot()
         out["status"] = self.status
         return out
+
+    def keep(self):
+        """Somebody still needs it."""
+        self.asked_at = time.monotonic()
+
+    def is_over(self) -> bool:
+        """Whether a new one has to be started. One that could not start says
+        why for a while."""
+        return self._ended_at is not None and (
+            self.status == "stopped" or time.monotonic() - self._ended_at > RETRY_S)
+
+    def reset(self):
+        """Forget what came up to now"""
+        self.stats_obj.reset()
+        with self._per_stream_lock:
+            self._per_stream_stats.clear()
 
     # v0.3.5: per-stream snapshot. Returns ``{stream_id: snapshot_dict}``
     # for every stream the sampler has decoded NLAT + signature for in
@@ -247,16 +279,25 @@ class LatencySampler:
     # -------------------------------------------------------------- internals
 
     def _on_packet(self, pkt) -> None:
+        """A packet of Scapy that has just come"""
         self.stats_obj.samples_seen += 1
-        # Extract UDP payload bytes. scapy parses lazily, so this is cheap.
         try:
             from scapy.layers.inet import UDP
         except Exception:
             return
-        if not pkt.haslayer(UDP):
-            self.stats_obj.samples_skipped += 1
-            return
-        payload = bytes(pkt[UDP].payload)
+        payload = bytes(pkt[UDP].payload) if pkt.haslayer(UDP) else b""
+        self._on_payload(payload, time.monotonic_ns())
+
+    def _on_frame(self, frame, came_ns) -> None:
+        """A frame as it came. The header is where the UDP payload begins, so
+        the UDP header is right before it."""
+        self.stats_obj.samples_seen += 1
+        at = frame.find(_MAGIC_BYTES, 42)
+        if self.udp_port and at > 0 and frame[at - 6:at - 4] != self.udp_port.to_bytes(2, "big"):
+            at = -1
+        self._on_payload(frame[at:] if at > 0 else b"", came_ns)
+
+    def _on_payload(self, payload, came_ns) -> None:
         if len(payload) < NLAT_HDR_LEN:
             self.stats_obj.samples_skipped += 1
             return
@@ -264,8 +305,7 @@ class LatencySampler:
         if magic != NLAT_MAGIC:
             self.stats_obj.samples_skipped += 1
             return
-        rx_ns = time.monotonic_ns()
-        latency_ns = rx_ns - tx_ns
+        latency_ns = came_ns - tx_ns
         # v0.5.260 (audit latency-4): bucket clock-skew clamps in
         # `samples_impossible_latency`, NOT samples_skipped. Pre-fix
         # a cross-host run with unsynced clocks (see the module
@@ -311,16 +351,15 @@ class LatencySampler:
                 self._get_or_create_stream_stats(sid).add(latency_ns)
 
     def _run(self):
+        try:
+            self._measure()
+        finally:
+            self._ended_at = time.monotonic()
+
+    def _measure(self):
         # v0.5.260 (audit latency-5): every early-return path updates
         # self.status so callers see a specific reason instead of
         # opaque zeros.
-        try:
-            from scapy.all import sniff
-        except Exception as e:
-            self.status = f"crashed:scapy_missing:{e}"
-            LOG.error("scapy unavailable: %s", e)
-            return
-        # Friendly check before scapy blows up with "Interface not found"
         if not _iface_exists(self.iface):
             self.status = "iface_not_found"
             available = _list_local_interfaces()
@@ -336,27 +375,88 @@ class LatencySampler:
                 ", ".join(available[:10]) if available else "(none)",
             )
             return
-        bpf = f"udp and dst port {self.udp_port}" if self.udp_port else "udp"
-        LOG.info(f"[lat] sniffing {self.iface}  filter='{bpf}'  window={self.stats_obj._latencies.maxlen}")
-        self.status = "running"
-        # Sniff with stop_filter so we can shut down cleanly.
+        LOG.info(f"[lat] reading {self.iface}  UDP port {self.udp_port or 'any'}  "
+                 f"window={self.stats_obj._latencies.maxlen}")
         try:
-            sniff(
-                iface=self.iface,
-                filter=bpf,
-                prn=self._on_packet,
-                store=False,
-                stop_filter=lambda _p: self._stop_event.is_set(),
-            )
+            with _socket_for(self.iface, self.udp_port) as sock:
+                self.status = "running"
+                self._read(sock)
         except Exception as e:
             self.status = f"crashed:{e}"
-            LOG.error("[lat] sniff on %s died: %s", self.iface, e)
+            LOG.error("[lat] reading %s failed: %s", self.iface, e)
             return
-        # Clean exit via stop_filter.
         self.status = "stopped"
+
+    def _read(self, sock):
+        while not self._stop_event.is_set():
+            if self.idle_s and time.monotonic() - self.asked_at > self.idle_s:
+                LOG.info(f"[lat] nobody asks for {self.iface} any more")
+                return
+            for _ in range(AT_ONCE):
+                try:
+                    frame, about, _flags, sender = sock.recvmsg(FRAME_BYTES, 128)
+                except socket.timeout:
+                    break
+                except OSError as e:
+                    # Said once when the link goes down. It can come up again.
+                    if e.errno != errno.ENETDOWN or not _iface_exists(self.iface):
+                        raise
+                    break
+                if sender[2] != socket.PACKET_OUTGOING:
+                    self._on_frame(frame, _arrival(about))
+            else:       # more wait: a part of them is enough
+                self._stop_event.wait(PAUSE_S)
 
 
 # -------------------------------------------------------------- helpers
+
+
+def _udp_filter(udp_port):
+    """For Linux: IPv4 or IPv6 with UDP to this port, or to any with None. It
+    has taken a VLAN tag off already."""
+    is_port = (0x15, udp_port) if udp_port else (0x35, 0)
+    accept, reject = 14, 15
+    program = [
+        (0x28, 12), (0x15, 0x86dd, 2, 6),                       # Ethernet type
+        (0x30, 20), (0x15, 17, 4, reject), (0x28, 56), (*is_port, accept, reject),
+        (0x15, 0x0800, 7, reject),
+        (0x30, 23), (0x15, 17, 9, reject),
+        (0x28, 20), (0x45, 0x1fff, reject, 11),                 # a later fragment
+        (0xb1, 14), (0x48, 16), (*is_port, accept, reject),
+        (0x06, FRAME_BYTES), (0x06, 0)]
+    return b"".join(
+        struct.pack("HBBI", code, *(to - at - 1 for to in jumps), value)
+        if jumps else struct.pack("HBBI", code, 0, 0, value)
+        for at, (code, value, *jumps) in enumerate(program))
+
+
+def _socket_for(iface, udp_port):
+    """A socket for what comes in on a card, with the time at which it came"""
+    if not hasattr(socket, "AF_PACKET"):
+        raise OSError("this needs Linux")
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)     # nothing yet
+    try:
+        program = ctypes.create_string_buffer(_udp_filter(udp_port))
+        sock.setsockopt(socket.SOL_SOCKET, _SO_ATTACH_FILTER, struct.pack(
+            "HP", (len(program) - 1) // 8, ctypes.addressof(program)))
+        sock.setsockopt(socket.SOL_SOCKET, _SO_TIMESTAMPNS, 1)
+        sock.settimeout(.5)
+        sock.bind((iface, 3))       # ETH_P_ALL
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def _arrival(about):
+    """When a packet came, on the clock of the sender. ``about``: from
+    recvmsg(). It can have waited for this program for a long time."""
+    now, wall = time.monotonic_ns(), time.time_ns()
+    for level, kind, data in about:
+        if level == socket.SOL_SOCKET and kind == _SO_TIMESTAMPNS and len(data) >= 16:
+            seconds, ns = struct.unpack("qq", data[:16])
+            return now - (wall - seconds * 10**9 - ns)
+    return now
 
 
 def _hostname():
@@ -434,7 +534,7 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     s = LatencySampler(iface=args.iface, udp_port=args.udp_port,
-                       window_size=args.window)
+                       window_size=args.window, idle_s=None)
     s.start()
     try:
         print("# time  samples  decoded  skipped  min  avg  p50  p99  max")

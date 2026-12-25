@@ -31481,10 +31481,13 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             stream_data["dpdk_tx_cores"] = int(dpdk_tx_cores or 1)
         # When the user asked for latency capture (RFC 2544 §26.2), embed
         # NLAT timestamps in the payload so the rx-side LatencySampler can
-        # decode them. The sampler itself is auto-started when the thread
-        # snapshots it after the search converges (see _rfc2544_thread).
+        # decode them. Each trial is measured for itself.
+        sampler = None
         if capture_latency:
             stream_data["enable_timestamps"] = True
+            sampler = _get_or_start_latency_sampler(rx_iface or tx_iface)
+            if sampler:
+                sampler.reset()
 
         # Kick off the stream.
         # v0.5.261 (audit RFC-9): measure actual TX-window duration.
@@ -31525,6 +31528,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         while slept < target:
             _t.sleep(0.5)
             slept += 0.5
+            if sampler:
+                sampler.keep()
             with _RFC2544_LOCK:
                 if _RFC2544_STATE.get("stop_requested"):
                     cancelled_mid_sleep = True
@@ -31589,6 +31594,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
 
         loss_pct = ((tx - rx) / tx * 100.0) if tx > 0 else 100.0
         attempts.append({"pps": trying_pps, "tx": tx, "rx": rx, "loss_pct": loss_pct})
+        if sampler:
+            attempts[-1]["latency"] = sampler.stats()
 
         # v0.4.0 live progress: expose the running attempts list +
         # iteration counter so the client's poll loop can render
@@ -31710,29 +31717,10 @@ def _rfc2544_thread(params):
                 capture_latency=capture_latency,
             )
             gbps = (max_pps * (fs + 20) * 8) / 1e9
-            # Snapshot one-way latency (RFC 2544 §26.2) at the end of this
-            # frame size's binary search. The trials above ran with
-            # enable_timestamps=True when capture_latency is set, so the
-            # rx-side LatencySampler has been accumulating NLAT-tagged
-            # samples; snapshot returns min/avg/p50/p95/p99/max for the
-            # rolling window. Defensive — any failure leaves latency=None
-            # and the client renders "—" in the latency columns.
-            latency = None
-            if capture_latency:
-                try:
-                    s = _get_or_start_latency_sampler(rx_iface)
-                    if s is not None:
-                        # v0.5.257 (audit latency-1): LatencySampler
-                        # exposes `.stats()`; there is no `.snapshot()`
-                        # method (that lives on the inner LatencyStats
-                        # dataclass). Pre-fix every call raised
-                        # AttributeError which the outer except
-                        # swallowed → 100% of RFC 2544 latency
-                        # columns silently showed None despite
-                        # capture_latency=True.
-                        latency = s.stats()
-                except Exception as _le:
-                    logging.warning(f"[RFC 2544] latency snapshot for {rx_iface} failed: {_le}")
+            # The one-way latency (RFC 2544 §26.2) at the rate that was found.
+            # At the higher rates of the search the packets wait in a queue.
+            latency = next((one.get("latency") for one in reversed(attempts)
+                            if max_pps and one["loss_pct"] <= target_loss), None)
             with _RFC2544_LOCK:
                 _RFC2544_STATE["progress"].append({
                     "frame_size": fs,
@@ -32164,16 +32152,25 @@ def preflight_check():
 # manages their lifecycle and exposes results via /api/latency/stats.
 #
 # Sampler is started lazily — the first /api/latency/stats?iface=X for an
-# interface with timestamp-tagged traffic spins one up. Idle samplers stay
-# alive (negligible cost; sniff thread with bpf "udp and dst port 4791").
+# interface with timestamp-tagged traffic spins one up. It ends by itself when
+# nobody has asked for it for 30 seconds.
 
 _LATENCY_SAMPLERS = {}            # {(iface_name, udp_port): LatencySampler}
 _LATENCY_SAMPLERS_LOCK = __import__("threading").Lock()
-# Each one is a thread that reads a card, and it does not end by itself.
+# Each one is a thread that reads a card.
 _LATENCY_SAMPLERS_MAX = 64
 
 
+def _latency_sampler_of(key):
+    """The one that runs, or that says why it could not start, or None"""
+    s = _LATENCY_SAMPLERS.get(key)
+    return None if s is None or s.is_over() else s
+
+
 def _too_many_latency_samplers():
+    for key, s in list(_LATENCY_SAMPLERS.items()):
+        if s.is_over():
+            _LATENCY_SAMPLERS.pop(key, None)
     if len(_LATENCY_SAMPLERS) >= _LATENCY_SAMPLERS_MAX:
         return ("The delay is measured in too many places already. Stop one "
                 "first."), 503
@@ -32210,7 +32207,7 @@ def _get_or_start_latency_sampler(iface, udp_port=4791):
     """
     key = (iface, int(udp_port) if udp_port is not None else None)
     with _LATENCY_SAMPLERS_LOCK:
-        s = _LATENCY_SAMPLERS.get(key)
+        s = _latency_sampler_of(key)
         if s is not None:
             return s
         # Asked again here: many requests can come at the same time.
@@ -32249,8 +32246,8 @@ def latency_stats():
         window_samples, min_us, avg_us, p50_us, p99_us, max_us
       }
 
-    Starts a LatencySampler the first time a given interface is queried.
-    Idle samplers stay running — sniff threads are cheap.
+    Starts a LatencySampler the first time a given interface is queried. It
+    ends when nobody has asked for 30 seconds.
     """
     iface = (request.args.get("iface") or "").strip()
     if not iface:
@@ -32262,7 +32259,7 @@ def latency_stats():
     if not 0 < udp_port < 65536:
         udp_port = 4791
 
-    s = _LATENCY_SAMPLERS.get((iface, udp_port))
+    s = _latency_sampler_of((iface, udp_port))
     if s is None:
         refused = _why_no_latency_sampler(iface)
         if refused:

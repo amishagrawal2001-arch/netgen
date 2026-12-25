@@ -621,6 +621,20 @@ def has_timestamps(stream):
                 and stream.get("runtime_engine") not in ("scapy", "rdma"))
 
 
+def why_no_latency(stream):
+    """Why the latency of a stream that DPDK sends can't be measured, or None"""
+    if stream.get("rx_engine") == "dpdk":
+        return ("The DPDK receiver takes the packets, and it does not measure latency.\n"
+                "Choose Scapy as the receiver of this stream to see it.")
+    return None
+
+
+def port_that_measures(stream):
+    """The port at which the packets of a stream come in"""
+    port = stream.get("rx_interface") or stream.get("interface") or ""
+    return port.split("Port:")[-1].strip()
+
+
 def latency_ports(streams):
     """{stream ID: the UDP port that its packets go to}, for the server, which
     finds the timestamps by it. DPDK sends to 4791 when the stream says 0."""
@@ -718,11 +732,12 @@ class StatisticsFetchWorker(QThread):
 
                         def sampler_of(s):
                             sid = s.get("stream_id") or s.get("id")
-                            return s.get("interface"), self.udp_ports.get(sid, 4791)
+                            return port_that_measures(s), self.udp_ports.get(sid, 4791)
 
                         wanted = dict.fromkeys(
                             sampler_of(s) for s in stream_stats
-                            if s.get("interface") and has_timestamps(s)
+                            if port_that_measures(s) and has_timestamps(s)
+                            and not why_no_latency(s)
                             and str(s.get("status")).lower() == "running"
                         )
                         self._stop_measuring(server_address, {iface for iface, _ in wanted})
@@ -738,8 +753,11 @@ class StatisticsFetchWorker(QThread):
                                     lat_resp = self.connection_manager.get(url, timeout=2)
                                 else:
                                     lat_resp = requests.get(url, timeout=2)
+                                answer = lat_resp.json()
                                 if lat_resp.status_code == 200:
-                                    latency_by_iface[one] = lat_resp.json()
+                                    latency_by_iface[one] = answer
+                                elif answer.get("error"):
+                                    latency_by_iface[one] = {"why_not": answer["error"]}
                             except Exception:
                                 # Sampler unavailable / endpoint missing on
                                 # an older server — leave the cell as "—"
@@ -3427,6 +3445,8 @@ class TrafficGenClientStatisticsSection():
                 "_raw_iface": interface,
                 "enable_timestamps": bool(stream.get("enable_timestamps") or stream.get("latency_enabled")),
                 "_latency": stream.get("_latency"),
+                "latency_why": why_no_latency(stream),
+                "latency_port": port_that_measures(stream),
                 # v0.5.115: server-side wire-delivery warning. Set
                 # by /api/streams/stats when TX is firing but RX
                 # is essentially zero on the configured rx_iface.
@@ -3700,10 +3720,18 @@ class TrafficGenClientStatisticsSection():
             elif p50 is None:
                 lat_text = "—"
                 lat_color = QColor("#9ca3af")
-                lat_tip = ("Sampler not yet returning samples for this "
-                           "interface.\nThe RX-side server starts the "
-                           "sampler on first /api/latency/stats query — "
-                           "wait one polling tick.")
+                lat_tip = stream["latency_why"] or lat.get("why_not")
+                if lat_tip:
+                    pass
+                elif str(lat.get("status") or "").startswith("crashed:"):
+                    lat_tip = f"The latency can't be measured: {lat['status'][8:].strip()}"
+                elif lat.get("samples_impossible_latency"):
+                    lat_tip = ("The packets come from another server. Its clock can't be "
+                               "compared,\nso the latency is known only for a stream that "
+                               "one server sends and receives.")
+                else:
+                    lat_tip = (f"No packet with a time has come to "
+                               f"{stream['latency_port'] or 'the receiving port'} yet.")
             else:
                 if p50 < 100:
                     lat_color = QColor("#10b981")
