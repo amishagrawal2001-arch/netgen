@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 from PyQt5.QtWidgets import QPushButton, QWidget
 
 
@@ -35,9 +36,11 @@ def open_dialog(qapp, monkeypatch):
                         staticmethod(lambda *a, **k: None))
 
     import widgets.evpn_inject_dialog as mod
-    monkeypatch.setattr(mod.requests, "get",
+    # The request runs at once here, not in its thread.
+    monkeypatch.setattr(mod._DpdkApiWorker, "start", lambda self: self.run())
+    monkeypatch.setattr(requests, "get",
                         lambda *a, **k: SimpleNamespace(
-                            status_code=200,
+                            status_code=200, text="",
                             json=lambda: {"injections": []},
                         ))
 
@@ -123,7 +126,7 @@ def test_t5_inject_posts_to_type5_url(open_dialog, monkeypatch):
         return _fake_post_response(200, {"ok_count": 100,
                                           "failed_count": 0,
                                           "count": 100})
-    monkeypatch.setattr(mod.requests, "post", _post)
+    monkeypatch.setattr(requests, "post", _post)
 
     dlg.dev_field.setText("eth0")
     dlg.base_prefix_field.setText("10.100.0.0")
@@ -143,7 +146,7 @@ def test_t5_inject_posts_to_type5_url(open_dialog, monkeypatch):
 def test_t5_inject_partial_failure_status(open_dialog, monkeypatch):
     dlg, mod, _ = open_dialog
     monkeypatch.setattr(
-        mod.requests, "post",
+        requests, "post",
         lambda *a, **k: _fake_post_response(
             200, {"ok_count": 90, "failed_count": 10, "count": 100}),
     )
@@ -195,8 +198,8 @@ def test_clear_routes_to_type5_endpoint_for_type5_row(open_dialog, monkeypatch):
     def _post(url, json=None, headers=None, timeout=None):
         seen.update(url=url, body=json)
         return _fake_post_response(200, {"ok_count": 50, "failed_count": 0})
-    monkeypatch.setattr(mod.requests, "post", _post)
-    monkeypatch.setattr(mod.requests, "get",
+    monkeypatch.setattr(requests, "post", _post)
+    monkeypatch.setattr(requests, "get",
                         lambda *a, **k: _fake_post_response(
                             200, {"injections": []}))
     dlg.active_table.cellWidget(0, dlg.COL_CLEAR).click()
@@ -214,8 +217,8 @@ def test_clear_routes_to_type2_endpoint_for_type2_row(open_dialog, monkeypatch):
     def _post(url, json=None, headers=None, timeout=None):
         seen.update(url=url, body=json)
         return _fake_post_response(200, {"ok_count": 10, "failed_count": 0})
-    monkeypatch.setattr(mod.requests, "post", _post)
-    monkeypatch.setattr(mod.requests, "get",
+    monkeypatch.setattr(requests, "post", _post)
+    monkeypatch.setattr(requests, "get",
                         lambda *a, **k: _fake_post_response(
                             200, {"injections": []}))
     dlg.active_table.cellWidget(0, dlg.COL_CLEAR).click()
@@ -231,8 +234,8 @@ def test_clear_one_default_kind_is_type2_for_backcompat(open_dialog, monkeypatch
     def _post(url, json=None, headers=None, timeout=None):
         seen.update(url=url)
         return _fake_post_response(200, {"ok_count": 1, "failed_count": 0})
-    monkeypatch.setattr(mod.requests, "post", _post)
-    monkeypatch.setattr(mod.requests, "get",
+    monkeypatch.setattr(requests, "post", _post)
+    monkeypatch.setattr(requests, "get",
                         lambda *a, **k: _fake_post_response(
                             200, {"injections": []}))
     # No prior _populate_active → _row_kinds is empty → defaults to type2.

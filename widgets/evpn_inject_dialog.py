@@ -23,11 +23,10 @@ is preserved — only their parent layout changed.
 
 from __future__ import annotations
 
-import logging
 import os
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
-import requests
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
@@ -35,8 +34,8 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
-
-logger = logging.getLogger(__name__)
+from traffic_client.dpdk_menu_actions import _DpdkApiWorker, short_error
+from utils.server_errors import body_reason
 
 
 class EvpnInjectDialog(QDialog):
@@ -64,6 +63,8 @@ class EvpnInjectDialog(QDialog):
         # /api/evpn/{kind}/clear endpoint without the caller having
         # to thread `kind` through.
         self._row_kinds: Dict[str, str] = {}
+        self._asking = False    # a request is under way
+        self._closed = False
         self._build_ui(default_iface)
         self.refresh_active()
 
@@ -96,7 +97,10 @@ class EvpnInjectDialog(QDialog):
         self.refresh_btn.setCursor(Qt.PointingHandCursor)
         self.refresh_btn.clicked.connect(self.refresh_active)
         refresh_row.addWidget(self.refresh_btn)
-        refresh_row.addStretch(1)
+        self.list_label = QLabel("")
+        self.list_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        self.list_label.setWordWrap(True)
+        refresh_row.addWidget(self.list_label, 1)
         ab_layout.addLayout(refresh_row)
 
         self.active_table = QTableWidget(0, len(self.COLUMNS))
@@ -116,6 +120,9 @@ class EvpnInjectDialog(QDialog):
         close_row.addStretch(1)
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.accept)
+        # It gets the focus while the other buttons are off. Return must not
+        # close the window then.
+        close_btn.setAutoDefault(False)
         close_row.addWidget(close_btn)
         outer.addLayout(close_row)
 
@@ -277,6 +284,50 @@ class EvpnInjectDialog(QDialog):
         tok = os.environ.get("NETGEN_AUTH_TOKEN", "").strip()
         return {"Authorization": f"Bearer {tok}"} if tok else {}
 
+    def _host(self) -> str:
+        return urlparse(self.server_url).hostname or self.server_url
+
+    def _ask(self, method: str, path: str, field: str, then, *,
+             json: Optional[dict] = None, timeout: float) -> None:
+        """Ask the server in a thread; the buttons are off until its answer
+        is there. ``then(data, error)`` gets it, also when the window is
+        closed by then. Every good answer has ``field``."""
+        self._asking = True
+        self._enable_buttons(False)
+        worker = _DpdkApiWorker(method, f"{self.server_url}{path}",
+                                json=json, timeout=timeout,
+                                headers=self._auth_headers())
+
+        def answered(data, err):
+            self._asking = False
+            self._enable_buttons(True)
+            error = short_error(err)
+            if not error and data["_status_code"] != 200:
+                error = (f"HTTP {data['_status_code']}: "
+                         f"{body_reason(data, data['_status_code'])}")
+            elif not error and field not in data:
+                error = "the answer is not one of a netgen server"
+            then(data, error)
+
+        worker.done.connect(answered)
+        worker.start()
+
+    def _enable_buttons(self, on: bool) -> None:
+        for widget in (self.inject_btn, self.inject_btn_t5, self.refresh_btn,
+                       self.active_table):
+            widget.setEnabled(on)
+
+    def done(self, result) -> None:
+        self._closed = True
+        super().done(result)
+
+    def _failed(self, text: str) -> None:
+        """The user has to know it also after closing the window."""
+        self._set_status(text, ok=False)
+        if self._closed:
+            QMessageBox.warning(self.parent(), self.windowTitle(),
+                                f"{self._host()}\n\n{text}")
+
     def _set_status(self, text: str, *, ok: bool = True, warn: bool = False) -> None:
         if warn:
             color = "#b45309"     # amber
@@ -388,53 +439,36 @@ class EvpnInjectDialog(QDialog):
         body = body_builder()
         if body is None:
             return
-        try:
-            r = requests.post(
-                f"{self.server_url}{path}",
-                json=body, headers=self._auth_headers(), timeout=30,
-            )
-        except Exception as exc:
-            self._set_status(f"Request failed: {exc}", ok=False)
-            return
-        if r.status_code != 200:
-            try:
-                err = (r.json() or {}).get("error") or r.text[:200]
-            except Exception:
-                err = r.text[:200] or f"(no body)"
-            self._set_status(f"HTTP {r.status_code}: {err}", ok=False)
-            return
-        try:
-            data = r.json() or {}
-        except Exception as exc:
-            self._set_status(f"Bad JSON in response: {exc}", ok=False)
-            return
-        ok_n   = int(data.get("ok_count", 0))
-        fail_n = int(data.get("failed_count", 0))
-        total  = int(data.get("count", 0))
-        if fail_n == 0:
-            self._set_status(success_label_fn(total, ok_n))
-        else:
-            self._set_status(partial_label_fn(total, fail_n), warn=True)
-        self.refresh_active()
+
+        def answered(data, error):
+            if error:
+                self._failed(f"{error}. Refresh shows whether the entries are "
+                             f"there." if data is None else f"Not injected. {error}")
+                return
+            ok_n   = int(data.get("ok_count", 0))
+            fail_n = int(data.get("failed_count", 0))
+            total  = int(data.get("count", 0))
+            if fail_n == 0:
+                self._set_status(success_label_fn(total, ok_n))
+            else:
+                self._set_status(partial_label_fn(total, fail_n), warn=True)
+            self.refresh_active()
+
+        self._set_status(f"Injecting {body['count']} on {self._host()}...",
+                         warn=True)
+        self._ask("POST", path, "failed_count", answered, json=body, timeout=30)
 
     def refresh_active(self) -> None:
-        if not self.server_url:
+        if not self.server_url or self._closed or self._asking:
             return
-        try:
-            r = requests.get(
-                f"{self.server_url}/api/evpn/type2/list",
-                headers=self._auth_headers(), timeout=5,
-            )
-        except Exception as exc:
-            logger.debug(f"[EVPN INJECT GUI] list failed: {exc}")
-            return
-        if r.status_code != 200:
-            return
-        try:
-            data = r.json() or {}
-        except Exception:
-            return
-        self._populate_active(data.get("injections") or [])
+
+        def answered(data, error):
+            self.list_label.setText(f"Not read: {error}" if error else "")
+            if not error:
+                self._populate_active(data.get("injections") or [])
+
+        self.list_label.setText("Reading the list...")
+        self._ask("GET", "/api/evpn/type2/list", "injections", answered, timeout=5)
 
     @staticmethod
     def _row_tooltip(it: Dict[str, Any], kind: str) -> str:
@@ -518,7 +552,8 @@ class EvpnInjectDialog(QDialog):
             clear_btn.setStyleSheet(
                 "QPushButton { color: #b91c1c; border: 1px solid #fca5a5; "
                 "padding: 1px 8px; border-radius: 4px; } "
-                "QPushButton:hover { background-color: #fef2f2; }"
+                "QPushButton:hover { background-color: #fef2f2; } "
+                "QPushButton:disabled { color: #cbd5e1; border-color: #e5e7eb; }"
             )
             clear_btn.clicked.connect(
                 (lambda _checked=False, _iid=inj_id: self._clear_one(_iid))
@@ -537,36 +572,26 @@ class EvpnInjectDialog(QDialog):
             return
         if kind is None:
             kind = self._row_kinds.get(inject_id, "type2")
-        path = f"/api/evpn/{kind}/clear"
-        try:
-            r = requests.post(
-                f"{self.server_url}{path}",
-                json={"inject_id": inject_id},
-                headers=self._auth_headers(), timeout=10,
-            )
-        except Exception as exc:
-            self._set_status(f"Clear failed: {exc}", ok=False)
-            return
-        if r.status_code != 200:
-            self._set_status(
-                f"Clear failed: HTTP {r.status_code} {r.text[:120]}",
-                ok=False,
-            )
-            return
-        try:
-            data = r.json() or {}
-        except Exception:
-            data = {}
-        fail_n = int(data.get("failed_count", 0))
-        if fail_n == 0:
-            self._set_status(f"Cleared inject {inject_id[:8]}…")
-        else:
-            self._set_status(
-                f"Cleared inject {inject_id[:8]}… with "
-                f"{fail_n} kernel error(s) (entries may have been "
-                f"already gone).", warn=True,
-            )
-        self.refresh_active()
+
+        def answered(data, error):
+            if error:
+                self._failed(f"Clear failed: {error}")
+                return
+            fail_n = int(data.get("failed_count", 0))
+            if fail_n == 0:
+                self._set_status(f"Cleared inject {inject_id[:8]}…")
+            else:
+                self._set_status(
+                    f"Cleared inject {inject_id[:8]}… with "
+                    f"{fail_n} kernel error(s) (entries may have been "
+                    f"already gone).", warn=True,
+                )
+            self.refresh_active()
+
+        self._set_status(f"Clearing inject {inject_id[:8]}… on {self._host()}...",
+                         warn=True)
+        self._ask("POST", f"/api/evpn/{kind}/clear", "failed_count", answered,
+                  json={"inject_id": inject_id}, timeout=10)
 
 
 # Shared green-button stylesheet — used by both Inject buttons so they
@@ -574,7 +599,8 @@ class EvpnInjectDialog(QDialog):
 _GREEN_BTN_CSS = (
     "QPushButton { background-color: #16a34a; color: white; "
     "font-weight: 600; padding: 5px 18px; border-radius: 4px; } "
-    "QPushButton:hover { background-color: #15803d; }"
+    "QPushButton:hover { background-color: #15803d; } "
+    "QPushButton:disabled { background-color: #cbd5e1; }"
 )
 
 
