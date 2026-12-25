@@ -290,8 +290,10 @@ def pick(monkeypatch):
     def exec_(dialog):
         combo = dialog.findChild(QComboBox)
         name = wanted.pop(0)
-        row = next(i for i in range(combo.count())
-                   if combo.itemText(i).startswith(name))
+        # An error in here would end the whole run: without that card the
+        # first one is taken, and the test sees the wrong one.
+        row = next((i for i in range(combo.count())
+                    if combo.itemText(i).startswith(name)), 0)
         combo.setCurrentIndex(row)
         return QDialog.Accepted
     monkeypatch.setattr(QDialog, "exec_", exec_)

@@ -1330,22 +1330,34 @@ def _card_names(pci):
         return []
 
 
+def _linux_name(text):
+    """The text when it can be the name of a card, else "". Linux allows no
+    space, ":" or "/" in one, so neither a PCI address nor the "(no
+    interface)" that the lists show for a card without a driver is one."""
+    text = str(text or "").strip()
+    return "" if re.search(r"[\s:/]", text) else text
+
+
 def _remember_card(pci, name, driver):
-    """Keep the name and the driver a card had. Unbind gives the driver
-    back; the lists and the streams go by the name."""
-    if not pci:
-        return
+    """Note the name and the driver of a card, and return them. Unbind gives
+    the driver back; the lists and the streams go by the name. What the card
+    does not have at the moment stays as it was noted before."""
+    card = {"name": next(filter(None, [
+                _linux_name(name), *_card_names(pci),
+                *_names_of_bound_card(pci)]), ""),
+            "kernel_driver": "" if driver in _DPDK_KERNEL_DRIVERS else driver}
     try:
         history = _load_bind_history()
         old = history.get(pci) or {}
-        new = {**old, "name": name or old.get("name") or "",
-               "kernel_driver": old.get("kernel_driver") or driver or "",
-               "bound_at": datetime.now().isoformat()}
-        if new["name"] or new["kernel_driver"]:
-            history[pci] = new
+        card["kernel_driver"] = (card["kernel_driver"]
+                                 or old.get("kernel_driver") or "")
+        if any(card.values()):
+            history[pci] = {**old, **card,
+                            "bound_at": datetime.now().isoformat()}
             _save_bind_history(history)
     except Exception as exc:
         logging.warning(f"[DPDK BIND] {pci} not noted: {exc}")
+    return card
 
 
 def _names_of_bound_card(pci):
@@ -1362,7 +1374,7 @@ def _names_of_bound_card(pci):
         names.append((_load_bind_history().get(pci) or {}).get("name"))
     except Exception:
         pass
-    return [n for n in names if n]
+    return [n for n in map(_linux_name, names) if n]
 
 
 def _cards_with_dpdk():
@@ -20395,8 +20407,10 @@ def dpdk_bind():
         if not pci or ":" not in pci:
             return jsonify({"error": f"Could not determine PCI address for interface {interface}"}), 400
         
-        # The name is gone afterwards, and unbind and the streams go by it.
-        interface = interface or next(iter(_card_names(pci)), "")
+        # Name and driver are gone afterwards, also when the bind fails and
+        # the script can not give the driver back.
+        noted = _remember_card(pci, interface, kernel_drv)
+        interface = noted["name"]
 
         # dpdk_bind.sh expects: bind <PCI> [--force]
         cmd = _maybe_sudo([dpdk_bind_script, "bind", pci])
@@ -20431,24 +20445,6 @@ def dpdk_bind():
         if result.returncode == 0:
             # v0.5.39: persist the bind so it survives reboot.
             # Best-effort — the runtime bind has already succeeded.
-            #
-            # v0.5.53 (audit H3): capture the ORIGINAL kernel
-            # driver BEFORE dpdk_bind.sh swapped it for vfio-pci,
-            # via the bind_history snapshot we just took. The
-            # registry now records original_driver so the unbind
-            # path can restore the right driver after reboot —
-            # without this, /tmp/netgen_admin_bind_history.json
-            # dies on reboot and unbind falls back to a vendor-ID
-            # heuristic that's wrong for i40e/ixgbe.
-            _orig_drv = None
-            try:
-                _hist = _load_bind_history()
-                _orig_drv = (_hist.get(pci) or {}).get("kernel_driver")
-            except Exception:
-                pass
-            if not _orig_drv and kernel_drv not in _DPDK_KERNEL_DRIVERS:
-                _orig_drv = kernel_drv
-            _remember_card(pci, interface, _orig_drv)
             if management:
                 # A reboot must give the management card back, so this
                 # bind is not saved, and an older saved one goes too.
@@ -20456,8 +20452,9 @@ def dpdk_bind():
                 persisted = False
             else:
                 persisted = _dpdk_persist_bind(
-                    pci, "vfio-pci", interface or "",
-                    original_driver=_orig_drv,
+                    pci, "vfio-pci", interface,
+                    # So that unbind still knows it after a reboot.
+                    original_driver=noted["kernel_driver"] or None,
                 )
             _admin_audit("bind", interface or pci, force=force, rc="ok",
                          pci=pci)
@@ -21353,8 +21350,8 @@ def _card_row(pci, iface, driver, kernel_driver="", vendor=None):
         "status": status,
         "kernel_driver": kernel_driver,
         "has_interface": iface is not None,
-        # The name Linux had for a card that DPDK has now.
-        "former_name": "" if iface or status != "dpdk-bound"
+        # The name Linux had for a card that DPDK or no driver has now.
+        "former_name": "" if iface or status == "kernel-bound"
                        else next(iter(_names_of_bound_card(pci)), ""),
         **_addresses_of(iface),
         # None when the model is not in our list; the vendor is shown then.

@@ -744,8 +744,9 @@ def augment_with_bind_history(
     interfaces: List[Dict[str, Any]],
     history: Dict[str, Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Decorate vfio-pci-bound interfaces with their pre-bind kernel
-    name. Returns a new list — input is not mutated.
+    """Decorate vfio-pci-bound interfaces, and those without a driver,
+    with their pre-bind kernel name. Returns a new list — input is not
+    mutated.
 
     Why: ``/api/dpdk/interfaces`` reports vfio-bound NICs with no
     iface name (the kernel forgets the name once the driver detaches),
@@ -780,7 +781,8 @@ def augment_with_bind_history(
         entry = history.get(pci) or {}
         # Newer servers send the name along with the card.
         pre_name = (i.get("former_name") or entry.get("name") or "").strip()
-        if not is_bound:
+        # A card without any driver has no name either.
+        if not is_bound and "(no interface)" not in str(i.get("name")):
             pre_name = ""
         if not pre_name:
             out.append(i)
@@ -791,7 +793,7 @@ def augment_with_bind_history(
         # owned. Keep the raw `name` field too — some callers (e.g.
         # the bind-step short-circuit for re-binding) need the
         # canonical no-DPDK form.
-        copy["name"] = f"{pre_name} (DPDK)"
+        copy["name"] = f"{pre_name} (DPDK)" if is_bound else pre_name
         copy["_pre_bind_name"] = pre_name
         # Surface the previous kernel driver so the picker can show
         # "was tg3" — useful for telling identical-looking NICs apart.

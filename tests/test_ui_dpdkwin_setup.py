@@ -70,6 +70,20 @@ def test_a_card_that_needs_no_bind_needs_no_question(open_on, pick, asked):  # n
     assert asked == [] and d.said_ready()
 
 
+def test_a_card_without_a_driver_is_bound_by_the_name_it_had(open_on, pick, asked):  # noqa: F811
+    """An unbind can leave a card without a driver, and so without a name."""
+    asked.agree = True
+    server = FakeServer(IOMMU_ON, [NVIDIA, {
+        **BROADCOM, "driver": "unknown", "status": "unbound", "ipv4": [],
+        "name": "0000:41:00.0 (no interface)", "former_name": "ens2f0np0"}])
+    d = open_on(server)
+    pick.append("ens2f0np0")
+    d.run()
+    assert server.posts == [("/api/dpdk/bind", {
+        "interface": "ens2f0np0", "pci": "0000:41:00.0"})]
+    assert "Bind ens2f0np0 to DPDK?" in asked[0][0] and d.said_ready()
+
+
 def test_the_default_of_a_question_is_no(qapp, monkeypatch):
     seen = []
 

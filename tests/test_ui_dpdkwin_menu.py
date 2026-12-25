@@ -15,6 +15,9 @@ from tests.test_ui_dpdkwin_blast import client  # noqa: E402
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MGMT = {"name": "eno1", "pci": "0000:01:00.0", "driver": "i40e",
         "vendor": "Intel", "management": True, "ipv4": ["10.0.0.5"]}
+UNBOUND = {**INTEL, "name": "0000:5e:00.0 (no interface)",
+           "former_name": "ens3f0", "pci": "0000:5e:00.0",
+           "driver": "unknown", "status": "unbound"}
 CARDS = f"""
 A["/api/dpdk/interfaces"] = {{"interfaces": [{MGMT!r}, {INTEL!r}]}}
 """
@@ -56,6 +59,19 @@ say(sent=len(sent("/api/dpdk/bind")), host=SERVERS[0].url.split("//")[1], **SEEN
     management, free = out["rows"]
     assert "MGMT, it keeps the server reachable" in management
     assert "10.0.0.5" in management and "MGMT" not in free
+
+
+def test_a_card_without_a_driver_is_bound_by_the_name_it_had():
+    out = client(PICK + """
+choose("ens3f0"); w.bind_interface_to_dpdk(); wait(lambda: len(BOXES) == 1)
+say(rows=SEEN["rows"], sent=sent("/api/dpdk/bind"), text=BOXES[0][2])
+""", f"""
+A["/api/dpdk/interfaces"] = {{"interfaces": [{UNBOUND!r}]}}
+A["/api/dpdk/bind"] = {{"success": True}}
+""")
+    assert "will bind to DPDK] ens3f0" in out["rows"][0]
+    assert [b["interface"] for b in out["sent"]] == ["ens3f0"]
+    assert out["text"] == "Interface ens3f0 bound to DPDK successfully."
 
 
 # ─────────────────────────────── a bind that takes long

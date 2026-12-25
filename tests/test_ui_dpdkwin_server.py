@@ -40,12 +40,83 @@ def test_a_bind_notes_the_name_in_both_records(server):
     assert noted_name(server) == "ens2f0"
 
 
-def test_a_name_that_changed_is_noted_and_the_first_driver_stays(server):
+def given_back_to(server):
+    """The driver that unbind asks for."""
+    assert post(server, "/api/dpdk/unbind", pci=CARD)[0] == 200
+    command = server.host.ran("unbind")[-1]
+    return command[command.index("--kernel-driver") + 1]
+
+
+def test_another_card_at_the_same_address_is_noted_anew(server):
+    """The driver of the card before it was kept for ever: Unbind gave it to
+    the new card, which then had none."""
     server.srv._save_bind_history({CARD: {"name": "old0",
                                           "kernel_driver": "i40e"}})
     assert post(server, "/api/dpdk/bind", pci=CARD)[0] == 200
     row = server.srv._load_bind_history()[CARD]
-    assert (row["name"], row["kernel_driver"]) == ("ens2f0", "i40e")
+    assert (row["name"], row["kernel_driver"]) == ("ens2f0", "ice")
+    assert saved_binds(server)[0]["original_driver"] == "ice"
+    assert given_back_to(server) == "ice"
+
+
+def test_a_second_bind_keeps_the_driver_from_before(server):
+    post(server, "/api/dpdk/bind", interface="ens2f0")
+    server.host.bind_to_dpdk("ens2f0", CARD)
+    assert post(server, "/api/dpdk/bind", pci=CARD, interface="ens2f0")[0] == 200
+    assert given_back_to(server) == "ice"
+
+
+def without_a_driver(server):
+    """Linux has no name for the card then, and the lists say so."""
+    server.host.give(CARD, "")
+    row = cards(server)[CARD]
+    assert row["status"] == "unbound" and "(no interface)" in row["name"]
+    assert row["former_name"] == "ens2f0"
+    return row
+
+
+def is_a_port_by_its_name(server, monkeypatch):
+    assert noted_name(server) == "ens2f0"
+    assert [(b["iface_name"], b["original_driver"])
+            for b in saved_binds(server)] == [("ens2f0", "ice")]
+    assert cards(server)[CARD]["former_name"] == "ens2f0"
+    return [name for name, row in ports(server, monkeypatch).items()
+            if row.get("dpdk")] == ["ens2f0"]
+
+
+@pytest.mark.parametrize("sent", ["listed", "address", "nothing"])
+def test_the_name_outlives_an_unbind_that_leaves_no_driver(
+        server, monkeypatch, sent):
+    post(server, "/api/dpdk/bind", interface="ens2f0")
+    server.host.bind_to_dpdk("ens2f0", CARD)
+    server.host.answer(server.script, "unbind",
+                       out="[!] A server reboot is needed")
+    assert post(server, "/api/dpdk/unbind", pci=CARD)[1]["reboot_needed"]
+    row = without_a_driver(server)
+    # A client that does not know better sends the text of the list.
+    name = {"listed": row["name"], "address": CARD, "nothing": None}[sent]
+    assert post(server, "/api/dpdk/bind", interface=name, pci=CARD)[0] == 200
+    assert is_a_port_by_its_name(server, monkeypatch)
+
+
+def test_the_name_outlives_a_bind_that_fails(server, monkeypatch):
+    server.host.answer(server.script, "bind", code=1, out="[✗] no")
+    assert post(server, "/api/dpdk/bind", interface="ens2f0")[0] == 500
+    server.host.bind_to_dpdk("ens2f0", CARD)    # its name is gone
+    row = without_a_driver(server)
+    server.host.answer(server.script, "bind", out="done")
+    assert post(server, "/api/dpdk/bind", interface=row["name"], pci=CARD)[0] == 200
+    assert is_a_port_by_its_name(server, monkeypatch)
+
+
+def test_a_text_in_an_older_record_is_no_port(server, monkeypatch):
+    text = f"{CARD} (no interface)"
+    server.srv._save_bind_history({CARD: {"name": text}})
+    server.srv._dpdk_persist_bind(CARD, "vfio-pci", text)
+    server.host.bind_to_dpdk("ens2f0", CARD)
+    assert not [r for r in ports(server, monkeypatch).values()
+                if r.get("dpdk")]
+    assert cards(server)[CARD]["former_name"] == ""
 
 
 # ---- the lists ----

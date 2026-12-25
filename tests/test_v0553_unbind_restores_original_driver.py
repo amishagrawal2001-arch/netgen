@@ -105,23 +105,24 @@ def test_persist_bind_preserves_original_driver_on_repeat():
 
 
 def test_bind_endpoint_captures_original_driver_from_history():
-    """`/api/dpdk/bind` must look up the kernel_driver in
-    bind_history (set just before bind by the admin UI) and pass
-    it through to `_dpdk_persist_bind`."""
+    """`/api/dpdk/bind` must note the driver before the script runs,
+    with the one in bind_history for a card that is bound already
+    (_remember_card reads it), and pass it through to
+    `_dpdk_persist_bind`."""
     src = _src()
     bind_body = re.search(
         r"def dpdk_bind\(\)[\s\S]+?(?=\n@app\.route|\ndef [a-z_])",
         src,
     ).group(0)
-    # Look for _load_bind_history call before _dpdk_persist_bind.
-    hist_idx = bind_body.find("_load_bind_history")
+    # Look for _remember_card call before _dpdk_persist_bind.
+    hist_idx = bind_body.find("_remember_card(")
     persist_idx = bind_body.find("_dpdk_persist_bind(")
     assert hist_idx >= 0 and persist_idx >= 0, (
-        "bind handler doesn't call _load_bind_history before "
+        "bind handler doesn't call _remember_card before "
         "_dpdk_persist_bind"
     )
     assert hist_idx < persist_idx, (
-        "_load_bind_history call must precede _dpdk_persist_bind — "
+        "_remember_card call must precede _dpdk_persist_bind — "
         "we need the original driver name to pass through."
     )
     # And the persist call must include original_driver kwarg.

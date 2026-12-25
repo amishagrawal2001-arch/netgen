@@ -2035,6 +2035,9 @@ If DPDK still fails:
     def _perform_bind(self, server_address, interface, force=False):
         """Perform bind operation via API — runs the POST off the GUI thread,
         and the response is dispatched to _handle_bind_result."""
+        # A card without a driver has no name now, but it had one.
+        interface = {**interface, "name": interface.get("former_name")
+                     or interface.get("name")}
         # Only include PCI if it's a valid bus address; otherwise let server resolve by interface name.
         pci = interface.get('pci', '')
         if pci and pci != 'N/A' and ':' in pci:  # Valid PCI format: 0000:XX:XX.X
