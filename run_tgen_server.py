@@ -891,10 +891,11 @@ def _keep_last_counts(row):
     rx_count, rx_engine = _received(
         row.get("rx_count", 0), counted, died=not (counted or {}).get("final"))
     numbers = row.get("numbers")
+    left_out = missed_in(counted) if rx_engine == "dpdk" else \
+        numbers.not_seen() if numbers else 0
     stream_db.set_last_counts(
         row["stream_id"], row.get("tx_count", 0), rx_count, rx_engine,
-        missed_in(counted) > 0 if rx_engine == "dpdk"
-        else bool(numbers) and numbers.too_slow())
+        left_out != 0, left_out)
     # For the answer to Stop and Restart: a client may not see them in the
     # statistics, because the next run has the same id.
     run = stream_db.get_stream_by_id(row["stream_id"])
@@ -2799,6 +2800,7 @@ def stream_stats():
                 "status": actual_status,  # Use verified status
                 "tg_id": stream.get("tg_id"),
                 "rx_too_slow": bool(stream.get("rx_too_slow")),
+                "rx_left_out": stream.get("rx_left_out"),
                 "started_at": stream.get("started_at"),
                 "updated_at": stream.get("updated_at"),
                 "frame_size": frame_size,  # Add frame_size for accurate byte calculations
@@ -2848,7 +2850,8 @@ def stream_stats():
                 # rx_pps counts all that reaches the port. None: not known.
                 s["rx_rate"] = _rxreg.rate_for(sid)
                 s["rx_engine"] = "dpdk"
-                s["rx_too_slow"] = _rxreg.missed_by(sid) > 0
+                s["rx_left_out"] = _rxreg.missed_by(sid)
+                s["rx_too_slow"] = s["rx_left_out"] > 0
                 s["rx_engine_detail"] = {
                     "hw_imissed": snap.get("hw_imissed"),
                     "hw_ierrors": snap.get("hw_ierrors"),
@@ -2873,6 +2876,7 @@ def stream_stats():
                     s["seq_expected"] = seen["seq_expected"]
                     s["seq_missing"] = seen["seq_missing"]
                     s["rx_too_slow"] = seen["rx_too_slow"]
+                    s["rx_left_out"] = seen["rx_left_out"]
         except Exception as _seqe:
             logging.warning(f"[STATS] missing packets not known: {_seqe}")
 

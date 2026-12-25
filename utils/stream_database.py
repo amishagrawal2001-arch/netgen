@@ -87,12 +87,14 @@ class StreamDatabase:
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     stream_config TEXT,  -- JSON object with full stream configuration
                     rx_engine TEXT,  -- 'dpdk' or 'scapy': what counted rx_count, known at the end
-                    rx_too_slow BOOLEAN DEFAULT FALSE  -- packets came that the receiver has not seen
+                    rx_too_slow BOOLEAN DEFAULT FALSE,  -- packets came that the receiver has not seen
+                    rx_left_out INTEGER  -- so many, NULL: not known
                 )
             """)
             present = {row[1] for row in conn.execute("PRAGMA table_info(streams)")}
             for name, kind in (("rx_engine", "TEXT"),
-                               ("rx_too_slow", "BOOLEAN DEFAULT FALSE")):
+                               ("rx_too_slow", "BOOLEAN DEFAULT FALSE"),
+                               ("rx_left_out", "INTEGER")):
                 if name not in present:
                     conn.execute(f"ALTER TABLE streams ADD COLUMN {name} {kind}")
             
@@ -231,6 +233,7 @@ class StreamDatabase:
                                 stopped_at = NULL,
                                 rx_engine = NULL,
                                 rx_too_slow = FALSE,
+                                rx_left_out = NULL,
                                 stream_config = excluded.stream_config
                         """, (
                             stream_id, stream_name, interface, rx_interface,
@@ -464,7 +467,8 @@ class StreamDatabase:
     
     def set_last_counts(self, stream_id: str, tx_count: int, rx_count: int,
                         rx_engine: Optional[str] = None,
-                        rx_too_slow: bool = False) -> None:
+                        rx_too_slow: bool = False,
+                        rx_left_out: Optional[int] = None) -> None:
         """The stream has ended: what it had sent and received. The periodic
         update is up to 2 seconds older, which looks like lost packets."""
         self._forget_changes(stream_id)
@@ -473,11 +477,11 @@ class StreamDatabase:
             conn.execute(
                 "UPDATE streams SET tx_count = ?, rx_count = ?, "
                 "last_tx_count = ?, last_rx_count = ?, rx_engine = ?, "
-                "rx_too_slow = ?, "
+                "rx_too_slow = ?, rx_left_out = ?, "
                 "status = 'Stopped', stopped_at = ?, updated_at = ?, "
                 "tx_rate = 0.0, rx_rate = 0.0 WHERE stream_id = ?",
                 (tx_count, rx_count, tx_count, rx_count, rx_engine, bool(rx_too_slow),
-                 now, now, stream_id))
+                 rx_left_out, now, now, stream_id))
 
     def start_again(self, stream_id: str, interface: Optional[str] = None,
                     rx_interface: Optional[str] = None,
@@ -491,7 +495,8 @@ class StreamDatabase:
                 "updated_at = ?, last_update = ?, stopped_at = NULL, "
                 "tx_count = 0, rx_count = 0, last_tx_count = 0, "
                 "last_rx_count = 0, tx_rate = 0.0, rx_rate = 0.0, "
-                "rx_engine = NULL, rx_too_slow = FALSE, interface = COALESCE(?, interface), "
+                "rx_engine = NULL, rx_too_slow = FALSE, rx_left_out = NULL, "
+                "interface = COALESCE(?, interface), "
                 "rx_interface = COALESCE(?, rx_interface), "
                 "flow_tracking_enabled = COALESCE(?, flow_tracking_enabled) "
                 "WHERE stream_id = ?",

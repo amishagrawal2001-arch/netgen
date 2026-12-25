@@ -160,6 +160,9 @@ class StreamLoss:
         self.rate = 0.0         # the highest one of the last looks
         self.value = self.NOT_YET
         self.too_slow = False   # packets came that the receiver has not seen
+        self.left_out = None    # so many since the start, None: not known
+        self.lost = 0           # packets that were not received for sure
+        self.low = None         # at least so many % are lost, when that is known
 
     @staticmethod
     def numbers(stream, start=None):
@@ -197,8 +200,12 @@ class StreamLoss:
                 self.value = self._exact(*numbers)
         elif tx > 0:
             self.value = self._ended(tx, tx - rx, missing, ahead)
+            self.lost = 0 if ahead else max(0, missing)
         self.asked_at, self.tx, self.rx = asked_at, tx, max(rx, self.rx)
         self.too_slow = bool(stream.get("rx_too_slow"))
+        self.left_out = stream.get("rx_left_out")
+        if running:
+            self.lost = self.least
         self.faster = ("A lower rate or longer frames help."
                        if stream.get("rx_engine") == "dpdk" else
                        "The DPDK receiver is faster.")
@@ -206,11 +213,19 @@ class StreamLoss:
 
     def _said(self):
         share, _sure, text = self.value
+        self.low = None
         if not self.too_slow or not share:
             return self.value
+        if self.left_out is None or not self.tx:    # an older server
+            return share, False, (
+                f"{text}\nFewer may be lost: the receiver of netgen was too slow for "
+                f"some\npackets that came. {self.faster}")
+        # Those that it left out can be of other streams too, so more than
+        # this can be lost, but not less.
+        self.low = min(share, max(0, self.lost - self.left_out) * 100.0 / self.tx)
         return share, False, (
-            f"{text}\nFewer may be lost: the receiver of netgen was too slow for "
-            f"some\npackets that came. {self.faster}")
+            f"{text}\nFewer may be lost: the receiver of netgen was too slow for\n"
+            f"{self.left_out:,} packets that came. {self.faster}")
 
     @classmethod
     def on_way(cls, stream, rate):
@@ -3354,7 +3369,7 @@ class TrafficGenClientStatisticsSection():
             # Calculate loss percentage. None is a dash: not known (yet).
             # Kept by stream, so the last value stays when a stream has ended.
             loss_pct = None
-            loss_sure, loss_tip = True, ""
+            loss_sure, loss_low, loss_tip = True, None, ""
             if flow_tracking and stream_id:
                 if getattr(self, "_latched_loss_pct", None) is None:
                     self._latched_loss_pct = {}
@@ -3363,6 +3378,7 @@ class TrafficGenClientStatisticsSection():
                     stream, tx_count, rx_count,
                     raw_tx - raw_rx - sb.get("lost", 0), sb.get("ahead", 0),
                     sb.get("numbers"))
+                loss_low = loss.low
             
             # Format interface name with TG ID if available
             if tg_id is not None:
@@ -3379,6 +3395,7 @@ class TrafficGenClientStatisticsSection():
                 "rx_rate": rx_rate,
                 "loss_pct": loss_pct,
                 "loss_sure": loss_sure,
+                "loss_low": loss_low,
                 "loss_tip": loss_tip,
                 "status": status,
                 "flow_tracking": flow_tracking,
@@ -3745,11 +3762,17 @@ class TrafficGenClientStatisticsSection():
                 loss_color = QColor("#9ca3af")
             else:
                 loss_text = f"{loss_pct:.2f}%"
+                low = stream["loss_low"]
                 if 0 < loss_pct < 0.005:
                     loss_text = "< 0.01%"
+                elif low is not None:
+                    least = f"{low:.2f}" if low >= 0.005 else "0"
+                    if f"{least}%" != loss_text:
+                        loss_text = f"{least} – {loss_text}"
+                    loss_pct = low
                 elif not stream["loss_sure"]:
                     loss_text = f"≤ {loss_text}"
-                if not stream["loss_sure"]:
+                if not (stream["loss_sure"] or low):
                     loss_color = QColor("#6b7280")  # Gray: may also be none
                 elif loss_pct > 50:
                     loss_color = QColor("#ef4444")  # Red for >50% loss
@@ -3759,8 +3782,8 @@ class TrafficGenClientStatisticsSection():
                     loss_color = QColor("#fbbf24")  # Yellow for >0%
                 else:
                     loss_color = QColor("#10b981")  # Green for 0% loss
-            loss_item = QTableWidgetItem(loss_text)
-            loss_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            loss_item = _make_numeric_item(
+                loss_text, None if loss_text == "—" else stream["loss_pct"])
             loss_item.setFont(QFont("", 12, QFont.Bold))
             loss_item.setForeground(loss_color)
             if stream["flow_tracking"]:
@@ -3818,7 +3841,7 @@ class TrafficGenClientStatisticsSection():
                 # Loss % is a dash at first. Its longest text comes later.
                 _loss_item = self.stream_statistics_table.item(0, 10)
                 _loss_text = _loss_item.text()
-                _loss_item.setText("≤ 100.00%")
+                _loss_item.setText("10.00 – 100.00%")
                 self.stream_statistics_table.resizeColumnsToContents()
                 _loss_item.setText(_loss_text)
                 self._stream_stats_autosized = True

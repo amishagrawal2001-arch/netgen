@@ -145,6 +145,11 @@ class NumbersSeen:
         knows whether a packet that is missing was lost."""
         return self.not_read or self.left_out() > 0
 
+    def not_seen(self):
+        """How many packets came at the most that the receiver has not seen, or
+        None when nobody knows it."""
+        return None if self.not_read else self.left_out()
+
     def behind(self):
         """How many seconds the receiver is behind"""
         return max([one.behind() for one in list(self.sockets)], default=0)
@@ -321,7 +326,8 @@ class StreamTracker:
                         "ibperf_unit": perf_stats[s["interface"]]["unit"],
                         "ibperf_timestamp": perf_stats[s["interface"]]["timestamp"],
                     })
-                item.update(seq_expected=None, seq_missing=None, rx_too_slow=False)
+                item.update(seq_expected=None, seq_missing=None, rx_too_slow=False,
+                            rx_left_out=None)
                 if s.get("numbers"):
                     numbers[sid] = s["numbers"]
                 seen[sid] = item
@@ -329,10 +335,11 @@ class StreamTracker:
         # This asks Linux. Each receiver and each sender needs the lock for its
         # packets, and must not wait for that.
         for sid, one in numbers.items():
-            too_slow = one.too_slow()
+            left_out = one.not_seen()
+            too_slow = left_out != 0
             sent, missing = one.read(too_slow) or (None, None)
             seen[sid].update(seq_expected=sent, seq_missing=missing,
-                             rx_too_slow=too_slow)
+                             rx_too_slow=too_slow, rx_left_out=left_out)
         return out
 
     def find_stream_by_id(self, interface, stream_id):

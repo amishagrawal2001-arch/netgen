@@ -144,9 +144,11 @@ def test_a_receiver_that_was_too_slow_says_so(api, receiver):       # noqa: F811
     """Its misses looked like losses of the network."""
     receiver((0, f"{READY}, link=up"), hw_imissed=7)
     start(api)
-    assert api.until(lambda row: row["rx_count"])["rx_too_slow"] is True
+    row = api.until(lambda row: row["rx_count"])
+    assert (row["rx_too_slow"], row["rx_left_out"]) == (True, 7)
     api.stop()
-    assert api.until(lambda row: row["status"] == "Stopped")["rx_too_slow"] is True
+    row = api.until(lambda row: row["status"] == "Stopped")
+    assert (row["rx_too_slow"], row["rx_left_out"]) == (True, 7)
     receiver((0, f"{READY}, link=up"), hw_imissed=0)
     start(api)
     assert api.until(lambda row: row["rx_count"])["rx_too_slow"] is False

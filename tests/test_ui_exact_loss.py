@@ -201,3 +201,39 @@ def test_an_older_server(table, batch):
         for _t, _sent, _received, says, *_ in rows[8:-1]:
             assert says[0] == "≤" and float(says[2:-1]) >= real
         assert rows[-1][3] == at_the_end
+
+
+TOO_SLOW = """
+S.setSortingEnabled(False)
+def slow(status, left_out, tx=100000, rx=70740, **more):
+    loss(tx, rx, status=status, rate=5000.0 if status == "Running" else 0.0, rx_too_slow=True,
+         **({} if left_out == "old" else {"rx_left_out": left_out}), **more)
+    cell = S.item(0, 10); return [cell.text(), cell.foreground().color().name(), cell.toolTip()]
+"""
+
+
+def test_what_the_receiver_was_too_slow_for_may_not_be_lost():
+    """At line rate the receiver of Scapy can't read all that comes. The table
+    showed up to 40 % for a stream that lost nothing."""
+    out = run(ROWS + TOO_SLOW + """
+say(ended=[slow("Stopped", n, stream_id=f"s{n}") for n in (29260, 50000, 17160, 1, None, "old")])
+rows = [slow("Running", 5000 * t // 4, 5000 * t, 5000 * t * 3 // 4, stream_id="r", _asked_at=t)
+        for t in range(2, 24, 2)]
+say(running=rows[-1], after=slow("Stopped", 30000, 120000, 90000, stream_id="r", _asked_at=30))
+""")
+    nothing, others, some, one, unknown, old = out["ended"]
+    assert nothing[0] == others[0] == "0 – 29.26%" and nothing[1] == "#6b7280", "gray"
+    assert "too slow for\n29,260 packets that came. The DPDK receiver is faster." in nothing[2]
+    assert some[0] == "12.10 – 29.26%" and some[1] == "#f59e0b", "so much is lost for sure"
+    assert one[0] == "29.26%"
+    assert unknown[0] == old[0] == "≤ 29.26%" and "for some\npackets" in old[2]
+    assert out["running"][0].startswith("0 – ") and out["running"][1] == "#6b7280"
+    assert out["after"][0] == "0 – 25.00%"
+
+
+def test_the_column_is_sorted_by_the_number():
+    from PyQt5.QtWidgets import QApplication
+    from traffic_client.statistics_section import _make_numeric_item
+    assert QApplication.instance() or True
+    five, ten = _make_numeric_item("5.00%", 5.0), _make_numeric_item("0 – 10.00%", 10.0)
+    assert five < ten and not ten < five
