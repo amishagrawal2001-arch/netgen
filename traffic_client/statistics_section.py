@@ -3612,7 +3612,12 @@ class TrafficGenClientStatisticsSection():
             _now_col_count = self.stream_statistics_table.columnCount()
             _autosized = getattr(self, "_stream_stats_autosized", False)
             if not _autosized or _now_col_count != _prev_col_count:
+                # Loss % is a dash at first. Its longest text comes later.
+                _loss_item = self.stream_statistics_table.item(0, 10)
+                _loss_text = _loss_item.text()
+                _loss_item.setText("≤ 100.00%")
                 self.stream_statistics_table.resizeColumnsToContents()
+                _loss_item.setText(_loss_text)
                 self._stream_stats_autosized = True
                 self._stream_stats_last_col_count = _now_col_count
         except Exception:

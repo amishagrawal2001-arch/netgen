@@ -259,3 +259,18 @@ say(healthy=stream(0, "1", "dpdk"), lossy=stream(10, "2", "dpdk"),
     assert out["lossy"][-1] == ["31,000", "30,000", "≤ 0.97%"]
     # 6,000 were lost: 20 % of the 30,000 that were sent after the click.
     assert out["heavy"][-1] == ["31,000", "24,300", "19.35%"]
+
+
+def test_the_loss_fits_its_column():
+    """The columns get their width at the first look, when Loss % is a dash."""
+    out = run(ROWS + """
+tab("Stream Statistics"); pump(.3)
+def fits():
+    return S.sizeHintForIndex(S.model().index(0, 10)).width() <= S.columnWidth(10)
+say(first=loss(2000, 1990), seen=[[loss(1000 * t, 850 * t, dpdk_enable=t < 20), fits()]
+                                  for t in range(4, 40, 2)])
+say(ended=[loss(40000, 34050, "Stopped", 0.0), fits()])
+""")
+    assert out["first"] == "—"
+    assert out["ended"][0] == "14.88%"
+    assert all(fits for _text, fits in out["seen"] + [out["ended"]]), out["seen"]
