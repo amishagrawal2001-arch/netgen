@@ -392,6 +392,10 @@ def sending(monkeypatch):
         monkeypatch.setattr(gen, "stream_tracker", tracker)
         monkeypatch.setattr(gen, "sendp", lambda pkts, **_kw: sent.append(
             (time.perf_counter(), len(list(pkts)))), raising=False)
+        monkeypatch.setattr(gen, "tx_line", lambda _iface: None)
+        # Linux asks whether the port is there.
+        monkeypatch.setattr("subprocess.run", lambda *_a, **_kw: types.SimpleNamespace(
+            returncode=0, stdout="", stderr=""))
         monkeypatch.setattr(gen, "on_stream_stopped", lambda *_a, **_kw: None)
         monkeypatch.setattr(scapy, "get_if_hwaddr", lambda _iface: "02:00:00:00:00:02")
         tracker.add_stream({"stream_id": "one", "interface": "ngt0", "stream_name": "one"})

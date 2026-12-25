@@ -29,9 +29,12 @@ from utils.generic import build_generic_packet, get_packet_config, _apply_frame_
 from utils.rdma_perf import start_ibperf_server
 from utils.rdma_perf import perf_stats
 from utils.pcap import setup_interleaved_pcap
+from scapy.layers.inet import UDP
 from scapy.layers.inet6 import IPv6
 from utils.arp import generate_arp_packet
+from utils.numbered_frames import numbered_frames
 from utils.rx_socket import AllThatWaits, Frame, roomy_socket, wait_until_open
+from utils.tx_line import AT_ONCE, tx_line
 
 # ----- optional DPDK backend (utils/dpdk_tx_worker.py) -----
 _DPDK_AVAILABLE = False
@@ -629,6 +632,14 @@ def _write_mark(pkt, sig: bytes, short: bytes):
     return pkt
 
 
+def _whole_mark(stream_id: str, seq: int) -> bytes:
+    return f"[{stream_id}#{seq}]".encode()
+
+
+def _short_mark(stream_id: str, seq: int) -> bytes:
+    return _short_name(stream_id) + seq.to_bytes(_SHORT_LENGTH - 9, "big")
+
+
 def _append_sig_with_seq(pkt, stream_id: str, seq: int, keep_size=False):
     """``keep_size``: the frame was filled up to the size that was chosen."""
     from scapy.layers.inet import ICMP, IP, TCP, UDP
@@ -636,9 +647,9 @@ def _append_sig_with_seq(pkt, stream_id: str, seq: int, keep_size=False):
     from scapy.layers.l2 import Dot1Q
     from scapy.packet import Raw
 
-    sig = f"[{stream_id}#{seq}]".encode()
+    sig = _whole_mark(stream_id, seq)
     if keep_size:
-        return _write_mark(pkt, sig, _short_name(stream_id) + seq.to_bytes(5, "big"))
+        return _write_mark(pkt, sig, _short_mark(stream_id, seq))
 
     # Check if packet has BTH (RoCEv2) - if so, append signature after BTH
     try:
@@ -716,9 +727,36 @@ def _append_sig_with_seq(pkt, stream_id: str, seq: int, keep_size=False):
 # RX sniffer (signature + tuple) with single-instance guard
 # ---------------------------
 
-def _build_bpf(selector):
+def _marked_for_others(stream_id, l4, dport):
+    """BPF for a packet over IPv4 that has the mark of another stream where the
+    Scapy sender puts it. Streams often have the same addresses. Without this
+    each receiver gets the packets of all of them, and 20 streams were too much."""
+    def words(first, name):
+        return " or ".join(f"{first}+{n}:{len(name[n:n + 4])}] != 0x{name[n:n + 4].hex()}"
+                           for n in range(0, len(name), 4))
+
+    # The short mark is at the end of the packet: 3 bytes, and 6 for the stream.
+    end, name = f"ip[ip[2:2]-{_SHORT_LENGTH}", _short_name(stream_id)
+    short = int.from_bytes(_SHORT, "big") << 8
+    terms = [f"(ip[2:2] >= {28 + _SHORT_LENGTH} and {end}:4] & 0xffffff00 = {short:#x} "
+             f"and ({words(end, name[:8])} or {end}+8:1] != {name[8]}))"]
+    # The whole one is behind the header, or behind that of RoCEv2: "[", the 36
+    # characters of the id, and "#" or, from tx_worker, "/".
+    own = stream_id.encode()[:8]
+    if len(own) == 8:
+        header = {"tcp": "((tcp[12] & 0xf0) >> 2)"}.get(l4, "8")
+        for start in [header] + (["20"] if l4 == "udp" and dport == 4791 else []):
+            terms.append(
+                f"(ip[2:2] >= 20 + {start} + 46 and {l4}[{start}] = 0x5b "
+                f"and ({l4}[{start}+37] = 0x23 or {l4}[{start}+37] = 0x2f) "
+                f"and ({words(f'{l4}[{start}+1', own)}))")
+    return " or ".join(terms)
+
+
+def _build_bpf(selector, stream_id=None):
     """
     Build a compact BPF string.
+    - ``stream_id``: leave out packets with the mark of another stream
     - Understands ipv4 + ipv6 (src_ip/dst_ip, src_ip6/dst_ip6)
     - If a VLAN is expected, widen to match both stripped and tagged paths:
         (<expr>) or (vlan and <expr>)
@@ -801,6 +839,8 @@ def _build_bpf(selector):
             inner_parts.append(f"({l4_expr})")
         else:
             inner_parts.append(l4_expr)
+        if stream_id:
+            inner_parts.append(f"not ({_marked_for_others(stream_id, l4, dport)})")
     
     if inner_parts:
         inner = " and ".join(inner_parts)
@@ -857,7 +897,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
             created_vlan_subif = None
 
     # ---- BPF (IPv4/IPv6 OR, VLAN-widened inside) ----
-    final_bpf = _build_bpf(sel)
+    final_bpf = _build_bpf(sel, stream_id)
     if not final_bpf:
         final_bpf = "udp or tcp or icmp or icmp6"
     logging.info(f"[RX] BPF applied on {sniff_iface}: {final_bpf}")
@@ -1603,25 +1643,12 @@ def calculate_interval(rate_type, stream_data, default_size=64):
             )
             return 1.0, 0
 
-        # Optimized batch sizes for better performance
-        # Larger batches reduce loop overhead and improve throughput
-        # For all rates, use larger batch sizes to minimize overhead from packet copying
-        # and system calls. This trades latency for throughput.
-        if pps <= 100: batch_size = 25  # Small batches for low rates
-        elif pps <= 500: batch_size = 100  # Medium batches
-        elif pps <= 1_000: batch_size = 200  # Larger batches - we build 1 packet then copy it, so this is fast
-        elif pps <= 5_000: batch_size = 500  # Increased from 200 to 500
-        elif pps <= 10_000: batch_size = 1_000  # Increased from 500 to 1000
-        elif pps <= 50_000: batch_size = 2_000  # Increased from 1000 to 2000
-        elif pps <= 100_000: batch_size = 5_000  # Increased from 2000 to 5000
-        elif pps <= 1_000_000: batch_size = 10_000  # Increased from 5_000 to 10_000
-        else: batch_size = 20_000
-
-        # Ensure batch_size doesn't exceed pps (for very low rates)
-        batch_size = min(batch_size, max(pps, 1))
+        # Ten batches in a second, up to 100000 packets/s. With larger ones, low
+        # rates came in bursts, and the rate in the statistics went up and down
+        # by a quarter: one second has 3 batches of 25, the next one has 5.
+        batch_size = min(max(pps // 10, 1), 10_000 if pps <= 1_000_000 else 20_000)
         # Calculate interval: time between batches to achieve target pps
-        # For 1000 pps with batch_size=200: interval = 200/1000 = 0.2 seconds
-        # This means send 200 packets every 0.2s = 1000 pps
+        # For 1000 pps with batch_size=100: interval = 100/1000 = 0.1 seconds
         interval = batch_size / max(pps, 1)
         logging.info(f"[Rate] resolved_pps={pps}, batch_size={batch_size}, interval={interval:.6f}s")
         return interval, batch_size
@@ -1968,22 +1995,26 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
 # Generator
 # ---------------------------
 class _Batch(list, Gen):
-    """Packets for sendp(). It counts those that went out: when the queue of
-    the port is full, for example, sendp() ends with an error in the middle.
-    After Stop it ends: a batch can take many seconds, and the receiver waits
-    only a few for what is on its way."""
+    """Frames to send. It counts those that went out: when the queue of the port
+    is full, for example, sending ends with an error in the middle. After Stop it
+    ends: a batch can take many seconds, and the receiver waits only a few for
+    what is on its way."""
     sent = 0
 
-    def __init__(self, packets, stop_event):
-        super().__init__(packets)
+    def __init__(self, frames, stop_event):
+        super().__init__(frames)
         self.stop_event, self.stopped = stop_event, False
 
-    def __iter__(self):
-        for packet in list.__iter__(self):
+    def send(self, line):
+        while self.sent < len(self) and not self.stop_event.is_set():
+            self.sent += line.send(self[self.sent:self.sent + AT_ONCE])
+
+    def __iter__(self):     # for sendp()
+        for frame in list.__iter__(self):
             if self.stop_event.is_set():
                 self.stopped = True
                 return
-            yield from packet       # as sendp() takes them from a list
+            yield frame
             self.sent += 1
 
 
@@ -2288,20 +2319,45 @@ def generate_packets(stream_data, interface, stop_event):
     # A packet that is left out or can't be sent gives its number back, or it
     # would look lost: each round begins with sent_numbers, see send_pcap().
     seq = sent_numbers = 0
-    def add_sig(pkt, keep_size=True):
-        """No-op unless flow tracking is enabled (Scapy path)."""
-        nonlocal seq
+    ready = {}      # {(packet, digits of the number): number -> frame}
+    last = None, b""        # the last packet and its bytes
+
+    def frames_of(pkt, count):
+        """The frames of a packet that is sent ``count`` times, each with a
+        number of its own when the loss is measured."""
+        nonlocal seq, last
+        if pkt is not last[0]:
+            last = pkt, bytes(pkt)
+        plain = last[1]
         if not flow_tracking_enabled:
-            return pkt
-        try:
-            return _append_sig_with_seq(pkt, stream_id, seq, keep_size)
-        finally:
-            seq += 1
+            return [plain] * count
+        frames, end = [], seq + count
+        while seq < end:
+            digits = len(str(seq))
+            make = ready.get((plain, digits))
+            if make is None:
+                if len(ready) >= 64:
+                    ready.clear()
+                make = ready[plain, digits] = numbered_frames(
+                    lambda n: bytes(_append_sig_with_seq(pkt.copy(), stream_id, n, True)),
+                    [lambda n: _whole_mark(stream_id, n), lambda n: _short_mark(stream_id, n)],
+                    seq, UDP in pkt)
+            upto = min(end, 10 ** digits)
+            frames += map(make, range(seq, upto))
+            seq = upto
+        return frames
 
     def _add_pcap_sig(pkt):
         # It is sent again in the next loop, and must not keep this mark. It
         # is full of recorded data, so the mark comes behind that.
-        return add_sig(pkt.copy(), keep_size=False)
+        nonlocal seq
+        pkt = pkt.copy()
+        if not flow_tracking_enabled:
+            return pkt
+        try:
+            return _append_sig_with_seq(pkt, stream_id, seq)
+        finally:
+            seq += 1
 
     def _pcap_packet_was_sent():
         nonlocal sent_numbers
@@ -2510,17 +2566,26 @@ def generate_packets(stream_data, interface, stop_event):
                 break
         return waited
 
+    line = None
+
     def _send_batch(to_send):
-        nonlocal sent_numbers
+        nonlocal sent_numbers, line
         if _wait_for_receiver() and (stop_event.is_set() or _duration_expired()):
             return
         to_send = _Batch(to_send, stop_event)
         try:
             # batch_size is 0 for a rate of 0.
             if to_send:
-                sendp(to_send, iface=interface, verbose=False)
-                if not to_send.stopped:
-                    to_send.sent = len(to_send)
+                line = line or tx_line(interface)
+                if line:
+                    to_send.send(line)
+                else:
+                    sendp(to_send, iface=interface, verbose=False)
+                    if not to_send.stopped:
+                        to_send.sent = len(to_send)
+        except OSError:
+            line = None     # the port can be another one when it is back
+            raise
         finally:
             if flow_tracking_enabled:
                 sent_numbers += to_send.sent
@@ -2542,7 +2607,9 @@ def generate_packets(stream_data, interface, stop_event):
     def _next_batch_due(prev_due, batch_start):
         if _duration_budget is not None:
             return prev_due + interval
-        return batch_start + interval
+        # A thread wakes up a little late each time, more with many streams. It
+        # makes up for that, but not for a stall.
+        return (prev_due if batch_start - prev_due < interval else batch_start) + interval
 
     # ---- RoCEv2 + ibperf ----
     if l4_sel == "RoCEv2" and stream_data.get("use_ibperf", False):
@@ -2641,8 +2708,7 @@ def generate_packets(stream_data, interface, stop_event):
                 for pkt in pkts:
                     # Apply frame size padding
                     pkt = _apply_frame_size(pkt, stream_data)
-                    for _ in range(batch_size):
-                        to_send.append(add_sig(pkt.copy()))
+                    to_send += frames_of(pkt, batch_size)
 
                 # v0.5.380 (audit stream-gen T2): clamp to
                 # max_packets-remaining before the sendp so the
@@ -2774,9 +2840,7 @@ def generate_packets(stream_data, interface, stop_event):
                 # Apply frame size padding
                 pkt = _apply_frame_size(pkt, stream_data)
 
-                to_send = []
-                for _ in range(batch_size):
-                    to_send.append(add_sig(pkt.copy()))
+                to_send = frames_of(pkt, batch_size)
 
                 # v0.5.380 (audit stream-gen T2): clamp to
                 # max_packets-remaining so bounded UEC streams
@@ -2830,9 +2894,7 @@ def generate_packets(stream_data, interface, stop_event):
                 logging.debug(f"[PCAP interleave] skipped: {e}")
 
             try:
-                to_send = []
-                for _ in range(batch_size):
-                    to_send.append(add_sig(pkt.copy()))
+                to_send = frames_of(pkt, batch_size)
                 # v0.5.380 (audit stream-gen T2): clamp to
                 # max_packets-remaining so bounded ARP streams
                 # don't overshoot.
@@ -2893,7 +2955,7 @@ def generate_packets(stream_data, interface, stop_event):
     except Exception as e:
         logging.debug(f"[TX-VLAN] diagnostic skipped: {e}")
 
-    index = 0
+    index, pkt, chosen_before = 0, None, None
     
     # Use precise timing: track target time instead of fixed sleep
     # This compensates for overhead and improves rate accuracy
@@ -2929,10 +2991,9 @@ def generate_packets(stream_data, interface, stop_event):
             logging.debug(f"[PCAP interleave] skipped: {e}")
 
         try:
-            # Build ONE packet per iteration (using index to select from increment lists)
-            # Then copy it batch_size times - this is much faster than building 25 different packets
-            pkt = build_generic_packet(
-                stream_data, pkt_cfg,
+            # Build ONE packet per iteration (using index to select from increment lists),
+            # and only when it is another one than before.
+            chosen = dict(
                 vlan_id=pkt_cfg["vlan_ids"][index % len(pkt_cfg["vlan_ids"])],
                 src_mac=pkt_cfg["mac_src_list"][index % len(pkt_cfg["mac_src_list"])],
                 dst_mac=pkt_cfg["mac_dst_list"][index % len(pkt_cfg["mac_dst_list"])],
@@ -2946,16 +3007,15 @@ def generate_packets(stream_data, interface, stop_event):
                 udp_sport=pkt_cfg["udp_sport_list"][index % len(pkt_cfg["udp_sport_list"])],
                 udp_dport=pkt_cfg["udp_dport_list"][index % len(pkt_cfg["udp_dport_list"])]
             )
+            if chosen != chosen_before or frame_type != "Fixed":
+                pkt, chosen_before = build_generic_packet(stream_data, pkt_cfg, **chosen), chosen
         except Exception as e:
             logging.error(f"[Generic] build_generic_packet() error: {e}")
             on_stream_stopped(interface, stream_id, reason="error")
             return
 
         try:
-            # Copy the packet batch_size times - this is fast (just memory copy)
-            to_send = []
-            for _ in range(batch_size):
-                to_send.append(add_sig(pkt.copy()))
+            to_send = frames_of(pkt, batch_size)
             # v0.5.380 (audit stream-gen T2): clamp to
             # max_packets-remaining so bounded generic streams
             # don't overshoot by up to `batch_size` at the tail.

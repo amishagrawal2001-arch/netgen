@@ -24,6 +24,13 @@ STREAM = {
         "ipv4": {"ipv4_source": "10.0.0.1", "ipv4_destination": "10.0.0.2"},
         "udp": {"udp_source_port": "1", "udp_destination_port": "4791"}}}
 
+
+@pytest.fixture(autouse=True)
+def without_systemd(monkeypatch):
+    """On Linux the sender is started by systemd, which a test can not ask."""
+    monkeypatch.setattr("utils.systemd_scope.build_systemd_run_prefix", lambda **_kw: [])
+
+
 # Prints as tx_worker.c does. {seconds}: its duration, {at_end}: more code.
 WORKER = """#!{python}
 import signal, subprocess, sys, time

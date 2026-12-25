@@ -223,6 +223,7 @@ def sender(numbers, monkeypatch, tmp_path):
     cable = Cable(numbers.started)
     monkeypatch.setattr(gen, "time", _FakeClock())
     monkeypatch.setattr(gen, "sendp", cable)
+    monkeypatch.setattr(gen, "tx_line", lambda _iface: None)
     monkeypatch.setattr("utils.pcap.sendp", cable)
     monkeypatch.setattr(gen, "stream_tracker", numbers.tracker)
     monkeypatch.setattr(gen, "is_interface_up", lambda _p: True)
@@ -305,6 +306,7 @@ def test_the_dpdk_sender_says_what_it_dropped(monkeypatch, tmp_path):
     monkeypatch.setattr(gen.StreamTracker, "worker_dropped", lambda _s, *a: said.append(a))
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: types.SimpleNamespace(
         returncode=1, stdout="", stderr=""))
+    monkeypatch.setattr("utils.systemd_scope.build_systemd_run_prefix", lambda **_kw: [])
     binary = tmp_path / "tx_worker"
     binary.write_text(end.WORKER.format(
         python=sys.executable, seconds=0.2, at_end="").replace(

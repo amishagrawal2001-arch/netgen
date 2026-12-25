@@ -7,7 +7,8 @@ import pytest
 
 pytest.importorskip("scapy")
 import multithreaded_traffic_gen as gen     # noqa: E402
-from tests.test_rx_counts_its_own_stream import ONE, receiver       # noqa: E402,F401
+from tests.test_rx_counts_its_own_stream import (     # noqa: E402,F401
+    ONE, TWO, dpdk_frame, receiver)
 from tests.test_ui_addstream1_loss_mark import on_wire      # noqa: E402,F401
 from tests.test_ui_exact_numbers import STREAM, numbers, sender     # noqa: E402,F401
 
@@ -116,6 +117,52 @@ def test_the_filter_still_keeps_other_traffic_out():
     assert lets_through(expression, packet(source, 2000))
     assert not lets_through(expression, packet(source, 2001))
     assert not lets_through(expression, packet("203.0.113.8", 2000))
+
+
+@pytest.mark.parametrize("size", [64, 85, 128, 1500])
+@pytest.mark.parametrize("name", STREAMS)
+def test_linux_leaves_out_the_packets_of_other_streams(on_wire, name, size):   # noqa: F811
+    """The window proposes the same addresses for each stream. Each of 20
+    receivers got the packets of all 20, and was too slow for them."""
+    l4, more, _kinds = STREAMS[name]
+    config = {**stream(l4, more, "IPv6" if "ipv6" in name else "IPv4"), "frame_size": size}
+    selector = gen._build_rx_selector_for_stream({**STREAM, **config})
+    mine, others = gen._build_bpf(selector, ONE), gen._build_bpf(selector, TWO)
+    frames = on_wire(**config)
+    assert all(lets_through(mine, frame) for frame in frames)
+    # The smallest TCP frame has no whole mark, IPv6 is left to netgen, and in a
+    # RoCEv2 or UEC frame of 85 bytes the short mark is not at the end.
+    if "ipv6" not in name and (l4, size) != ("TCP", 64) and l4 != "UEC" and (
+            l4 != "RoCEv2" or size >= 128):
+        assert not any(lets_through(others, frame) for frame in frames)
+
+
+@pytest.mark.parametrize("vlan", [False, True])
+@pytest.mark.parametrize("size", [64, 85, 128])
+def test_also_with_a_vlan_and_from_dpdk(size, vlan):
+    selector = {"l4": "udp", "src_ip": "10.0.0.1", "dst_ip": "11.0.0.2", "sport": 4791,
+                "dport": 4791, **({"vlan_id": 100} if vlan else {})}
+    frame = bytes(dpdk_frame(ONE, 5, size, vlan=vlan))
+    assert lets_through(gen._build_bpf(selector, ONE), frame)
+    assert lets_through(gen._build_bpf(selector, TWO), frame) == (size < 128)
+
+
+@pytest.mark.parametrize("load", [b"", b"[", b"\xa7NG", b"[a text of somebody else, no mark]" * 3,
+                                  bytes(range(256)), b"\xa7NG" + bytes(30)])
+@pytest.mark.parametrize("l4", ["udp", "tcp", "icmp"])
+def test_packets_without_a_mark_come_through(l4, load):
+    """Netgen looks at the addresses of these."""
+    from scapy.all import ICMP, IP, TCP as Tcp, UDP as Udp, Ether
+    head = {"udp": Udp(sport=1000, dport=2000), "tcp": Tcp(sport=1000, dport=2000), "icmp": ICMP()}[l4]
+    frame = bytes(Ether() / IP(src="10.0.0.1", dst="11.0.0.2") / head / load)
+    selector = {"l4": l4, "src_ip": "10.0.0.1", "dst_ip": "11.0.0.2"}
+    assert lets_through(gen._build_bpf(selector, ONE), frame)
+
+
+@pytest.mark.parametrize("name", ["s1", "a name of its own", "ü" * 9, "x" * 90])
+def test_a_stream_with_another_kind_of_id(name):
+    selector = {"l4": "udp", "src_ip": "10.0.0.1", "dst_ip": "11.0.0.2"}
+    assert lets_through(gen._build_bpf(selector, name), bytes(dpdk_frame(name, 5, 200)))
 
 
 def test_the_receiver_of_a_dpdk_stream_keeps_its_ports():
