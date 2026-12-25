@@ -30,6 +30,7 @@ from utils.devices_tab_vxlan import VXLANHandler
 from utils.devices_tab_background import in_background, tell, wait_for_turn
 from utils.devices_tab_rows import device_key, select_again
 from utils.pending_apply import apply_begins, apply_ended, changed_families, edited
+from utils.qthread_keepalive import keep
 from utils.server_errors import (
     answer_warnings, applied_line, protocol_errors, request_error_reason, response_reason,
 )
@@ -508,6 +509,10 @@ class MultiDeviceApplyWorker(QThread):
     
     def run(self):
         """Apply multiple devices in background thread - parallelized for faster creation."""
+        # Not in the threads below: Python waits for those before it ends
+        wait_for_turn([device_info for _row, device_info in self.devices_to_apply])
+        if self._should_stop:
+            return
         results = []
         successful_count = 0
         failed_count = 0
@@ -524,7 +529,6 @@ class MultiDeviceApplyWorker(QThread):
             
             try:
                 self.progress.emit(device_name, "Applying...")
-                wait_for_turn([device_info])
                 
                 # Apply device to server
                 with lock:
@@ -4449,7 +4453,6 @@ class DevicesTab(QWidget):
             worker.start()
             loop.exec_()
             worker.wait()
-            worker.deleteLater()
             if worker.error is not None:
                 logger.warning(f"[RELOAD] {addr} fetch failed: {worker.error}")
                 continue
@@ -5295,8 +5298,7 @@ class DevicesTab(QWidget):
         progress.setValue(0)
         progress.show()
 
-        worker = PingWorker(self, jobs)
-        worker.setParent(self)
+        worker = keep(PingWorker(self, jobs))
 
         # Cancel button → tell the worker to stop after the
         # current device finishes (its 15 s timeout may still
@@ -5393,8 +5395,6 @@ class DevicesTab(QWidget):
                 if worker.isRunning():
                     worker.quit()
                     worker.wait(100)
-                if not worker.isRunning():
-                    worker.deleteLater()
 
         # Collect devices to apply
         devices_to_apply = []
@@ -9683,8 +9683,6 @@ class DevicesTab(QWidget):
                 if worker.isRunning():
                     worker.quit()
                     worker.wait(100)
-                if not worker.isRunning():
-                    worker.deleteLater()
             except RuntimeError:
                 # Worker already deleted, ignore
                 pass
@@ -10117,9 +10115,6 @@ class DevicesTab(QWidget):
         worker.start()
         loop.exec_()
         worker.wait()
-        # Release the thread resource immediately rather than relying
-        # on Python GC. Matches the _post_traffic_async pattern.
-        worker.deleteLater()
 
         # Adapt back to a fake-Response-style local: existing code below
         # uses `response.status_code` and `response.json()`. If the
@@ -10399,8 +10394,6 @@ class DevicesTab(QWidget):
                     if worker.isRunning():
                         worker.quit()
                         worker.wait(100)
-                    if not worker.isRunning():
-                        worker.deleteLater()
                 except RuntimeError:
                     # Worker already deleted, ignore
                     pass
@@ -10452,8 +10445,6 @@ class DevicesTab(QWidget):
                 if worker.isRunning():
                     worker.quit()
                     worker.wait(100)
-                if not worker.isRunning():
-                    worker.deleteLater()
             except RuntimeError:
                 # Worker already deleted, ignore
                 pass
@@ -10611,8 +10602,6 @@ class DevicesTab(QWidget):
                     if worker.isRunning():
                         worker.quit()
                         worker.wait(100)
-                    if not worker.isRunning():
-                        worker.deleteLater()
                 except RuntimeError:
                     # Worker already deleted, ignore
                     pass
@@ -10942,8 +10931,6 @@ class DevicesTab(QWidget):
                     if worker.isRunning():
                         worker.quit()
                         worker.wait(100)
-                    if not worker.isRunning():
-                        worker.deleteLater()
                 except RuntimeError:
                     # Worker already deleted, ignore
                     pass
@@ -11013,8 +11000,6 @@ class DevicesTab(QWidget):
                 if worker.isRunning():
                     worker.quit()
                     worker.wait(100)
-                if not worker.isRunning():
-                    worker.deleteLater()
             except RuntimeError:
                 # Worker already deleted, ignore
                 pass
@@ -11056,36 +11041,24 @@ class DevicesTab(QWidget):
                 except Exception as exc:
                     logger.error(f"Failed to stop {attr}: {exc}")
 
-        def _stop_worker(attr_name):
-            worker = getattr(self, attr_name, None)
-            if not worker:
-                return
-            logger.info(f"Stopping {attr_name}...")
+        def _stop(worker, name, milliseconds):
+            """One that a server keeps waiting goes on; its answer finds the
+            window closed. terminate() and deleteLater() crashed the client."""
             try:
                 if hasattr(worker, "stop"):
                     worker.stop()
                 if worker.isRunning():
-                    worker.quit()
-                    if not worker.wait(1000):
-                        logger.info(f"Force terminating {attr_name}...")
-                        worker.terminate()
-                        worker.wait(500)
-                
-                # Only deleteLater if thread is definitely stopped
-                if not worker.isRunning():
-                    worker.deleteLater()
-                else:
-                    logger.warning(f"WARNING: {attr_name} still running after cleanup attempt")
-            except RuntimeError:
-                # Worker already deleted, ignore
-                pass
+                    logger.info(f"Waiting for {name} to finish...")
+                    if not keep(worker).wait(milliseconds):
+                        logger.warning(f"{name} is still running")
             except Exception as exc:
-                logger.error(f"Error stopping {attr_name}: {exc}")
-            finally:
-                try:
-                    delattr(self, attr_name)
-                except Exception:
-                    pass
+                logger.error(f"Error stopping {name}: {exc}")
+
+        def _stop_worker(attr_name):
+            worker = getattr(self, attr_name, None)
+            if worker:
+                _stop(worker, attr_name, 1000)
+                delattr(self, attr_name)
 
         worker_attrs = [
             "arp_check_worker",
@@ -11100,64 +11073,9 @@ class DevicesTab(QWidget):
         for attr in worker_attrs:
             _stop_worker(attr)
 
-        # Also wait for protocol apply workers managed in handler lists
-        def _drain_worker_list(list_attr_name):
-            workers = getattr(self, list_attr_name, None)
-            if not workers:
-                return
-            try:
-                for w in list(workers):
-                    try:
-                        if hasattr(w, "isRunning") and w.isRunning():
-                            logger.info(f"Waiting for {list_attr_name} worker to finish...")
-                            w.quit()  # Request thread to stop
-                            if not w.wait(3000):
-                                logger.info(f"Force terminating {list_attr_name} worker...")
-                                w.terminate()
-                                w.wait(500)
-                        
-                        # Only deleteLater if thread is definitely stopped
-                        if not w.isRunning():
-                            w.deleteLater()
-                    except RuntimeError:
-                        # Worker might already be deleted, ignore
-                        continue
-                    except Exception as exc:
-                        logger.error(f"Error draining {list_attr_name} worker: {exc}")
-                # Clear the list
-                setattr(self, list_attr_name, [])
-            except Exception:
-                pass
+        for worker in getattr(self.ospf_handler, "_ospf_apply_workers", []):
+            _stop(worker, "OSPF Apply", 3000)
 
-        _drain_worker_list("_bgp_apply_workers")
-        _drain_worker_list("_ospf_apply_workers")
-        
-        # Also check OSPF handler for workers
-        if hasattr(self, "ospf_handler") and hasattr(self.ospf_handler, "_ospf_apply_workers"):
-            try:
-                ospf_workers = getattr(self.ospf_handler, "_ospf_apply_workers", [])
-                for w in list(ospf_workers):
-                    try:
-                        if hasattr(w, "isRunning") and w.isRunning():
-                            logger.info("Waiting for OSPF handler worker to finish...")
-                            w.quit()  # Request thread to stop
-                            if not w.wait(3000):
-                                logger.info("Force terminating OSPF handler worker...")
-                                w.terminate()
-                                w.wait(500)
-                        
-                        # Only deleteLater if thread is definitely stopped
-                        if not w.isRunning():
-                            w.deleteLater()
-                    except RuntimeError:
-                        # Worker already deleted, ignore
-                        pass
-                    except Exception as exc:
-                        logger.error(f"Error cleaning up OSPF handler worker: {exc}")
-                self.ospf_handler._ospf_apply_workers = []
-            except Exception as exc:
-                logger.error(f"Error cleaning up OSPF handler workers: {exc}")
-        
         if hasattr(self, "vxlan_handler"):
             try:
                 self.vxlan_handler.stop_monitoring()

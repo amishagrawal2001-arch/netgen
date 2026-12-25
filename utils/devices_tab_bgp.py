@@ -17,6 +17,7 @@ from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.devices_tab_background import in_background, wait_for_turn
 from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
 from utils.pending_apply import applied as edits_applied, edited, edits
+from utils.qthread_keepalive import keep
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, protocol_errors, request_error_reason, response_reason)
 logger = logging.getLogger(__name__)
@@ -2570,13 +2571,12 @@ class BGPHandler:
         
         # Create and start worker thread
         worker = ApplyBGPWorker(server_url, devices_to_apply_bgp, devices_to_remove_bgp, device_address_families, self)
-        # CRITICAL: Set parent to ensure proper cleanup
-        worker.setParent(self.parent)
+        keep(worker)
         worker.finished.connect(lambda results: self._on_bgp_apply_finished(results, progress))
         # No finished→deleteLater: destroys the C++ QThread mid-teardown
         # → "QThread: Destroyed while thread is still running" SIGABRT on
         # PyQt5 5.15.11 + Python 3.14. The _bgp_apply_workers list below
-        # plus the global keepalive registry own the lifetime instead.
+        # plus keep() own the lifetime instead.
         worker.start()
         
         # Store worker reference to prevent garbage collection

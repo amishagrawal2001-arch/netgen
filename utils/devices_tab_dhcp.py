@@ -1372,7 +1372,7 @@ class DHCPHandler:
             progress.show()
 
         worker = RefreshDHCPWorker(server_url)
-        worker.setParent(self.parent)
+        keep(worker)
 
         def _on_cancel():
             worker.stop()
@@ -2084,7 +2084,7 @@ class DHCPHandler:
         progress.show()
 
         worker = DHCPPoolPostWorker(server_url, payload)
-        worker.setParent(self.parent)
+        keep(worker)
 
         def _on_finished(ok, http_status, err, data):
             try:

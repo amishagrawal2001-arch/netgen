@@ -18,6 +18,7 @@ from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.devices_tab_bgp import agrees_to_all, delete_rows, selected_families
 from utils.devices_tab_background import wait_for_turn
 from utils.devices_tab_rows import device_cell, device_key, keeps_view
+from utils.qthread_keepalive import keep
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, request_error_reason, response_reason)
 
@@ -788,7 +789,7 @@ class ISISHandler:
 
         worker = ApplyISISWorker(self, devices_to_apply_isis,
                                  devices_to_remove_isis, server_url)
-        worker.setParent(self.parent)
+        keep(worker)
         worker.finished.connect(
             lambda out: self._on_isis_apply_finished(out, progress))
         # OSPF's guard against "QThread: Destroyed while thread is
