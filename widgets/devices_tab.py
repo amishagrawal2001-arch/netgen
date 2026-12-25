@@ -6098,7 +6098,7 @@ class DevicesTab(QWidget):
             # Step 2. One answer does for all devices of a dead server.
             states, state = {}, None
             for device in its_devices:
-                if reached or state is None:
+                if reached or state is None or state.get("known"):
                     state = self._check_individual_arp_resolution(device)
                 states[device.get("device_id") or device.get("Device Name")] = state
             return states, problem
@@ -6115,11 +6115,19 @@ class DevicesTab(QWidget):
                     row, resolved=state.get("overall_resolved", False),
                     status_text=state.get("overall_status", "Unknown"),
                     device_status=(self._device_of_row(row) or {}).get("Status", "Unknown"))
-            problems = {problem for _states, problem in answers or [] if problem}
+            names = {server.get("address"): f"TG {server.get('tg_id', '0')}"
+                     for server in getattr(self.main_window, "server_interfaces", None) or []}
+            problems, known = [], []
+            for server_url, (its_states, problem) in zip(of_server, answers or []):
+                if problem:
+                    name = names.get(server_url, server_url)
+                    problems.append(f"{name}: {problem}")
+                    if any(state.get("known") for state in its_states.values()):
+                        known.append(name)
             if problems:
                 logger.warning(f"[REFRESH ARP] force-check failed: {problems}")
-                tell(self, f"No fresh ARP check: {'; '.join(sorted(problems))}. "
-                           "Shown is the last known state.", 15000)
+                tell(self, f"No fresh ARP check for {'; '.join(problems)}."
+                           + (f" Shown for {', '.join(known)} is the last known state." if known else ""), 15000)
 
         self.arp_button.setEnabled(False)
         count = "1 device" if len(devices) == 1 else f"{len(devices)} devices"
@@ -10275,6 +10283,7 @@ class DevicesTab(QWidget):
                     "ipv6_resolved": ipv6_resolved,
                     "gateway_resolved": gateway_resolved,
                     "needs_retry": False,
+                    "known": True,
                 }
             else:
                 if response.status_code == 404:

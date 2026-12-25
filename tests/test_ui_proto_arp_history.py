@@ -58,7 +58,22 @@ SERVERS[0].answers[("POST", CHECK)] = (500, {"error": "the monitor is off"})
 select("a1"); d.arp_button.click(); over()
 say(bar=bar(), tip=tip("a1"))
 ''', TWO)
-    assert "the monitor is off" in out["bar"] and "last known" in out["bar"] and out["tip"] == "ARP resolved"
+    assert out["bar"] == ("No fresh ARP check for TG 0: the monitor is off. "
+                          "Shown for TG 0 is the last known state.")
+    assert out["tip"] == "ARP resolved"
+
+
+def test_refresh_arp_tells_which_server_it_did_not_reach():
+    out = run_devices(HELP + '''
+pump(.5)
+SERVERS[0].answers[("POST", CHECK)] = (500, {"error": "no pinger"})
+SERVERS[1].http.shutdown(); SERVERS[1].http.server_close()
+d.devices_table.selectAll(); d.arp_button.click(); over()
+say(bar=bar(), tips=[tip("a1"), tip("b3")])
+''', TWO)
+    assert out["tips"] == ["ARP resolved", "Server unreachable"]
+    assert out["bar"] == ("No fresh ARP check for TG 0: no pinger; TG 1: could not reach the server. "
+                          "Shown for TG 0 is the last known state.")
 
 
 def test_the_state_history_opens_before_the_server_answers():
