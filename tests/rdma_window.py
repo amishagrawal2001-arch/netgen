@@ -25,13 +25,15 @@ class Rdma(Server):
 
     ``lasts`` seconds and ``result`` of a test can be functions of its job;
     ``result`` "text" is a failure. ``wrong`` {path: (code, answer)}.
-    A path in ``hold`` is answered when it is taken out again."""
+    A path in ``hold`` is answered when it is taken out again. ``routes``,
+    ``no_sysctl`` and ``no_removal``: what goes wrong with test addresses."""
     def __init__(self, number):
         super().__init__()
         self.plain, self.answers = self.answers, self
         self.jobs, self.states, self.wrong, self.hold = {}, {}, {}, set()
         self.lasts, self.result = .2, lambda job: {"final_bw_avg_gbps": 40.0, "final_msg_rate_mpps": .0763}
         self.routes, self.installed, self.gid_late = [], True, 0
+        self.no_sysctl = self.no_removal = False
         self.cards = {f"mlx5_{n}": dict(iface=f"ens1f{n}np{n}", state="ACTIVE", rate="100 Gb/sec (4X EDR)",
                                         ip=[f"192.0.{2 + n}.{number}/24"]) for n in (0, 1)}
         for card in self.cards.values():
@@ -68,8 +70,9 @@ class Rdma(Server):
     def do_probe(self, r):
         name, port = r.query["device"][0], int(r.query["port"][0])
         c = self.cards.get(name)
-        if c is None:
-            return 404, {"error": f"no RDMA device {name}"}
+        if c is None:           # the real server says it in this way
+            return {"hca": name, "ib_port": port, "kernel_iface": None, "state": "", "link_layer": "",
+                    "rate": "", "ip_addresses": [], "rp_filter": None, "gids": []}
         return {"hca": name, "ib_port": port, "kernel_iface": c["iface"], "state": c["state"],
                 "link_layer": "Ethernet", "rate": c["rate"], "ip_addresses": list(c["ip"]),
                 "gids": [{"index": i, "gid": g, "type": t, "ndev": c["iface"]} for i, g, t in c["gids"]]}
@@ -109,31 +112,54 @@ class Rdma(Server):
         return {"status": "stopped", "job": self.look(job)}
 
     def do_test_ifaces_validate(self, r):
-        issues = [{"iface": i["name"], "cidr": i["cidr"], "severity": "warning",
-                   "message": f"overlaps route {net}.0/24 on cni0 — may steal traffic"}
-                  for i in r.body["ifaces"] for net in self.routes if i["cidr"].startswith(net + ".")]
-        return {"ok": True, "issues": issues}
+        issues = []
+        def say(i, message, severity="warning"):
+            issues.append({"iface": i["name"], "cidr": i["cidr"], "severity": severity, "message": message})
+        for i in r.body["ifaces"]:
+            card = next((c for c in self.cards.values() if c["iface"] == i["name"]), None)
+            if card is None:
+                say(i, f"iface {i['name']!r} not present" if i["name"] else "missing iface name", "error")
+                continue
+            net, address = i["cidr"].rsplit(".", 1)[0], i["cidr"].split("/")[0]
+            if any(ip.split("/")[0] == address for ip in card["ip"]):
+                say(i, f"{address} already on {i['name']}; will be skipped")
+            for route, on in [(x, "cni0") for x in self.routes] + [
+                    (ip.rsplit(".", 1)[0], c["iface"]) for c in self.cards.values() if c is not card for ip in c["ip"]]:
+                if route == net:
+                    say(i, f"overlaps route {net}.0/24 on {on} — may steal traffic")
+        return {"ok": all(x["severity"] != "error" for x in issues), "issues": issues}
 
     def do_test_ifaces_configure(self, r):
-        state = f"state{next(_NUMBERS)}"
-        self.states[state] = r.body["ifaces"]
+        checked = self.do_test_ifaces_validate(r)
+        if not checked["ok"]:
+            return 400, {**checked, "error": "validation failed; nothing applied"}
+        state, applied, errors = f"state{next(_NUMBERS)}", [], []
         for i in r.body["ifaces"]:
-            for c in self.cards.values():
-                if c["iface"] == i["name"]:
-                    c["ip"].append(i["cidr"])
-                    def show(c=c):
-                        c["gids"] = self.gids(c)
-                    threading.Timer(self.gid_late, show).start() if self.gid_late else show()
-        return {"ok": True, "state_id": state, "errors": [],
-                "applied": [{"iface": i["name"], "cidr": i["cidr"]} for i in r.body["ifaces"]]}
+            entry = {"iface": i["name"], "cidr": i["cidr"]}
+            c = next(c for c in self.cards.values() if c["iface"] == i["name"])
+            if i["cidr"] in c["ip"]:
+                errors.append({**entry, "message": "RTNETLINK answers: File exists"})
+                continue
+            c["ip"].append(i["cidr"]); applied.append(entry)
+            if self.no_sysctl and r.body["disable_rp_filter"]:
+                errors.append({**entry, "message": "rp_filter: sysctl: Read-only file system"})
+            def show(c=c):
+                c["gids"] = self.gids(c)
+            threading.Timer(self.gid_late, show).start() if self.gid_late else show()
+        self.states[state] = [{"name": x["iface"], "cidr": x["cidr"]} for x in applied]
+        return {"ok": True, "state_id": state, "applied": applied, "errors": errors}
 
     def do_test_ifaces_cleanup(self, r):
+        if self.no_removal:
+            return {"ok": False, "removed": [], "errors": [
+                {"iface": i["name"], "cidr": i["cidr"], "message": "RTNETLINK answers: Operation not permitted"}
+                for i in self.states.get(r.body["state_id"], [])]}
         gone = self.states.pop(r.body["state_id"], [])
         for i in gone:
             for c in self.cards.values():
                 if i["cidr"] in c["ip"]:
                     c["ip"].remove(i["cidr"]); c["gids"] = self.gids(c)
-        return {"ok": True, "removed": gone, "errors": []}
+        return {"ok": True, "removed": [{"iface": i["name"], "cidr": i["cidr"]} for i in gone], "errors": []}
 
     def did(self, path):
         "The bodies of what was sent to this address."

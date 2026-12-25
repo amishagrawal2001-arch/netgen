@@ -200,6 +200,20 @@ def remove_addresses(url: str, state_id: str, then=lambda *_: None) -> None:
     request("POST", f"{url}/api/rdma/test_ifaces/cleanup", {"state_id": state_id}, then)
 
 
+def _said(entries: Sequence[Dict[str, Any]]) -> str:
+    return "; ".join(f"{e.get('iface')}: {e.get('message')}" for e in entries)
+
+
+def set_errors(data: Optional[dict]) -> Tuple[str, str]:
+    """(why addresses are not set, what else went wrong). An error of an
+    address that is set is about rp_filter: the test may work all the same."""
+    data = data or {}
+    there = {(x.get("iface"), x.get("cidr")) for x in data.get("applied") or []}
+    errors = data.get("errors") or []
+    return (_said([e for e in errors if (e.get("iface"), e.get("cidr")) not in there]),
+            _said([e for e in errors if (e.get("iface"), e.get("cidr")) in there]))
+
+
 # Subnets for test addresses. Kubernetes and Docker use the first ones often.
 _SUBNETS = ("10.42.0", "10.43.0", "10.142.0", "10.143.0", "10.77.0", "10.78.0",
             "172.29.42", "172.29.43", "192.168.142", "192.168.143",
@@ -213,10 +227,27 @@ def probe_url(card: CardPort) -> str:
 Card = Tuple[str, str]          # (server, network card)
 
 
+def card_problem(probe: Dict[str, Any]) -> str:
+    """Why a card can't have an address: the server does not know it, or it
+    has no network interface. "" for the others."""
+    if probe.get("kernel_iface", "?") or probe.get("ip_addresses"):
+        return ""
+    name = probe.get("hca") or "?"
+    if probe.get("state") or probe.get("gids"):
+        return f"{name} has no network interface"
+    return f"there is no RDMA card {name} on this server"
+
+
 def is_overlap(issue: Dict[str, Any]) -> bool:
     """The server only warns of an address in a network that it already routes
     to. The test, or that network, would then not work."""
     return "overlaps route" in str(issue.get("message") or "")
+
+
+def _is_taken(issue: Dict[str, Any]) -> bool:
+    """Another network will do. The address can be on the card already, when
+    the user kept it or a client ended without removing it."""
+    return is_overlap(issue) or "already on " in str(issue.get("message") or "")
 
 
 def pick_test_addresses(cards: Sequence[Card],
@@ -247,16 +278,17 @@ def pick_test_addresses(cards: Sequence[Card],
                 errors.append(f"{url}: {error}")
             else:
                 bad.extend(i for i in data.get("issues") or []
-                           if i.get("severity") == "error" or is_overlap(i))
+                           if i.get("severity") == "error" or _is_taken(i))
             if waiting:
                 return
+            refused = [i for i in bad if not _is_taken(i)]
             taken = [net for net in free[:need]
                      if any(str(i.get("cidr")).startswith(f"{net}.") for i in bad)]
             text = "; ".join(f"{i.get('iface')} {i.get('cidr')}: {i.get('message')}"
-                             for i in bad)
+                             for i in refused or bad)
             if errors:
                 then("; ".join(errors), {})
-            elif taken:
+            elif taken and not refused:
                 for net in taken:
                     free.remove(net)
                 ask(text)
@@ -351,6 +383,7 @@ class RdmaRunWindow(Tinted):
         # Addresses of this window on each server: {url: {state_id}}
         self._preflight_state_ids: Dict[str, Set[str]] = {}
         self._test_addresses: Dict[Card, str] = {}
+        self._address_warnings: Dict[str, str] = {}     # {url: what else went wrong}
 
     # ───────── for the windows
 
@@ -656,9 +689,14 @@ class RdmaRunWindow(Tinted):
             self._start_next_test_in_queue()
             return
         self._run_over()
+        done = entry["state"] == "done"
+        warnings = " ".join(self._address_warnings.values())
         if stopped:
             self._set_status_warn("Stopped.")
-        elif entry["state"] == "done":
+        elif warnings:
+            self._set_status("warn" if done else "bad",
+                             f"{'Finished' if done else entry['error'].rstrip('.')}. {warnings}")
+        elif done:
             self._set_status_ok("Finished.")
         else:
             self._set_status_error(entry["error"])
@@ -978,6 +1016,11 @@ class RdmaRunWindow(Tinted):
                 return
             self._use_test_addresses()
             self._find_test_gids()
+        problem = next(filter(None, (card_problem(self._probes[c]) for c in cards)), "")
+        if problem:
+            self._give_up("bad", f"The test was not started: {problem}, so it can't "
+                                 "have a test address.")
+            return
         self._set_status_neutral("Setting temporary test addresses…")
         self._set_test_addresses(
             [(card[0], self._probes[card].get("kernel_iface") or "") for card in cards],
@@ -1044,6 +1087,7 @@ class RdmaRunWindow(Tinted):
         """Remove the test addresses that this window has set."""
         applied, self._preflight_state_ids = self._preflight_state_ids, {}
         self._test_addresses.clear()
+        self._address_warnings.clear()
 
         def answered(url, state_id, data, err):
             error = answer_error(data, err)
@@ -1080,10 +1124,14 @@ class RdmaRunWindow(Tinted):
                 if state_id:
                     self._preflight_state_ids.setdefault(url, set()).add(state_id)
                 error = answer_error(data, err)
-                failed = [str(x.get("message")) for x in (data or {}).get("errors") or []]
+                failed, warning = set_errors(data)
                 if error or failed or not data.get("ok"):
-                    errors.append(f"{url}: " + (error or "; ".join(failed) or
+                    errors.append(f"{url}: " + (error or failed or
                                                 "the server refused the addresses"))
+                elif warning:
+                    self._address_warnings[url] = (
+                        f"{url} could not switch rp_filter off, which can drop packets "
+                        f"of the test. If a test fails, switch it off there: {warning}.")
                 waiting.discard(url)
                 if waiting:
                     return

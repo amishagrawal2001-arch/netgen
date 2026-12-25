@@ -23,8 +23,8 @@ from PyQt5.QtWidgets import (
 
 from utils.rdma_results import best_gid, gid_rows, gid_text
 from widgets.rdma_run import (
-    GROUP_STYLE, Tinted, answer_error, bar_style, colour, hint, is_overlap,
-    pick_test_addresses, remove_addresses, request, tint,
+    GROUP_STYLE, Tinted, answer_error, bar_style, card_problem, colour, hint,
+    is_overlap, pick_test_addresses, remove_addresses, request, set_errors, tint,
 )
 
 # Endpoint shape passed in by parent dialogs. Tuple of
@@ -311,9 +311,13 @@ class RdmaPreflightDialog(Tinted):
         said: List[Tuple[str, str]] = []
         for url in self._perftest_missing:
             said.append(("bad", f"<b>perftest is not installed</b> on {escape(url)}."))
-        down = [f"{hca} ({probe.get('state') or 'state unknown'})"
-                for (_url, hca, _port), probe in self._probes.items()
-                if probe.get("state") != "ACTIVE"]
+        unusable = {card: card_problem(probe) for card, probe in self._probes.items()
+                    if card_problem(probe) and not self._is_infiniband(probe)}
+        said += [("bad", f"<b>Can't test with {escape(card[1])}</b> of {escape(card[0])}: "
+                         f"{escape(problem)}.") for card, problem in unusable.items()]
+        down = [f"{card[1]} ({probe.get('state') or 'state unknown'})"
+                for card, probe in self._probes.items()
+                if probe.get("state") != "ACTIVE" and card not in unusable]
         if down:
             said.append(("bad", f"<b>BLOCKER:</b> port DOWN on: {escape(', '.join(down))}. "
                                 "The test can't connect. Check the cable and the switch "
@@ -324,8 +328,8 @@ class RdmaPreflightDialog(Tinted):
                          "addresses in the same network. Linux then sends their traffic "
                          "through <code>lo</code>, not out of the port. Give the cards "
                          "Test CIDRs in different networks."))
-        no_address = [hca for (_url, hca, _port), probe in self._probes.items()
-                      if self._needs_address(probe)]
+        no_address = [card[1] for card, probe in self._probes.items()
+                      if self._needs_address(probe) and card not in unusable]
         if no_address:
             said.append(("warn", f"<b>IP missing</b> on: {escape(', '.join(no_address))}. "
                                  "RoCE v2 needs an address on the card. Apply the Test "
@@ -588,7 +592,7 @@ class RdmaPreflightDialog(Tinted):
         body = {"disable_rp_filter": self._rp_check.isChecked()}
 
         def answered(answers):
-            count, errors = 0, []
+            count, errors, warnings = 0, [], []
             for url, items in answers.items():
                 for data, error in items:
                     self._apply_issues_to_rows(url, data.get("issues") or [])
@@ -596,15 +600,17 @@ class RdmaPreflightDialog(Tinted):
                         count += 1
                         self._addresses[(url, entry.get("iface"))] = str(
                             entry.get("cidr")).split("/")[0]
-                    said = [f"{e.get('iface')}: {e.get('message')}"
-                            for e in data.get("errors") or []]
-                    if error or said:
-                        errors.append(f"{url}: {error or '; '.join(said)}")
+                    failed, warning = set_errors(data)
+                    if error or failed:
+                        errors.append(f"{url}: {error or failed}")
+                    if warning:
+                        warnings.append(f"{url}: {warning}")
             self._set_busy(False)
             text = (f"{count} test address(es) set. They are removed when the test "
                     "window is closed, or with <b>Clean up applied</b>.")
-            if errors:
-                self._say("bad", escape("; ".join(errors)) + (f". {text}" if count else ""))
+            if errors or warnings:
+                self._say("bad" if errors else "warn", escape("; ".join(errors + warnings))
+                          + (f". {text}" if count else ""))
             else:
                 self._say("good", text)
             if count:

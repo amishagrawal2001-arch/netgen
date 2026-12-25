@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from html import escape
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -46,7 +47,7 @@ from PyQt5.QtWidgets import (
 from utils.rdma_results import VALUES, add_up, gid_rows, gid_text, is_number
 from widgets.rdma_run import (
     GROUP_STYLE, CardPort, Half, RdmaRunWindow, Tinted, Worker, answer_error,
-    format_cpus, hint, probe_url, tint, wrap,
+    card_problem, format_cpus, hint, probe_url, tint, wrap,
 )
 from widgets.scroll_body import scroll_body
 
@@ -187,6 +188,9 @@ def _detect_start_blockers(srv_probe: dict, cli_probe: dict):
         flake, server down, etc).
       * `"down_port"`    — at least one port is not ACTIVE; perftest
         will fail at QP→RTR with no auto-fix possible.
+      * `"no_card"`      — the server does not know a card, or the card
+        has no network interface that could get an address. Not
+        auto-fixable.
       * `"missing_ip"`   — at least one iface has no IP address (IPv4
         or IPv6) besides the link-local one. AUTO-fixable via
         test_ifaces/configure.
@@ -211,13 +215,18 @@ def _detect_start_blockers(srv_probe: dict, cli_probe: dict):
             return "down_port", (
                 f"{p.get('hca', '?')} on {side} is {state}"
             )
-    # 3. Missing address — auto-fixable.
+    # 3. A card that can't get an address. InfiniBand needs none.
+    for side, p in (("server", srv_probe), ("client", cli_probe)):
+        problem = card_problem(p)
+        if problem and "infiniband" not in str(p.get("link_layer") or "").lower():
+            return "no_card", f"{side.capitalize()} side: {problem}"
+    # 4. Missing address — auto-fixable.
     for side, p in (("server", srv_probe), ("client", cli_probe)):
         if all(a.lower().startswith("fe80") for a in p.get("ip_addresses") or []):
             return "missing_ip", (
-                f"{p.get('kernel_iface', '?')} on {side} has no IP address"
+                f"{p.get('kernel_iface') or p.get('hca') or '?'} on {side} has no IP address"
             )
-    # 4. Same-subnet trap.
+    # 5. Same-subnet trap.
     trapped, net = _detect_same_subnet_trap(srv_probe, cli_probe)
     if trapped:
         return "same_subnet", net
@@ -1728,12 +1737,14 @@ class _QpVerifyHelpDialog(Tinted):
 class _StartBlockerConfirmDialog(Tinted):
     """v0.5.153: generalized from v0.5.152's
     `_SameSubnetTrapConfirmDialog`. Pops on Start when the auto-
-    probe detects any of four blockers:
+    probe detects any of these blockers:
 
       * `probe_failed` — one of the probes errored (timeout, server
         down, etc). Only Cancel / Continue offered (no auto-fix).
       * `down_port`    — at least one port is not ACTIVE. Only
         Cancel / Continue (auto-fix can't bring a link up).
+      * `no_card`      — a mistyped card, or one without a network
+        interface. Only Cancel / Continue.
       * `missing_ip`   — at least one iface has no IP address. Apply
         auto-configures test IPs (auto-fixable).
       * `same_subnet`  — same-subnet routing trap. Apply auto-
@@ -1747,6 +1758,7 @@ class _StartBlockerConfirmDialog(Tinted):
     _TITLES = {
         "probe_failed": "Endpoint probe failed",
         "down_port":    "Port is not ACTIVE",
+        "no_card":      "Card can't be used",
         "missing_ip":   "Missing IP address",
         "same_subnet":  "Same-subnet routing trap",
     }
@@ -1852,6 +1864,13 @@ class _StartBlockerConfirmDialog(Tinted):
                 f"(<code>ip link set &lt;iface&gt; up</code>, "
                 f"check cable / SFP / switch port) and try "
                 f"again.</p>"
+            )
+        if reason == "no_card":
+            return (
+                f"<p>{escape(detail)}.</p>"
+                f"<p>Check the name of the card. Tools → RDMA → RDMA "
+                f"Devices shows the cards of a server and their "
+                f"interfaces.</p>"
             )
         if reason == "missing_ip":
             return (
