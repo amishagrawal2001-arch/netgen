@@ -9,6 +9,7 @@ from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 import logging
 from utils import server_login, session_file as session_files
 from utils.server_errors import response_reason
+from utils.stream_ports import stream_key
 
 logger = logging.getLogger(__name__)
 
@@ -2342,6 +2343,7 @@ class TrafficGenClientMenuAction():
             not known before it has answered: see _tell_missing_ports.
           - Ensure each stream has protocol_selection + name
           - Ensure unique stream_id (create if missing; repair if dup)
+          - Keep all streams of a port under one key
         """
         # 1) A port can be "TG 0 - ens5np0" or "TG 0 - Port: ens5np0"
         servers = {f"TG {s.get('tg_id', '0')}" for s in
@@ -2404,6 +2406,12 @@ class TrafficGenClientMenuAction():
                     s["stream_id"] = sid
                     repaired += 1
                 seen_ids.add(sid)
+
+        # 3) One spelling, "TG 0 - Port: ens5np0": with the other one the
+        # server starts a stream, but does not find the port for a restart.
+        for port in list(self.streams):
+            if stream_key(port) != port:
+                self.streams.setdefault(stream_key(port), []).extend(self.streams.pop(port))
 
         if repaired:
             logger.info(f"[STREAM-ID] Repaired/created {repaired} stream_id(s) during load.")

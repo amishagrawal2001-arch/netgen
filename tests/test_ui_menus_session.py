@@ -114,13 +114,13 @@ def test_a_port_that_was_away_at_the_last_save_keeps_its_streams(auto_save):
     say(ports=ports, was=was, boxes=BOXES, file=names(read()["streams"]),
         written=len(read()["servers"][0]["interfaces"]))
     """, f"""
-write(streams={{"TG 0 - ens1f0np0": [stream("a1")],
-               "TG 0 - enp160s0f0np0": [stream("b1"), stream("b2")]}})
+write(streams={{"TG 0 - Port: ens1f0np0": [stream("a1")],
+               "TG 0 - Port: enp160s0f0np0": [stream("b1"), stream("b2")]}})
 data = read(); data["servers"][0]["interfaces"].pop()
 json.dump(data, open(SESSION, "w"))
 QSettings().setValue("auto_save_enabled", {auto_save})
 """)
-    want = {"TG 0 - ens1f0np0": ["a1"], "TG 0 - enp160s0f0np0": ["b1", "b2"]}
+    want = {"TG 0 - Port: ens1f0np0": ["a1"], "TG 0 - Port: enp160s0f0np0": ["b1", "b2"]}
     assert out["ports"] == ["ens1f0np0", "enp160s0f0np0"]
     assert out["was"] == want and out["file"] == want and out["boxes"] == []
     assert out["written"] == (2 if auto_save else 1)
@@ -131,10 +131,10 @@ def test_ports_of_a_server_that_does_not_answer_are_not_called_missing():
     wait(lambda: not w.server_interfaces[0]["online"], 5); pump(.2)
     say(shown=names(w.streams), boxes=BOXES)
     """, """
-write(streams={"TG 0 - gone0": [stream("a1")]})
+write(streams={"TG 0 - Port: gone0": [stream("a1")]})
 SERVERS[0].answers["/api/interfaces"] = (500, {"error": "not now"})
 """)
-    assert out["shown"] == {"TG 0 - gone0": ["a1"]} and out["boxes"] == []
+    assert out["shown"] == {"TG 0 - Port: gone0": ["a1"]} and out["boxes"] == []
 
 
 def test_streams_on_deleted_ports_and_of_removed_servers_are_left_out():
@@ -352,13 +352,13 @@ def test_a_frame_size_in_a_stream_that_had_none_is_an_edit(top):
     say(was=was, now=names(w.streams), asked=[b[1] for b in BOXES])
     """, f"""
 old = stream("a1"{", frame_size='900'" if top else ""})
-write(streams={{"TG 0 - ens1f0np0": [old]}})
+write(streams={{"TG 0 - Port: ens1f0np0": [old]}})
 data = read(); del data["servers"][0]["interfaces"]
 json.dump(data, open(SESSION, "w"))
 OTHER = write(os.path.join(TMP, "other.json"))
 """)
     assert out["was"] == [top or "64", False]
-    assert out["asked"] == [ASKED] and out["now"] == {"TG 0 - ens1f0np0": ["a1"]}
+    assert out["asked"] == [ASKED] and out["now"] == {"TG 0 - Port: ens1f0np0": ["a1"]}
 
 
 def test_another_pcap_file_is_an_edit_and_a_start_is_none():

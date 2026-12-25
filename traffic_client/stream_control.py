@@ -1091,14 +1091,9 @@ class TrafficGenClientStreamControl:
         """New streams, [(port, stream)]: into the session and the table."""
         for port, stream in made:
             stream["stream_id"] = self._alloc_stream_id()
-            self.streams.setdefault(self._key_for(port), []).append(stream)
+            self.streams.setdefault(stream_key(port), []).append(stream)
         self.ensure_unique_stream_ids()
         self._show_streams([port for port, _ in made], {s["stream_id"] for _, s in made})
-
-    def _key_for(self, port):
-        """The key of a port in self.streams, that of its streams if it has some"""
-        return next((key for key in self.streams if split_port(key) == split_port(port)),
-                    stream_key(port))
 
     def _row_of(self, stream_id):
         return next((row for row in range(self.stream_table.rowCount())
@@ -1397,7 +1392,7 @@ class TrafficGenClientStreamControl:
             del its_streams[place]
             if not its_streams:
                 del self.streams[tx_port]
-            self.streams.setdefault(self._key_for(port), []).append(updated)
+            self.streams.setdefault(stream_key(port), []).append(updated)
         else:
             its_streams[place] = updated
         sid = updated["stream_id"]
