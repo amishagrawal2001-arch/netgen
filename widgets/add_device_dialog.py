@@ -986,6 +986,11 @@ class AddDeviceDialog(QDialog):
             # A device without a loopback stays without one
             del IPV4_DEFAULTS[self.loopback_ipv4_input]
             del IPV6_DEFAULTS[self.loopback_ipv6_input]
+        # Nor does one with an address get a gateway that it did not have
+        if self.ipv4_input.text().strip():
+            del IPV4_DEFAULTS[self.ipv4_gateway_input]
+        if self.ipv6_input.text().strip():
+            del IPV6_DEFAULTS[self.ipv6_gateway_input]
 
         for family_new, defaults in ((ipv4_new, IPV4_DEFAULTS), (ipv6_new, IPV6_DEFAULTS)):
             for field, default in defaults.items():
