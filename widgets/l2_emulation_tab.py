@@ -2682,6 +2682,18 @@ class L2EmulationTab(QWidget):
                 spare -= extra
                 if table.columnWidth(col) != self._widths[col] + extra:
                     table.setColumnWidth(col, self._widths[col] + extra)
+            # In a narrow window nothing is left to stretch into: they were
+            # cut to "eer stat". The table scrolls then.
+            head = table.horizontalHeader()
+            shown = [col for col in stretch if not table.isColumnHidden(col)]
+            left = table.viewport().width() - sum(
+                table.columnWidth(col) for col in range(table.columnCount())
+                if col not in shown and not table.isColumnHidden(col))
+            narrow = left < sum(map(head.sectionSizeHint, shown))
+            for col in shown:
+                head.setSectionResizeMode(col, QHeaderView.Interactive if narrow else QHeaderView.Stretch)
+                if narrow:
+                    table.setColumnWidth(col, head.sectionSizeHint(col))
         finally:
             self._fitting = False
 

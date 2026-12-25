@@ -890,16 +890,18 @@ class TrafficGeneratorClient(
             logger.debug(f"[LAYOUT] save skipped: {_outer}")
 
     def resizeEvent(self, event):
-        """Update the title-bar dimension readout on window resize.
-
-        Earlier revisions also called _balance_stats_dock here so
-        window-stretches grew the dock proportionally. We've since
-        switched to a fixed 465 default — Qt's natural layout on
-        window resize is what we want now (extra height goes to the
-        central widget; dock stays at its set size). User can drag
-        the splitter for a different ratio.
-        """
+        """Extra height goes to the tabs; the statistics keep theirs. What a
+        smaller window takes away came from the tabs alone, which left a table
+        with one row on a laptop: the statistics give some too, down to half
+        of the window. Not when the user had given them more than half."""
         super().resizeEvent(event)
+        before, now = event.oldSize().height(), event.size().height()
+        dock = getattr(self, "statistics_dock", None)
+        if (0 < now < before and dock is not None and dock.isVisible()
+                and not dock.isFloating()
+                and self.dockWidgetArea(dock) in (Qt.TopDockWidgetArea, Qt.BottomDockWidgetArea)
+                and now // 2 < dock.height() <= before * 0.55):
+            QTimer.singleShot(0, lambda: self.resizeDocks([dock], [self.height() // 2], Qt.Vertical))
         # Refresh the title-bar dimension readout deferred so we
         # read AFTER Qt has applied the new geometry.
         QTimer.singleShot(0, self._update_section_size_readout)

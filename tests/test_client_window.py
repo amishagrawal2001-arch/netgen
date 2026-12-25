@@ -49,6 +49,37 @@ def test_the_height_of_the_statistics_is_kept_for_the_next_start():
     assert abs(out["want"] - 300) < 20 and abs(out["got"] - out["want"]) < 20
 
 
+def test_a_smaller_window_takes_from_both_halves():
+    """The tabs alone gave the height: one row of a table was left at 1280x720."""
+    out = run_client("""
+    def look(): return [w.top_section.height(), w.statistics_dock.height()]
+    w.resize(1440, 900); pump(.2); w.resizeDocks([w.statistics_dock], [440], Qt.Vertical); pump(.2)
+    say(large=look()); w.resize(1280, 720); pump(.3); say(small=look())
+    w.resize(1440, 900); pump(.3); say(again=look())
+    w.resizeDocks([w.statistics_dock], [520], Qt.Vertical); pump(.2); mine = look()
+    w.resize(1440, 880); pump(.3); say(mine=mine, kept=look())
+    """)
+    assert abs(out["large"][1] - 440) < 20
+    assert abs(out["small"][1] - 360) < 20 and out["small"][0] > 230
+    assert out["again"][0] > out["small"][0] and abs(out["again"][1] - out["small"][1]) < 20
+    assert abs(out["mine"][1] - out["kept"][1]) < 5, "the user wants them that high"
+
+
+def test_the_names_of_the_l2_columns_are_whole_in_a_narrow_window():
+    out = run_client("""
+    t = w.l2_emulation_tab; table = t._table; head = table.horizontalHeader()
+    w.tab_widget.setCurrentWidget(t) if hasattr(w, "tab_widget") else None
+    t.setParent(None); t.show()
+    def cut():
+        pump(.3)
+        return [t.COLUMNS[c] for c in range(table.columnCount())
+                if not table.isColumnHidden(c) and t.COLUMNS[c] and table.columnWidth(c) < head.sectionSizeHint(c)]
+    t.resize(700, 400); say(narrow=cut())
+    t.resize(1500, 400); say(wide=cut(), full=head.length() == table.viewport().width())
+    """)
+    assert out["narrow"] == out["wide"] == [] and out["full"]
+
+
 def test_no_table_cuts_a_name_at_its_first_hyphen():
     """Wrapped, "tor-q5241-08" in a row of one line was shown as "tor-…"."""
     out = run_client("""
