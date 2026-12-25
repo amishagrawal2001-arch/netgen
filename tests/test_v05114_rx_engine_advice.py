@@ -81,19 +81,33 @@ def test_advice_endpoint_returns_scapy_on_bifurcated():
     assert "Mellanox" in body["reason"]
 
 
-def test_advice_endpoint_returns_dpdk_on_normal_nic():
-    """Standard non-Mellanox NIC → recommended=dpdk."""
+def _advice_on_normal_nic(receiver="/usr/local/bin/rx_worker", pages=1024):
     from run_tgen_server import app
     with patch(
         "utils.nic_counters.is_mellanox_bifurcated_kernel",
         return_value=False,
-    ):
+    ), patch(
+        "utils.dpdk_rx_worker._resolve_rx_worker_bin", return_value=receiver,
+    ), patch("utils.hugepages.for_dpdk", return_value=(pages, "2 MB")):
         with app.test_client() as c:
             r = c.get("/api/interfaces/eth0/rx_engine_advice")
     assert r.status_code == 200
-    body = r.get_json()
+    return r.get_json()
+
+
+def test_advice_endpoint_returns_dpdk_on_normal_nic():
+    """Standard non-Mellanox NIC → recommended=dpdk."""
+    body = _advice_on_normal_nic()
     assert body["recommended"] == "dpdk"
     assert body["bifurcated_mellanox"] is False
+
+
+def test_advice_endpoint_returns_scapy_when_dpdk_is_not_ready():
+    """Without the receiver program or huge pages each start fell back."""
+    body = _advice_on_normal_nic(receiver=None)
+    assert body["recommended"] == "scapy" and "not installed" in body["reason"]
+    body = _advice_on_normal_nic(pages=0)
+    assert body["recommended"] == "scapy" and "huge pages" in body["reason"]
 
 
 def test_advice_endpoint_rejects_path_traversal():

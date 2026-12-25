@@ -975,8 +975,10 @@ dhcp_client_monitor = DHCPClientMonitor(device_db)
 # noise than signal at info level. If we want safe-data
 # debug-level logging we can fold it back in there.
 
-# Thread pool and active streams tracking
-executor = ThreadPoolExecutor(max_workers=10)
+# Thread pool and active streams tracking. A stream keeps its thread for as
+# long as it sends, so this is also how many can send at the same time.
+MAX_STREAMS = 500
+executor = ThreadPoolExecutor(max_workers=MAX_STREAMS)
 
 # Active streams tracking
 active_streams = {}
@@ -1901,13 +1903,13 @@ def _maybe_start_dpdk_rx_for_stream(
        "pid": <int or None>}
     """
     rx_engine = str(stream_data.get("rx_engine", "") or "").strip().lower()
-    if rx_engine != "dpdk":
+    if rx_engine != "dpdk" or not stream_data.get("flow_tracking_enabled", True):
         return {
             "requested": False,
             "actual": "scapy",
             "reason": None,
             "pid": None,
-        }  # no-op for the default (Scapy) case
+        }  # Scapy, or there is nothing to count
 
     # Resolve PCI BDF. Prefer an explicit override from stream
     # config (operator sets it when iface is already vfio-bound and
@@ -2894,6 +2896,12 @@ def restart_stream():
     interface = port.split("Port:")[-1].strip()
     restarted_streams = []
 
+    # Before anything ends: what cannot start again goes on as it is.
+    cannot = [f"{stream_data.get('name', 'Unnamed')}: {why}" for stream_data in streams
+              if (why := _set_receiver(stream_data, interface))]
+    if cannot:
+        return jsonify({"error": "\n".join(cannot), "restarted_streams": []}), 409
+
     # As in Stop, all of them end together: one after another they took longer
     # than the client waits.
     to_start, to_end = [], []
@@ -2907,11 +2915,8 @@ def restart_stream():
             continue
         to_start.append(stream_data)
 
-        # First try by stream_id (most reliable)
-        existing = stream_tracker.find_stream_by_id(interface, stream_id)
-        if existing:
-            rows = [existing]
-        else:
+        rows = _rows_of(interface, stream_id)
+        if not rows:
             # Fallback: try to find by name (in case stream_id changed or doesn't match)
             logging.warning(f"Stream {stream_id} not found on {interface}, trying to find by name '{stream_name}'")
             rows = stream_tracker.find_streams_by_name(interface, stream_name)
@@ -2923,19 +2928,20 @@ def restart_stream():
     # 🛑 Stop previous stream(s)
     give_up_at = time.monotonic() + 8.0
     for row in to_end:
-        logging.info(f"Stopping stream {row['stream_id']} on {interface} to restart it")
+        logging.info(f"Stopping stream {row['stream_id']} on {row['interface']} to restart it")
         _wait_for_end_of_stream(row, give_up_at)
         last_counts[row["stream_id"]] = row.get("last_counts", {})
 
     for stream_data in to_start:
         stream_id = stream_data["stream_id"]
         # 🚀 Restart using updated data
-        rx_interface = _rx_interface_of(stream_data, interface)
+        rx_interface = stream_data["rx_interface"]
         _maybe_start_dpdk_rx_for_stream(    # the one it had has ended with it
             stream_id=stream_id, rx_interface=rx_interface, stream_data=stream_data)
         result = launch_single_stream(stream_data, interface)
         if result.get("status") == "started":
-            stream_db.start_again(stream_id)
+            stream_db.start_again(
+                stream_id, interface, rx_interface, stream_data["flow_tracking_enabled"])
         # What the run before had sent and received
         restarted_streams.append({**result, **last_counts.get(stream_id, {})})
 
@@ -3011,6 +3017,14 @@ def launch_single_stream(stream_data, interface):
                 "stream_name": stream_name,
                 "error": "already-running",
             }
+        if len(stream_tracker.active_keys()) >= MAX_STREAMS:
+            return {
+                "interface": interface,
+                "stream_id": stream_id,
+                "stream_name": stream_name,
+                "error": (f"{MAX_STREAMS} streams send already, more are not "
+                          "possible. Stop some of them first."),
+            }
         return _launch_single_stream_body(
             stream_data, interface, stream_id, stream_name,
             _launch_key,
@@ -3066,6 +3080,31 @@ def _rx_interface_of(stream_data, interface):
     return rx_port.split("Port:")[-1].strip() or rx_port.strip()
 
 
+def _set_receiver(stream_data, interface):
+    """Set where a stream is received. A port that receives its own packets
+    counts nothing, so loss is not measured there. Returns why the stream
+    cannot start: loss is measured on a port that is not on this server."""
+    rx_interface = stream_data["rx_interface"] = _rx_interface_of(stream_data, interface)
+    stream_data["flow_tracking_enabled"] = bool(
+        stream_data.get("flow_tracking_enabled")) and rx_interface != interface
+    if (not stream_data["flow_tracking_enabled"] or stream_data.get("rx_pci_bdf")
+            or rx_interface in psutil.net_if_stats()):
+        return None
+    return (f"RX port {rx_interface} is not on this server, or DPDK has it. "
+            "Choose another RX port, or do not measure the loss.")
+
+
+def _rows_of(interface, stream_id):
+    """The runs of a stream: on this port, or else on the port that it was
+    moved away from while it was sending."""
+    row = stream_tracker.find_stream_by_id(interface, stream_id)
+    if row:
+        return [row]
+    rows = [stream_tracker.find_stream_by_id(other, sid)
+            for other, sid in stream_tracker.active_keys() if sid == stream_id]
+    return [row for row in rows if row]
+
+
 def _launch_single_stream_body(stream_data, interface, stream_id,
                                stream_name, _launch_key):
     """v0.5.396 (audit streams M2): body split from
@@ -3081,11 +3120,8 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
 
     # Don't start RX sniffer here - it will be started in generate_packets() with proper selector
     # This prevents duplicate sniffers and ensures proper packet matching
-    if flow_tracking and rx_interface != interface:
-        if not is_interface_up(rx_interface):
-            logging.warning(f"⚠️ RX interface '{rx_interface}' is DOWN, flow tracking may not work.")
-    elif flow_tracking:
-        logging.info(f"🔇 Flow tracking disabled: RX interface equals TX ('{rx_interface}')")
+    if flow_tracking and not is_interface_up(rx_interface):
+        logging.warning(f"⚠️ RX interface '{rx_interface}' is DOWN, flow tracking may not work.")
 
     # Extract frame_size from stream_data for tracking
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
@@ -3147,6 +3183,7 @@ def start_traffic():
         logging.info(f"[DEBUG START] Received {len(stream_list)} stream(s) for interface '{interface_label}': {stream_names}")
 
     started_streams = []
+    not_started = []        # with "error"
 
     for interface_label, stream_list in streams.items():
         # Normalize interface name to match stop endpoint normalization
@@ -3167,6 +3204,7 @@ def start_traffic():
         interface_name = normalize_iface(interface_label)
 
         for stream_data in stream_list:
+            has_id = bool(stream_data.get("stream_id"))
             stream_id = stream_data.setdefault("stream_id", str(uuid.uuid4()))
             # v0.4.2 fix: same fallback as launch_single_stream — top-
             # level "name" might not be set; check protocol_selection
@@ -3174,7 +3212,6 @@ def start_traffic():
             # "Unnamed Stream".
             from multithreaded_traffic_gen import _resolve_stream_name
             stream_name = _resolve_stream_name(stream_data, interface_name, stream_id)
-            flow_tracking = stream_data.setdefault("flow_tracking_enabled", False)
 
             # Check enabled flag - it might be at top level or in protocol_selection
             enabled = stream_data.get("enabled", False) or stream_data.get("protocol_selection", {}).get("enabled", False)
@@ -3185,31 +3222,25 @@ def start_traffic():
             stream_data["interface"] = interface_name
             stream_data["stream_name"] = stream_name
 
-            # Normalize rx_port - handle "Same as TX Port" and various formats
-            rx_port = stream_data.get("rx_port") or interface_name
-            if isinstance(rx_port, str):
-                # Handle "Same as TX Port" - use TX interface
-                if "Same as TX Port" in rx_port or rx_port.strip() == "Same as TX Port":
-                    rx_interface = interface_name
-                else:
-                    # Extract interface name from various formats
-                    rx_interface = str(rx_port).split("Port:")[-1].strip()
-                    if not rx_interface or rx_interface == rx_port:
-                        rx_interface = str(rx_port).strip()
-            else:
-                rx_interface = interface_name
-            stream_data["rx_interface"] = rx_interface
-
             # Prevent duplicates - check by stream_id first
             existing = stream_tracker.find_stream_by_id(interface_name, stream_id)
             if existing:
                 logging.warning(f"⚠️ Stream '{stream_name}' already running on {interface_name} with ID {stream_id}")
                 continue
             
-            # CRITICAL: Check for existing streams with same name (different stream_id)
-            # This handles the case where stream was edited/restarted and stream_id changed
-            # but old stream with same name is still running
-            existing_by_name = stream_tracker.find_streams_by_name(interface_name, stream_name)
+            cannot = _set_receiver(stream_data, interface_name)
+            if cannot:
+                logging.warning(f"⚠️ Stream '{stream_name}' not started: {cannot}")
+                not_started.append({"interface": interface_name, "stream_id": stream_id,
+                                    "stream_name": stream_name, "error": cannot})
+                continue
+            flow_tracking = stream_data["flow_tracking_enabled"]
+            rx_interface = stream_data["rx_interface"]
+
+            # Without a stream_id only the name tells that this one replaces
+            # one that is running.
+            existing_by_name = [] if has_id else stream_tracker.find_streams_by_name(
+                interface_name, stream_name)
             if existing_by_name:
                 logging.warning(f"⚠️ Found {len(existing_by_name)} existing stream(s) with name '{stream_name}' on {interface_name}, stopping them first")
                 for existing_stream in existing_by_name:
@@ -3290,16 +3321,14 @@ def start_traffic():
                         stop_event=threading.Event(),  # per-stream
                         tracker=stream_tracker,
                     )
-                    rdma_result["actual_engine"] = "rdma"
+                    rdma_result.update(
+                        actual_engine="rdma", interface=interface_name,
+                        stream_id=rdma_result.get("stream_id") or stream_id,
+                        stream_name=stream_name)
                     # Skip the DPDK / Scapy launcher entirely.
-                    return jsonify({
-                        "status": rdma_result.get("status", "started"),
-                        "result": rdma_result,
-                        "stream_id": rdma_result.get("stream_id"),
-                        "stream_name": stream_name,
-                        "interface": interface_name,
-                        "actual_engine": "rdma",
-                    })
+                    (not_started if rdma_result.get("error")
+                     else started_streams).append(rdma_result)
+                    continue
             except Exception as _exc:
                 logging.warning(
                     f"[RDMA] route-to-perftest failed for "
@@ -3473,10 +3502,13 @@ def start_traffic():
                         logging.error(f"❌ Failed to register stream '{stream_name}' in database: {db_error}")
                         # Continue even if database registration fails - stream is still running
                 
-                started_streams.append(result)
-                logging.info(f"🚀 Launched stream '{stream_name}' on {interface_name} (ID: {stream_id})")
+                runs = (result.get("status") == "started" or result.get("error") in (
+                    "already-running", "concurrent-start-in-progress"))
+                (started_streams if runs else not_started).append(result)
             except Exception as e:
                 logging.error(f"❌ Failed to launch stream '{stream_name}' on {interface_name}: {e}")
+                not_started.append({"interface": interface_name, "stream_id": stream_id,
+                                    "stream_name": stream_name, "error": str(e)})
 
     logging.info(f"✅ {len(started_streams)} stream(s) started")
     _emit_event(
@@ -3484,6 +3516,12 @@ def start_traffic():
         count=len(started_streams),
         streams=started_streams,
     )
+    if not_started:
+        return jsonify({
+            "error": "\n".join(f"{e['stream_name']}: {e['error']}" for e in not_started),
+            "not_started": not_started,
+            "started_streams": started_streams,
+        }), 409
     return jsonify({
         "message": "Traffic streams started successfully.",
         "started_streams": started_streams
@@ -3629,10 +3667,8 @@ def stop_traffic():
         stream_name = entry.get("stream_name")
         rows = []
         if interface and stream_id:
-            row = stream_tracker.find_stream_by_id(interface, stream_id)
-            if row:
-                rows = [row]
-            elif stream_name:
+            rows = _rows_of(interface, stream_id)
+            if not rows and stream_name:
                 logging.warning(f"❌ Stream ID '{stream_id}' not found, trying to find by name '{stream_name}' on interface '{interface}'")
                 rows = stream_tracker.find_streams_by_name(interface, stream_name)
         _tell_to_end(rows)
@@ -3651,8 +3687,8 @@ def stop_traffic():
         for stream in rows:
             actual_stream_id = stream["stream_id"]
             _wait_for_end_of_stream(stream, give_up_at)
-            logging.info(f"🛑 Stream stopped: {actual_stream_id} on {interface_normalized} (Reason: manual)")
-            stopped.append({"interface": interface_normalized, "stream_id": actual_stream_id,
+            logging.info(f"🛑 Stream stopped: {actual_stream_id} on {stream['interface']} (Reason: manual)")
+            stopped.append({"interface": stream["interface"], "stream_id": actual_stream_id,
                             **stream.get("last_counts", {})})
 
         if not rows:
@@ -17092,6 +17128,16 @@ def get_interface_mac(iface_name):
     })
 
 
+def _dpdk_receiver_not_ready():
+    """Why no stream can have a DPDK receiver on this server, or None."""
+    from utils.dpdk_rx_worker import _resolve_rx_worker_bin
+    if not _resolve_rx_worker_bin():
+        return "The DPDK receiver is not installed on this server."
+    if not _hugepages.for_dpdk()[0]:
+        return "DPDK has no huge pages on this server."
+    return None
+
+
 @app.route("/api/interfaces/<iface_name>/rx_engine_advice", methods=["GET"])
 def get_interface_rx_engine_advice(iface_name):
     """v0.5.114: tell the client what rx_engine should default to
@@ -17134,6 +17180,14 @@ def get_interface_rx_engine_advice(iface_name):
                 "release)."
             ),
             "bifurcated_mellanox": True,
+        })
+    not_ready = _dpdk_receiver_not_ready()
+    if not_ready:
+        return jsonify({
+            "interface": iface_name,
+            "recommended": "scapy",
+            "reason": not_ready,
+            "bifurcated_mellanox": False,
         })
     return jsonify({
         "interface": iface_name,
