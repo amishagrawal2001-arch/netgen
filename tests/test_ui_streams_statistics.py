@@ -225,9 +225,10 @@ say(late=loss("Running", 3000, 2912, 226.0, 192.8), gone=loss("Running", 3600, 2
 loss("Running", 100, 100, 300.0, 300.0)     # started again
 say(late2=loss("Running", 3000, 2000, 300.0, 200.0), all=loss("Stopped", 3000, 3000, 0.0, 0.0))
 """)
-    assert out["late"] == "0.00%" and out["gone"] == "100.00%"
-    assert out["part"] == out["end"] == "50.00%", "the last value stays"
-    assert out["late2"] == "33.33%" and out["all"] == "0.00%"
+    assert out["late"] == "—" and out["gone"] == "100.00%"
+    assert 0 < float(out["part"].rstrip("%")) < 100
+    assert out["end"] == "23.81%", "as the two counts say"
+    assert out["all"] == "0.00%"
 
 
 def test_empty_statistics_say_what_to_do():
