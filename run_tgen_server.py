@@ -872,6 +872,15 @@ def _keep_last_counts(row):
         row.get("rx_count", 0), counted, died=not (counted or {}).get("final"))
     stream_db.set_last_counts(
         row["stream_id"], row.get("tx_count", 0), rx_count, rx_engine)
+    # For the answer to Stop and Restart: a client may not see them in the
+    # statistics, because the next run has the same id.
+    run = stream_db.get_stream_by_id(row["stream_id"])
+    if run:
+        row["last_counts"] = {
+            "tx_count": run["tx_count"], "rx_count": run["rx_count"],
+            "started_at": run["started_at"],
+            "rx_interface": row.get("rx_interface"),
+            "frame_size": row.get("frame_size", 64)}
 
 
 stream_tracker.on_ended = _keep_last_counts
@@ -2888,6 +2897,7 @@ def restart_stream():
     # As in Stop, all of them end together: one after another they took longer
     # than the client waits.
     to_start, to_end = [], []
+    last_counts = {}
     for stream_data in streams:
         stream_id = stream_data.get("stream_id")
         stream_name = stream_data.get("name", "Unnamed")
@@ -2915,6 +2925,7 @@ def restart_stream():
     for row in to_end:
         logging.info(f"Stopping stream {row['stream_id']} on {interface} to restart it")
         _wait_for_end_of_stream(row, give_up_at)
+        last_counts[row["stream_id"]] = row.get("last_counts", {})
 
     for stream_data in to_start:
         stream_id = stream_data["stream_id"]
@@ -2925,7 +2936,8 @@ def restart_stream():
         result = launch_single_stream(stream_data, interface)
         if result.get("status") == "started":
             stream_db.start_again(stream_id)
-        restarted_streams.append(result)
+        # What the run before had sent and received
+        restarted_streams.append({**result, **last_counts.get(stream_id, {})})
 
     _emit_event(
         "stream_restarted",
@@ -3640,7 +3652,8 @@ def stop_traffic():
             actual_stream_id = stream["stream_id"]
             _wait_for_end_of_stream(stream, give_up_at)
             logging.info(f"🛑 Stream stopped: {actual_stream_id} on {interface_normalized} (Reason: manual)")
-            stopped.append({"interface": interface_normalized, "stream_id": actual_stream_id})
+            stopped.append({"interface": interface_normalized, "stream_id": actual_stream_id,
+                            **stream.get("last_counts", {})})
 
         if not rows:
             # A DPDK receiver that was started for it by hand ends too.

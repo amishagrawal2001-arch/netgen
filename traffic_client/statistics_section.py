@@ -1606,6 +1606,70 @@ class TrafficGenClientStatisticsSection():
         # same dead endpoint.
         self._record_stats_failure(server)
     
+    def _count_run(self, prefix, stream):
+        """Add what a stream has sent and received since the last look to the
+        counts of its ports. Returns (whether it is a new run, whether it runs,
+        the port that receives)."""
+        ports = self.__dict__.setdefault("_port_counts", {})
+        runs = self.__dict__.setdefault("_stream_runs", {})
+        key = prefix + str(stream.get("stream_id"))
+        running = str(stream.get("status") or "running").lower() == "running"
+        now = [int(stream.get(count) or 0) for count in ("tx_count", "rx_count")]
+        start = stream.get("started_at")
+        before = runs.get(key)
+        new_run = False
+        if before and start and str(start) < str(before["start"] or ""):
+            # The next run was seen first.
+            run = before["former"] or {}
+            if run.get("start") != start:
+                run = before["former"] = {"start": start, "counts": [0, 0]}
+        else:
+            if before is None:
+                new_run = running or str(start or "") > (
+                    self.__dict__.get("_first_answers", {}).get(prefix, ""))
+            else:
+                # Without started_at: it runs, and did not at the last look.
+                new_run = start != before["start"] or (
+                    running and (now[0] < (before["counts"] or now)[0]
+                                 or not (start or before["running"])))
+            run = runs[key] = dict(before or {"counts": now, "former": None},
+                                   start=start, running=running)
+            if new_run:
+                run["counts"] = [0, 0]
+                run["former"] = before and dict(before, former=None)
+        old = run["counts"] or now
+        counted = run["counts"] = [max(pair) for pair in zip(old, now)]
+        try:
+            size = int(stream.get("frame_size", 64))
+        except (ValueError, TypeError):
+            size = 64
+        rx_port = stream.get("rx_interface") or stream.get("rx_port") or ""
+        rx_port = rx_port.split(":")[-1].strip()
+        for port, count, size_count, more in (
+                (stream.get("interface"), "tx", "sent_bytes", counted[0] - old[0]),
+                (rx_port, "rx", "received_bytes", counted[1] - old[1])):
+            if more or running or new_run:
+                counts = ports.setdefault(f"{prefix}{port}", dict.fromkeys(
+                    ("tx", "rx", "sent_bytes", "received_bytes"), 0))
+                counts[count] += more
+                counts[size_count] += more * size
+        return new_run, running, rx_port
+
+    def count_ended_runs(self, server_url, answer):
+        """Stop and Apply answer with the last counts of the runs that they
+        have ended. The statistics may only show the next run of a stream."""
+        try:
+            ended = answer.json()
+            ended = ended.get("stopped") or ended.get("restarted_streams") or []
+            first = self.__dict__.get("_first_answers", {})
+            for tg_id, address in self._open_servers():
+                prefix = f"TG {tg_id} - "
+                for run in ended if address == server_url and prefix in first else ():
+                    if run.get("started_at") and "tx_count" in run:
+                        self._count_run(prefix, dict(run, status="Stopped"))
+        except (ValueError, TypeError, AttributeError) as e:
+            logger.debug(f"[STATS] no last counts in the answer: {e}")
+
     def _keep_port_counts(self, prefix, stream_stats, statistics, answered):
         """What a port sent and received, over all runs of its streams. The
         server lists what runs, or, when nothing does, what has stopped
@@ -1621,39 +1685,11 @@ class TrafficGenClientStatisticsSection():
                                 default="")
         listed = set()
         for stream in stream_stats:
-            key = prefix + str(stream.get("stream_id"))
-            listed.add(key)
-            running = str(stream.get("status") or "running").lower() == "running"
-            now = [int(stream.get(count) or 0) for count in ("tx_count", "rx_count")]
-            start = stream.get("started_at")
-            before = runs.get(key)
-            if before is None:
-                new_run = running or str(start or "") > first.get(prefix, "")
-            else:
-                # Without started_at: it runs, and did not at the last look.
-                new_run = start != before["start"] or (
-                    running and (now[0] < (before["counts"] or now)[0]
-                                 or not (start or before["running"])))
-            old = [0, 0] if new_run else (before or {}).get("counts") or now
-            counted = [max(pair) for pair in zip(old, now)]
-            runs[key] = {"start": start, "running": running, "counts": counted}
-            try:
-                size = int(stream.get("frame_size", 64))
-            except (ValueError, TypeError):
-                size = 64
-            rx_port = stream.get("rx_interface") or stream.get("rx_port") or ""
-            rx_port = rx_port.split(":")[-1].strip()
+            listed.add(prefix + str(stream.get("stream_id")))
+            new_run, running, rx_port = self._count_run(prefix, stream)
             if rx_port and (running or new_run):    # or it ended since the last look
                 link_ports(statistics, f"{prefix}{stream.get('interface')}",
                            f"{prefix}{rx_port}")
-            for port, count, size_count, more in (
-                    (stream.get("interface"), "tx", "sent_bytes", counted[0] - old[0]),
-                    (rx_port, "rx", "received_bytes", counted[1] - old[1])):
-                if more or running or new_run:
-                    counts = ports.setdefault(f"{prefix}{port}", dict.fromkeys(
-                        ("tx", "rx", "sent_bytes", "received_bytes"), 0))
-                    counts[count] += more
-                    counts[size_count] += more * size
         if answered:
             for key, run in runs.items():
                 if key.startswith(prefix):

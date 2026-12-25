@@ -195,6 +195,8 @@ class TrafficGenClientStreamLogic:
             self._keepalive_worker(worker)
         if err is not None:
             raise err
+        if action in ("stop", "restart") and resp.ok:
+            self.count_ended_runs(server_url, resp)
         return resp
 
     def _get_async(self, url, timeout=5):
