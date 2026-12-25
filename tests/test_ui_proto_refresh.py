@@ -7,6 +7,7 @@ from tests.devices_window import run_devices  # noqa: E402
 
 HELP = '''
 from utils import devices_tab_background as background
+d.dhcp_handler.refresh_dhcp_status = lambda *a, **k: None     # tells in the status bar too
 ROWS = {n: SERVERS[n].answers[DEVICES] for n in (0, 1)}
 def slow(n, seconds=1, answer=None):
     """Server n thinks before it answers; it answers what it had at the start."""

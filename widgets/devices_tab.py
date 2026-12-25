@@ -4314,18 +4314,10 @@ class DevicesTab(QWidget):
         put("IPv4 Gateway", ipv4_gateway)
         put("IPv6 Gateway", ipv6_gateway)
 
-        # status + icon - check ARP resolution if IP addresses are configured
+        # status + icon. The ARP state follows: _initialize_arp_status_from_database
         if ipv4 or ipv6:
-            device_info = {
-                "IPv4": ipv4,
-                "IPv6": ipv6,
-                "VLAN": vlan,
-                "IPv4 Gateway": ipv4_gateway,
-                "IPv6 Gateway": ipv6_gateway,
-                "Interface": self.selected_iface_name
-            }
-            arp_resolved, arp_status = self._check_arp_resolution_sync(device_info)
-            self.set_status_icon(row, resolved=arp_resolved, status_text=arp_status)
+            self.set_status_icon(row, resolved=status == "Running", device_status=status,
+                                 status_text="Device Running" if status == "Running" else "Device Stopped")
         else:
             self.set_status_icon(row, resolved=False, status_text="No IP configured")
 
@@ -4921,7 +4913,7 @@ class DevicesTab(QWidget):
                         ipv4=ipv4,
                         ipv6=ipv6,
                         vlan=vlan,
-                        status="Stopped",  # Default status
+                        status=device_info.get("Status", "Stopped"),
                         ipv4_mask=ipv4_mask,
                         ipv6_mask=ipv6_mask,
                         ipv4_gateway=ipv4_gateway,
@@ -4956,6 +4948,7 @@ class DevicesTab(QWidget):
                 self._select_cells(*_selected)
             except Exception as _rr_exc:
                 logger.debug(f"[POPULATE] selection restore skipped: {_rr_exc}")
+            QTimer.singleShot(0, self._initialize_arp_status_from_database)
 
     # ---------- Dialogs / actions ----------
     def apply_selected_device(self):
@@ -6077,56 +6070,56 @@ class DevicesTab(QWidget):
             QMessageBox.warning(self, "No Selection", "Please select one or more devices to refresh ARP status.")
             return
 
-        # Step 1 — kick a server-side force-check so the DB picks up
-        # the live ARP/ND state instead of whatever the periodic
-        # monitor last cached. Best-effort: failures don't block the
-        # subsequent DB read (we'll show whatever's in the DB).
-        try:
-            import requests
-            # Use the first selected device's row to discover the
-            # server URL — all rows are typically on the same server.
-            first_dev = self._device_of_row(next(iter(selected_rows)))
-            server_url = None
-            if first_dev:
-                iface_label = first_dev.get("Interface", "")
-                if iface_label:
-                    server_url = self._get_server_url_from_interface(iface_label)
-            if not server_url:
-                server_url = self.get_server_url(silent=True)
+        devices = [device for device in map(self._device_of_row, sorted(selected_rows)) if device]
+        of_server = {}      # two servers: each knows its own devices only
+        for device in devices:
+            of_server.setdefault(self._server_of(device), []).append(device)
+
+        def check(item):
+            """In a thread: ({device: its state}, why there was no fresh check)."""
+            server_url, its_devices = item
+            problem, reached = "", True
             if server_url:
-                # Timeout sized for the worst case: force-check probes
-                # every running device in parallel, each ping has a 1s
+                # Step 1. Best-effort: when it fails, the DB still has the
+                # last known state. Timeout sized for the worst case: every
+                # running device is probed in parallel, each ping has a 1s
                 # timeout, so even 10+ devices should return in <10s.
-                fc = requests.post(f"{server_url}/api/arp/monitor/force-check", timeout=15)
-                if fc.status_code == 200:
-                    logger.info(f"[REFRESH ARP] force-check OK for {len(selected_rows)} selected device(s)")
-                else:
-                    logger.warning(f"[REFRESH ARP] force-check returned HTTP {fc.status_code}")
-            else:
-                logger.warning("[REFRESH ARP] no server URL — falling back to cached DB state only")
-        except Exception as exc:
-            logger.warning(f"[REFRESH ARP] force-check failed (will show cached state): {exc}")
+                try:
+                    fc = requests.post(f"{server_url}/api/arp/monitor/force-check", timeout=15)
+                    problem = "" if fc.status_code == 200 else response_reason(fc)
+                except Exception as exc:
+                    problem = request_error_reason(exc)
+                    reached = not isinstance(exc, requests.exceptions.ConnectionError)
+            # Step 2. One answer does for all devices of a dead server.
+            states, state = {}, None
+            for device in its_devices:
+                if reached or state is None:
+                    state = self._check_individual_arp_resolution(device)
+                states[device.get("device_id") or device.get("Device Name")] = state
+            return states, problem
 
-        # Step 2 — read the now-fresh state and paint each row.
-        for row in selected_rows:
-            try:
-                name_item = self.devices_table.item(row, self.COL["Device Name"])
-                if not name_item:
+        def show(answers, _error):
+            self.arp_button.setEnabled(True)
+            states = {key: state for its_states, _problem in answers or [] for key, state in its_states.items()}
+            for row in range(self.devices_table.rowCount()):
+                state = states.get(self._device_in_row(row))
+                if not state:
                     continue
-                device_name = name_item.text()
-                device_info = self._device_of_row(row)
-                if not device_info:
-                    continue
+                self.set_status_icon_with_individual_ips(row, state)
+                self.set_status_icon(
+                    row, resolved=state.get("overall_resolved", False),
+                    status_text=state.get("overall_status", "Unknown"),
+                    device_status=(self._device_of_row(row) or {}).get("Status", "Unknown"))
+            problems = {problem for _states, problem in answers or [] if problem}
+            if problems:
+                logger.warning(f"[REFRESH ARP] force-check failed: {problems}")
+                tell(self, f"No fresh ARP check: {'; '.join(sorted(problems))}. "
+                           "Shown is the last known state.", 15000)
 
-                arp_results = self._check_individual_arp_resolution(device_info)
-                self.set_status_icon_with_individual_ips(row, arp_results)
-                overall_resolved = arp_results.get("overall_resolved", False)
-                overall_status = arp_results.get("overall_status", "Unknown")
-                device_status = device_info.get("Status", "Unknown")
-                self.set_status_icon(row, resolved=overall_resolved, status_text=overall_status, device_status=device_status)
-                logger.info(f"{device_name}: {overall_status}")
-            except Exception as exc:
-                logger.error(f"Error for {device_name}: {exc}")
+        self.arp_button.setEnabled(False)
+        count = "1 device" if len(devices) == 1 else f"{len(devices)} devices"
+        in_background(self, lambda: side_by_side(check, list(of_server.items())), show,
+                      doing=f"Checking ARP of {count}…")
 
     def send_immediate_arp_request(self, device_info, server_url):
         """Compatibility shim - ARP operations are handled by the server-side monitor."""
@@ -12287,34 +12280,36 @@ class _DeviceStateHistoryDialog(QDialog):
         tbl = getattr(tab, "_history_table", None)
         if tbl is None:
             return
-        tbl.setRowCount(0)
         url = (
             f"{self._server_url}/api/device/database/devices/"
             f"{self._device_id}/history/{proto}?limit=50"
         )
-        # Modal dialog → blocking is acceptable, but the timeout must
-        # be short enough that 5 sequential tab-switches don't lock
-        # the user out for half a minute on a slow server.
-        try:
-            r = requests.get(url, timeout=3)
+
+        def ask():
+            r = requests.get(url, timeout=10)
             if r.status_code != 200:
-                tbl.setRowCount(1)
-                tbl.setItem(0, 0, QTableWidgetItem(f"HTTP {r.status_code}"))
-                return
-            rows = (r.json() or {}).get("history") or []
-        except Exception as exc:
-            tbl.setRowCount(1)
-            tbl.setItem(0, 0, QTableWidgetItem(f"error: {exc}"))
-            return
+                raise ValueError(response_reason(r))
+            return (r.json() or {}).get("history") or []
 
-        if not rows:
-            tbl.setRowCount(1)
-            item = QTableWidgetItem("(no transitions recorded yet)")
-            item.setForeground(QColor("#888"))
-            tbl.setItem(0, 0, item)
-            tbl.setSpan(0, 0, 1, 3)
-            return
+        self._say_in(tbl, "Loading…")
+        in_background(self, ask, lambda rows, error: self._show_history(
+            tbl, rows, request_error_reason(error) if error else ""))
 
+    @staticmethod
+    def _say_in(tbl, text):
+        """One grey line in place of the rows."""
+        tbl.setRowCount(0)
+        tbl.setRowCount(1)
+        item = QTableWidgetItem(text)
+        item.setForeground(QColor("#888"))
+        tbl.setItem(0, 0, item)
+        tbl.setSpan(0, 0, 1, 3)
+
+    def _show_history(self, tbl, rows, problem):
+        if problem or not rows:
+            self._say_in(tbl, problem and f"Could not be loaded: {problem}" or "(no transitions recorded yet)")
+            return
+        tbl.clearSpans()
         tbl.setRowCount(len(rows))
         for i, row in enumerate(rows):
             ts = str(row.get("timestamp", ""))[:19].replace("T", " ")

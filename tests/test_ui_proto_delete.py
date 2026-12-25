@@ -7,6 +7,7 @@ from tests.devices_window import run_devices  # noqa: E402
 
 HELP = '''
 from utils import devices_tab_background as background
+d.dhcp_handler.refresh_dhcp_status = lambda *a, **k: None     # tells in the status bar too
 LOG = []
 def slow(server, path, answer, seconds=.6):
     """`path` takes a while; LOG says when a request came and when it was over."""
