@@ -6317,9 +6317,9 @@ class AddStreamDialog(QDialog):
 
         # Small helper text
         hint = QLabel(
-            "When enabled, this stream will be transmitted by the DPDK worker.\n"
-            "Multi-instance mode is auto-enabled for high rates (100Gbps+).\n"
-            "Otherwise the Scapy/kernel path is used."
+            "With 'Use DPDK' the DPDK worker sends this stream, with several "
+            "instances from about 100 Gbps. Without it Scapy sends it through "
+            "the kernel, which is slower."
         )
         hint.setStyleSheet("color: #6b7280; font-size: 12px; padding-top: 8px;")
         hint.setWordWrap(True)
@@ -6650,9 +6650,8 @@ class AddStreamDialog(QDialog):
         else:  # red
             msg = (
                 "<b>⛔ DPDK is not usable</b> on the selected server "
-                "(libdpdk or tx_worker missing). Ticking 'Use DPDK' "
-                "below will silently fall back to Scapy at start "
-                "time.<br/>"
+                "(libdpdk or tx_worker missing). A stream with 'Use DPDK' "
+                "is sent by Scapy instead, which is slower.<br/>"
                 "<a href='make-ready'>Open Make DPDK Ready…</a> to fix."
             )
         self._dpdk_not_ready_banner.setText(msg)
