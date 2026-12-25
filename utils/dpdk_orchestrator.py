@@ -145,6 +145,15 @@ def missing_software(status: Optional[Dict[str, Any]]) -> List[str]:
     return [words for key, words in _SOFTWARE_PARTS if not status.get(key)]
 
 
+def hugepages_in_use(status: Optional[Dict[str, Any]]) -> str:
+    """"8192 set, 0 free" when other programs have them all and DPDK can't
+    start, else "". Older servers don't say how many are free."""
+    status = status or {}
+    count = status.get("hugepages_available")
+    return f"{count} set, 0 free" \
+        if count and status.get("hugepages_free") == 0 else ""
+
+
 def missing_for_vfio_cards(status: Optional[Dict[str, Any]]) -> List[str]:
     """What a card that DPDK takes over (Intel, Broadcom, AMD) still needs
     from this server."""
@@ -223,6 +232,9 @@ def missing_parts(
     """Everything this server still needs, in plain words. The one answer
     that the chip, the dialogs and the wizard go by."""
     missing = missing_software(status)
+    in_use = hugepages_in_use(status)
+    if in_use:
+        missing.append(f"free hugepages ({in_use})")
     if vfio_needed(status, interfaces, card=card,
                    management_iface=management_iface):
         missing += missing_for_vfio_cards(status)
@@ -301,7 +313,7 @@ def is_dpdk_ready(
     be bound to vfio-pci, with IOMMU on. When nobody knows the cards, the
     software alone decides.
     """
-    if missing_software(status):
+    if missing_software(status) or hugepages_in_use(status):
         return False
     if card is not None:
         return can_send(status, card)
@@ -431,6 +443,7 @@ def hugepages_set(status: Dict[str, Any]) -> str:
     count = status.get("hugepages_available")
     there = f"{count} × {status.get('hugepage_size') or '2MB'}, " \
         if count else ""
+    there += "0 free, " if hugepages_in_use(status) else ""
     return f"{there}set already (change it on the admin page of the server)"
 
 

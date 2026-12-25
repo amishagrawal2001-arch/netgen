@@ -204,7 +204,7 @@ def generate_packets_multi_port(stream_data, interfaces, stop_event):
 ### Multi-Instance DPDK Integration
 
 ```python
-# utils/dpdk_tx_worker_multi.py
+# An idea, not a part of netgen
 def run_stream_multi_instance(
     stream_data: Dict[str, Any],
     interface: str,

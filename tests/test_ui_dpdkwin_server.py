@@ -207,7 +207,9 @@ def stream(sid, **more):
             "enabled": True, **more}
 
 
-WHY = "DPDK has ens2f0. Tick Use DPDK in the stream, or unbind the card."
+UDP = {"L3": "IPv4", "L4": "UDP", "stream_rate_type": "Packets Per Second (PPS)",
+       "stream_pps_rate": "1000"}
+WHY = "DPDK has ens2f0. Send the stream with DPDK, or unbind the card."
 
 
 def test_a_stream_without_dpdk_is_refused_there(traffic):
@@ -224,7 +226,7 @@ def test_a_stream_without_dpdk_is_refused_there(traffic):
     {"dpdk_enable": True}, {"engine": "dpdk"},
     {"protocol_selection": {"dpdk_enable": True}}])
 def test_a_stream_with_dpdk_starts_there(traffic, engine):
-    code, answer = traffic.start(ens2f0=[stream("a", **engine)])
+    code, answer = traffic.start(ens2f0=[stream("a", **UDP, **engine)])
     assert code == 200 and traffic.launched == ["a"]
     assert "refused_streams" not in answer
 
@@ -252,7 +254,7 @@ def test_a_changed_stream_that_would_send_nothing_runs_on_as_it_was(traffic):
     assert (code, answer["error"]) == (409, f"runs: {WHY}")
     assert traffic.ended == traffic.launched == []
     code, answer = traffic.restart(
-        "ens2f0", stream("runs", dpdk_enable=True), stream("a"))
+        "ens2f0", stream("runs", **UDP, dpdk_enable=True), stream("a"))
     assert code == 409 and traffic.launched == ["runs"]
     assert [r["stream_id"] for r in answer["refused_streams"]] == ["a"]
 

@@ -23,7 +23,9 @@ import ipaddress
 from collections import Counter, defaultdict
 import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
-from multithreaded_traffic_gen import generate_packets, on_stream_stopped, stream_tracker, start_rx_counter
+from multithreaded_traffic_gen import (
+    _build_rx_selector_for_stream, generate_packets, on_stream_stopped,
+    start_rx_counter, stream_tracker)
 from utils.device_manager import DeviceManager
 from utils.helpers import increment_ip, increment_ipv6, increment_mac, is_interface_up
 from utils.device_database import DeviceDatabase
@@ -170,30 +172,15 @@ def _pick_rx_lcores(
 
 
 def _collect_used_lcores() -> set[int]:
-    """v0.5.134: union of lcore ids already pinned by running
-    rx_workers. Read by parsing each registered handle's cmd list
-    for the `-l <comma-sep-list>` flag. Returns an empty set on any
-    lookup failure or in lean test contexts."""
-    out: set[int] = set()
+    """v0.5.134: union of lcore ids already pinned by running rx_workers
+    and tx_workers. Returns an empty set on any lookup failure or in lean
+    test contexts."""
     try:
-        from utils.dpdk_rx_manager import registry as _rx_reg
-        handles = list(_rx_reg()._handles.values())
+        from utils.dpdk_rx_manager import cores_of, registry as _rx_reg
+        from utils.dpdk_tx_worker import cores_of_senders
+        return cores_of(list(_rx_reg()._handles.values())) | cores_of_senders()
     except Exception:
-        return out
-    for h in handles:
-        try:
-            cmd = list(getattr(h, "cmd", None) or [])
-            # cmd shape: ["rx_worker", "-l", "0,1,2,...", "-n", "4", ...]
-            for i, tok in enumerate(cmd):
-                if tok == "-l" and i + 1 < len(cmd):
-                    for piece in str(cmd[i + 1]).split(","):
-                        piece = piece.strip()
-                        if piece:
-                            out.add(int(piece))
-                    break
-        except (ValueError, TypeError):
-            continue
-    return out
+        return set()
 
 
 _PHY_CTRS_CACHE: dict[str, tuple[float, dict[str, int]]] = {}
@@ -865,9 +852,30 @@ def _received(kernel_count, counted, died):
     return int(matched), "dpdk"
 
 
+def _notes_of(row):
+    """Besides its counts, how a stream runs: the engine that sends when it is
+    not the one that was asked for, and why its programs don't work."""
+    from utils.dpdk_rx_manager import registry as _rx_registry
+    notes = {key: row[key] for key in ("runtime_engine", "runtime_fallback_reason")
+             if row.get(key)}
+    troubles = [row.get("last_error"), _rx_registry().trouble_for(row["stream_id"])]
+    if any(troubles):
+        notes["last_error"] = "\n".join(filter(None, troubles))
+    return notes
+
+
+# The same for streams that have ended: {stream id: notes}
+_end_notes = {}
+
+
 def _keep_last_counts(row):
     """A stream has ended: by Stop, its duration or an error. Its DPDK
     receiver ends now too, after the last packets, and has the count."""
+    notes = _notes_of(row)
+    if notes:
+        _end_notes[row["stream_id"]] = notes
+    else:
+        _end_notes.pop(row["stream_id"], None)
     counted = _maybe_stop_dpdk_rx_for_stream(stream_id=row["stream_id"])
     rx_count, rx_engine = _received(
         row.get("rx_count", 0), counted, died=not (counted or {}).get("final"))
@@ -1365,6 +1373,18 @@ def _remember_card(pci, name, driver):
     return card
 
 
+def _remember_link_speed(pci, name, mbps):
+    """Linux can't say the speed of a card that DPDK has, and a stream with
+    "Load (%)" goes by it."""
+    if mbps <= 0:
+        return
+    history = _load_bind_history()
+    old = history.get(pci) or {}
+    history[pci] = {**old, "name": name or old.get("name") or "",
+                    "speed_mbps": mbps}
+    _save_bind_history(history)
+
+
 def _names_of_bound_card(pci):
     """Names a card had before DPDK took it, from the two bind records."""
     names = []
@@ -1408,28 +1428,24 @@ def _cards_with_dpdk():
     return rows
 
 
-def _why_not_by_linux(stream_data, interface):
-    """Why Linux can't send a stream on a port that DPDK has, or None. It would
-    run and send nothing."""
-    from utils.dpdk_bind_safety import SYS_NET
-    from utils.dpdk_tx_worker import should_use_dpdk
-    from utils.rdma_stream_engine import should_use_rdma
-    if should_use_dpdk(stream_data) or should_use_rdma(stream_data) or \
-            os.path.exists(f"{SYS_NET}/{interface}") or \
-            interface not in [row["name"] for row in _cards_with_dpdk()]:
-        return None
-    return f"DPDK has {interface}. Tick Use DPDK in the stream, or unbind the card."
-
-
-def _refused_stream(stream_data, interface, stream_name):
-    """The entry of "refused_streams" for a stream that cannot start, or None.
-    Sets where the others are received."""
-    why = _why_not_by_linux(stream_data, interface) or _set_receiver(stream_data, interface)
+def _engine_or_refusal(stream_data, interface, stream_name):
+    """What sends a stream, as fields for the answer, and None. Or None and the
+    entry of "refused_streams" for one that can't start. Sets where it is
+    received."""
+    engine = {"actual_engine": "scapy"}
+    why = _set_receiver(stream_data, interface)
     if not why:
-        return None
+        try:
+            engine = _sending_engine(stream_data, interface)
+        except ValueError as exc:
+            why = str(exc)
+        except Exception as exc:
+            logging.warning(f"[DPDK] pre-flight unavailable: {exc}")
+    if not why:
+        return engine, None
     logging.warning(f"Stream '{stream_name}' not started on {interface}: {why}")
-    return {"stream_id": stream_data.get("stream_id"), "stream_name": stream_name,
-            "interface": interface, "error": why}
+    return None, {"stream_id": stream_data.get("stream_id"),
+                  "stream_name": stream_name, "interface": interface, "error": why}
 
 
 def _with_refused(answer, refused):
@@ -1988,14 +2004,16 @@ def _maybe_start_dpdk_rx_for_stream(
             "pid": None,
         }  # Scapy, or there is nothing to count
 
-    # Resolve PCI BDF. Prefer an explicit override from stream
-    # config (operator sets it when iface is already vfio-bound and
-    # iface_to_pci_bdf would return None). Else look up via sysfs.
+    # Resolve PCI BDF: an explicit override from the stream config, else
+    # the card of the port, also of one that DPDK has.
+    from utils.dpdk_tx_worker import (
+        _frame_size, _iface_to_bdf, _resolve_target_pps, resolve_engine,
+        unknown_card)
+    from utils.vlan_helpers import resolve_tx_vlan_id
     pci_bdf = (stream_data.get("rx_pci_bdf") or "").strip().lower()
     if not pci_bdf:
         try:
-            from utils.nic_counters import iface_to_pci_bdf
-            pci_bdf = (iface_to_pci_bdf(rx_interface) or "").lower()
+            pci_bdf = (_iface_to_bdf(rx_interface) or "").lower()
         except Exception as exc:
             logging.warning(
                 f"[DPDK-RX] pci_bdf lookup for {rx_interface} failed: {exc}"
@@ -2010,76 +2028,43 @@ def _maybe_start_dpdk_rx_for_stream(
             }
     if not pci_bdf:
         logging.warning(
-            f"[DPDK-RX] cannot resolve pci_bdf for rx_interface "
-            f"{rx_interface!r} (iface may be vfio-bound — operator "
-            f"should pass rx_pci_bdf in stream config). Skipping "
-            f"rx_worker spawn; stats will fall back to Scapy."
+            f"[DPDK-RX] no card known for rx_interface {rx_interface!r}. "
+            f"Skipping rx_worker spawn; stats will fall back to Scapy."
         )
         return {
             "requested": True,
             "actual": "scapy",
-            "reason": (
-                f"pci_bdf unresolvable for {rx_interface} "
-                f"(iface may be vfio-bound — pass rx_pci_bdf in "
-                f"stream config to override)"
-            ),
+            "reason": unknown_card(rx_interface),
             "pid": None,
         }
 
-    # Derive filter args from stream config. dst_port commonly comes
-    # from L4; vlan from VLAN_sel; src/dst IP from L3. Pull them
-    # defensively — partial config (only some filter dims set) is
-    # totally fine; missing dims = match-anything.
-    def _int_or_none(v, lo=0, hi=65535):
+    # The receiver looks for what the sender sends. The Scapy receiver goes by
+    # the same selection, which leaves out all that changes from packet to
+    # packet.
+    fields = stream_data.get("protocol_data")
+    stream_data = {**stream_data, "protocol_data": {
+        name: part for name, part in fields.items() if isinstance(part, dict)
+    } if isinstance(fields, dict) else {}}
+    engine, _ = resolve_engine(stream_data, stream_data.get("interface"))
+    by_dpdk = engine == "dpdk"
+    wanted = _build_rx_selector_for_stream(
+        stream_data, force_udp=by_dpdk, dpdk_hint=by_dpdk)
+    ports = [port if wanted["l4"] in ("udp", "tcp") and 0 < (port or 0) < 65536
+             else None for port in (wanted["sport"], wanted["dport"])]
+
+    vlan_value = resolve_tx_vlan_id(stream_data)
+    vlan_mode = (stream_data.get("protocol_selection") or {}).get("VLAN") \
+        or stream_data.get("VLAN")
+    if vlan_value is None and not vlan_mode:
+        # stream_data["vlan"] (lowercase) is the legacy shape some saved
+        # streams use.
         try:
-            iv = int(v)
+            vlan_value = int(stream_data.get("vlan"))
         except (TypeError, ValueError):
-            return None
-        return iv if lo <= iv <= hi else None
-
-    def _port_filter_or_none(v):
-        """v0.5.129: coerce 0/None/invalid → None so the rx_worker
-        skips the port-filter clause entirely. Port 0 isn't a real
-        UDP port; the dialog leaves UDP fields at 0 for streams
-        that aren't actually UDP (UEC, ICMP). Pre-fix every such
-        stream got rx_count stuck at 0 because rx_worker required
-        port=0 on every frame."""
-        n = _int_or_none(v)
-        return n if (n is not None and n > 0) else None
-
-    # v0.5.108 hot-fix: stream_data["L3"], ["L4"], ["VLAN"] are top-
-    # level STRING FLAGS ("IPv4", "UDP", "Untagged"/"Tagged") — NOT
-    # nested dicts. The actual per-protocol fields live under
-    # stream_data["protocol_data"]["ipv4"] / "udp" / "vlan". Pre-
-    # fix code did `stream_data.get("L3").get("dst_ip")` which
-    # crashed with AttributeError: 'str' object has no attribute
-    # 'get' the moment any operator started a DPDK template stream.
-    #
-    # Defensive: any of these fields might be missing or non-dict
-    # on edge cases (legacy saved streams, hand-crafted API calls),
-    # so coerce via `isinstance(_, dict) else {}` so the helper is
-    # always best-effort and never raises into start_traffic's
-    # 500 path.
-    pdata = stream_data.get("protocol_data") or {}
-    if not isinstance(pdata, dict):
-        pdata = {}
-    ipv4 = pdata.get("ipv4") if isinstance(pdata.get("ipv4"), dict) else {}
-    udp = pdata.get("udp") if isinstance(pdata.get("udp"), dict) else {}
-    vlan_cfg = pdata.get("vlan") if isinstance(pdata.get("vlan"), dict) else {}
-
-    # Honor the top-level "VLAN" string flag — only apply the vlan
-    # filter when the operator explicitly tagged the stream. Without
-    # this gate, every "Untagged" stream would pick up
-    # protocol_data.vlan.vlan_id=1 (the default field value) and the
-    # rx_worker would filter for VLAN 1 — wrong.
-    vlan_mode = str(stream_data.get("VLAN") or "").strip().lower()
-    vlan_value = None
-    if vlan_mode == "tagged":
-        vlan_value = _int_or_none(vlan_cfg.get("vlan_id"), 0, 4095)
-    # Fallback: stream_data["vlan"] (lowercase) is the legacy
-    # shape some saved streams use.
-    if vlan_value is None:
-        vlan_value = _int_or_none(stream_data.get("vlan"), 0, 4095)
+            pass
+    if not by_dpdk and \
+            stream_data["protocol_data"].get("vlan", {}).get("vlan_increment"):
+        vlan_value = None
 
     # v0.5.126: scale RX queues + lcores based on target pps.
     # One DPDK lcore saturates around ~6-7 Mpps for 512B frames
@@ -2120,11 +2105,9 @@ def _maybe_start_dpdk_rx_for_stream(
             return cap, _pick_rx_lcores(
                 pci_bdf, cap, reserved=_collect_used_lcores(),
             )
-        if pps >= 18_000_000:
-            return 4, "0,1,2,3,4"
-        if pps >= 6_000_000:
-            return 2, "0,1,2"
-        return 1, "0,1"
+        queues = 4 if pps >= 18_000_000 else 2 if pps >= 6_000_000 else 1
+        return queues, _pick_rx_lcores(
+            pci_bdf, queues, reserved=_collect_used_lcores())
     explicit_rxq = stream_data.get("rx_queues")
     explicit_lcores = stream_data.get("rx_lcores")
     if explicit_rxq is not None:
@@ -2135,20 +2118,16 @@ def _maybe_start_dpdk_rx_for_stream(
         auto_lcores = (
             str(explicit_lcores)
             if explicit_lcores
-            else ",".join(str(i) for i in range(auto_rx_queues + 1))
+            else _pick_rx_lcores(pci_bdf, auto_rx_queues,
+                                 reserved=_collect_used_lcores())
         )
     else:
         try:
-            from utils.dpdk_tx_worker import _resolve_target_pps
             # v0.5.253 (audit DPDK-2): pass iface + frame_size so the
             # Load-% rate mode scales off the real link speed. Under-
             # provisioning RX queues from a 120x-too-low pps estimate
             # was the second-order symptom of the load-% baseline bug.
-            _ps = stream_data.get("protocol_selection", {}) or {}
-            try:
-                _fs = int(stream_data.get("frame_size") or _ps.get("frame_size") or 64)
-            except Exception:
-                _fs = 64
+            _fs = _frame_size(stream_data)
             _tgt_pps = int(_resolve_target_pps(stream_data, iface=rx_interface, frame_size=_fs) or 0)
         except Exception:
             _tgt_pps = 0
@@ -2166,23 +2145,10 @@ def _maybe_start_dpdk_rx_for_stream(
         vlan=vlan_value,
         rx_queues=auto_rx_queues,
         lcores=auto_lcores,
-        # v0.5.129: coerce port 0 → None (== "no port filter").
-        # Port 0 isn't a real UDP port; the dialog leaves UDP fields
-        # at "0" for streams that aren't actually UDP (UEC emulation,
-        # ICMP). Pre-fix the auto-lifecycle passed 0 to rx_worker
-        # which then required every frame to have port=0 → silently
-        # rejected every packet → rx_count stuck at 0 even though
-        # the wire was delivering line-rate.
-        dst_port=_port_filter_or_none(
-            udp.get("udp_destination_port") or udp.get("dst_port")
-            or udp.get("dport")
-        ),
-        src_port=_port_filter_or_none(
-            udp.get("udp_source_port") or udp.get("src_port")
-            or udp.get("sport")
-        ),
-        src_ip=ipv4.get("ipv4_source") or ipv4.get("src_ip") or ipv4.get("sip"),
-        dst_ip=ipv4.get("ipv4_destination") or ipv4.get("dst_ip") or ipv4.get("dip"),
+        src_port=ports[0],
+        dst_port=ports[1],
+        src_ip=wanted["src_ip"],
+        dst_ip=wanted["dst_ip"],
     )
 
     try:
@@ -2214,10 +2180,7 @@ def _maybe_start_dpdk_rx_for_stream(
                 return {
                     "requested": True,
                     "actual": "scapy",
-                    "reason": (
-                        f"rx_worker died immediately (rc={exit_code}). "
-                        f"Last stderr: {tail_str[:400]}"
-                    ),
+                    "reason": _handle.why_it_ended(),
                     "pid": info.get("pid"),
                 }
         except Exception as _diag_exc:
@@ -2239,10 +2202,8 @@ def _maybe_start_dpdk_rx_for_stream(
         return {
             "requested": True,
             "actual": "scapy",
-            "reason": (
-                "rx_worker binary missing — re-run install_dpdk.sh "
-                "Step 6.5 or upgrade to a v0.5.105+ wheel"
-            ),
+            "reason": ("the DPDK receiver (rx_worker) is not on this server; "
+                       "install DPDK again"),
             "pid": None,
         }
     except ValueError as exc:
@@ -2609,19 +2570,14 @@ def stream_stats():
                 # rx_pkts (all received). Prefer matched because the
                 # operator set the filter to target this stream.
                 matched = snap.get("matched_pkts")
-                if (matched is not None and (s["rx_count"] or 0) > matched
+                if ((matched is None or (s["rx_count"] or 0) > matched)
                         and _rxreg.has_died(sid)):
                     s["rx_engine"] = "scapy"    # as in _received()
                     continue
                 if matched is not None:
                     s["rx_count"] = int(matched)
-                    # rx_pps is the wire rate of all frames; matched
-                    # rate has to be derived from matched_pkts deltas
-                    # which we don't have without two samples. Leave
-                    # rx_rate alone for now — UI's secondary metric.
-                pps = snap.get("rx_pps")
-                if pps is not None:
-                    s["rx_rate"] = float(pps)
+                # rx_pps counts all that reaches the port. None: not known.
+                s["rx_rate"] = _rxreg.rate_for(sid)
                 s["rx_engine"] = "dpdk"
                 s["rx_engine_detail"] = {
                     "hw_imissed": snap.get("hw_imissed"),
@@ -2650,6 +2606,10 @@ def stream_stats():
         except Exception as _seqe:
             logging.warning(f"[STATS] missing packets not known: {_seqe}")
 
+        for s in active_streams:
+            row = stream_tracker.find_stream_by_id(s["interface"], s["stream_id"])
+            s.update(_notes_of(row) if row else _end_notes.get(s["stream_id"], {}))
+
         # v0.5.114: switch-cap detector. When the stream's
         # TX is firing but the RX iface's kernel counter is
         # flat, the wire is dropping frames — switch storm-
@@ -2671,6 +2631,10 @@ def stream_stats():
                 # configurations have low expected RX (e.g.
                 # one-way blast).
                 if tx_rate < 100 or rx_iface in ("", None):
+                    continue
+                # The DPDK receiver has not counted yet, or a program has a
+                # problem of its own, which the user is told instead.
+                if s["rx_rate"] is None or s.get("last_error"):
                     continue
                 if rx_rate >= tx_rate * 0.05:
                     continue
@@ -2973,7 +2937,7 @@ def restart_stream():
         return jsonify({"error": "Missing port or stream list"}), 400
 
     interface = port.split("Port:")[-1].strip()
-    restarted_streams, refused = [], []
+    restarted_streams, refused, engines = [], [], {}
 
     # As in Stop, all of them end together: one after another they took longer
     # than the client waits.
@@ -2986,7 +2950,8 @@ def restart_stream():
         if not stream_id:
             logging.warning(f"Missing stream_id for stream '{stream_name}'. Skipping.")
             continue
-        no = _refused_stream(stream_data, interface, stream_name)
+        stream_data["interface"] = interface
+        engines[stream_id], no = _engine_or_refusal(stream_data, interface, stream_name)
         if no:
             refused.append(no)      # it runs on as it was
             continue
@@ -3020,7 +2985,8 @@ def restart_stream():
             stream_db.start_again(
                 stream_id, interface, rx_interface, stream_data["flow_tracking_enabled"])
         # What the run before had sent and received
-        restarted_streams.append({**result, **last_counts.get(stream_id, {})})
+        restarted_streams.append({
+            **result, **engines[stream_id], **last_counts.get(stream_id, {})})
 
     _emit_event(
         "stream_restarted",
@@ -3167,8 +3133,46 @@ def _set_receiver(stream_data, interface):
     if (not stream_data["flow_tracking_enabled"] or stream_data.get("rx_pci_bdf")
             or rx_interface in psutil.net_if_stats()):
         return None
+    if str(stream_data.get("rx_engine") or "").strip().lower() == "dpdk":
+        from utils.dpdk_tx_worker import _iface_to_bdf, unknown_card
+        return None if _iface_to_bdf(rx_interface) else \
+            f"RX port: {unknown_card(rx_interface)}."
     return (f"RX port {rx_interface} is not on this server, or DPDK has it. "
             "Choose another RX port, or do not measure the loss.")
+
+
+def _sending_engine(stream_data, interface):
+    """Which engine sends a stream from this port, as fields for the answer to
+    Start. Raises ValueError, with a text for the user, when none can."""
+    from utils.rdma_stream_engine import should_use_rdma
+    if should_use_rdma(stream_data):
+        return {"actual_engine": "scapy"}   # it has an engine of its own
+    from utils.dpdk_bind_safety import held_by_dpdk
+    from utils.dpdk_tx_worker import (
+        _iface_to_bdf, dpdk_leaves_out, resolve_actual_tx_cores, resolve_engine,
+        why_not_on_port)
+    engine, reason = resolve_engine(stream_data, interface)
+    out = {"actual_engine": engine}
+    if engine == "dpdk":
+        cores, picked = resolve_actual_tx_cores(stream_data, interface)
+        out.update(actual_tx_cores=cores, tx_cores_auto_picked=picked)
+        left_out = dpdk_leaves_out(stream_data)
+        if left_out:
+            out["dpdk_leaves_out"] = left_out
+        return out
+    bdf = _iface_to_bdf(interface)
+    if bdf and held_by_dpdk(bdf):
+        raise ValueError(
+            f"{reason}. Scapy can't send on {interface} while DPDK has the "
+            f"card. Give it back to Linux first." if reason else
+            f"DPDK has {interface}. Send the stream with DPDK, or unbind the card.")
+    if reason:
+        if interface not in psutil.net_if_stats():
+            raise ValueError(
+                f"{why_not_on_port(interface) or reason}. "
+                f"Scapy can't send either: Linux has no port {interface}.")
+        out["fallback_reason"] = reason
+    return out
 
 
 def _rows_of(interface, stream_id):
@@ -3304,12 +3308,24 @@ def start_traffic():
                 logging.warning(f"⚠️ Stream '{stream_name}' already running on {interface_name} with ID {stream_id}")
                 continue
 
-            no = _refused_stream(stream_data, interface_name, stream_name)
+            # Before anything starts or ends: the user is told when it is not
+            # the engine that was asked for, and why.
+            engine, no = _engine_or_refusal(stream_data, interface_name, stream_name)
             if no:
                 refused.append(no)
                 continue
             flow_tracking = stream_data["flow_tracking_enabled"]
             rx_interface = stream_data["rx_interface"]
+            actual_engine = engine["actual_engine"]
+            fallback_reason = engine.get("fallback_reason")
+            if fallback_reason:
+                logging.info(f"[DPDK] '{stream_name}' falls back to Scapy: "
+                             f"{fallback_reason}")
+            if engine.get("tx_cores_auto_picked"):
+                logging.info(
+                    f"[DPDK] '{stream_name}' Line Rate auto-picked "
+                    f"tx_cores={engine['actual_tx_cores']} on {interface_name}"
+                )
 
             # Without a stream_id only the name tells that this one replaces
             # one that is running.
@@ -3439,38 +3455,6 @@ def start_traffic():
                 stream_data=stream_data,
             )
 
-            # Pre-flight engine resolution. The DPDK fallback decision
-            # used to happen invisibly in the worker thread — operators
-            # enabled DPDK on a TCP / IPv6 / MPLS / QinQ stream, watched
-            # it run at Scapy speed, and had no clue why. Surface the
-            # decision (and reason) here so the start response carries
-            # it back. v0.2.75.
-            actual_engine = "scapy"
-            fallback_reason = None
-            actual_tx_cores: Optional[int] = None
-            tx_cores_auto_picked = False
-            try:
-                from utils.dpdk_tx_worker import (
-                    resolve_engine, resolve_actual_tx_cores,
-                )
-                actual_engine, fallback_reason = resolve_engine(stream_data)
-                if fallback_reason:
-                    logging.info(f"[DPDK] '{stream_name}' falls back to Scapy: "
-                                 f"{fallback_reason}")
-                # Only meaningful when the engine actually IS dpdk —
-                # for Scapy streams tx_cores is irrelevant.
-                if actual_engine == "dpdk":
-                    actual_tx_cores, tx_cores_auto_picked = (
-                        resolve_actual_tx_cores(stream_data, interface_name)
-                    )
-                    if tx_cores_auto_picked:
-                        logging.info(
-                            f"[DPDK] '{stream_name}' Line Rate auto-picked "
-                            f"tx_cores={actual_tx_cores} on {interface_name}"
-                        )
-            except Exception as _e:
-                logging.debug(f"[DPDK] pre-flight unavailable: {_e}")
-
             # v0.5.261 (audit latency-8): NLAT timestamp emission is
             # DPDK-only — `resources/dpdk/tx_worker/tx_worker.c`
             # embeds the 16-byte NLAT header; the Scapy TX path does
@@ -3495,12 +3479,7 @@ def start_traffic():
                 # the GUI can render a "DPDK requested but using Scapy"
                 # toast / column tooltip without polling extra endpoints.
                 if isinstance(result, dict):
-                    result["actual_engine"] = actual_engine
-                    if fallback_reason:
-                        result["fallback_reason"] = fallback_reason
-                    if actual_tx_cores is not None:
-                        result["actual_tx_cores"] = actual_tx_cores
-                        result["tx_cores_auto_picked"] = tx_cores_auto_picked
+                    result.update(engine)
                     # v0.5.261 (audit latency-8): loud, structured
                     # signal so the GUI can render a toast.
                     if _latency_scapy_gap:
@@ -17265,8 +17244,10 @@ def get_interface_rx_engine_advice(iface_name):
         })
     return jsonify({
         "interface": iface_name,
-        "recommended": "dpdk",
-        "reason": "Standard NIC — DPDK rx_worker is reliable here.",
+        # It has not been seen working on another card than NVIDIA yet.
+        "recommended": "scapy",
+        "reason": "The DPDK receiver may not start on this card. "
+                  "Scapy counts on every card.",
         "bifurcated_mellanox": False,
     })
 
@@ -19849,6 +19830,7 @@ def dpdk_status():
                 pass
         
         from utils import hugepages as _hp
+        from utils.dpdk_tx_worker import sends_long_frames
         hugepages_available, hugepage_size = _hp.for_dpdk()
         hugepages_configured = hugepages_available > 0
 
@@ -19963,8 +19945,11 @@ def dpdk_status():
         return jsonify({
             "dpdk_installed": dpdk_installed,
             "tx_worker_exists": tx_worker_exists,
+            "tx_worker_long_frames": sends_long_frames(),
             "hugepages_configured": hugepages_configured,
             "hugepages_available": hugepages_available,
+            # None: not known
+            "hugepages_free": _hp.free_for_dpdk(),
             "hugepage_size": hugepage_size,
             "hugepages_mounted": hugepages_mounted,
             "hugepages_mount_point": hugepages_mount_point,
@@ -20499,6 +20484,10 @@ def dpdk_bind():
         if force:
             cmd.append("--force")
 
+        # The speed is gone too then.
+        from utils.dpdk_tx_worker import _read_link_speed_mbps
+        link_mbps = _read_link_speed_mbps(interface)
+
         # v0.3.1: serialise bind under the global DPDK lock so two
         # concurrent /api/dpdk/bind requests on the same PCI don't
         # race dpdk_bind.sh and leave sysfs in an inconsistent
@@ -20540,6 +20529,7 @@ def dpdk_bind():
                 )
             _admin_audit("bind", interface or pci, force=force, rc="ok",
                          pci=pci)
+            _remember_link_speed(pci, interface, link_mbps)
             if management:
                 return jsonify({
                     "success": True,
@@ -30836,6 +30826,7 @@ def api_admin_bind_history():
             if _kdrv in _DPDK_KERNEL_DRIVERS:
                 _kdrv = _before.get("kernel_driver") or ""
             history[pci] = {
+                **_before,
                 "name": _name or _before.get("name") or "",
                 "kernel_driver": _kdrv,
                 "bound_at": _dt.datetime.now().isoformat(),
@@ -30914,14 +30905,8 @@ def dpdk_recommend_tx_cores():
 
         link_mbps = 0
         if iface:
-            try:
-                p = f"/sys/class/net/{iface}/speed"
-                if os.path.exists(p):
-                    v = int(open(p).read().strip())
-                    if v > 0:
-                        link_mbps = v
-            except Exception:
-                link_mbps = 0
+            from utils.dpdk_tx_worker import _read_link_speed_mbps
+            link_mbps = _read_link_speed_mbps(iface)
 
         # Line-rate target if user didn't specify pps
         # L1 bytes per frame = frame_size + 20 (preamble + IFG)

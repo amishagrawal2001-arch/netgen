@@ -15,7 +15,6 @@ When DPDK is enabled for a stream, packets are generated and transmitted using t
 │ 1. USER CONFIGURATION (Client UI)                               │
 │    • User creates/edits stream in AddStreamDialog               │
 │    • Checks "Use DPDK (tx_worker)" checkbox                     │
-│    • Optionally checks "Force Multi-Instance DPDK"              │
 │    • Configures packet fields (L2, L3, L4, rate, frame size)   │
 │    • Clicks "Save"                                               │
 └───────────────────────┬─────────────────────────────────────────┘
@@ -25,7 +24,6 @@ When DPDK is enabled for a stream, packets are generated and transmitted using t
 │ 2. STREAM DATA PREPARATION (Client)                             │
 │    • stream_data dictionary created with:                       │
 │      - dpdk_enable: True                                        │
-│      - dpdk_multi_instance: True/False                         │
 │      - All packet fields (MAC, IP, ports, etc.)                 │
 │      - Rate configuration (PPS or Line Rate)                    │
 │      - Frame size/type                                          │
@@ -64,38 +62,19 @@ When DPDK is enabled for a stream, packets are generated and transmitted using t
                         ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │ 6. DPDK DECISION LOGIC                                          │
-│    (multithreaded_traffic_gen.py::generate_packets)            │
+│    (utils/dpdk_tx_worker.py::resolve_engine)                    │
 │                                                                 │
-│    IF _DPDK_AVAILABLE AND should_use_dpdk(stream_data):       │
-│      • Checks dpdk_enable flag                                  │
-│      • Checks protocol_selection["dpdk_enable"]                │
-│      • Checks engine == "dpdk"                                  │
-│                                                                 │
-│    IF DPDK requested:                                          │
-│      • Resolves target PPS                                     │
-│      • Checks for multi-instance mode                           │
-│      • Auto-enables multi-instance if:                          │
-│        - target_pps > 50M pps                                  │
-│        - target_pps == 0 (line rate)                           │
-│        - dpdk_multi_instance == True                            │
+│    One decision for the answer to Start, the sender and the     │
+│    receiver:                                                    │
+│      • Does the stream ask for DPDK (dpdk_enable, engine)?      │
+│      • Can tx_worker send it? It sends UDP over IPv4 only.      │
+│      • Is the port a card that DPDK can use?                    │
+│    If not, Scapy sends, and Start says why.                     │
 └───────────────────────┬─────────────────────────────────────────┘
                         │
                         ▼
-        ┌───────────────┴───────────────┐
-        │                               │
-        ▼                               ▼
-┌───────────────────┐         ┌──────────────────────┐
-│ SINGLE-INSTANCE   │         │ MULTI-INSTANCE       │
-│ DPDK PATH         │         │ DPDK PATH            │
-│                   │         │                      │
-│ (for rates        │         │ (for rates           │
-│  < 50M pps)       │         │  > 50M pps or        │
-│                   │         │  line rate)          │
-└─────────┬─────────┘         └──────────┬───────────┘
-          │                               │
-          ▼                               ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│ 7A. SINGLE-INSTANCE DPDK                                        │
+│ 7. ONE TX_WORKER FOR EACH STREAM                                │
 │    (utils/dpdk_tx_worker.py::run_stream)                        │
 │                                                                 │
 │    • Resolves L2/L3/L4 fields from stream_data                │
@@ -117,31 +96,6 @@ When DPDK is enabled for a stream, packets are generated and transmitted using t
 │    • Launches tx_worker as subprocess                          │
 │    • Monitors stdout for "STAT" lines                          │
 │    • Updates StreamTracker with TX counts                      │
-└───────────────────────┬─────────────────────────────────────────┘
-                        │
-                        ▼
-┌─────────────────────────────────────────────────────────────────┐
-│ 7B. MULTI-INSTANCE DPDK                                         │
-│    (utils/dpdk_tx_worker_multi.py::run_multi_instance_stream)  │
-│                                                                 │
-│    • Calculates optimal instance count:                        │
-│      - <= 50M pps: 1 instance                                  │
-│      - 50M-100M pps: 2 instances                              │
-│      - 100M-200M pps: 4 instances                             │
-│      - > 200M pps: 4-8 instances                              │
-│      - Line rate (400Gbps): 8-16 instances                    │
-│                                                                 │
-│    • Distributes CPU cores across instances                    │
-│    • Launches multiple tx_worker processes:                    │
-│      - Each with unique corelist                               │
-│      - Each with unique file-prefix                            │
-│      - Same PCI BDF (shared port)                              │
-│      - Same packet fields                                       │
-│      - PPS divided across instances                            │
-│                                                                 │
-│    • Monitors all subprocesses                                 │
-│    • Aggregates TX counts from all instances                   │
-│    • Updates StreamTracker with total counts                   │
 └───────────────────────┬─────────────────────────────────────────┘
                         │
                         ▼
@@ -253,17 +207,12 @@ When DPDK is enabled for a stream, packets are generated and transmitted using t
 - Handles RX statistics collection
 
 ### 4. **DPDK Backend** (`utils/dpdk_tx_worker.py`)
-- Single-instance launcher
+- Starts one `tx_worker` for each stream; more cores give more TX queues
 - Builds command line
 - Launches `tx_worker` subprocess
 - Monitors statistics
 
-### 5. **Multi-Instance Backend** (`utils/dpdk_tx_worker_multi.py`)
-- Calculates instance count
-- Launches multiple `tx_worker` processes
-- Aggregates statistics
-
-### 6. **DPDK Application** (`resources/dpdk/tx_worker/tx_worker.c`)
+### 5. **DPDK Application** (`resources/dpdk/tx_worker/tx_worker.c`)
 - C application using DPDK libraries
 - Direct hardware access
 - High-performance packet generation
@@ -285,17 +234,13 @@ When DPDK is enabled for a stream, packets are generated and transmitted using t
    - OR `protocol_selection["dpdk_enable"] == True`
    - OR `stream_data["engine"] == "dpdk"`
 
-### Single vs Multi-Instance?
+3. **DPDK can send it**: `resolve_engine(stream_data, interface)` says `"dpdk"`
+   - otherwise Scapy sends, and the answer to Start has the reason
 
-**Single-Instance** used when:
-- `dpdk_multi_instance == False` AND
-- `target_pps <= 50M pps` AND
-- `target_pps != 0` (not line rate)
+### More than one core
 
-**Multi-Instance** used when:
-- `dpdk_multi_instance == True` OR
-- `target_pps > 50M pps` OR
-- `target_pps == 0` (line rate)
+One `tx_worker` sends a stream. `dpdk_tx_cores` is the number of its cores and
+TX queues; Line Rate without a number takes it from the speed of the link.
 
 ---
 

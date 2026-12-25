@@ -56,6 +56,17 @@ def for_dpdk():
     return next((row for row in known if row[0]), (known or [(0, "N/A")])[0])
 
 
+def free_for_dpdk():
+    """How many of the pages of for_dpdk() no program has; None when
+    unreadable."""
+    size = for_dpdk()[1]
+    try:
+        with open(f"{SYS_DIR}/hugepages-{SIZES_KB[size]}kB/free_hugepages") as f:
+            return int(f.read())
+    except (KeyError, OSError, ValueError):
+        return None
+
+
 def _needed_by_system(total_kb):
     """What should stay free: 5 % of the memory, from 512 MB to 4 GB."""
     return min(max(512 * 1024, total_kb // 20), 4 * 1024 * 1024)

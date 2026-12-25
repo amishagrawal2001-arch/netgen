@@ -1914,7 +1914,7 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
     # explicitly says Tagged / Stacked / TaggedStacked. For Untagged
     # streams (or missing field), vlan_id=None → no sub-iface created.
     vlan_field = (
-        (ps.get("VLAN") or stream_data.get("VLAN") or "")
+        str(ps.get("VLAN") or stream_data.get("VLAN") or "")
         .strip().lower()
     )
     if vlan_field in ("tagged", "stacked", "taggedstacked", "tagged+stacked"):
@@ -1939,6 +1939,10 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
     if _changes(ipv4_pd, "ipv4_destination"): dst_ip = None
     if _changes(ipv6_pd, "ipv6_source"): src_ip6 = None
     if _changes(ipv6_pd, "ipv6_destination"): dst_ip6 = None
+    # tx_worker goes by these numbers alone, whatever the mode is.
+    counts = _dpdk_backend._resolve_count_flags(stream_data) if dpdk_hint else []
+    if "--src-ip-count" in counts: src_ip = None
+    if "--dst-ip-count" in counts: dst_ip = None
 
     l4 = _pick(stream_data.get("L4"), ps.get("L4"))
     l4 = (l4 or "").strip().lower()
@@ -1967,9 +1971,9 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
         # For DPDK hint we ensure a narrow tuple
         if dpdk_hint:
             sport, dport = sport or 1234, dport or 4791
-        if ports_pd.get(f"{name}_increment_source_port"):
+        if ports_pd.get(f"{name}_increment_source_port") or "--src-port-count" in counts:
             sport = None
-        if ports_pd.get(f"{name}_increment_destination_port"):
+        if ports_pd.get(f"{name}_increment_destination_port") or "--dst-port-count" in counts:
             dport = None
 
     return {
@@ -2097,30 +2101,30 @@ def generate_packets(stream_data, interface, stop_event):
         "flow_tracking_enabled": flow_tracking_enabled,
     })
 
+    # ---- Engine ----
+    # As Start has answered it, and the receiver goes by it too.
+    engine, not_dpdk = "scapy", None
+    if _DPDK_AVAILABLE:
+        try:
+            engine, not_dpdk = _dpdk_backend.resolve_engine(stream_data, interface)
+        except Exception as e:
+            not_dpdk = f"DPDK could not be checked: {e}"
+    use_dpdk = engine == "dpdk"
+    if not_dpdk:
+        logging.info("[DPDK] Scapy sends '%s': %s", stream_name, not_dpdk)
+        stream_tracker.mark_runtime_engine(
+            interface, stream_id, runtime_engine="scapy", fallback_reason=not_dpdk)
+
     # ---- RX sniffer (if enabled) ----
     # This is the ONLY place where RX sniffer should be started (with proper selector)
     if flow_tracking_enabled:
         if is_interface_up(rx_interface):
             # Build a tolerant selector; enable DPDK hints only if TX
-            # backend WILL actually be DPDK. v0.5.122: pre-fix used
-            # should_use_dpdk() which returns True whenever the opt-in
-            # `dpdk_enable` flag is set — regardless of whether the
-            # stream is actually compatible. A scapy-engine ICMP stream
+            # backend WILL actually be DPDK. v0.5.122: not when only the
+            # opt-in `dpdk_enable` flag is set. A scapy-engine ICMP stream
             # with a stale dpdk_enable=true (left over from earlier UI
             # testing) would get the BPF clamped to UDP-only, and
-            # never match any ICMP packets on the wire. rx_count
-            # stayed at 0 with no visible error. resolve_engine()
-            # returns the actual decided engine — fall back to scapy
-            # when the stream isn't compatible — so the BPF mirrors
-            # what the wire really carries.
-            use_dpdk = False
-            try:
-                if _DPDK_AVAILABLE:
-                    _eng, _ = _dpdk_backend.resolve_engine(stream_data)
-                    use_dpdk = (_eng == "dpdk")
-            except Exception:
-                use_dpdk = False
-
+            # never match any ICMP packets on the wire.
             rx_selector = _build_rx_selector_for_stream(
                 stream_data,
                 force_udp=use_dpdk,      # DPDK is UDP-only in your worker
@@ -2152,38 +2156,7 @@ def generate_packets(stream_data, interface, stop_event):
 
     # ---- DPDK/tx_worker branch (if requested) ----
     try:
-        if _DPDK_AVAILABLE and _dpdk_backend.should_use_dpdk(stream_data):
-            # Check if multi-instance mode is requested (for high rates: 100Gbps+)
-            use_multi_instance = stream_data.get("dpdk_multi_instance", False)
-            target_pps = None
-            try:
-                from utils.dpdk_tx_worker import _resolve_target_pps
-                target_pps = _resolve_target_pps(stream_data)
-            except Exception:
-                pass
-            
-            # Auto-enable multi-instance for high rates or line rate
-            if not use_multi_instance and (target_pps == 0 or (target_pps and target_pps > 50_000_000)):
-                # Line rate or > 50M pps - use multi-instance
-                use_multi_instance = True
-                logging.info("[DPDK] Auto-enabling multi-instance mode for high-rate stream (target_pps=%s)", target_pps)
-            
-            if use_multi_instance:
-                # Try to use multi-instance backend
-                try:
-                    import utils.dpdk_tx_worker_multi as _dpdk_multi_backend
-                    logging.info("[DPDK] using multi-instance tx_worker backend for '%s' on %s", stream_name, interface)
-                    stream_data["stream_id"] = stream_id  # ensure ID is set
-                    rc = _dpdk_multi_backend.run_stream_multi_instance(stream_data, interface, stop_event, stream_tracker)
-                    reason = "complete" if rc == 0 else f"dpdk_multi_rc={rc}"
-                    on_stream_stopped(interface, stream_id, reason=reason)
-                    return
-                except ImportError:
-                    logging.warning("[DPDK] Multi-instance backend not available, falling back to single-instance")
-                except Exception as e:
-                    logging.warning("[DPDK] Multi-instance handoff failed (%s); falling back to single-instance", e)
-            
-            # Single-instance DPDK backend
+        if use_dpdk:
             logging.info("[DPDK] using tx_worker backend for '%s' on %s", stream_name, interface)
             stream_data["stream_id"] = stream_id  # ensure ID is set
             rc = _dpdk_backend.run_stream(stream_data, interface, stop_event, stream_tracker)
@@ -2193,26 +2166,20 @@ def generate_packets(stream_data, interface, stop_event):
                 logging.warning("[DPDK] Broadcom ULP initialization error detected for stream '%s'", stream_name)
                 
                 # Check if interface is bound to DPDK - if so, Scapy won't work
-                import os
-                is_bound_to_dpdk = False
-                try:
-                    # Get PCI address from interface
-                    pci_path = f"/sys/class/net/{interface}/device"
-                    if os.path.exists(pci_path):
-                        pci = os.path.basename(os.path.realpath(pci_path))
-                        driver_path = f"/sys/bus/pci/devices/{pci}/driver"
-                        if os.path.exists(driver_path):
-                            driver = os.path.basename(os.path.realpath(driver_path))
-                            if driver == "vfio-pci":
-                                is_bound_to_dpdk = True
-                except Exception:
-                    pass
+                from utils.dpdk_bind_safety import held_by_dpdk
+                is_bound_to_dpdk = held_by_dpdk(
+                    _dpdk_backend._iface_to_bdf(interface) or "")
                 
                 if is_bound_to_dpdk:
                     logging.error("[DPDK] Interface '%s' is bound to DPDK (vfio-pci). Cannot fallback to Scapy.", interface)
                     logging.error("[DPDK] To use Scapy backend, please unbind the interface from DPDK first:")
                     logging.error("[DPDK]   Use 'Unbind Interface from DPDK' in the DPDK menu")
                     logging.error("[DPDK]   Or manually: /opt/OSTG/resources/dpdk/dpdk_bind.sh unbind <PCI_ADDRESS>")
+                    stream_tracker.set_stream_field(
+                        interface, stream_id, "last_error",
+                        f"DPDK can't start on this Broadcom card, and Scapy can't "
+                        f"use {interface} while DPDK has it. Give the card back "
+                        f"to Linux to send with Scapy.")
                     reason = "dpdk_ulp_error_interface_bound"
                     on_stream_stopped(interface, stream_id, reason=reason)
                     return
@@ -2254,11 +2221,8 @@ def generate_packets(stream_data, interface, stop_event):
                 reason = "complete"
                 on_stream_stopped(interface, stream_id, reason=reason)
                 return
-        elif (_dpdk_backend if _DPDK_AVAILABLE else None) and not _dpdk_backend.should_use_dpdk(stream_data):
-            logging.debug("[DPDK] backend available but stream not requesting it (engine/scalar flags).")
-        else:
-            if not _DPDK_AVAILABLE:
-                logging.debug("[DPDK] backend not available; falling back to Scapy.")
+        elif not _DPDK_AVAILABLE:
+            logging.debug("[DPDK] backend not available; falling back to Scapy.")
     except Exception as e:
         logging.warning("[DPDK] handoff failed (%s); falling back to Scapy path.", e)
         # v0.2.77: also mark this catch-all fallback so the stats

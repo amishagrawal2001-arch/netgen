@@ -55,6 +55,7 @@ LARGE = """for i in range(4000): print("queue", i, "x" * 80)"""
 def run(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: types.SimpleNamespace(
         returncode=1, stdout="", stderr=""))
+    monkeypatch.setattr(dpdk, "_iface_to_bdf", lambda port: "0000:01:00.0")
     monkeypatch.setattr(gen, "stream_tracker", gen.StreamTracker())
     pid = tmp_path / "pid"
 

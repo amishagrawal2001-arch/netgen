@@ -66,7 +66,8 @@ def lab(tmp_path, monkeypatch):
         return 0
     monkeypatch.setattr(gen, "_DPDK_AVAILABLE", True)
     monkeypatch.setattr(gen, "_dpdk_backend", types.SimpleNamespace(
-        should_use_dpdk=lambda data: True, run_stream=sends))
+        resolve_engine=lambda data, port: ("dpdk", None), run_stream=sends,
+        _resolve_count_flags=lambda data: []))
     monkeypatch.setattr("utils.dpdk_tx_worker._resolve_target_pps", lambda data: 1000)
 
     class Lab:

@@ -3266,16 +3266,14 @@ class TrafficGenClientStatisticsSection():
             tx_rate = stream.get("tx_rate")
             if tx_rate is None:
                 tx_rate = 0.0
-            rx_rate = stream.get("rx_rate")
-            if rx_rate is None:
-                rx_rate = 0.0
+            rx_rate = stream.get("rx_rate")     # None: the server doesn't know it
             
             # Debug: log rates for troubleshooting
             if tx_rate and tx_rate > 0:
                 logger.debug(f"[DEBUG STREAM STATS] Stream '{stream_name}': tx_rate={tx_rate} pps")
             if rx_rate and rx_rate > 0:
                 logger.debug(f"[DEBUG STREAM STATS] Stream '{stream_name}': rx_rate={rx_rate} pps")
-            if tx_rate == 0.0 and rx_rate == 0.0:
+            if tx_rate == 0.0 and not rx_rate:
                 logger.debug(f"[DEBUG STREAM STATS] Stream '{stream_name}': Both rates are 0.0 (tx_count={tx_count}, rx_count={rx_count})")
             flow_tracking = stream.get("flow_tracking_enabled", False)
             status = stream.get("status", "Unknown")
@@ -3322,6 +3320,8 @@ class TrafficGenClientStatisticsSection():
                 # the common case.
                 "runtime_engine": stream.get("runtime_engine"),
                 "runtime_fallback_reason": stream.get("runtime_fallback_reason"),
+                # Why its DPDK sender or receiver doesn't work
+                "last_error": stream.get("last_error"),
                 # v0.3.12: forward the requested engine + RDMA config so
                 # the engine-column renderer (line ~1950) can pick up
                 # "RDMA Send"/"RDMA Write"/etc. labels instead of falling
@@ -3420,11 +3420,10 @@ class TrafficGenClientStatisticsSection():
             engine_item.setFont(QFont("", 12, QFont.Bold))
             if fallback_reason:
                 engine_item.setToolTip(
-                    f"Engine: Scapy (runtime fallback)\n\n"
+                    f"Engine: Scapy, not DPDK as asked\n\n"
                     f"Reason: {fallback_reason}\n\n"
-                    f"Originally requested DPDK; the launcher had to "
-                    f"swap engines mid-flight. The stream is still "
-                    f"sending — just on a slower engine than expected."
+                    f"The stream is sent all the same, but slower than "
+                    f"with DPDK."
                 )
             else:
                 engine_item.setToolTip(
@@ -3432,6 +3431,12 @@ class TrafficGenClientStatisticsSection():
                     + (f"\nTX queues: {stream.get('dpdk_tx_cores', 1)}"
                        if dpdk_requested else "")
                 )
+            if stream.get("last_error"):
+                if "⚠" not in engine_label:
+                    engine_item.setText(f"{engine_label} ⚠")
+                engine_item.setForeground(QColor("#b45309"))
+                engine_item.setToolTip(
+                    f"{stream['last_error']}\n\n{engine_item.toolTip()}")
             self.stream_statistics_table.setItem(row, 2, engine_item)
 
             # TX Count
@@ -3699,6 +3704,7 @@ class TrafficGenClientStatisticsSection():
             else:
                 status_item.setForeground(QColor("#ef4444"))  # Red
             status_item.setFont(QFont("", 12, QFont.Bold))
+            status_item.setToolTip(stream.get("last_error") or "")
             self.stream_statistics_table.setItem(row, 11, status_item)
 
             # Flow Tracking

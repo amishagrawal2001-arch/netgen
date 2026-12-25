@@ -111,7 +111,7 @@ say(lost=[cell(10, A), cell(10, C)], tip=tip(C), sent=cell(1, A))
 
 # ---- what Linux would have to do on such a card ----
 
-WHY = "DPDK has ens3f0np0. Tick Use DPDK in the stream, or unbind the card."
+WHY = "DPDK has ens3f0np0. Send the stream with DPDK, or unbind the card."
 REFUSES = f"""
 def answer(r):
     # As the server does it: a stream without DPDK does not start there.

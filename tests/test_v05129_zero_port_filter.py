@@ -71,26 +71,28 @@ def _stream(*, dst_port="0", src_port="0"):
     }
 
 
-def test_zero_dst_port_yields_no_filter():
+def _scapy_stream(L4):
+    return {**_stream(), "engine": "scapy", "dpdk_enable": False, "L4": L4}
+
+
+def test_zero_port_is_never_the_filter():
     """The reported srv06 UEC bug. dst_port=0 in dialog → was
     passed literally to rx_worker → rejected every frame."""
-    kw = _capture_kwargs(_stream(dst_port="0"))
-    assert kw["dst_port"] is None, (
-        f"dst_port=0 must be coerced to None. Got: {kw['dst_port']!r}"
-    )
+    kw = _capture_kwargs(_scapy_stream(L4="UEC"))
+    assert (kw["src_port"], kw["dst_port"]) == (None, 4791)
+    kw = _capture_kwargs(_scapy_stream(L4="ICMP"))
+    assert (kw["src_port"], kw["dst_port"]) == (None, None)
+    kw = _capture_kwargs(_scapy_stream(L4="UDP"))
+    assert (kw["src_port"], kw["dst_port"]) == (None, None)
 
 
-def test_zero_src_port_yields_no_filter():
-    kw = _capture_kwargs(_stream(src_port="0"))
-    assert kw["src_port"] is None
-
-
-def test_both_zero_yields_no_filters():
-    """Common case for UEC / ICMP streams: both ports default
-    to 0. Neither filter clause should reach rx_worker."""
-    kw = _capture_kwargs(_stream(dst_port="0", src_port="0"))
-    assert kw["dst_port"] is None
-    assert kw["src_port"] is None
+def test_zero_ports_are_what_tx_worker_sends():
+    """tx_worker is started with these two for a port of 0."""
+    from utils.dpdk_tx_worker import _resolve_l2_l3_l4
+    sends = _resolve_l2_l3_l4(_stream())
+    kw = _capture_kwargs(_stream())
+    assert (kw["src_port"], kw["dst_port"]) == (1234, 4791)
+    assert (sends["udp_sport"], sends["udp_dport"]) == (1234, 4791)
 
 
 def test_real_port_propagates():
@@ -104,7 +106,7 @@ def test_real_port_propagates():
 def test_missing_udp_section_handled_safely():
     """Defensive: a stream config without protocol_data.udp
     shouldn't crash the helper. Both ports → None."""
-    s = _stream()
+    s = _scapy_stream("UDP")
     del s["protocol_data"]["udp"]
     kw = _capture_kwargs(s)
     assert kw["dst_port"] is None
@@ -112,11 +114,14 @@ def test_missing_udp_section_handled_safely():
 
 
 def test_garbage_port_coerced_to_none():
-    """'abc' or '99999' (out of range) → None."""
-    kw = _capture_kwargs(_stream(dst_port="abc"))
-    assert kw["dst_port"] is None
-    kw = _capture_kwargs(_stream(dst_port="99999"))
-    assert kw["dst_port"] is None
+    """'abc' or '99999' (out of range) → no filter, or the port that
+    tx_worker sends to then."""
+    from utils.dpdk_tx_worker import _resolve_l2_l3_l4
+    for port in ("abc", "99999"):
+        stream = _stream(dst_port=port)
+        assert _capture_kwargs(stream)["dst_port"] in (
+            None, _resolve_l2_l3_l4(stream)["udp_dport"])
+        assert _resolve_l2_l3_l4(stream)["udp_dport"] == 4791
 
 
 def test_one_is_a_real_port_and_passes_through():

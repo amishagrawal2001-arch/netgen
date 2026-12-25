@@ -173,7 +173,7 @@ def pretend_files(monkeypatch, tmp_path, srv):
 def server(monkeypatch, tmp_path):
     """run_tgen_server on the pretend host; `server.host` is the host."""
     import run_tgen_server as srv
-    from utils import dpdk_bind_safety, dpdk_orphans
+    from utils import dpdk_bind_safety, dpdk_orphans, dpdk_tx_worker
 
     host = Host(tmp_path)
     streams = Streams()
@@ -213,6 +213,10 @@ def server(monkeypatch, tmp_path):
                        ("_ADMIN_ACTIONS_FILE", "actions.jsonl")):
         if hasattr(srv, name):
             monkeypatch.setattr(srv, name, str(state / file))
+    monkeypatch.setattr(dpdk_tx_worker, "BIND_HISTORIES", tuple(
+        str(state / file) for file in ("bind_history.json", "bind_fallback.json")))
+    monkeypatch.setattr(dpdk_tx_worker, "BIND_REGISTRY",
+                        str(state / "dpdk-interfaces.json"))
     monkeypatch.setattr(srv, "_ensure_dpdk_rebind_unit_installed",
                         lambda: True)
     monkeypatch.setattr(srv, "_local_ollama_version", lambda: "",
