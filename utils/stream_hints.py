@@ -90,7 +90,8 @@ def rate_text(kind, value, size, ports, dpdk, could_be_dpdk=True):
             waits = any(mbps is None for _, mbps in ports)
             return ("", False) if waits else (
                 f"Load (%) can't be used on {these(unknown)}: netgen doesn't know the speed of "
-                f"{'its link' if len(unknown) == 1 else 'their links'}. Use PPS or Bit Rate.", True)
+                f"{'its link' if len(unknown) == 1 else 'their links'}. Use PPS or Bit Rate, or "
+                f"bind the card again while its port is up.", True)
         speeds = {}
         for name, mbps in ports or [("", 0)]:
             speeds.setdefault(mbps or 0, []).append(name)

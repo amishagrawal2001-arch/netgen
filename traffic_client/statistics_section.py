@@ -199,6 +199,9 @@ class StreamLoss:
             self.value = self._ended(tx, tx - rx, missing, ahead)
         self.asked_at, self.tx, self.rx = asked_at, tx, max(rx, self.rx)
         self.too_slow = bool(stream.get("rx_too_slow"))
+        self.faster = ("A lower rate or longer frames help."
+                       if stream.get("rx_engine") == "dpdk" else
+                       "The DPDK receiver is faster.")
         return self._said()
 
     def _said(self):
@@ -207,7 +210,7 @@ class StreamLoss:
             return self.value
         return share, False, (
             f"{text}\nFewer may be lost: the receiver of netgen was too slow for "
-            f"some\npackets that came. The DPDK receiver is faster.")
+            f"some\npackets that came. {self.faster}")
 
     @classmethod
     def on_way(cls, stream, rate):

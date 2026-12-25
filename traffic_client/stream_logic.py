@@ -66,6 +66,14 @@ def _some(names: list, most: int = 3) -> str:
     return ", ".join(names[:most]) + more
 
 
+def _restarted_in(resp):
+    """The streams that the answer to Restart says it has restarted."""
+    try:
+        return [e for e in resp.json().get("restarted_streams") or [] if isinstance(e, dict)]
+    except Exception:       # an older server, or no JSON
+        return []
+
+
 def _split_refused(resp, streams: list) -> tuple:
     """(the streams that the server did not refuse, {why: those it did}), for
     the answer to a start or a restart. A port that DPDK has is a reason."""
@@ -247,7 +255,8 @@ class TrafficGenClientStreamLogic:
             self._keepalive_worker(worker)
         if err is not None:
             raise err
-        if action in ("stop", "restart") and resp.ok:
+        # 409: some streams were refused, others have been restarted.
+        if action in ("stop", "restart") and (resp.ok or resp.status_code == 409):
             self.count_ended_runs(server_url, resp)
         return resp
 
@@ -527,9 +536,12 @@ class TrafficGenClientStreamLogic:
             )
         return why
 
-    def _schedule_stream_auto_stop(self, server_url, port_label, stream_obj, row_idx):
+    def _schedule_stream_auto_stop(self, server_url, port_label, stream_obj, row_idx, engine=None):
         """
         If duration mode is 'Seconds' (>0), schedule a one-shot timer to stop this stream_id.
+        ``engine``: what sends it, if the server said it. DPDK ends a stream by itself, when
+        all its packets are out; its time begins only when the port has a link. So this timer
+        is late then, for a stream that did not end.
         """
         # lazy-init dict of timers
         if not hasattr(self, "_stop_timers"):
@@ -541,6 +553,8 @@ class TrafficGenClientStreamLogic:
         seconds = int(d.get("seconds", 0) or 0)
         if mode.lower() != "seconds" or seconds <= 0:
             return  # nothing to schedule
+        if engine == "dpdk":
+            seconds += 15
 
         sid = stream_obj.get("stream_id")
         if not sid:
@@ -1028,7 +1042,8 @@ class TrafficGenClientStreamLogic:
                                 server_url,
                                 port_label=sid_to_port.get(sid, st.get("port", "")),
                                 stream_obj=st,
-                                row_idx=r
+                                row_idx=r,
+                                engine=entry.get("actual_engine")
                             )
                             any_started = True
                         in_flight.discard(sid)
@@ -2137,7 +2152,8 @@ class TrafficGenClientStreamLogic:
                                     server_url,
                                     port_label=sid_to_port.get(sid, st.get("port", "")),
                                     stream_obj=st,
-                                    row_idx=r
+                                    row_idx=r,
+                                    engine=entry.get("actual_engine")
                                 )
 
                         # Final sync into self.streams
@@ -2263,6 +2279,7 @@ class TrafficGenClientStreamLogic:
         # 4 running streams that failed silently marked them as
         # "running" locally while their tx_workers may have died.
         self._apply_errors: list[str] = []
+        self._apply_notes = StartNotes(self)    # as after Start: which engines the servers took
         row_count = self.stream_table.rowCount()
 
         # 🔄 Sync inline-edited values from the table into self.streams
@@ -2645,6 +2662,9 @@ class TrafficGenClientStreamLogic:
                         # Same audit-MED #9 fix as the stop path above.
                         if resp.ok or refused:
                             logger.info(f"Applied updates and restarted {len(running_streams)} running stream(s) on {port_label}")
+                            restarted = _restarted_in(resp)
+                            self._apply_notes.take(restarted, server_addr)
+                            engines = {e.get("stream_id"): e.get("actual_engine") for e in restarted}
                             # Mark as running+enabled in memory and ensure interface is set
                             for s in running_streams:
                                 s["status"] = "running"
@@ -2684,6 +2704,7 @@ class TrafficGenClientStreamLogic:
                                             port_label=port_label,
                                             stream_obj=s,
                                             row_idx=_row_idx,
+                                            engine=engines.get(_sid_r),
                                         )
                                 except Exception as _te:
                                     logger.debug(
@@ -2742,6 +2763,7 @@ class TrafficGenClientStreamLogic:
                 + "\n\n".join(f"  • {_e}" for _e in _apply_errs),
             )
             self._apply_errors = []
+        self._apply_notes.show()
 
     def send_inline_update_to_server(self, port, stream):
         """Send updated stream configuration to the corresponding TG server.
