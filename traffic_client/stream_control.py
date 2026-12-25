@@ -6,7 +6,7 @@ logger = logging.getLogger(__name__)
 from PyQt5.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit, QComboBox, QTableWidget,
     QTableWidgetItem, QAbstractItemView, QHeaderView, QMessageBox, QDialog, QLabel,
-    QFrame, QMenu
+    QFrame, QMenu, QProgressBar
 )
 from PyQt5.QtGui import QIcon
 from PyQt5.QtCore import QItemSelectionModel, Qt, QSize
@@ -21,6 +21,26 @@ from utils.stream_ports import (
     SAME, forget_port_macs, free_name, loss_of, mac_in, name_of, names_on, port_of, rx_of,
     same_port, split_port, stream_key, streams_for_ports)
 from traffic_client.stream_logic import _some, find_port_key
+
+
+class Waiting(QDialog):
+    """Says what the window waits for. Until it is over nothing else can be
+    clicked, so it has no close button and stays on Esc."""
+
+    def __init__(self, parent, text):
+        super().__init__(parent, Qt.CustomizeWindowHint | Qt.WindowTitleHint)
+        self.setWindowTitle("Please wait")
+        self.setModal(True)
+        label, bar = QLabel(text), QProgressBar()
+        label.setTextFormat(Qt.PlainText)
+        bar.setRange(0, 0)
+        layout = QVBoxLayout(self)
+        layout.addWidget(label)
+        layout.addWidget(bar)
+        self.show()
+
+    def reject(self):
+        pass
 
 
 class TrafficGenClientStreamControl:
@@ -1321,9 +1341,15 @@ class TrafficGenClientStreamControl:
                         ["Restart", "Later"]) == "Restart"
                 why = away if moves else ""
                 if (moves or start) and not away:
-                    why = self._stop_stream_by_id(
-                        server.get("address", ""), split_port(tx_port)[1],
-                        original["stream_id"], row_idx=self._row_of(original["stream_id"]))
+                    # Another edit, Delete or Stop meanwhile would get lost.
+                    waiting = Waiting(self, f"Stopping {name} on {old} ...")
+                    try:
+                        why = self._stop_stream_by_id(
+                            server.get("address", ""), split_port(tx_port)[1],
+                            original["stream_id"], row_idx=self._row_of(original["stream_id"]))
+                    finally:
+                        waiting.accept()
+                        waiting.deleteLater()
                 if why and moves:
                     QMessageBox.warning(self, "Stream Not Moved",
                                         f"The stream still runs on {old} and was not moved: {why}")
@@ -1336,6 +1362,14 @@ class TrafficGenClientStreamControl:
 
     def _save_edit(self, tx_port, original, edited, port, start):
         """Put the edited stream into the session, on `port`, and start it."""
+        its_streams = self.streams.get(tx_port, [])
+        place, now = next(((i, one) for i, one in enumerate(its_streams)
+                           if one.get("stream_id") == original["stream_id"]), (None, None))
+        if now is not original:
+            QMessageBox.warning(
+                self, "Stream Not Saved", f"{name_of(original)} was {'changed' if now else 'deleted'} "
+                "in the meantime. This edit was not saved.")
+            return
         moves = not same_port(port, tx_port)
         updated = self._edited_stream(original, edited)
         # The name of another stream on that port gets a number.
@@ -1349,8 +1383,6 @@ class TrafficGenClientStreamControl:
         updated["name"] = _new_name
         updated["protocol_selection"]["name"] = _new_name
 
-        its_streams = self.streams[tx_port]
-        place = next(i for i, one in enumerate(its_streams) if one is original)
         if moves:
             updated["status"] = "stopped"
             if split_port(port)[0] != split_port(tx_port)[0]:

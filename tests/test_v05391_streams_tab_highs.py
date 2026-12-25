@@ -98,7 +98,8 @@ def test_g2_replaces_the_stream_itself_not_one_of_its_name():
     src = _read("traffic_client/stream_control.py")
     _idx = src.index("def _save_edit(self,")
     body = src[_idx:src.index("\n    def ", _idx + 1)]
-    assert "if one is original" in body
+    assert 'if one.get("stream_id") == original["stream_id"]' in body
+    assert "if now is not original:" in body
     assert "its_streams[place] = updated" in body
 
 

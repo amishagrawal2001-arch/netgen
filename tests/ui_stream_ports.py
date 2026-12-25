@@ -53,7 +53,8 @@ def dialog(open_it, *steps):
     got, last = [], []
     def go():
         d = app.activeModalWidget()
-        if d is None or d in last and not d.isVisible(): return QTimer.singleShot(15, go)
+        if d is None or type(d).__name__ == "Waiting" or d in last and not d.isVisible():
+            return QTimer.singleShot(15, go)
         last[:] = [d]
         try: got.append(steps[len(got)](d))
         except Exception as problem: got.append(f"{type(problem).__name__}: {problem}")
