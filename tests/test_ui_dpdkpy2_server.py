@@ -180,6 +180,36 @@ def test_restart_says_the_same_and_the_stream_goes_on(api):
     api.until(lambda _row: len(api.lab.calls()) == 2)
 
 
+def test_a_stream_that_can_not_start_again_has_ended(api, monkeypatch):
+    """The answer was that it had been restarted."""
+    api.lab.card("ngt0", "0000:01:00.0")
+    plain = {"flow_tracking_enabled": False}
+
+    def restart():
+        return api.ask("/api/traffic/restart", {
+            "port": "TG 0 - Port: ngt0", "streams": [stream_of(**plain)]})
+    assert api.start(**plain)[0] == 200
+    api.until(lambda row: row["status"] == "Running")
+    real = server.launch_single_stream
+    failed = {"interface": "ngt0", "stream_id": "s1", "stream_name": "s1"}
+    monkeypatch.setattr(server, "launch_single_stream", lambda *_a: {**failed, "error": "too many"})
+    code, said = restart()
+    row, = said["refused_streams"]
+    assert (code, row["error"], row["ended"], said["restarted_streams"]) == (409, "too many", True, [])
+    assert "tx_count" in row, "the client counts the run that ended"
+    assert api.row()["status"] == "Stopped"
+    # It didn't end in time.
+    monkeypatch.setattr(server, "launch_single_stream", real)
+    assert api.start(**plain)[0] == 200
+    api.until(lambda row: row["status"] == "Running")
+    monkeypatch.setattr(server, "_wait_for_end_of_stream", lambda *_a: None)
+    monkeypatch.setattr(server, "_tell_to_end", lambda *_a: None)
+    code, said = restart()
+    row, = said["refused_streams"]
+    assert (code, row["ended"]) == (409, False) and "Press Apply again" in row["error"]
+    assert api.row()["status"] == "Running"
+
+
 # ---- what the statistics tell ----
 
 def test_the_reason_of_the_sender_stays_with_the_stream(api):

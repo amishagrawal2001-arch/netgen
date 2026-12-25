@@ -91,6 +91,16 @@ def _split_refused(resp, streams: list) -> tuple:
     return others, refused
 
 
+def _ended_in(resp) -> set:
+    """The streams that a restart has ended and could not start again. Any
+    other one that was refused runs on."""
+    try:
+        return {row["stream_id"] for row in resp.json().get("refused_streams") or ()
+                if row.get("ended")}
+    except Exception:
+        return set()
+
+
 def _names_of(streams: list) -> str:
     return _some([s.get("name") or s.get("protocol_selection", {}).get("name", "")
                   for s in streams])
@@ -2654,11 +2664,22 @@ class TrafficGenClientStreamLogic:
                             timeout=(8, 15 + len(running_streams))
                         )
                         running_streams, refused = _split_refused(resp, running_streams)
-                        for why, kept in refused.items():
+                        ended = _ended_in(resp)
+                        for why, some in refused.items():
+                            kept = [s for s in some if s["stream_id"] not in ended]
                             not_sent.update(s["stream_id"] for s in kept)
-                            self._apply_errors.append(
-                                f"{_names_of(kept)} on {port_label}: not changed, "
-                                f"still running as before. {why}")
+                            if kept:
+                                self._apply_errors.append(
+                                    f"{_names_of(kept)} on {port_label}: not changed, "
+                                    f"still running as before. {why}")
+                            gone = [s for s in some if s["stream_id"] in ended]
+                            for s in gone:
+                                s["status"] = "stopped"
+                                self._cancel_auto_stop_timer(s["stream_id"])
+                            if gone:
+                                self._apply_errors.append(
+                                    f"{_names_of(gone)} on {port_label}: stopped, and "
+                                    f"could not start again. {why}")
                         # Same audit-MED #9 fix as the stop path above.
                         if resp.ok or refused:
                             logger.info(f"Applied updates and restarted {len(running_streams)} running stream(s) on {port_label}")

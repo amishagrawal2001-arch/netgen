@@ -173,6 +173,23 @@ say(status=model("b3")["status"], boxes=BOXES, dirty=list(w._dirty_stream_ids))
     assert "still running as before" in text and WHY in text
 
 
+def test_a_stream_that_could_not_start_again_is_shown_as_stopped():
+    """The server had ended it. It was shown as running."""
+    out = refusing("""
+SERVERS[1].answers["/api/traffic/restart"] = (409, {"error": "no", "refused_streams": [
+    {"stream_id": "b1", "stream_name": "one", "error": %r, "ended": True}],
+    "restarted_streams": [{"stream_id": "b2", "status": "started", "actual_engine": "scapy"}]})
+w.server_tree.clearSelection()
+for one in ("b2", "b1"): model(one).update(status="running"); w.mark_stream_dirty(one)
+w.apply_stream()
+say(status=[model(one)["status"] for one in ("b2", "b1")], boxes=BOXES, dirty=list(w._dirty_stream_ids))
+""" % WHY)
+    assert out["status"] == ["running", "stopped"] and out["dirty"] == []
+    text = out["boxes"][-1][2]
+    assert f"stopped, and could not start again. {WHY}" in text
+    assert "as before" not in text
+
+
 ADD = """
 devices = w.findChild(__import__("widgets.devices_tab", fromlist=["x"]).DevicesTab)
 w.server_tree.clearSelection(); w.server_tree.setCurrentItem(card); card.setSelected(True)

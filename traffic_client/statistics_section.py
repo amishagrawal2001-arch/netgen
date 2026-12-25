@@ -1795,7 +1795,8 @@ class TrafficGenClientStatisticsSection():
         have ended. The statistics may only show the next run of a stream."""
         try:
             ended = answer.json()
-            ended = ended.get("stopped") or ended.get("restarted_streams") or []
+            ended = (ended.get("stopped") or ended.get("restarted_streams") or []) + (
+                ended.get("refused_streams") or [])      # ended, and could not start again
             first = self.__dict__.get("_first_answers", {})
             for tg_id, address in self._open_servers():
                 prefix = f"TG {tg_id} - "

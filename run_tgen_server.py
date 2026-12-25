@@ -3271,9 +3271,15 @@ def restart_stream():
             stream_db.start_again(
                 stream_id, interface, rx_interface, stream_data["flow_tracking_enabled"])
         # What the run before had sent and received
-        (refused if result.get("error") and engines[stream_id]["actual_engine"] == "rdma"
-         else restarted_streams).append({
-             **result, **engines[stream_id], **last_counts.get(stream_id, {})})
+        row = {"stream_name": stream_data.get("name", "Unnamed"), **result,
+               **engines[stream_id], **last_counts.get(stream_id, {})}
+        if not row.get("error"):
+            restarted_streams.append(row)
+            continue
+        if row["error"] in ("already-running", "concurrent-start-in-progress"):
+            row["error"] = "The run before has not ended yet. Press Apply again."
+        refused.append({
+            **row, "ended": (interface, stream_id) not in stream_tracker.active_keys()})
 
     _emit_event(
         "stream_restarted",
