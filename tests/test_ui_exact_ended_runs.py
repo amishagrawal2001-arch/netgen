@@ -126,3 +126,31 @@ SERVERS[0].answers["/api/traffic/stop"] = {"stopped": [{
 """)
     assert out["first"] == out["same"] == out["other"] == ["1,000"] * 2
     assert out["cleared"] == ["200", "100"]
+
+
+@pytest.mark.parametrize("action", ["stop", "restart"])
+def test_a_look_from_before_the_answer_counts_nothing_again(client, action):
+    """The looks at all servers wait for the slowest one. So the server has
+    said that the stream runs, and then it answers Stop or Apply first."""
+    out = client(ANSWERS + """
+tick(2); pump(.3); go.set(); look()
+stream_is("b1", "Running", 1000, 950, run=2); say(first=look()[:2])
+stream_is("b1", "Running", 3000, 2900, run=2)
+wait(lambda: not (w._stats_worker and w._stats_worker.isRunning())); pump(.1)
+go.clear(); asked.clear(); seen = len(looks)
+w.fetch_and_update_statistics(); wait(asked.is_set)
+answers("%s", run_of("b1", 2, 3500, 3400)); say(waits=len(looks) == seen)
+go.set(); wait(lambda: len(looks) > seen); say(older=shown()[:2])
+stream_is("b1", "Stopped", 3500, 3400, run=2); say(ended=look()[:2])
+stream_is("b1", "Running", 200, 100, run=4); say(next=look()[:2])
+""" % action, """
+go, asked = threading.Event(), threading.Event()
+def slow(_request):
+    asked.set(); go.wait(10)
+    return {"active_streams": []}
+SERVERS.append(Server()); SERVERS[2].answers["/api/streams/stats"] = slow
+write_session()
+""")
+    assert out["first"] == ["1,000", "950"] and out["waits"]
+    assert out["older"] == out["ended"] == ["3,500", "3,400"]
+    assert out["next"] == ["3,700", "3,500"]

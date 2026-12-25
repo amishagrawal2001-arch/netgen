@@ -1606,9 +1606,10 @@ class TrafficGenClientStatisticsSection():
         # same dead endpoint.
         self._record_stats_failure(server)
     
-    def _count_run(self, prefix, stream):
+    def _count_run(self, prefix, stream, final=False):
         """Add what a stream has sent and received since the last look to the
-        counts of its ports. Returns (whether it is a new run, whether it runs,
+        counts of its ports. ``final``: the server said that these are the last
+        counts of the run. Returns (whether it is a new run, whether it runs,
         the port that receives)."""
         ports = self.__dict__.setdefault("_port_counts", {})
         runs = self.__dict__.setdefault("_stream_runs", {})
@@ -1629,11 +1630,14 @@ class TrafficGenClientStatisticsSection():
                     self.__dict__.get("_first_answers", {}).get(prefix, ""))
             else:
                 # Without started_at: it runs, and did not at the last look.
+                # After the final counts a smaller one is only an older look.
                 new_run = start != before["start"] or (
-                    running and (now[0] < (before["counts"] or now)[0]
-                                 or not (start or before["running"])))
+                    running and not before.get("final")
+                    and (now[0] < (before["counts"] or now)[0]
+                         or not (start or before["running"])))
             run = runs[key] = dict(before or {"counts": now, "former": None},
                                    start=start, running=running)
+            run["final"] = final or not new_run and run.get("final")
             if new_run:
                 run["counts"] = [0, 0]
                 run["former"] = before and dict(before, former=None)
@@ -1666,7 +1670,7 @@ class TrafficGenClientStatisticsSection():
                 prefix = f"TG {tg_id} - "
                 for run in ended if address == server_url and prefix in first else ():
                     if run.get("started_at") and "tx_count" in run:
-                        self._count_run(prefix, dict(run, status="Stopped"))
+                        self._count_run(prefix, dict(run, status="Stopped"), final=True)
         except (ValueError, TypeError, AttributeError) as e:
             logger.debug(f"[STATS] no last counts in the answer: {e}")
 
