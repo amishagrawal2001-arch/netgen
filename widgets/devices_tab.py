@@ -92,10 +92,16 @@ class DeviceOperationWorker(QThread):
             former_status = device_info.get("Status")
             if former_status in ("Starting", "Stopping"):
                 former_status = "Stopped"
+            no_server = self.parent_tab.isis_handler._no_server(device_info)
+            if no_server:
+                done = "started" if self.operation_type == "start" else "stopped"
+                results.append(f"❌ {device_name}: Not {done}: {no_server}")
+                failed_count += 1
+                continue
             try:
                 # v0.5.428: its own server, as Device Apply
                 server_url = self.parent_tab.isis_handler._isis_server_url(
-                    device_info, self.server_url) or self.server_url
+                    device_info, self.server_url)
                 if self.operation_type == 'start':
                     # Start device (light start - just bring up interface)
                     self.progress.emit(device_name, "Starting...")
@@ -4477,15 +4483,20 @@ class DevicesTab(QWidget):
                     lists = self.main_window.all_devices
                     here = extract_tg(iface)
                     # It can be under another card: by an edit here that is
-                    # not applied yet, or by one of another client.
+                    # not applied yet, or by one of another client. Or under a
+                    # server that is gone: this one, before it was added again.
                     existing = next(
                         (d for card in sorted(lists, key=lambda card: (card != iface, extract_tg(card) != here))
                          for d in (lists[card] if isinstance(lists[card], list) else [])
                          if isinstance(d, dict) and d.get("device_id") == dev_id and (
-                             extract_tg(card) == here or d.get("_needs_apply") or d.get("_is_new"))),
+                             extract_tg(card) == here or d.get("_needs_apply") or d.get("_is_new")
+                             or self.isis_handler._isis_missing_tg(d))),
                         None,
                     ) if dev_id else None
                     if existing is not None:
+                        if self.isis_handler._isis_missing_tg(existing):
+                            existing["Interface"] = f"TG {tg_id} - " + existing["Interface"].partition(" - ")[2]
+                            self._move_to_list(existing, existing["Interface"])
                         if existing.get("_applied_at", 0) >= fetched_at:
                             continue  # the row can be of before that Apply
                         if existing.get("_needs_apply") or existing.get("_is_new"):
@@ -6491,9 +6502,15 @@ class DevicesTab(QWidget):
             device_id = device_info.get("device_id", "")
             iface_label = device_info.get("Interface", "")
             iface_norm = self._normalize_iface_label(iface_label)
+            for key in ("_apply_warnings", "_apply_error", "_apply_error_details"):
+                device_info.pop(key, None)              # those of the last time
             # v0.5.428: its own server, as Start, Stop and Remove. The selected
             # one got a second copy of the device that nothing stopped.
-            server_url = self.isis_handler._isis_server_url(device_info, server_url) or server_url
+            no_server = self.isis_handler._no_server(device_info)
+            if no_server:
+                device_info["_apply_error"] = no_server
+                return False
+            server_url = self.isis_handler._isis_server_url(device_info, server_url)
             
             logger.debug(f"Starting device apply for {device_name}")
             logger.debug(f"Device info keys: {list(device_info.keys())}")
@@ -6503,8 +6520,6 @@ class DevicesTab(QWidget):
             logger.debug(f"ISIS config: {device_info.get('isis_config', {})} or {device_info.get('is_is_config', {})}")
             
             # Step 1: Apply basic device configuration (interface, IP addresses, routes)
-            for key in ("_apply_warnings", "_apply_error", "_apply_error_details"):
-                device_info.pop(key, None)              # those of the last time
             flatten_protocols(device_info)
             protocols_list = self._convert_protocols_to_array(device_info.get("protocols", []))
             if device_info.get("dhcp_config") and "DHCP" not in protocols_list:
@@ -10048,8 +10063,7 @@ class DevicesTab(QWidget):
         if not iface_label:
             return False, "No interface configured"
 
-        # Get server URL from the interface label
-        server_url = self._get_server_url_from_interface(iface_label)
+        server_url = self._server_of(device_info)
         if not server_url:
             return False, "No server URL found for interface"
 
@@ -10177,8 +10191,7 @@ class DevicesTab(QWidget):
             return {"overall_resolved": False, "overall_status": "No interface configured", 
                     "ipv4_resolved": False, "ipv6_resolved": False, "gateway_resolved": False}
         
-        # Get server URL from the interface label
-        server_url = self._get_server_url_from_interface(iface_label)
+        server_url = self._server_of(device_info)
         if not server_url:
             return {"overall_resolved": False, "overall_status": "No server URL found", 
                     "ipv4_resolved": False, "ipv6_resolved": False, "gateway_resolved": False}
@@ -10424,6 +10437,8 @@ class DevicesTab(QWidget):
             if device_info is None:
                 device_info = self._device_of_row(row)
             if isinstance(device_info, dict):
+                if self.isis_handler._no_server(device_info):
+                    return          # nothing is sent, and no answer would end it
                 device_info["Status"] = "Starting"
         except Exception as exc:
             logging.debug(f"[STATUS STARTING] Failed to update device info for row {row}: {exc}")
@@ -11612,14 +11627,14 @@ class DevicesTab(QWidget):
             # v0.5.428: its own server, as Apply and Delete
             device_url = self.isis_handler._isis_server_url(device_info, server_url)
             if not device_url:
-                missing_tg = self.isis_handler._isis_missing_tg(device_info)
                 if protocol == "IS-IS":
-                    unreachable.append((device_name, f"its server ({missing_tg}) is not in this client", None))
+                    unreachable.append((device_name, self.isis_handler._no_server(device_info), None))
                     continue
                 # A server that was removed and added again has a new number:
-                # the selected one, as for Apply.
+                # try the selected one. A server that does not know the device
+                # says so. (Apply would create it there.)
                 device_url = server_url
-                no_own_server[device_name] = missing_tg
+                no_own_server[device_name] = self.isis_handler._isis_missing_tg(device_info)
             payload = {
                 "device_id": device_id,
                 "device_name": device_name,

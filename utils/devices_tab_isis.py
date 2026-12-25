@@ -661,6 +661,12 @@ class ISISHandler:
         servers = getattr(self.parent.main_window, "server_interfaces", None) or []
         return "" if tg in {f"TG {s.get('tg_id', '')}" for s in servers} else tg
 
+    def _no_server(self, device):
+        """Why nothing can be sent for `device`, else "". (Another server would
+        run a second copy of it.)"""
+        missing_tg = self._isis_missing_tg(device)
+        return f"its server ({missing_tg}) is not in this client" if missing_tg else ""
+
     def _isis_server_url(self, device, server_url):
         """The server that runs `device` (same choice as the apply path), or
         `server_url`. A 404 there means "already gone"; from another server
@@ -822,6 +828,12 @@ class ISISHandler:
                     )
                     continue
 
+                no_server = self._no_server(device)
+                if no_server:
+                    results.append(f"❌ {device_name}: {no_server}")
+                    failed_count += 1
+                    continue
+
                 # Prepare ISIS configuration data using the configure endpoint (similar to OSPF)
                 # v0.5.213: include route_pools_per_area + all_route_pools
                 # so the server-side `configure_isis_route_advertisement`
@@ -980,6 +992,12 @@ class ISISHandler:
                     f"ℹ️ {device_name}: skipped (missing "
                     f"device_id or isis_config)"
                 )
+                continue
+
+            no_server = self._no_server(device)
+            if no_server:
+                results.append(f"❌ {device_name}: {no_server}")
+                failed_count += 1
                 continue
 
             all_route_pools = getattr(self.parent.main_window,

@@ -2425,9 +2425,13 @@ class BGPHandler:
                         failed(device_name, "missing device ID")
                         continue
                     
+                    no_server = tab.isis_handler._no_server(device_info)
+                    if no_server:
+                        failed(device_name, no_server)
+                        continue
+
                     # Its own server: another one can not confirm a removal
-                    server_url = (tab.isis_handler._isis_server_url(device_info, self.server_url)
-                                  or self.server_url)
+                    server_url = tab.isis_handler._isis_server_url(device_info, self.server_url)
                     removed_afs = []
                     edits_sent = edits(device_info)
                     try:
