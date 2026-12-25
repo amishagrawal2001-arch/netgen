@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from tests.adddev_dialog import dialog, fill, shown, values
+
 _REPO = Path(__file__).resolve().parents[1]
 _DIALOG = _REPO / "widgets" / "add_device_dialog.py"
 _DEVICES_TAB = _REPO / "widgets" / "devices_tab.py"
@@ -47,60 +49,53 @@ def _dhcp_src() -> str:
 
 
 def test_dialog_creates_pool_router_input():
-    src = _dialog_src()
-    assert "self.dhcp_pool_router_input = QLineEdit()" in src
+    assert shown(dialog(dhcp_enable_checkbox=True), "dhcp_pool_router_input")
 
 
 def test_dialog_pool_router_label_is_specific():
-    """Row label must say "Pool Router" so operators don't confuse
-    it with the existing "Gateway Route" or "Relay Return Hop"
-    fields. Widget order matters — placement adjacent to Relay
-    Return Hop keeps them visually paired."""
-    src = _dialog_src()
-    assert 'dhcp_left_layout.addRow("Pool Router:", self.dhcp_pool_router_input)' in src
+    """The label must say "Pool router" so operators don't confuse
+    it with the "Gateway route" or "Relay return hop" fields."""
+    from PyQt5.QtWidgets import QLabel
+    box = dialog()
+    labels = {label.buddy(): label.text() for label in box.findChildren(QLabel) if label.buddy()}
+    assert labels[box.dhcp_pool_router_input] == "Pool router"
+    assert labels[box.dhcp_gateway_route_input] == "Gateway route"
+    assert labels[box.dhcp_relay_return_hop_input] == "Relay return hop"
 
 
 def test_dialog_pool_router_tooltip_calls_out_client_subnet():
     """Tooltip must warn that the value MUST be on the client
-    subnet — that's the operational failure mode from the srv06
-    incident."""
-    src = _dialog_src()
-    idx = src.index("self.dhcp_pool_router_input.setToolTip(")
-    body = src[idx:idx + 1500]
-    assert "on the CLIENT's subnet" in body or "client subnet" in body.lower()
+    subnet: that's the operational failure mode."""
+    assert "client subnet" in dialog().dhcp_pool_router_input.toolTip().lower()
 
 
-def test_dialog_pool_router_starts_disabled():
-    """Like every other DHCP sub-field, must default disabled
-    (grey out unless DHCP+IPv4+Server mode active)."""
-    src = _dialog_src()
-    assert "self.dhcp_pool_router_input.setEnabled(False)" in src
+def test_dialog_pool_router_starts_hidden():
+    """Like every other DHCP sub-field: only there while
+    DHCP+IPv4+Server mode is active."""
+    assert not shown(dialog(), "dhcp_pool_router_input")
 
 
-def test_dialog_pool_router_gets_reset_by_reset_all_dhcp_fields():
-    """The blanket 'disable all DHCP fields on protocol change'
-    block must include the new field, else stale state leaks
-    across protocol switches (v0.5.229 bug pattern)."""
-    src = _dialog_src()
-    # find the block that already lists dhcp_pool_start_input +
-    # dhcp_relay_return_hop_input side by side
-    for marker in (
-        "self.dhcp_gateway_route_input.setEnabled(False)\n"
-        "        self.dhcp_relay_return_hop_input.setEnabled(False)\n"
-        "        self.dhcp_pool_router_input.setEnabled(False)",
-    ):
-        assert marker in src, "pool_router missing from disable-all block"
+def test_dialog_pool_router_does_not_leak_into_a_client():
+    """What was typed for a server must not go out for a client, nor for
+    a device without DHCP."""
+    box = dialog(dhcp_enable_checkbox=True, dhcp_pool_router_input="192.0.2.1")
+    assert values(box)["dhcp"]["pool_router"] == "192.0.2.1"
+    fill(box, dhcp_mode_combo="Client")
+    assert not shown(box, "dhcp_pool_router_input")
+    assert "pool_router" not in values(box)["dhcp"]
+    fill(box, dhcp_enable_checkbox=False)
+    assert values(box)["dhcp"] is None
 
 
 def test_dialog_pool_router_in_enable_gate():
-    """`_update_dhcp_field_states` walks a tuple of ipv4 DHCP-
-    server widgets and enables/disables them together. Pool
-    router must be in that tuple, else it stays disabled even
-    when the operator ticks DHCP-server + IPv4."""
-    src = _dialog_src()
-    idx = src.index("def _update_dhcp_field_states")
-    body = src[idx:idx + 3000]
-    assert "self.dhcp_pool_router_input," in body
+    """It comes with the other IPv4 server fields, also when the mode or
+    the address family is changed and changed back."""
+    box = dialog(dhcp_enable_checkbox=True)
+    for change in (dict(dhcp_mode_combo="Client"), dict(dhcp_mode_combo="Server"),
+                   dict(dhcp_ipv4_enabled_checkbox=False), dict(dhcp_ipv4_enabled_checkbox=True)):
+        fill(box, **change)
+        assert shown(box, "dhcp_pool_router_input") == shown(box, "dhcp_pool_start_input")
+    assert shown(box, "dhcp_pool_router_input") and box.dhcp_pool_router_input.isEnabled()
 
 
 # ---------- Dialog save path ----------

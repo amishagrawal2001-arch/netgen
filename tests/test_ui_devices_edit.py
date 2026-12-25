@@ -28,7 +28,7 @@ def test_only_the_name_is_changed():
     out = run_devices('''
     shown = {}
     def rename(box):
-        shown.update(entry=box.protocol_dropdown.currentText(), remote=box.bgp_remote_as_input.text(),
+        shown.update(entry=box.bgp_type_combo.currentData(), remote=box.bgp_remote_as_input.text(),
                      router=box.ospf_router_id_input.text(), hello=box.ospf_hello_interval_input.text(),
                      dead=box.ospf_dead_interval_input.text(), area=box.ospf_area_id_input.text(),
                      restart=box.ospf_graceful_restart_checkbox.isChecked())
@@ -137,11 +137,11 @@ def test_add_device_keeps_the_remote_as_when_another_protocol_is_ticked():
     from widgets.add_device_dialog import AddDeviceDialog
     box = AddDeviceDialog(None, default_iface="TG 0 - ens1f0np0")
     box.bgp_enable_checkbox.setChecked(True)
-    box.protocol_dropdown.setCurrentText("eBGP")
+    box.set_bgp_type("eBGP")
     box.bgp_local_as_input.setText("65010"); box.bgp_remote_as_input.setText("65020")
     box.ospf_enable_checkbox.setChecked(True); box.isis_enable_checkbox.setChecked(True)
-    kept = [box.bgp_remote_as_input.text(), box.protocol_dropdown.currentText()]
-    box.protocol_dropdown.setCurrentText("iBGP")
+    kept = [box.bgp_remote_as_input.text(), box.bgp_type_combo.currentData()]
+    box.set_bgp_type("iBGP")
     say(kept=kept, internal=box.bgp_remote_as_input.text(), loopback=box.loopback_ipv4_input.text())
     ''')
     assert out["kept"] == ["65020", "eBGP"]

@@ -16,6 +16,8 @@ this ship is client-only.
 from pathlib import Path
 import re
 
+from tests.adddev_dialog import dialog, shown
+
 REPO = Path(__file__).resolve().parent.parent
 
 
@@ -36,58 +38,53 @@ def test_v05296_marker_present():
 
 
 def test_relay_return_hop_widget_declared():
-    src = _dlg_src()
-    assert "self.dhcp_relay_return_hop_input = QLineEdit()" in src
+    box = dialog(dhcp_enable_checkbox=True)
+    assert shown(box, "dhcp_relay_return_hop_input")
 
 
 def test_widget_has_tooltip_explaining_the_concept():
     """The tooltip is the only place the operator learns what
-    this field does. It must reference relay-agent + on-server L2
-    + the anchor-collision consequence."""
-    src = _dlg_src()
-    idx = src.find("self.dhcp_relay_return_hop_input = QLineEdit()")
-    body = src[idx:idx + 3000]
-    assert "setToolTip" in body
-    assert "relay agent" in body.lower()
-    assert "direct-attached" in body.lower() or "same L2" in body.lower()
+    this field does. It must reference relay-agent + on-server L2."""
+    tip = dialog().dhcp_relay_return_hop_input.toolTip().lower()
+    assert "relay agent" in tip
+    assert "direct-attached" in tip
 
 
-def test_widget_added_to_dhcp_left_layout():
-    src = _dlg_src()
-    idx = src.find("self.dhcp_relay_return_hop_input = QLineEdit()")
-    body = src[idx:idx + 3000]
-    assert 'dhcp_left_layout.addRow("Relay Return Hop:", self.dhcp_relay_return_hop_input)' in body
+def test_widget_has_its_label():
+    from PyQt5.QtWidgets import QLabel
+    box = dialog()
+    labels = [label.text() for label in box.findChildren(QLabel)
+              if label.buddy() is box.dhcp_relay_return_hop_input]
+    assert labels == ["Relay return hop"]
 
 
 def test_placeholder_names_the_shape():
     """Placeholder must include an example IP so operators can
     tell what to put there without opening docs."""
-    src = _dlg_src()
-    idx = src.find("self.dhcp_relay_return_hop_input = QLineEdit()")
-    body = src[idx:idx + 3000]
-    assert "setPlaceholderText" in body
+    assert re.search(r"\d+\.\d+\.\d+\.\d+", dialog().dhcp_relay_return_hop_input.placeholderText())
 
 
 # ─────────────────────────────────────────────────────────────────
 # Dialog: enable/disable wiring
 # ─────────────────────────────────────────────────────────────────
 
-def test_widget_initially_disabled():
-    """Follows the same initial-disable pattern as other DHCP
-    server fields — enabled only after DHCP-server mode is
-    selected."""
-    src = _dlg_src()
-    assert "self.dhcp_relay_return_hop_input.setEnabled(False)" in src
+def test_widget_initially_hidden():
+    """Like the other DHCP server fields: only there after DHCP-server
+    mode is selected."""
+    box = dialog()
+    assert not shown(box, "dhcp_relay_return_hop_input")
+    box.dhcp_enable_checkbox.setChecked(True)
+    box.dhcp_mode_combo.setCurrentText("Client")
+    assert not shown(box, "dhcp_relay_return_hop_input")
 
 
 def test_widget_toggled_with_ipv4_active():
-    """Included in the enable/disable loop that fires on
-    server-mode + IPv4 toggle changes."""
-    src = _dlg_src()
-    # The toggle block starts with `for widget in (` followed by
-    # a list of DHCP-IPv4 fields.
-    idx = src.find("self.dhcp_gateway_route_input,\n            self.dhcp_relay_return_hop_input,")
-    assert idx > 0, "relay_return_hop must be in the same toggle group"
+    """It goes and comes with the other fields of the IPv4 server."""
+    box = dialog(dhcp_enable_checkbox=True)
+    for on in (False, True):
+        box.dhcp_ipv4_enabled_checkbox.setChecked(on)
+        assert shown(box, "dhcp_relay_return_hop_input") is on
+        assert shown(box, "dhcp_gateway_route_input") is on
 
 
 # ─────────────────────────────────────────────────────────────────

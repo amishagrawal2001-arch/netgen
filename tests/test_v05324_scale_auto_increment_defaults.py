@@ -39,6 +39,7 @@ _REPO = Path(__file__).resolve().parents[1]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
+from tests.adddev_dialog import dialog  # noqa: E402
 from utils import upstream_hints as u  # noqa: E402
 
 
@@ -52,24 +53,15 @@ def _dialog_src():
 def test_mac_increment_checkbox_default_checked():
     """Prevents duplicate MAC on the very first scale run without
     the operator having to tick anything."""
-    src = _dialog_src()
-    idx = src.index('self.increment_checkbox_mac = QCheckBox("MAC")')
-    body = src[idx:idx + 300]
-    assert "self.increment_checkbox_mac.setChecked(True)" in body
+    assert dialog().increment_checkbox_mac.isChecked()
 
 
 def test_ipv4_increment_checkbox_default_checked():
-    src = _dialog_src()
-    idx = src.index('self.increment_checkbox_ipv4 = QCheckBox("IPv4")')
-    body = src[idx:idx + 300]
-    assert "self.increment_checkbox_ipv4.setChecked(True)" in body
+    assert dialog().increment_checkbox_ipv4.isChecked()
 
 
 def test_ipv6_increment_checkbox_default_checked():
-    src = _dialog_src()
-    idx = src.index('self.increment_checkbox_ipv6 = QCheckBox("IPv6")')
-    body = src[idx:idx + 300]
-    assert "self.increment_checkbox_ipv6.setChecked(True)" in body
+    assert dialog().increment_checkbox_ipv6.isChecked()
 
 
 def test_loopback_increment_checkbox_default_checked():

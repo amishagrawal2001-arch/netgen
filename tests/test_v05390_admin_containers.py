@@ -217,7 +217,7 @@ def test_pyproject_version_at_least_0590():
 
 def test_v0389_e4_mac_regex_intact():
     src = _read("widgets/add_device_dialog.py")
-    assert "v0.5.389 (audit devices-tab E4)" in src
+    assert "^(?!FF:FF:FF:FF:FF:FF$)" in src and "[02468ACEace]" in src
 
 
 def test_v0388_d4_layout_persistence_intact():

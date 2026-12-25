@@ -107,7 +107,7 @@ def test_the_vxlan_port_counts_only_when_asked():
             dialog.ok_button.click()
         add(choose)
         return [[t["vni"], t["udp_port"]] for d in devices() for t in d["vxlan_config"]["tunnels"]]
-    say(same=three(), up=three("+10"))
+    say(same=three(), up=three("UDP port +10"))
     """)
     assert out["same"] == [[10000, 4789], [10001, 4789], [10002, 4789]]
     assert out["up"] == [[10000, 4789], [10001, 4799], [10002, 4809]]

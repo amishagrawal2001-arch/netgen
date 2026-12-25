@@ -51,3 +51,14 @@ def can_be_an_address(address):
     address = ipaddress.ip_address(address)
     return not (address.is_multicast or address.is_unspecified or address.is_loopback
                 or (address.version == 4 and address.is_reserved))
+
+
+def numbered_name(base, number, taken):
+    """The name of device `number` (from 1) of several with the same `base`,
+    where the names in `taken` are in use. "device" is the default base."""
+    name = f"device{number}" if base == "device" else f"{base}_{number}"
+    free, n = name, 1
+    while free in taken:
+        n += 1
+        free = f"{name}_{n}"
+    return free

@@ -267,16 +267,16 @@ def _format_scale_collision_banner(warnings: List[dict], marker: str, count: int
         f"{marker} !!! SCALE COLLISION WARNING !!!",
         f"{marker} All {count} netgen devices share values that MUST be unique per device.",
         f"{marker} Fix in the Add Device dialog: tick the relevant checkbox under",
-        f"{marker} 'Increment Options' so netgen assigns a unique per-device value.",
+        f"{marker} 'Several devices' so netgen assigns a unique per-device value.",
         f"{marker}",
     ]
     for w in warnings:
         # Map field-name to dialog checkbox label so the operator
         # knows exactly what to click.
         checkbox = {
-            "ipv4_address":  "IPv4",
-            "ipv6_address":  "IPv6",
-            "mac_address":   "MAC",
+            "ipv4_address":  "IPv4 address",
+            "ipv6_address":  "IPv6 address",
+            "mac_address":   "MAC address",
             "loopback_ipv4": "Loopback",
             "loopback_ipv6": "Loopback",
         }.get(w["field"], w["field"])

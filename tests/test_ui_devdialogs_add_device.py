@@ -78,12 +78,12 @@ def test_a_batch_that_the_server_would_refuse_is_not_added():
     say(same_vlan=try_it(increment_count=3, increment_checkbox_vlan=False),
         last_vlan=try_it(increment_count=10, vlan_input="4090"),
         gateway=try_it(increment_count=3, increment_checkbox_gateway=False),
-        position=try_it(increment_count=3, ipv4_octet_combo="4th", increment_checkbox_gateway=True),
-        broadcast=try_it(increment_count=300, ipv4_octet_combo="4th", gateway_octet_combo="4th",
+        position=try_it(increment_count=3, ipv4_octet_combo="4th number", increment_checkbox_gateway=True),
+        broadcast=try_it(increment_count=300, ipv4_octet_combo="4th number", gateway_octet_combo="4th number",
                          ipv4_gateway_input=""),
-        end=try_it(increment_count=300, ipv4_octet_combo="1st", gateway_octet_combo="1st"),
+        end=try_it(increment_count=300, ipv4_octet_combo="1st number", gateway_octet_combo="1st number"),
         loopback=try_it(increment_count=3, increment_checkbox_loopback=False),
-        mac=try_it(increment_count=3, mac_byte_combo="1st"),
+        mac=try_it(increment_count=3, mac_byte_combo="1st byte"),
         same_vni=try_it(increment_count=3, vxlan_enable_checkbox=True, vxlan_vni_input="5000"),
         vni=try_it(increment_count=3, vxlan_enable_checkbox=True, increment_checkbox_vxlan=True,
                    vxlan_remote_input="192.0.2.1", vxlan_vni_input="16777214"))
@@ -146,7 +146,7 @@ def test_the_gateway_counts_only_when_the_devices_cannot_share_it():
         w.all_devices.clear()
         said = try_it(**{"increment_count": 3, **dict(fields)})
         return [said, [d["IPv4 Gateway"] for d in devices()]]
-    fourth, gateway_4th = ("ipv4_octet_combo", "4th"), ("gateway_octet_combo", "4th")
+    fourth, gateway_4th = ("ipv4_octet_combo", "4th number"), ("gateway_octet_combo", "4th number")
     ticked = ("increment_checkbox_gateway", True)
     say(third=three(), last_octet=three(fourth),
         wide=three(("ipv4_input", "10.0.0.2"), ("ipv4_mask_input", "16"), ("ipv4_gateway_input", "10.0.0.1")),
@@ -154,7 +154,7 @@ def test_the_gateway_counts_only_when_the_devices_cannot_share_it():
         full=three(fourth, ("increment_count", 300)),
         by_hand=three(("ipv4_mask_input", "16"), ticked),
         of_another=three(fourth, gateway_4th, ticked),
-        ipv6=three(("ipv4_checkbox", False), ("ipv6_checkbox", True), ("ipv6_hextet_combo", "8th"), ticked),
+        ipv6=three(("ipv4_checkbox", False), ("ipv6_checkbox", True), ("ipv6_hextet_combo", "8th group"), ticked),
         position=three(gateway_4th),
         from_the_start=three(("ipv4_input", "192.168.0.255")))
     """)
@@ -165,7 +165,7 @@ def test_the_gateway_counts_only_when_the_devices_cannot_share_it():
     assert out["by_hand"] == ["", ["192.168.0.1", "192.168.1.1", "192.168.2.1"]]
     # What the message says to do has to work.
     for what, problem, way_out in (
-            ("full", "Device 2 of 300: gateway 192.168.1.1", "count IPv4 at another position, or choose a lower"),
+            ("full", "Device 2 of 300: gateway 192.168.1.1", "count IPv4 at another position, or choose fewer"),
             ("of_another", "Device 2 of 3: its gateway 192.168.0.2 is the address of device 1", "Untick Gateway"),
             ("ipv6", "Device 2 of 3: its gateway 2001:db8::2 is the address of device 1", "Untick Gateway"),
             ("position", "gateway 192.168.0.2 is not in the subnet of 192.168.1.2/24",
@@ -199,11 +199,11 @@ def test_numbers_that_cannot_be_are_refused():
         mac=try_it(mac_input="02:00:00"), multicast=try_it(mac_input="01:00:00:00:00:01"),
         local=try_it(bgp_enable_checkbox=True, bgp_local_as_input="0"),
         remote=try_it(bgp_enable_checkbox=True, bgp_remote_as_input="4294967296"), made=len(devices()))
-    say(largest=try_it(bgp_enable_checkbox=True, bgp_local_as_input="4200000000", bgp_remote_as_input="4294967295",
-                       mtu_input=""))
+    say(largest=try_it(bgp_enable_checkbox=True, bgp_type_combo="eBGP (another AS)",
+                       bgp_local_as_input="4200000000", bgp_remote_as_input="4294967295", mtu_input=""))
     say(device=devices()[0])
     """)
-    assert out["vlan"] == out["no_vlan"] == "VLAN-ID must be a number from 0 to 4094."
+    assert out["vlan"] == out["no_vlan"] == "VLAN must be a number from 0 to 4094."
     assert out["mtu"] == "MTU must be a number from 68 to 9216."
     assert "02:00:00" in out["mac"] and "six bytes" in out["mac"]
     assert "multicast" in out["multicast"]
@@ -217,22 +217,21 @@ def test_numbers_that_cannot_be_are_refused():
 
 
 def test_the_dialog_fits_the_screen_and_nothing_is_out_of_reach():
-    """1000x700 at least, without a bar for what was wider: on a small screen
-    the buttons and the Gateway position could not be reached."""
+    """On a small screen the buttons and the Gateway position could not be
+    reached: the dialog was wider, and had no bar for that."""
     out = run("""
     def todo(dialog):
         area = dialog.scroll_area
         small = [dialog.width(), dialog.height()]
         reach = area.horizontalScrollBar().maximum() + area.viewport().width()
         wide = dialog.scroll_content.minimumSizeHint().width()
-        bar = area.horizontalScrollBar().isVisible()
         dialog.resize(1020, 640); pump(.2)
-        return dict(small=small, reach=reach, wide=wide, bar=bar, hidden=area.horizontalScrollBar().maximum())
+        return dict(small=small, reach=reach, wide=wide, hidden=area.horizontalScrollBar().maximum())
     screen = app.primaryScreen().availableGeometry()
     say(screen=[screen.width(), screen.height()], **add(todo)[0])
     """)
     assert out["small"][0] <= out["screen"][0] and out["small"][1] <= out["screen"][1]
-    assert out["reach"] >= out["wide"] and out["bar"]
+    assert out["reach"] >= out["wide"]
     assert out["hidden"] == 0       # 1280x720: all of it, without scrolling to the side
 
 

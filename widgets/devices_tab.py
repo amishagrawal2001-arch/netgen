@@ -17,7 +17,8 @@ import subprocess
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from utils.address_increment import (
-    can_be_an_address, increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac)
+    can_be_an_address, increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac,
+    numbered_name)
 from utils.qicon_loader import qicon,r_icon
 from utils.devices_tab_bgp import (
     BGPHandler, CONFIG_KEYS, active_families, agrees_to_all, bgp_after_edit, config_to_send,
@@ -7000,11 +7001,11 @@ class DevicesTab(QWidget):
         base_name = (device_name or "").strip() or "device"
         
         # Get all existing device names to ensure uniqueness
-        all_existing_names = [
+        all_existing_names = {
             d.get("Device Name", "")
             for dev_list in getattr(self.main_window, "all_devices", {}).values()
             for d in (dev_list if isinstance(dev_list, list) else [])
-        ]
+        }
         
         # Create multiple devices if increment is enabled
         devices_to_create = []
@@ -7022,22 +7023,10 @@ class DevicesTab(QWidget):
                 current_ipv6 = ipv6
                 current_vlan = vlan
                 
-                # Generate unique name for this device
-                if base_name == "device":
-                    current_name = f"device{i+1}"
-                    n = 1
-                    while current_name in all_existing_names:
-                        n += 1
-                        current_name = f"device{i+1}_{n}"
-                else:
-                    current_name = f"{base_name}_{i+1}"
-                    n = 1
-                    while current_name in all_existing_names:
-                        n += 1
-                        current_name = f"{base_name}_{i+1}_{n}"
+                current_name = numbered_name(base_name, i + 1, all_existing_names)
                 
                 # Add to existing names to prevent duplicates within this batch
-                all_existing_names.append(current_name)
+                all_existing_names.add(current_name)
                 
                 # Increment MAC if enabled
                 if incr_mac and i > 0:
@@ -8134,6 +8123,14 @@ class DevicesTab(QWidget):
                 idx = dialog.dhcp_mode_combo.findText(combo_text)
                 if idx >= 0:
                     dialog.dhcp_mode_combo.setCurrentIndex(idx)
+                if combo_text == "Client":
+                    # The dialog takes these away from a device that becomes a
+                    # client. This one is a client and has them.
+                    dialog.loopback_ipv4_input.setText(loopback_ipv4)
+                    dialog.loopback_ipv6_input.setText(loopback_ipv6)
+                    if bgp_on:
+                        dialog.bgp_enable_checkbox.setEnabled(True)
+                        dialog.bgp_enable_checkbox.setChecked(True)
 
                 if hasattr(dialog, "dhcp_ipv4_enabled_checkbox"):
                     dialog.dhcp_ipv4_enabled_checkbox.setChecked(
@@ -8247,7 +8244,7 @@ class DevicesTab(QWidget):
                 _bgp_families = active_families(device_info, "BGP", existing_bgp)
                 # Before the AS fields: iBGP copies the local AS to the remote AS.
                 _local_as = str(existing_bgp.get("bgp_asn") or "")
-                dialog.protocol_dropdown.setCurrentText(
+                dialog.set_bgp_type(
                     "iBGP" if _local_as and _local_as == str(existing_bgp.get("bgp_remote_asn")) else "eBGP")
                 dialog.bgp_use_loopback_checkbox.setChecked(bool(existing_bgp.get("use_loopback_ip")))
                 for _field, _key in ((dialog.bgp_remote_loopback_ip_input, "bgp_remote_loopback_ip"),
@@ -8333,10 +8330,7 @@ class DevicesTab(QWidget):
                         dialog.ipv6_checkbox.toggled.connect(
                             lambda on: on and dialog.isis_toggle_ipv6.setChecked(True))
 
-            # Refresh the dialog's protocol dropdown + visibility now
-            # that the enable-checkboxes reflect actual state.
-            if hasattr(dialog, "_on_protocol_enabled_changed"):
-                dialog._on_protocol_enabled_changed()
+            dialog.keep_families_without_address()
         except Exception as _prefill_exc:
             # v0.5.387 (audit devices-tab C1): promote to ERROR + include
             # traceback so future pre-fill bugs surface loudly. Pre-fix
