@@ -866,9 +866,14 @@ def _build_bpf(selector, stream_id=None):
         # Nothing to filter on? fall back so lfilter() can do the work.
         inner = "arp or udp or tcp or icmp or icmp6"
 
+    if selector.get("mpls"):
+        # "udp" is not true for a frame with labels. A router on the way can
+        # have taken them off.
+        inner = f"ether proto 0x8847 or ({inner})"
+
     # If VLAN is configured, widen to match both tagged and stripped paths.
     if selector.get("vlan_id"):
-        inner = f"({inner}) or (vlan and {inner})"
+        inner = f"({inner}) or (vlan and ({inner}))"
 
     logging.info(f"[RX] BPF applied: {inner}")
     return inner
@@ -1998,6 +2003,7 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
         "src_mac": (src_mac or "").lower() or None,
         "dst_mac": (dst_mac or "").lower() or None,
         "vlan_id": vlan_id,
+        "mpls": (ps.get("L2") or stream_data.get("L2")) == "MPLS",
         "src_ip": src_ip, "dst_ip": dst_ip,
         "src_ip6": src_ip6, "dst_ip6": dst_ip6,
         "l4": l4 if l4 in ("udp", "tcp", "icmp") else None,

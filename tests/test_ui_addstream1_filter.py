@@ -97,6 +97,31 @@ def test_a_packet_without_a_mark_is_counted_too(on_wire, receiver, name):   # no
     assert count() == 200
 
 
+@pytest.mark.parametrize("mark", [True, False])
+@pytest.mark.parametrize("tagged", [True, False])
+@pytest.mark.parametrize("l3, l4", [("IPv4", "UDP"), ("IPv4", "TCP"), ("IPv6", "UDP"), ("IPv4", "ICMP")])
+def test_frames_with_labels_are_counted(on_wire, receiver, l3, l4, tagged, mark):    # noqa: F811
+    """Linux threw them away, and the stream showed a loss of 100 %."""
+    from scapy.all import Dot1Q, Ether
+    config = stream(l4, {"mpls": {"mpls_labels": [100, 200]},
+                         **({"vlan": {"vlan_id": "10"}} if tagged else {})}, l3)
+    config["protocol_selection"].update(L2="MPLS", VLAN="Tagged" if tagged else "Untagged")
+    frames = on_wire(**config, flow_tracking_enabled=mark)
+    selector = gen._build_rx_selector_for_stream({**STREAM, **config})
+    expression = gen._build_bpf(selector, ONE)
+    sniffer, count = receiver(ONE, **{k: v for k, v in selector.items() if k != "direction"})
+    for frame in frames:
+        assert (Dot1Q in Ether(frame)) == tagged and b"\x88\x47" in frame[12:18]
+        assert lets_through(expression, frame)
+        sniffer.gets(Ether(frame))
+    assert count() == len(frames) == 200
+
+
+def test_a_stream_without_labels_does_not_get_those_of_others():
+    selector = gen._build_rx_selector_for_stream({**STREAM, **stream("UDP", {})})
+    assert "0x8847" not in gen._build_bpf(selector, ONE)
+
+
 @pytest.mark.parametrize("l4", ["TCP", "ICMP"])
 def test_a_stream_without_a_protocol_selection_is_sent_as_it_says(on_wire, l4):  # noqa: F811
     """As from the API. It went out as UDP."""
