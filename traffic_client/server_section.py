@@ -11,8 +11,8 @@ from PyQt5.QtWidgets import (
     QTreeWidgetItem, QTextEdit, QSpacerItem, QFileDialog, QMessageBox,
     QFrame, QStyledItemDelegate
 )
-from PyQt5.QtGui import QIcon, QPixmap, QColor, QFont
-from PyQt5.QtCore import QItemSelectionModel, QModelIndex, Qt, QSize, QTimer
+from PyQt5.QtGui import QIcon, QPainter, QPixmap, QColor, QFont, QPolygonF
+from PyQt5.QtCore import QItemSelectionModel, QModelIndex, QPointF, QRectF, Qt, QSize, QTimer
 
 
 from utils.qicon_loader import qicon, r_icon
@@ -20,6 +20,43 @@ from utils.server_errors import body_reason, response_reason
 from utils.stream_ports import rx_of, why_no_loss
 from utils.table_filter_bar import make_filter_line
 from utils.table_look import ROW_HEIGHT, add_line, set_table_look
+
+
+class _ServerTree(QTreeWidget):
+    """A selected row has one colour from its arrow to its end, and the arrow
+    and the name of the server are white on it. Each system draws the arrow
+    in its own way, some of them dark on the blue."""
+
+    SELECTED, TEXT = "#2563eb", "#111827"
+
+    def drawBranches(self, painter, rect, index):
+        selected = self.selectionModel().isSelected(index)
+        if selected:
+            painter.fillRect(rect, QColor(self.SELECTED))
+        if not self.model().hasChildren(index):
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#ffffff" if selected else "#4b5563"))
+        painter.translate(QRectF(rect).center())
+        if self.isExpanded(index):
+            painter.rotate(90)
+        painter.drawPolygon(QPolygonF([
+            QPointF(-2.5, -4.5), QPointF(-2.5, 4.5), QPointF(3.5, 0)]))
+        painter.restore()
+
+    def selectionChanged(self, selected, deselected):
+        super().selectionChanged(selected, deselected)
+        for server in map(self.topLevelItem, range(self.topLevelItemCount())):
+            cell = self.itemWidget(server, 0)
+            name = cell and cell.findChild(QLabel, "serverName")
+            if name:
+                self.colour_name(name, self.selectionModel().isSelected(
+                    self.indexFromItem(server)))    # the item learns it later
+
+    def colour_name(self, name, selected=False):
+        name.setStyleSheet(f"color: {'#ffffff' if selected else self.TEXT};")
 
 
 class _AddressDelegate(QStyledItemDelegate):
@@ -168,7 +205,7 @@ class TrafficGenClientServerSection():
         self._open_before_filter = None     # addresses, while there is a filter
         add_line(layout, port_filter_line)
 
-        self.server_tree = QTreeWidget()
+        self.server_tree = _ServerTree()
         self.server_tree.setColumnCount(3)
         self.server_tree.setHeaderLabels(["TG ID/Interface", "Address", "Select"])
 
@@ -199,15 +236,15 @@ class TrafficGenClientServerSection():
                 alternate-background-color: #f5f7fa;
                 font-size: 13px;
                 outline: none;
-                color: #111827;
+                color: {_ServerTree.TEXT};
             }}
             QTreeWidget::item {{
                 padding: 0px 8px;
                 border: none;
-                color: #111827;
+                color: {_ServerTree.TEXT};
             }}
             QTreeWidget::item:selected {{
-                background-color: #2563eb;
+                background-color: {_ServerTree.SELECTED};
                 color: #ffffff;
             }}
             QTreeWidget::item:hover:!selected {{
@@ -1788,6 +1825,8 @@ class TrafficGenClientServerSection():
             
             # TG ID text label
             tg_id_text_label = QLabel(tg_id)
+            tg_id_text_label.setObjectName("serverName")
+            self.server_tree.colour_name(tg_id_text_label)
             tg_id_layout.addWidget(tg_id_text_label)
             tg_id_layout.addStretch()
             

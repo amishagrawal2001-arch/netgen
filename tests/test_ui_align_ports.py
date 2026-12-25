@@ -1,5 +1,5 @@
 """The filter above the server tree: what it shows, and that nothing it hides
-stays selected."""
+stays selected. And how a selected row of the tree looks."""
 import pytest
 
 pytest.importorskip("PyQt5")
@@ -121,3 +121,65 @@ say(picked=picked(), text=F.text(), shown=shown())
     assert out["picked"] == ["TG 0 - ens1f0np0", "TG 1 - ens3f0"]
     assert out["text"] == ""
     assert out["shown"] == {f"TG {n}": [True, PORTS] for n in (0, 1)}
+
+
+LOOK = '''
+from collections import Counter
+def light(c):
+    def part(v): v /= 255; return v / 12.92 if v <= .03928 else ((v + .055) / 1.055) ** 2.4
+    return .2126 * part(c.red()) + .7152 * part(c.green()) + .0722 * part(c.blue())
+def contrast(a, b):
+    a, b = sorted((light(a), light(b))); return (b + .05) / (a + .05)
+def drawn(area):
+    """[the most frequent colour there, the best contrast to it]"""
+    view = tree.viewport(); image = view.grab(area).toImage()
+    pixels = Counter(image.pixel(x, y) for x in range(image.width()) for y in range(image.height()))
+    back = QColor(pixels.most_common(1)[0][0])
+    return [back.name(), round(max(contrast(QColor(p), back) for p in pixels), 1)]
+def parts(n):
+    item = tree.topLevelItem(n); cell = tree.visualItemRect(item)
+    name = tree.itemWidget(item, 0).findChild(QLabel, "serverName")
+    at = name.mapTo(tree.viewport(), QPoint(0, 0))
+    return dict(arrow=drawn(QRect(0, cell.y(), cell.x(), cell.height())), name=drawn(QRect(at, name.size())),
+                address=drawn(QRect(tree.columnViewportPosition(1) + 4, cell.y(), tree.columnWidth(1) - 8, cell.height())))
+def dress(dark):
+    p = QPalette()
+    for role, bright, dim in ((QPalette.Window, "#ececec", "#323232"), (QPalette.WindowText, "#000000", "#ffffff"),
+            (QPalette.Base, "#ffffff", "#1e1e1e"), (QPalette.Text, "#000000", "#ffffff"), (QPalette.Button, "#ececec", "#323232"),
+            (QPalette.ButtonText, "#000000", "#ffffff")):
+        p.setColor(role, QColor(dim if dark else bright))
+    app.setPalette(p); pump(.2)
+'''
+
+
+@pytest.mark.parametrize("dark", [False, True], ids=["light", "dark"])
+def test_a_selected_server_can_be_read(dark):
+    """It was black on blue, and the arrow stood on another blue."""
+    out = run(HELP + LOOK + f'''
+dress({dark}); w.server_interfaces[1]["online"] = False; rebuild()
+left("TG 0"); first = [parts(0), parts(1)]
+tree.setCurrentItem(tree.topLevelItem(1)); pump(.3); second = [parts(1), parts(0)]
+rebuild(); say(first=first, second=second, built=parts(1))
+''')
+    for selected in (out["first"][0], out["second"][0], out["built"]):
+        assert {back for back, _ in selected.values()} == {"#2563eb"}
+        assert selected["name"][1] >= 4.5 and selected["address"][1] >= 4.5
+    assert out["first"][0]["arrow"][1] >= 4.5       # an arrow is there
+    for other in (out["first"][1], out["second"][1]):
+        assert other["name"][0] in ("#ffffff", "#f5f7fa")
+        assert other["name"][1] >= 7
+
+
+def test_the_header_of_the_tree_is_like_those_beside_it():
+    out = run('''
+head, beside = tree.header(), T.horizontalHeader()
+def look(h):
+    image = h.grab().toImage()
+    return image.pixelColor(h.width() - 12, 3).name()
+text = [tree.headerItem().text(c) for c in range(3)]
+say(text=text, colours=[look(head), look(beside)],
+    cut=[t for c, t in enumerate(text) if head.sectionSize(c) < head.sectionSizeHint(c)])
+''')
+    assert out["text"] == ["TG ID/Interface", "Address", "Select"]
+    assert out["cut"] == []
+    assert out["colours"][0] == out["colours"][1]
