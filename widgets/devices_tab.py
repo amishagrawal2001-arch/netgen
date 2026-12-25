@@ -7175,10 +7175,6 @@ class DevicesTab(QWidget):
                     if current_ipv4:
                         incremented_ospf_config["router_id"] = current_ipv4
                     
-                    # Update IPv4/IPv6 enabled flags based on incremented addresses
-                    incremented_ospf_config["ipv4_enabled"] = bool(current_ipv4)
-                    incremented_ospf_config["ipv6_enabled"] = bool(current_ipv6)
-                    
                     device_data["ospf_config"] = incremented_ospf_config
                     logger.debug(f"Incremented OSPF config: {incremented_ospf_config}")
                 
