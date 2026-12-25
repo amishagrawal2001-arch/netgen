@@ -278,6 +278,7 @@ class AddDeviceDialog(QDialog):
         self.scroll_layout.addStretch()
 
         self._dhcp_client_locks = False
+        self._client_texts, self._client_has_bgp = {}, False    # keep_what_the_client_has
         self._vxlan_was_on = False
         self._on_protocol_enabled_changed()
 
@@ -473,11 +474,6 @@ class AddDeviceDialog(QDialog):
             layout.addWidget(section)
             tick.toggled.connect(self._on_protocol_enabled_changed)
             tick.clicked.connect(lambda on, section=section: self._scroll_later(on, section))
-
-        # What the ticks were before the device became a DHCP client
-        self._dhcp_prev_ipv4_checked = self.ipv4_checkbox.isChecked()
-        self._dhcp_prev_ipv6_checked = self.ipv6_checkbox.isChecked()
-        self._dhcp_prev_bgp_checked = self.bgp_enable_checkbox.isChecked()
 
         self.scroll_layout.addWidget(group)
 
@@ -963,7 +959,8 @@ class AddDeviceDialog(QDialog):
     def _toggle_ip_fields(self):
         """Enable the fields of the ticked address families.
 
-        When a family is ticked, its empty fields get their defaults."""
+        A family that is ticked and has no address yet gets the defaults. One
+        that has an address stays without a gateway when it has none."""
         ipv4_on = self.ipv4_checkbox.isChecked()
         ipv6_on = self.ipv6_checkbox.isChecked()
         ipv4_new = ipv4_on and not self.ipv4_input.isEnabled()
@@ -989,10 +986,13 @@ class AddDeviceDialog(QDialog):
             del IPV4_DEFAULTS[self.loopback_ipv4_input]
             del IPV6_DEFAULTS[self.loopback_ipv6_input]
 
-        for family_new, defaults in ((ipv4_new, IPV4_DEFAULTS), (ipv6_new, IPV6_DEFAULTS)):
-            for field, default in defaults.items():
-                if family_new and not field.text().strip():
-                    field.setText(default)
+        for family_new, address, defaults in (
+            (ipv4_new, self.ipv4_input, IPV4_DEFAULTS), (ipv6_new, self.ipv6_input, IPV6_DEFAULTS),
+        ):
+            if family_new and not address.text().strip():
+                for field, default in defaults.items():
+                    if not field.text().strip():
+                        field.setText(default)
         self._update_family_ticks()
         self._refresh_batch()
 
@@ -1057,6 +1057,13 @@ class AddDeviceDialog(QDialog):
                 tick = getattr(self, f"{protocol}_toggle_{ip}")
                 tick.kept = runs and tick.chosen and not tick.available
 
+    def keep_what_the_client_has(self):
+        """For Edit of a device that is a DHCP client, before the mode is set:
+        whenever it is one, it has its loopbacks, and BGP if it has it now."""
+        self._client_texts = {field: field.text() for field in (
+            self.loopback_ipv4_input, self.loopback_ipv6_input)}
+        self._client_has_bgp = self.bgp_enable_checkbox.isChecked()
+
     def _on_isis_system_id_edited(self, _text=""):
         self._isis_system_id_user_edited = True
 
@@ -1067,19 +1074,6 @@ class AddDeviceDialog(QDialog):
         client = self.dhcp_mode_combo.currentText().strip().lower() == "client"
         ipv4_active = not client and self.dhcp_ipv4_enabled_checkbox.isChecked()
         ipv6_active = not client and self.dhcp_ipv6_enabled_checkbox.isChecked()
-
-        # Populate sensible defaults when enabling IPv6 DHCP for the first time
-        if ipv6_active:
-            if not self.dhcp6_pool_start_input.text().strip():
-                self.dhcp6_pool_start_input.setText("2001:db8::100")
-            if not self.dhcp6_pool_end_input.text().strip():
-                self.dhcp6_pool_end_input.setText("2001:db8::1ff")
-            if not self.dhcp6_prefix_input.text().strip():
-                self.dhcp6_prefix_input.setText("64")
-            if not self.dhcp6_server_ip_input.text().strip():
-                self.dhcp6_server_ip_input.setText("2001:db8::1")
-            if not self.dhcp6_lease_time_input.text().strip():
-                self.dhcp6_lease_time_input.setText("3600")
 
         self._dhcp_client_hint.setVisible(client)
         self.dhcp_ipv4_container.setVisible(ipv4_active)
@@ -1093,41 +1087,29 @@ class AddDeviceDialog(QDialog):
         client = self._is_dhcp_client()
         if client != self._dhcp_client_locks:
             self._dhcp_client_locks = client
+            ticks = [self.ipv4_checkbox, self.ipv6_checkbox]
+            if not self._client_has_bgp:
+                ticks.append(self.bgp_enable_checkbox)
             if client:
-                self._dhcp_prev_ipv4_checked = self.ipv4_checkbox.isChecked()
-                self._dhcp_prev_ipv6_checked = self.ipv6_checkbox.isChecked()
-                self._dhcp_prev_bgp_checked = self.bgp_enable_checkbox.isChecked()
-                self._dhcp_prev_texts = [(field, field.text()) for field in (
+                self._ticks_before = [(tick, tick.isChecked()) for tick in ticks]
+                self._texts_before = [(field, field.text()) for field in (
                     self.ipv4_input, self.ipv4_mask_input, self.ipv4_gateway_input,
                     self.loopback_ipv4_input, self.ipv6_input, self.ipv6_mask_input,
                     self.ipv6_gateway_input, self.loopback_ipv6_input)]
-                self.ipv4_checkbox.setChecked(False)
-                self.ipv6_checkbox.setChecked(False)
-                self.bgp_enable_checkbox.setChecked(False)
-                for field, _ in self._dhcp_prev_texts:
-                    field.clear()
+                for tick in ticks:
+                    tick.setChecked(False)
+                for field, _ in self._texts_before:
+                    field.setText(self._client_texts.get(field, ""))
             else:
-                for field, text in self._dhcp_prev_texts:
-                    if not field.text():
-                        field.setText(text)
-                self.ipv4_checkbox.setChecked(self._dhcp_prev_ipv4_checked)
-                self.ipv6_checkbox.setChecked(self._dhcp_prev_ipv6_checked)
-                self.bgp_enable_checkbox.setChecked(self._dhcp_prev_bgp_checked)
-            for tick in (self.ipv4_checkbox, self.ipv6_checkbox, self.bgp_enable_checkbox):
+                untouched = [(field, text) for field, text in self._texts_before
+                             if field.text() == self._client_texts.get(field, "")]
+                for tick, on in self._ticks_before:
+                    tick.setChecked(on)
+                # After the ticks, which fill in defaults
+                for field, text in untouched:
+                    field.setText(text)
+            for tick in ticks:
                 tick.setEnabled(not client)
-
-        if (self.dhcp_enable_checkbox.isChecked() and not client
-                and self.dhcp_ipv4_enabled_checkbox.isChecked()):
-            # The same values as the fields have from the start
-            if not self.dhcp_pool_start_input.text().strip():
-                self.dhcp_pool_start_input.setText("172.16.30.10")
-            if not self.dhcp_pool_end_input.text().strip():
-                self.dhcp_pool_end_input.setText("172.16.30.200")
-            if not self.dhcp_gateway_route_input.text().strip():
-                self.dhcp_gateway_route_input.setText("172.16.30.0/24")
-            # Not in Edit: a server without a gateway stays without one.
-            if self.mode != "edit" and not self.ipv4_gateway_input.text().strip():
-                self.ipv4_gateway_input.setText("172.16.30.1")
         self._update_dhcp_field_states()
 
     # -------------------------------------------------------------- VXLAN
@@ -1144,7 +1126,9 @@ class AddDeviceDialog(QDialog):
         until the user types others."""
         if not self.vxlan_enable_checkbox.isChecked():
             return
-        loopback_ipv4 = self.loopback_ipv4_input.text().strip() if self.ipv4_checkbox.isChecked() else ""
+        # A DHCP client may have a loopback without an address.
+        has_loopback = self.ipv4_checkbox.isChecked() or self._is_dhcp_client()
+        loopback_ipv4 = self.loopback_ipv4_input.text().strip() if has_loopback else ""
         remote_loopback = self._vxlan_remote_base
 
         current_local = self.vxlan_local_ip_input.text().strip()

@@ -111,6 +111,37 @@ def test_client_and_back_gives_everything_back():
     assert box.ipv4_checkbox.isEnabled() and box.bgp_enable_checkbox.isEnabled()
 
 
+def test_client_and_back_adds_nothing():
+    """The empty gateway came back as 192.168.0.1, which was then refused, and
+    the tunnel lost its local endpoint."""
+    box = dialog(ipv4_input="10.0.0.2", ipv4_gateway_input="", loopback_ipv4_input="",
+                 vxlan_enable_checkbox=True, dhcp_enable_checkbox=True, vxlan_local_ip_input="10.0.0.2")
+    before, tunnel = values(box), box.get_vxlan_config()
+    assert before["ipv4_gateway"] == before["loopback_ipv4"] == ""
+    fill(box, dhcp_mode_combo="Client", dhcp_enable_checkbox=False)
+    assert values(box) == {**before, "dhcp": None}
+    assert box.get_vxlan_config() == tunnel and refused(box) == ""
+
+    box = dialog(loopback_ipv4_input="192.0.2.9", vxlan_enable_checkbox=True, dhcp_enable_checkbox=True)
+    fill(box, dhcp_mode_combo="Client")
+    fill(box, dhcp_mode_combo="Server")
+    assert box.get_vxlan_config()["local_ip"] == "192.0.2.9"
+
+
+def test_what_is_emptied_stays_empty():
+    """The next tick of any protocol filled it in again."""
+    box = dialog(dhcp_enable_checkbox=True, dhcp_ipv6_enabled_checkbox=True, dhcp_gateway_route_input="",
+                 dhcp6_server_ip_input="", ipv4_gateway_input="")
+    fill(box, ospf_enable_checkbox=True, dhcp_ipv6_enabled_checkbox=False)
+    fill(box, dhcp_ipv6_enabled_checkbox=True, dhcp_mode_combo="Client")
+    fill(box, dhcp_mode_combo="Server", ipv4_checkbox=False)
+    fill(box, ipv4_checkbox=True)
+    got = values(box)
+    assert got["dhcp"]["gateway_route"] == got["dhcp"]["ipv6_server_ip"] == got["ipv4_gateway"] == ""
+    assert got["dhcp"]["pool_start"] == "172.16.30.10" and got["dhcp"]["ipv6_pool_start"] == "2001:db8::100"
+    assert refused(box) == ""
+
+
 @pytest.mark.parametrize("protocol, name", [("bgp", "BGP"), ("ospf", "OSPF"), ("isis", "IS-IS")])
 def test_a_protocol_without_any_family_is_refused(protocol, name):
     """BGP was left out without a word."""

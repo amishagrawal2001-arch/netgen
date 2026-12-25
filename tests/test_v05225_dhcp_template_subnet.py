@@ -39,20 +39,18 @@ def test_dhcp_gateway_route_default_is_172():
     assert '"192.168.30.0/24"' not in DIALOG_SRC
 
 
-def test_dhcp_gateway_ip_default_is_172():
-    """The mode-changed handler pre-fills ipv4_gateway to the .1 of
-    the pool subnet when the operator switches to Server mode."""
+def test_dhcp_gateway_example_is_172():
+    """The gateway that the dialog names as an example for the pool is
+    the .1 of its subnet."""
     assert '"172.16.30.1"' in DIALOG_SRC
     assert '"192.168.30.1"' not in DIALOG_SRC
 
 
 def test_dhcp_defaults_appear_in_both_sites():
-    """Both the constructor default and the mode-changed reset must
-    agree — a mismatch here was the v0.5.217-era class of bug where
-    the constructor and the reset used different literals and only
-    one got updated during a rename."""
-    # 172.16.30.10 must appear at least twice: once in the constructor
-    # QLineEdit initialiser, once in the _on_dhcp_mode_changed reset.
+    """The value that a field starts with and its example must agree — a
+    mismatch here was the v0.5.217-era class of bug where the same
+    default was written in two places and only one got updated during a
+    rename."""
     assert DIALOG_SRC.count('"172.16.30.10"') >= 2
     assert DIALOG_SRC.count('"172.16.30.200"') >= 2
     assert DIALOG_SRC.count('"172.16.30.0/24"') >= 2

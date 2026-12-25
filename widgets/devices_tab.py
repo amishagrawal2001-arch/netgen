@@ -8117,16 +8117,10 @@ class DevicesTab(QWidget):
                 ).strip().lower()
                 combo_text = "Client" if stored_mode_raw == "client" else "Server"
                 idx = dialog.dhcp_mode_combo.findText(combo_text)
+                if combo_text == "Client":
+                    dialog.keep_what_the_client_has()
                 if idx >= 0:
                     dialog.dhcp_mode_combo.setCurrentIndex(idx)
-                if combo_text == "Client":
-                    # The dialog takes these away from a device that becomes a
-                    # client. This one is a client and has them.
-                    dialog.loopback_ipv4_input.setText(loopback_ipv4)
-                    dialog.loopback_ipv6_input.setText(loopback_ipv6)
-                    if bgp_on:
-                        dialog.bgp_enable_checkbox.setEnabled(True)
-                        dialog.bgp_enable_checkbox.setChecked(True)
 
                 if hasattr(dialog, "dhcp_ipv4_enabled_checkbox"):
                     dialog.dhcp_ipv4_enabled_checkbox.setChecked(
@@ -8136,6 +8130,12 @@ class DevicesTab(QWidget):
                     dialog.dhcp_ipv6_enabled_checkbox.setChecked(
                         bool(existing_dhcp.get("ipv6_enabled", False))
                     )
+
+                # A server without a route or an IPv6 address of its own stays
+                # so. The dialog starts with the ones for a new server.
+                _serves_ipv4, _serves_ipv6 = (
+                    combo_text == "Server" and _tick.isChecked() for _tick in (
+                        dialog.dhcp_ipv4_enabled_checkbox, dialog.dhcp_ipv6_enabled_checkbox))
 
                 # IPv4 pool + gateway route
                 if hasattr(dialog, "dhcp_pool_start_input"):
@@ -8154,8 +8154,8 @@ class DevicesTab(QWidget):
                     gw_route = existing_dhcp.get("gateway_route")
                     if isinstance(gw_route, (list, tuple)):
                         gw_route = ",".join(str(x) for x in gw_route if x)
-                    if gw_route:
-                        dialog.dhcp_gateway_route_input.setText(str(gw_route))
+                    if gw_route or _serves_ipv4:
+                        dialog.dhcp_gateway_route_input.setText(str(gw_route or ""))
                     # v0.5.296 (audit relay-ui): preload the relay_return_hop
                     # field from dhcp_config so an Edit dialog shows the
                     # current value instead of blank.
@@ -8214,8 +8214,8 @@ class DevicesTab(QWidget):
                         dialog.dhcp6_prefix_input.setText(str(v6_prefix))
                 if hasattr(dialog, "dhcp6_server_ip_input"):
                     v6_srv = existing_dhcp.get("ipv6_server_ip") or existing_dhcp.get("ipv6_server")
-                    if v6_srv:
-                        dialog.dhcp6_server_ip_input.setText(str(v6_srv))
+                    if v6_srv or _serves_ipv6:
+                        dialog.dhcp6_server_ip_input.setText(str(v6_srv or ""))
                 if hasattr(dialog, "dhcp6_gateway_input"):
                     v6_gw = existing_dhcp.get("ipv6_gateway")
                     if v6_gw:
