@@ -76,7 +76,7 @@ def _resolve_stream_name(stream_data, interface, stream_id):
 class StreamTracker:
     def __init__(self):
         self.active_streams = []
-        self.on_ended = None        # called with the row that was removed
+        self.on_ended = None        # called with the row that will be removed
         self.lock = threading.Lock()
         self._sniffers = set()      # {(rx_interface, stream_id)}
         self.streams = {}           # quick RX lookups
@@ -367,32 +367,38 @@ class StreamTracker:
         """``only``: remove that row, but not the row of a new run that has
         the same id."""
         with self.lock:
-            # Find the stream to get rx_interface for sniffer unregistration
-            stream_to_remove = None
-            for _i, s in enumerate(self.active_streams):
-                if (s["interface"] == interface and s["stream_id"] == stream_id
-                        and (only is None or only is s)):
-                    stream_to_remove = s
-                    _idx_to_pop = _i
-                    break
+            row = next(
+                (s for s in self.active_streams
+                 if s["interface"] == interface and s["stream_id"] == stream_id
+                 and (only is None or only is s)), None)
+            if row is None:
+                return
+            row["ended"] = True
+            # The same stream may still be sent on another port.
+            goes_on = any(
+                s["stream_id"] == stream_id and not s.get("ended")
+                for s in self.active_streams)
 
-            # Unregister sniffer if flow tracking was enabled
-            if stream_to_remove and stream_to_remove.get("flow_tracking_enabled"):
-                rx_interface = stream_to_remove.get("rx_interface")
-                if rx_interface:
-                    self._sniffers.discard((rx_interface, stream_id))
-
-            # v0.5.383 (audit stats-X4): targeted pop + set discard
-            # (was O(n) list-comp rebuild even for the common case
-            # where the row IS present exactly once).
-            if stream_to_remove is not None:
-                del self.active_streams[_idx_to_pop]
-                self._stream_keys.discard((interface, stream_id))
-        if stream_to_remove is not None and self.on_ended is not None:
+        # While the row is here, the stream is not started again: what is kept
+        # and cleaned up now cannot be that of a new run.
+        if self.on_ended is not None and not goes_on:
             try:
-                self.on_ended(stream_to_remove)
+                self.on_ended(row)
             except Exception as e:
                 logging.warning(f"[STREAM] last counts of {stream_id} not kept: {e}")
+
+        with self.lock:
+            for _i, s in enumerate(self.active_streams):
+                if s is row:
+                    # Unregister sniffer if flow tracking was enabled
+                    if row.get("flow_tracking_enabled") and row.get("rx_interface"):
+                        self._sniffers.discard((row["rx_interface"], stream_id))
+                    # v0.5.383 (audit stats-X4): targeted pop + set discard
+                    # (was O(n) list-comp rebuild even for the common case
+                    # where the row IS present exactly once).
+                    del self.active_streams[_i]
+                    self._stream_keys.discard((interface, stream_id))
+                    break
 
 
 
@@ -1884,6 +1890,8 @@ def generate_packets(stream_data, interface, stop_event):
                 )
         else:
             logging.warning(f"[RX] RX interface '{rx_interface}' is DOWN, skipping RX sniffer")
+            # Nothing to wait for at the end of the stream.
+            stream_tracker.signal_rx_drained(stream_id)
 
 
     # ---- DPDK/tx_worker branch (if requested) ----

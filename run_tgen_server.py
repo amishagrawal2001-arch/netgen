@@ -852,9 +852,22 @@ device_db = DeviceDatabase()
 
 # Initialize stream database
 stream_db = StreamDatabase()
-# Whatever ended the stream: Stop, its duration, an error.
-stream_tracker.on_ended = lambda row: stream_db.set_last_counts(
-    row["stream_id"], row.get("tx_count", 0), row.get("rx_count", 0))
+
+
+def _keep_last_counts(row):
+    """A stream has ended: by Stop, its duration or an error. Its DPDK
+    receiver ends now too, after the last packets, and has the count."""
+    rx_count, rx_engine = row.get("rx_count", 0), "scapy"
+    counted = _maybe_stop_dpdk_rx_for_stream(stream_id=row["stream_id"])
+    if counted is not None:
+        rx_engine = "dpdk"
+        if counted.get("matched_pkts") is not None:
+            rx_count = int(counted["matched_pkts"])
+    stream_db.set_last_counts(
+        row["stream_id"], row.get("tx_count", 0), rx_count, rx_engine)
+
+
+stream_tracker.on_ended = _keep_last_counts
 
 # IPv6 validation functions
 def validate_ipv6_subnet(subnet_str):
@@ -2163,21 +2176,26 @@ def _maybe_start_dpdk_rx_for_stream(
         }
 
 
-def _maybe_stop_dpdk_rx_for_stream(*, stream_id: str) -> None:
+def _maybe_stop_dpdk_rx_for_stream(*, stream_id: str) -> Optional[dict]:
     """Best-effort rx_worker termination for a stream being stopped.
     Idempotent — no-op if no rx_worker was registered for this
-    stream_id."""
+    stream_id. Returns its last counts, or None if there was none."""
     try:
         from utils.dpdk_rx_manager import registry as _rx_registry
+        if _rx_registry().latest_for(stream_id) is None:
+            return None
+        time.sleep(0.5)     # for packets that are still on their way
         result = _rx_registry().stop(stream_id)
         if result.get("status") == "stopped":
             logging.info(
                 f"[DPDK-RX] terminated rx_worker for stream {stream_id}"
             )
+        return result.get("final") or result.get("latest") or {}
     except Exception as exc:
         logging.warning(
             f"[DPDK-RX] auto-stop failed for {stream_id}: {exc}"
         )
+        return None
 
 
 @app.route("/api/streams/save", methods=["POST"])
@@ -2478,6 +2496,7 @@ def stream_stats():
         try:
             from utils.dpdk_rx_manager import registry as _rx_registry
             _rxreg = _rx_registry()
+            counted_by = {s.get("stream_id"): s.get("rx_engine") for s in streams}
             for s in active_streams:
                 sid = s.get("stream_id")
                 if not sid:
@@ -2486,8 +2505,9 @@ def stream_stats():
                 snap = _rxreg.latest_for(sid)
                 if snap is None:
                     # No rx_worker for this stream → kernel Scapy
-                    # path; leave rx_count/rx_rate as-is.
-                    s["rx_engine"] = "scapy"
+                    # path, or its last count is in the database;
+                    # leave rx_count/rx_rate as-is.
+                    s["rx_engine"] = counted_by.get(sid) or "scapy"
                     continue
                 # rx_worker reports matched_pkts (filter-passed) and
                 # rx_pkts (all received). Prefer matched because the
@@ -2868,7 +2888,7 @@ def restart_stream():
                 import time
                 time.sleep(0.5)  # Brief delay to allow sniffer cleanup thread to unregister
             
-            stream_tracker.remove_stream_by_id(interface, stream_id)
+            stream_tracker.remove_stream_by_id(interface, stream_id, only=existing)
         else:
             # Fallback: try to find by name (in case stream_id changed or doesn't match)
             logging.warning(f"Stream {stream_id} not found on {interface}, trying to find by name '{stream_name}'")
@@ -2895,7 +2915,7 @@ def restart_stream():
                         time.sleep(0.5)
                     
                     # Remove each stream
-                    stream_tracker.remove_stream_by_id(interface, actual_stream_id)
+                    stream_tracker.remove_stream_by_id(interface, actual_stream_id, only=s)
                 
                 # Wait a bit longer to ensure threads have stopped
                 import time
@@ -2905,7 +2925,12 @@ def restart_stream():
 
         # 🚀 Restart using updated data
         stream_data["stream_id"] = stream_id  # Reuse existing ID
+        rx_interface = _rx_interface_of(stream_data, interface)
+        _maybe_start_dpdk_rx_for_stream(    # the one it had has ended with it
+            stream_id=stream_id, rx_interface=rx_interface, stream_data=stream_data)
         result = launch_single_stream(stream_data, interface)
+        if result.get("status") == "started":
+            stream_db.start_again(stream_id)
         restarted_streams.append(result)
 
     _emit_event(
@@ -2989,6 +3014,52 @@ def launch_single_stream(stream_data, interface):
             _launch_reservations.discard(_launch_key)
 
 
+def _save_stream_counts():
+    """One round of the poll thread: write the counts of the streams that run
+    into the database, and mark those that do not run as Stopped."""
+    from utils.dpdk_rx_manager import registry as _rx_registry
+    for stream in stream_tracker.get_stream_stats():
+        stream_id = stream.get("stream_id")
+        if not stream_id:
+            continue
+        # A DPDK receiver counts itself, the tracker does not have it.
+        rx_count = (_rx_registry().latest_for(stream_id) or {}).get("matched_pkts")
+        if rx_count is None:
+            rx_count = stream.get("rx_count", 0)
+        # Update counts - rates will be calculated by database based on time delta
+        try:
+            stream_db.update_stream_statistics(
+                stream_id=stream_id,
+                tx_count=stream.get("tx_count", 0),
+                rx_count=rx_count,
+                tx_rate=None,  # Let database calculate rate based on time delta
+                rx_rate=None
+            )
+        except Exception as db_error:
+            logging.debug(f"[STREAM POLL] Failed to update stream {stream_id}: {db_error}")
+
+    # The database first: a stream is in the tracker before it is there, so one
+    # that starts just now is not taken for one that has ended.
+    try:
+        running = {s.get("stream_id") for s in stream_db.get_all_streams(status="Running")}
+        tracked = {stream_id for _interface, stream_id in stream_tracker.active_keys()}
+        for stream_id in running - tracked:
+            if stream_id:
+                stream_db.stop_stream(stream_id)
+                logging.info(f"[STREAM POLL] Marked stream {stream_id} as Stopped (not in tracker)")
+    except Exception as check_error:
+        logging.debug(f"[STREAM POLL] Error checking stopped streams: {check_error}")
+
+
+def _rx_interface_of(stream_data, interface):
+    # Normalize rx_port - handle "Same as TX Port" and various formats
+    rx_port = stream_data.get("rx_port") or interface
+    if not isinstance(rx_port, str) or "Same as TX Port" in rx_port:
+        return interface
+    # Extract interface name from various formats: "TG X - Port: interface", "Port: interface", "interface"
+    return rx_port.split("Port:")[-1].strip() or rx_port.strip()
+
+
 def _launch_single_stream_body(stream_data, interface, stream_id,
                                stream_name, _launch_key):
     """v0.5.396 (audit streams M2): body split from
@@ -2996,21 +3067,7 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
     reservation across the whole spawn + tracker-add cycle."""
     stop_event = Event()
 
-    # Normalize rx_port - handle "Same as TX Port" and various formats
-    rx_port = stream_data.get("rx_port") or interface
-    if isinstance(rx_port, str):
-        # Handle "Same as TX Port" - use TX interface
-        if "Same as TX Port" in rx_port or rx_port.strip() == "Same as TX Port":
-            rx_interface = interface
-        else:
-            # Extract interface name from various formats: "TG X - Port: interface", "Port: interface", "interface"
-            rx_interface = str(rx_port).split("Port:")[-1].strip()
-            if not rx_interface or rx_interface == rx_port:
-                # If no "Port:" found, use the whole string as interface name
-                rx_interface = str(rx_port).strip()
-    else:
-        rx_interface = interface
-    
+    rx_interface = _rx_interface_of(stream_data, interface)
     stream_data["rx_interface"] = rx_interface
 
     flow_tracking = stream_data.get("flow_tracking_enabled", False)
@@ -3024,9 +3081,6 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
     elif flow_tracking:
         logging.info(f"🔇 Flow tracking disabled: RX interface equals TX ('{rx_interface}')")
 
-    # Submit the stream generation task and track the Future
-    future = executor.submit(generate_packets, stream_data, interface, stop_event)
-    
     # Extract frame_size from stream_data for tracking
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
     frame_size = (protocol_selection.get("frame_size") or 
@@ -3045,9 +3099,12 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
         "rx_thread": rx_thread,
         "rx_interface": rx_interface,
         "flow_tracking_enabled": flow_tracking,
-        "future": future,  # Track the Future so we can wait for thread completion
         "frame_size": frame_size  # Store frame_size for statistics
     })
+    # After the row is there: the thread uses it, and a short stream has ended
+    # at once. Track the Future so we can wait for thread completion.
+    future = executor.submit(generate_packets, stream_data, interface, stop_event)
+    stream_tracker.set_stream_field(interface, stream_id, "future", future)
 
     try:
         logging.info(f"🚀 Launched stream '{stream_name}' on interface '{interface}'")
@@ -3202,7 +3259,8 @@ def start_traffic():
                         import time
                         time.sleep(0.5)
 
-                    stream_tracker.remove_stream_by_id(interface_name, existing_stream_id)
+                    stream_tracker.remove_stream_by_id(
+                        interface_name, existing_stream_id, only=existing_stream)
 
                 # Wait a bit to ensure threads have stopped before starting new stream
                 import time
@@ -3425,11 +3483,54 @@ def start_traffic():
         "started_streams": started_streams
     }), 200
 
-def _time_to_end(stream):
-    """How long to wait for the thread of a stream that was told to stop. The
-    receiver counts for 2 more seconds, and then has to stop itself: after
-    2.0 s its last packets were still missing, and shown as lost."""
-    return 6.0 if stream.get("flow_tracking_enabled") else 2.0
+def _wait_for_end_of_stream(stream, give_up_at):
+    """Wait for a stream that was told to stop. When it does not end by
+    itself, end its sender and take it out of the tracker."""
+    interface, stream_id = stream["interface"], stream["stream_id"]
+    future = stream.get("future")
+    future_completed = False
+    if future:
+        logging.info(f"⏳ Waiting for thread to finish for stream {stream_id}...")
+        try:
+            future.result(timeout=max(0.0, give_up_at - time.monotonic()))
+            logging.info(f"✅ Thread completed for stream {stream_id}")
+            future_completed = True
+        except Exception as e:
+            # Thread might still be running, but we'll proceed
+            logging.warning(f"⚠️ Thread for stream {stream_id} did not complete within timeout: {e}")
+
+    if stream_tracker.find_stream_by_id(interface, stream_id) is not stream:
+        return      # it has ended, and may already run again: leave that alone
+
+    # Defensive backstop: any tx_worker still running for this
+    # stream_id is a process the launcher's finally block didn't
+    # reap (could be a stuck reader, the launcher already exited,
+    # or a previous-server orphan). pkill -TERM by --stream-id
+    # pattern; if anything matched, log + escalate to KILL.
+    try:
+        import subprocess as _sp
+        pat = f"tx_worker.*--stream-id {stream_id}"
+        check = _sp.run(["pgrep", "-f", "--", pat], capture_output=True, text=True, timeout=3)
+        if check.returncode == 0 and check.stdout.strip():
+            pids = check.stdout.strip().split()
+            logging.warning(
+                f"⚠️ tx_worker(s) still alive for stream {stream_id} after stop "
+                f"(pids={','.join(pids)}, future_completed={future_completed}) — force-killing"
+            )
+            _sp.run(["pkill", "-TERM", "-f", "--", pat], capture_output=True, timeout=3)
+            time.sleep(0.5)
+            _sp.run(["pkill", "-KILL", "-f", "--", pat], capture_output=True, timeout=3)
+            logging.info(f"✅ Force-kill complete for stream {stream_id}")
+    except Exception as e:
+        logging.warning(f"⚠️ Backstop pkill for stream {stream_id} failed: {e}")
+
+    # Mark stream as stopped in database
+    try:
+        stream_db.stop_stream(stream_id)
+        logging.info(f"✅ Updated stream {stream_id} status to Stopped in database")
+    except Exception as db_error:
+        logging.warning(f"⚠️ Failed to update stream {stream_id} status in database: {db_error}")
+    stream_tracker.remove_stream_by_id(interface, stream_id, only=stream)
 
 
 @app.route("/api/traffic/stop", methods=["POST"])
@@ -3506,19 +3607,29 @@ def stop_traffic():
         return parts[-1] if parts else ""
 
     # v0.5.428: all of them at once. Each one waits about 2 s for its last
-    # packets; one after another, 8 streams took longer than the client waits.
-    # A stream with a DPDK receiver ends below, after the receiver.
-    from utils.dpdk_rx_manager import registry as _rx_registry
-    _with_rx_worker = {r.get("stream_id") for r in _rx_registry().list()}
-    rows = {}       # a stream may have left the tracker when its turn comes
+    # packets, and then for its DPDK receiver; one after another, 8 streams
+    # took longer than the client waits.
+    found = []      # for each entry, its streams
     for entry in stop_list:
-        key = normalize_iface(entry.get("interface")), entry.get("stream_id")
-        row = stream_tracker.find_stream_by_id(*key)
-        if row and row.get("stop_event") and row["stream_id"] not in _with_rx_worker:
-            rows[key] = row
-            row["stop_event"].set()
+        interface, stream_id = normalize_iface(entry.get("interface")), entry.get("stream_id")
+        stream_name = entry.get("stream_name")
+        rows = []
+        if interface and stream_id:
+            row = stream_tracker.find_stream_by_id(interface, stream_id)
+            if row:
+                rows = [row]
+            elif stream_name:
+                logging.warning(f"❌ Stream ID '{stream_id}' not found, trying to find by name '{stream_name}' on interface '{interface}'")
+                rows = stream_tracker.find_streams_by_name(interface, stream_name)
+        for row in rows:
+            if row.get("stop_event"):
+                row["stop_event"].set()
+            if row.get("future"):
+                row["future"].cancel()      # one that still waits for a free thread
+        found.append(rows)
+    give_up_at = time.monotonic() + 8.0     # the client waits 15 s for the answer
 
-    for entry in stop_list:
+    for entry, rows in zip(stop_list, found):
         interface = entry.get("interface")
         stream_id = entry.get("stream_id")
 
@@ -3526,176 +3637,55 @@ def stop_traffic():
             logging.warning(f"⚠️ Invalid stop entry: {entry}")
             continue
 
-        # v0.5.105 Phase B: terminate any auto-spawned rx_worker
-        # for this stream. Idempotent — if the operator didn't
-        # configure dpdk RX (or it failed to start), stop is a
-        # no-op. Runs BEFORE the TX stop so the rx_worker's final
-        # summary is captured into the stream's final stats row.
-        _maybe_stop_dpdk_rx_for_stream(stream_id=stream_id)
-
         interface_normalized = normalize_iface(interface)
-        
-        logging.info(f"🛑 Attempting to stop stream ID: {stream_id} on interface: {interface} (normalized: {interface_normalized})")
-        
-        # Debug: Log all active streams for this interface
-        all_active = stream_tracker.get_stream_stats()
-        matching_interface_streams = [s for s in all_active if s.get("interface") == interface_normalized]
-        logging.info(f"🔍 DEBUG: Found {len(matching_interface_streams)} active stream(s) on interface '{interface_normalized}': {[{'id': s.get('stream_id'), 'name': s.get('stream_name')} for s in matching_interface_streams]}")
-        
-        stream = (rows.get((interface_normalized, stream_id))
-                  or stream_tracker.find_stream_by_id(interface_normalized, stream_id))
+        for stream in rows:
+            actual_stream_id = stream["stream_id"]
+            _wait_for_end_of_stream(stream, give_up_at)
+            logging.info(f"🛑 Stream stopped: {actual_stream_id} on {interface_normalized} (Reason: manual)")
+            stopped.append({"interface": interface_normalized, "stream_id": actual_stream_id})
 
-        if stream:
-            logging.info(f"✅ Found stream by stream_id: {stream_id}")
-            stream["stop_event"].set()
-
-            # Wait for the thread to actually finish (with timeout)
-            future = stream.get("future")
-            future_completed = False
-            if future:
-                logging.info(f"⏳ Waiting for thread to finish for stream {stream_id}...")
-                try:
-                    # Short graceful window — the backstop pkill below
-                    # catches any miss. Keeps the whole stop endpoint
-                    # inside the client's 15s read timeout.
-                    future.result(timeout=_time_to_end(stream))
-                    logging.info(f"✅ Thread completed for stream {stream_id}")
-                    future_completed = True
-                except Exception as e:
-                    # Thread might still be running, but we'll proceed
-                    logging.warning(f"⚠️ Thread for stream {stream_id} did not complete within timeout: {e}")
-
-            # Defensive backstop: any tx_worker still running for this
-            # stream_id is a process the launcher's finally block didn't
-            # reap (could be a stuck reader, the launcher already exited,
-            # or a previous-server orphan). pkill -TERM by --stream-id
-            # pattern; if anything matched, log + escalate to KILL after 1s.
-            try:
-                import subprocess as _sp
-                pat = f"--stream-id {stream_id}"
-                check = _sp.run(["pgrep", "-f", "--", pat], capture_output=True, text=True, timeout=3)
-                if check.returncode == 0 and check.stdout.strip():
-                    pids = check.stdout.strip().split()
-                    logging.warning(
-                        f"⚠️ tx_worker(s) still alive for stream {stream_id} after stop "
-                        f"(pids={','.join(pids)}, future_completed={future_completed}) — force-killing"
-                    )
-                    _sp.run(["pkill", "-TERM", "-f", "--", pat], capture_output=True, timeout=3)
-                    import time as _t
-                    _t.sleep(0.5)
-                    _sp.run(["pkill", "-KILL", "-f", "--", pat], capture_output=True, timeout=3)
-                    logging.info(f"✅ Force-kill complete for stream {stream_id}")
-            except Exception as e:
-                logging.warning(f"⚠️ Backstop pkill for stream {stream_id} failed: {e}")
-
-            stream_tracker.remove_stream_by_id(interface_normalized, stream_id, only=stream)
-            # Mark stream as stopped in database
-            try:
-                stream_db.stop_stream(stream_id)
-                logging.info(f"✅ Updated stream {stream_id} status to Stopped in database")
-            except Exception as db_error:
-                logging.warning(f"⚠️ Failed to update stream {stream_id} status in database: {db_error}")
-            logging.info(f"✅ Stop event set for stream ID: {stream_id}")
-            logging.info(f"🛑 Stream stopped: {stream_id} on {interface_normalized} (Reason: manual)")
-            stopped.append({"interface": interface_normalized, "stream_id": stream_id})
-        else:
-            # Fallback: try to find by name if we have stream_name in the request
+        if not rows:
+            # A DPDK receiver that was started for it by hand ends too.
+            _maybe_stop_dpdk_rx_for_stream(stream_id=stream_id)
             stream_name = entry.get("stream_name")
             if stream_name:
-                logging.warning(f"❌ Stream ID '{stream_id}' not found, trying to find by name '{stream_name}' on interface '{interface_normalized}'")
-                streams_by_name = stream_tracker.find_streams_by_name(interface_normalized, stream_name)
-                if streams_by_name:
-                    logging.info(f"Found {len(streams_by_name)} stream(s) with name '{stream_name}', stopping all")
-                    for s in streams_by_name:
-                        actual_stream_id = s.get("stream_id")
-                        logging.info(f"Stopping stream {actual_stream_id} (name: '{stream_name}') on {interface_normalized}")
-                        s["stop_event"].set()
-
-                        # Wait for the thread to actually finish (with timeout).
-                        # Same graceful window as the by-id branch above.
-                        future = s.get("future")
-                        if future:
-                            try:
-                                future.result(timeout=_time_to_end(s))
-                                logging.info(f"✅ Thread completed for stream {actual_stream_id}")
-                            except Exception as e:
-                                logging.warning(f"⚠️ Thread for stream {actual_stream_id} did not complete within timeout: {e}")
-
-                        # Defensive backstop — same as in the by-id branch above.
-                        # Force-kill any tx_worker still alive for this stream_id.
-                        try:
-                            import subprocess as _sp
-                            pat = f"--stream-id {actual_stream_id}"
-                            check = _sp.run(["pgrep", "-f", "--", pat], capture_output=True, text=True, timeout=3)
-                            if check.returncode == 0 and check.stdout.strip():
-                                pids = check.stdout.strip().split()
-                                logging.warning(
-                                    f"⚠️ tx_worker(s) still alive for stream {actual_stream_id} after stop "
-                                    f"(pids={','.join(pids)}) — force-killing"
-                                )
-                                _sp.run(["pkill", "-TERM", "-f", "--", pat], capture_output=True, timeout=3)
-                                import time as _t
-                                _t.sleep(0.5)
-                                _sp.run(["pkill", "-KILL", "-f", "--", pat], capture_output=True, timeout=3)
-                        except Exception as _e:
-                            logging.warning(f"⚠️ Backstop pkill for stream {actual_stream_id} failed: {_e}")
-
-                        # Wait for RX sniffer cleanup if needed
-                        if s.get("flow_tracking_enabled") and s.get("rx_interface") != interface_normalized:
-                            import time
-                            time.sleep(0.5)
-
-                        stream_tracker.remove_stream_by_id(interface_normalized, actual_stream_id)
-                        
-                        # Mark as stopped in database
-                        try:
-                            stream_db.stop_stream(actual_stream_id)
-                        except Exception as db_error:
-                            logging.warning(f"⚠️ Failed to update stream {actual_stream_id} status in database: {db_error}")
-                        
-                        stopped.append({"interface": interface_normalized, "stream_id": actual_stream_id})
-                    
-                    # Wait a bit to ensure threads have stopped
-                    import time
-                    time.sleep(0.5)
-                else:
-                    # v0.5.396 (audit streams M4): the pre-fix
-                    # "last resort" branch here iterated
-                    # `matching_interface_streams` and mass-stopped
-                    # every stream on the interface — even ones the
-                    # operator hadn't asked to stop. Combined with
-                    # matching_interface_streams being snapshotted
-                    # BEFORE the entry loop, N miss-entries all
-                    # kicked the same mass-stop N times. An operator
-                    # clicking "Stop stream A" could silently kill
-                    # streams B, C, D on the same interface too. The
-                    # `except: pass` around stream_db.stop_stream
-                    # further swallowed DB errors so the caller saw
-                    # success.
-                    #
-                    # Fix: don't mass-stop. If the specific stream_id
-                    # and name both missed, log a hard warning and
-                    # skip. The operator can always retry with a
-                    # fresh stream_id if they meant to stop something
-                    # else — but we won't guess and kill unrelated
-                    # streams on their behalf. Same "close gap at
-                    # authoritative side" principle as the memory
-                    # note: don't invent authority you don't have.
-                    logging.warning(
-                        f"❌ Stream ID '{stream_id}' and name "
-                        f"'{stream_name}' not found on interface "
-                        f"'{interface_normalized}' — refusing to "
-                        f"mass-stop other streams on this interface. "
-                        f"There are "
-                        f"{len(matching_interface_streams) if matching_interface_streams else 0} "
-                        f"other stream(s) here; if any of them is "
-                        f"orphaned, use /api/streams/orphans/reap "
-                        f"(admin) to target them explicitly."
-                    )
-                    not_found.append(stream_id)
+                # v0.5.396 (audit streams M4): the pre-fix
+                # "last resort" branch here iterated
+                # `matching_interface_streams` and mass-stopped
+                # every stream on the interface — even ones the
+                # operator hadn't asked to stop. Combined with
+                # matching_interface_streams being snapshotted
+                # BEFORE the entry loop, N miss-entries all
+                # kicked the same mass-stop N times. An operator
+                # clicking "Stop stream A" could silently kill
+                # streams B, C, D on the same interface too. The
+                # `except: pass` around stream_db.stop_stream
+                # further swallowed DB errors so the caller saw
+                # success.
+                #
+                # Fix: don't mass-stop. If the specific stream_id
+                # and name both missed, log a hard warning and
+                # skip. The operator can always retry with a
+                # fresh stream_id if they meant to stop something
+                # else — but we won't guess and kill unrelated
+                # streams on their behalf. Same "close gap at
+                # authoritative side" principle as the memory
+                # note: don't invent authority you don't have.
+                others = [i for i, _sid in stream_tracker.active_keys()
+                          if i == interface_normalized]
+                logging.warning(
+                    f"❌ Stream ID '{stream_id}' and name "
+                    f"'{stream_name}' not found on interface "
+                    f"'{interface_normalized}' — refusing to "
+                    f"mass-stop other streams on this interface. "
+                    f"There are {len(others)} "
+                    f"other stream(s) here; if any of them is "
+                    f"orphaned, use /api/streams/orphans/reap "
+                    f"(admin) to target them explicitly."
+                )
             else:
                 logging.warning(f"❌ Stream ID '{stream_id}' not found on interface '{interface_normalized}' and no stream_name provided for fallback")
-                not_found.append(stream_id)
+            not_found.append(stream_id)
 
     _emit_event("stream_stopped", count=len(stopped), stream_ids=stopped)
     return jsonify({"stopped": stopped, "not_found": not_found}), 200
@@ -32526,48 +32516,9 @@ def main(argv=None):
             try:
                 time.sleep(2)  # Poll every 2 seconds
                 
-                # Get active streams from stream_tracker
-                active_streams = stream_tracker.get_stream_stats()
-                
-                # Update database with current TX/RX counts and rates
-                for stream in active_streams:
-                    stream_id = stream.get("stream_id")
-                    if not stream_id:
-                        continue
-                    
-                    if stream_tracker.find_stream_by_id(
-                            stream.get("interface"), stream_id) is None:
-                        continue    # it has just ended: these counts are older
-                    tx_count = stream.get("tx_count", 0)
-                    rx_count = stream.get("rx_count", 0)
-                    
-                    # Update counts - rates will be calculated by database based on time delta
-                    try:
-                        stream_db.update_stream_statistics(
-                            stream_id=stream_id,
-                            tx_count=tx_count,
-                            rx_count=rx_count,
-                            tx_rate=None,  # Let database calculate rate based on time delta
-                            rx_rate=None
-                        )
-                    except Exception as db_error:
-                        logging.debug(f"[STREAM POLL] Failed to update stream {stream_id}: {db_error}")
-                
-                # Check for streams in database that are no longer in stream_tracker
-                # and mark them as "Stopped"
+                _save_stream_counts()
+
                 try:
-                    db_streams = stream_db.get_all_streams(status="Running")
-                    db_stream_ids = {s.get("stream_id") for s in db_streams if s.get("stream_id")}
-                    tracker_stream_ids = {s.get("stream_id") for s in active_streams if s.get("stream_id")}
-                    
-                    stopped_stream_ids = db_stream_ids - tracker_stream_ids
-                    for stream_id in stopped_stream_ids:
-                        try:
-                            stream_db.stop_stream(stream_id)
-                            logging.info(f"[STREAM POLL] Marked stream {stream_id} as Stopped (not in tracker)")
-                        except Exception as stop_error:
-                            logging.debug(f"[STREAM POLL] Failed to stop stream {stream_id}: {stop_error}")
-                    
                     # Periodically clean up old stopped streams (every 10 polling cycles = ~20 seconds)
                     # This prevents database from accumulating too many old streams
                     if not hasattr(_poll_stream_statistics, "_cleanup_counter"):
@@ -32582,7 +32533,7 @@ def main(argv=None):
                         except Exception as cleanup_error:
                             logging.debug(f"[STREAM POLL] Error cleaning up old streams: {cleanup_error}")
                 except Exception as check_error:
-                    logging.debug(f"[STREAM POLL] Error checking stopped streams: {check_error}")
+                    logging.debug(f"[STREAM POLL] Error cleaning up streams: {check_error}")
                     
             except Exception as e:
                 logging.error(f"[STREAM POLL] Error in stream statistics polling: {e}")

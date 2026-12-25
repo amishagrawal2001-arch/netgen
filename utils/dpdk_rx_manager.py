@@ -121,28 +121,34 @@ class RxRegistry:
         the caller can react without an error path for the common
         "already stopped" case."""
         with self._lock:
-            handle = self._handles.pop(stream_id, None)
+            handle = self._handles.get(stream_id)
         if handle is None:
             return {"status": "unknown", "stream_id": stream_id}
         # v0.5.255 (audit RX-7): a Stop that lands mid-spawn should
-        # NOT try to stop the sentinel. Restore the reservation so
+        # NOT try to stop the sentinel. The reservation stays, so
         # the concurrent start() finishes; caller retries Stop.
         if handle is self._SPAWNING:
-            with self._lock:
-                self._handles.setdefault(stream_id, self._SPAWNING)
             return {"status": "spawning", "stream_id": stream_id}
-        if not handle.is_running():
-            # Reap so we still surface .final() if available.
-            return {
-                "status": "not_running",
-                "stream_id": stream_id,
-                "final": handle.final() or {},
-            }
-        summary = stop_rx_worker(handle, timeout_s=timeout_s)
+        # It stays registered until it has ended: the statistics show its
+        # count, which would be 0 without it.
+        try:
+            if handle.is_running():
+                status = "stopped"
+                final = stop_rx_worker(handle, timeout_s=timeout_s)
+            else:
+                # Reap so we still surface .final() if available.
+                status = "not_running"
+                final = handle.final() or {}
+        finally:
+            with self._lock:
+                if self._handles.get(stream_id) is handle:
+                    self._handles.pop(stream_id, None)
         return {
-            "status": "stopped",
+            "status": status,
             "stream_id": stream_id,
-            "final": summary,
+            "final": final,
+            # The last heartbeat, for a worker that ended without a summary.
+            "latest": handle.latest(),
         }
 
     def list(self) -> list[dict]:
