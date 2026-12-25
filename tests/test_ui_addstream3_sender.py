@@ -139,7 +139,7 @@ def test_what_is_left_in_other_protocols_does_not_matter(on_wire):      # noqa: 
 def test_a_good_stream_is_not_refused_and_not_changed(more):
     stream = {**STREAM, **more}
     before = repr(stream)
-    assert server._why_not_built(stream) is None
+    assert server._why_not_built(stream, "ngt0") is None
     assert repr(stream) == before
 
 

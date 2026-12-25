@@ -725,13 +725,13 @@ def test_pcap_fields_round_trip(qapp):
     dlg.enable_pcap_checkbox.setChecked(True)
     dlg.pcap_file_path.setText("/tmp/test.pcap")
     dlg.pcap_loop_count.setValue(7)
-    dlg.pcap_rate_mode.setCurrentText("Fixed Delay")
+    dlg.pcap_rate_mode.setCurrentText("As fast as possible")
     saved = dlg.get_stream_details()
     ps = saved.get("pcap_stream", {})
     assert ps.get("pcap_enabled") is True
     assert ps.get("pcap_file_path") == "/tmp/test.pcap"
     assert ps.get("pcap_loop_count") == 7
-    assert ps.get("pcap_rate_mode") == "Fixed Delay"
+    assert ps.get("pcap_rate_mode") == "Line Rate"
     # Reopen with the saved dict — all 4 fields must restore.
     dlg2 = AddStreamDialog(parent=None, stream_data=saved)
     assert dlg2.enable_pcap_checkbox.isChecked(), (
@@ -744,7 +744,7 @@ def test_pcap_fields_round_trip(qapp):
     assert dlg2.pcap_loop_count.value() == 7, (
         "PCAP loop count not restored"
     )
-    assert dlg2.pcap_rate_mode.currentText() == "Fixed Delay", (
+    assert dlg2.pcap_rate_mode.currentText() == "As fast as possible", (
         "PCAP rate mode not restored"
     )
 

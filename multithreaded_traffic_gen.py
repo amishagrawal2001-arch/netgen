@@ -31,7 +31,7 @@ from utils.uec import generate_uec_rocev2_packet
 from utils.generic import build_generic_packet, get_packet_config, _apply_frame_size
 from utils.rdma_perf import start_ibperf_server
 from utils.rdma_perf import perf_stats
-from utils.pcap import setup_interleaved_pcap
+from utils import pcap
 from utils.udp import payload_pattern
 from scapy.layers.inet import UDP
 from scapy.layers.inet6 import IPv6
@@ -2114,8 +2114,8 @@ def check_packets(stream_data):
 
 def generate_packets(stream_data, interface, stop_event):
     """
-    Generate packets for a single stream on `interface`, with optional
-    interleaved PCAP replay (non-blocking). Works for Generic, RoCEv2, UEC.
+    Generate packets for a single stream on `interface`, or send the PCAP file
+    of the stream. Works for Generic, RoCEv2, UEC.
     If the stream requests DPDK (engine="dpdk" or dpdk_enable=True) and the
     dpdk_tx_worker backend is available, this will hand off to tx_worker.
     """
@@ -2159,8 +2159,10 @@ def generate_packets(stream_data, interface, stop_event):
     else:
         rx_interface = interface
     stream_data["rx_interface"] = rx_interface
-    if rx_interface == interface:
-        flow_tracking_enabled = False       # a port does not count its own
+    recorded = pcap.settings_of(stream_data)
+    if rx_interface == interface or recorded:
+        # A port does not count its own, and a recorded packet has no number.
+        flow_tracking_enabled = False
 
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
     protocol_data = stream_data.get("protocol_data", {}) or {}
@@ -2352,7 +2354,7 @@ def generate_packets(stream_data, interface, stop_event):
 
     # ---- per-packet signature helper (Scapy only) ----
     # A packet that is left out or can't be sent gives its number back, or it
-    # would look lost: each round begins with sent_numbers, see send_pcap().
+    # would look lost: each round begins with sent_numbers, see next_round().
     seq = sent_numbers = 0
     ready = {}      # {(packet, digits of the number): number -> frame}
     last = None, b""        # the last packet and its bytes
@@ -2383,49 +2385,9 @@ def generate_packets(stream_data, interface, stop_event):
             seq = upto
         return frames
 
-    def _add_pcap_sig(pkt):
-        # It is sent again in the next loop, and must not keep this mark. It
-        # is full of recorded data, so the mark comes behind that.
-        nonlocal seq
-        pkt = pkt.copy()
-        if not flow_tracking_enabled:
-            return pkt
-        try:
-            return _append_sig_with_seq(pkt, stream_id, seq)
-        finally:
-            seq += 1
-
-    def _pcap_packet_was_sent():
-        nonlocal sent_numbers
-        sent_numbers = seq
-        stream_tracker.update_tx_by_id(interface, stream_id)
-
-    # ---- PCAP interleaver (no-op if invalid/disabled) ----
-    pcap_cfg = (stream_data.get("pcap_stream", {})
-                or protocol_selection.get("pcap_stream", {})
-                or {})
-    try:
-        send_from_pcap = setup_interleaved_pcap(
-            pcap_cfg=pcap_cfg,
-            interface=interface,
-            stop_event=stop_event,
-            append_sig=_add_pcap_sig,
-            update_tx=_pcap_packet_was_sent,
-        )
-        if not callable(send_from_pcap):
-            send_from_pcap = lambda: None
-        logging.info("[PCAP] Interleaver ready")
-    except Exception as e:
-        logging.warning(f"[PCAP] Interleaver disabled: {e}")
-        send_from_pcap = lambda: None
-
-    def send_pcap():
+    def next_round():
         nonlocal seq
         seq = sent_numbers
-        try:
-            send_from_pcap()        # one packet, or none
-        finally:
-            seq = sent_numbers
 
     # ---- Rate / Duration ----
     # Normalize tx_rate from client format to server format
@@ -2647,6 +2609,21 @@ def generate_packets(stream_data, interface, stop_event):
         # makes up for that, but not for a stall.
         return (prev_due if batch_start - prev_due < interval else batch_start) + interval
 
+    # ---- A PCAP file, and nothing else ----
+    if recorded:
+        try:
+            why = pcap.replay(
+                pcap.load(recorded), recorded,
+                lambda frames: _send_batch(_clamp_to_max(frames)), stop_event,
+                lambda: _duration_expired() or _maybe_stop_on_max())
+        except ValueError as e:
+            why = e
+        if why:
+            stream_tracker.set_stream_field(
+                interface, stream_id, "last_error", f"Not all frames were sent: {why}")
+        on_stream_stopped(interface, stream_id, reason="error" if why else "complete")
+        return
+
     # ---- RoCEv2 + ibperf ----
     if l4_sel == "RoCEv2" and stream_data.get("use_ibperf", False):
         # v0.5.355 (audit rdma-ibperf-tracker-leak): pre-fix, this
@@ -2726,10 +2703,7 @@ def generate_packets(stream_data, interface, stop_event):
         index = 0  # Index for cycling through increment lists
         
         while not stop_event.is_set():
-            try:
-                send_pcap()
-            except Exception as e:
-                logging.debug(f"[PCAP interleave] skipped: {e}")
+            next_round()
 
             try:
                 # Generate packet with current index (for GID/QP/MAC/IP increments)
@@ -2845,10 +2819,7 @@ def generate_packets(stream_data, interface, stop_event):
             # Record batch start time for accurate interval calculation
             batch_start_time = time.perf_counter()
             
-            try:
-                send_pcap()
-            except Exception as e:
-                logging.debug(f"[PCAP interleave] skipped: {e}")
+            next_round()
 
             # Get incremented MAC addresses from pkt_cfg
             src_mac = pkt_cfg.get("mac_src_list", [src_mac_default])[index % len(pkt_cfg.get("mac_src_list", [""]))]
@@ -2923,11 +2894,7 @@ def generate_packets(stream_data, interface, stop_event):
         next_batch_time = start_time
         
         while not stop_event.is_set():
-            try:
-                # Interleave PCAP if configured
-                send_pcap()
-            except Exception as e:
-                logging.debug(f"[PCAP interleave] skipped: {e}")
+            next_round()
 
             try:
                 to_send = frames_of(pkt, batch_size)
@@ -3021,10 +2988,7 @@ def generate_packets(stream_data, interface, stop_event):
         # Record when this batch actually starts (after any sleep)
         batch_start_time = time.perf_counter()
         
-        try:
-            send_pcap()
-        except Exception as e:
-            logging.debug(f"[PCAP interleave] skipped: {e}")
+        next_round()
 
         try:
             # Build ONE packet per iteration (using index to select from increment lists),

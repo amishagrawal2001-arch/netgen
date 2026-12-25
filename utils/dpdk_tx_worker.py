@@ -239,8 +239,8 @@ def dpdk_compatibility_check(stream_data: Dict[str, Any],
         return "DPDK tx_worker is IPv4-only; ARP streams fall back to Scapy"
 
     # ── PCAP ────────────────────────────────────────────────────────
-    pcap = stream_data.get("pcap_stream") or ps.get("pcap_stream") or {}
-    if isinstance(pcap, dict) and (pcap.get("pcap_enabled") or pcap.get("enabled")):
+    from utils.pcap import settings_of
+    if settings_of(stream_data):
         return "DPDK tx_worker can't send a PCAP file; Scapy sends it"
 
     # ── MPLS / SR-MPLS not supported (kernel-side MPLS works, but

@@ -87,8 +87,8 @@ class TrafficGenClientStreamControl:
         self.stream_table.setIconSize(QSize(14, 14))
         stream_column_labels = [
             "Status", "Interface", "Name", "Enabled", "Details", "Frame Type",
-            "Min Size", "Max Size", "Fixed Size", "L1", "VLAN", "L2", "L3", "L4", "RX Port",
-            "Flow Tracking",
+            "Min Size", "Max Size", "Fixed Size", "Rate", "VLAN", "L2", "L3", "L4", "RX Port",
+            "Flow Tracking", "Duration",
         ]
         self.stream_table.setColumnCount(len(stream_column_labels))
         self.stream_table.setHorizontalHeaderLabels(stream_column_labels)

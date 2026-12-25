@@ -1,11 +1,48 @@
 """The gray texts beside the values in Add and Edit Stream: what the server
 makes of them. No window here."""
+from utils.pcap import as_recorded, settings_of
 
 _L3 = {"ARP": 28, "IPv4": 20, "IPv6": 40}
 # RoCEv2 and UEC with UDP; RoCEv2 ends with a checksum of its own.
 _L4 = {"ICMP": 8, "IGMP": 8, "TCP": 20, "UDP": 8, "RoCEv2": 24, "UEC": 30}
 SCAPY_REACHES = 200_000     # packets per second, on most servers
 SCAPY_IS_SLOW = "Scapy sends far less than this."
+
+
+def _value_of(stream, key):
+    """Old sessions have it in protocol_selection only"""
+    return stream.get(key) or (stream.get("protocol_selection") or {}).get(key)
+
+
+def rate_of(stream):
+    """The rate of a stream, for the table"""
+    recorded = settings_of(stream)
+    if _value_of(stream, "engine") == "rdma":
+        return "—"      # its test sends as fast as it can
+    if recorded:
+        return "As recorded" if as_recorded(recorded) else "Fastest"
+    kind = _value_of(stream, "stream_rate_type") or "Packets Per Second (PPS)"
+    key, unit = {"Packets Per Second (PPS)": ("stream_pps_rate", "pps"),
+                 "Bit Rate (bps)": ("stream_bit_rate", "bit/s"),
+                 "Load (%)": ("stream_load_percentage", "%")}.get(
+        kind, ("stream_bit_rate", "Mbit/s") if kind.startswith("Bit Rate") else ("", ""))
+    value = str(_value_of(stream, key) or "").strip()
+    if not key or not value:
+        return kind if not key else "—"
+    return f"{int(value):,} {unit}" if value.isdigit() else f"{value} {unit}"
+
+
+def duration_of(stream):
+    """When a stream ends by itself, for the table"""
+    recorded = settings_of(stream)
+    seconds = _value_of(stream, "stream_duration_seconds")
+    ends = f"{seconds} s" if (
+        _value_of(stream, "stream_duration_mode") == "Seconds" and seconds) else ""
+    if recorded and _value_of(stream, "engine") != "rdma":
+        loops = str(recorded.get("pcap_loop_count", 1))
+        ends = " or ".join(filter(None, (
+            "" if loops == "0" else "1 loop" if loops == "1" else f"{loops} loops", ends)))
+    return ends or "Until stopped"
 
 
 def smallest_frame(stream):

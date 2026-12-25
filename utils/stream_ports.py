@@ -9,6 +9,8 @@ A port is "TG 0 - ens1f0", as in the server tree. Its streams are kept under
 import copy
 import re
 
+from utils.pcap import settings_of
+
 SAME = "Same as TX Port"
 PAIRS = "Each other, in pairs"
 NO_MAC = "00:00:00:00:00:00"
@@ -66,8 +68,13 @@ def loss_of(tx, rx, wanted=True):
     return "measured" if wanted else "not measured"
 
 
-def why_no_loss(tx, rx):
+def why_no_loss(tx, rx, stream=None):
     """Why the loss of such a stream can not be measured, "" when it can"""
+    if stream and settings_of(stream):
+        return "Loss is not measured: the packets of a PCAP file carry no number."
+    if stream and (stream.get("engine") or (
+            stream.get("protocol_selection") or {}).get("engine")) == "rdma":
+        return "Loss is not measured: RDMA sends a test of its own."
     return {"not measured": "Loss is not measured: the stream has no RX port. "
                             "Choose one in Edit.",
             "other server": "Loss is not measured: the RX port is on another server, "

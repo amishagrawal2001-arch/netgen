@@ -1586,12 +1586,23 @@ def _cards_with_dpdk():
     return rows
 
 
-def _why_not_built(stream_data):
+def _why_not_built(stream_data, interface):
     """Why Scapy can't build the packets of a stream, or None."""
     from multithreaded_traffic_gen import check_packets
+    from utils import pcap
     from utils.rdma_stream_engine import should_use_rdma
     if should_use_rdma(stream_data):
         return None         # it sends no packets of ours
+    recorded = pcap.settings_of(stream_data)
+    if recorded:
+        try:
+            size = pcap.check(recorded, interface)
+        except ValueError as why:
+            return str(why)
+        for place in (stream_data, stream_data.get("protocol_selection")):
+            if place:       # the statistics make bytes of packets with it
+                place["frame_size"] = str(size)
+        return None
     try:
         check_packets(stream_data)
     except Exception as exc:
@@ -1622,7 +1633,7 @@ def _engine_or_refusal(stream_data, interface, stream_name):
         except Exception as exc:
             logging.warning(f"[DPDK] pre-flight unavailable: {exc}")
     if not why and engine["actual_engine"] == "scapy":
-        why = _why_not_built(stream_data)
+        why = _why_not_built(stream_data, interface)
     if not why:
         return engine, None
     logging.warning(f"Stream '{stream_name}' not started on {interface}: {why}")
@@ -3408,14 +3419,16 @@ def _rx_interface_of(stream_data, interface):
 
 def _set_receiver(stream_data, interface):
     """Set where a stream is received. A port that receives its own packets
-    counts nothing, so loss is not measured there, nor for RDMA. Returns why
+    counts nothing, so loss is not measured there, nor for RDMA or a PCAP file,
+    whose packets carry no number. Returns why
     the stream cannot start: loss is measured on a port that is not on this
     server."""
+    from utils import pcap
     from utils.rdma_stream_engine import should_use_rdma
     rx_interface = stream_data["rx_interface"] = _rx_interface_of(stream_data, interface)
     stream_data["flow_tracking_enabled"] = (
         bool(stream_data.get("flow_tracking_enabled")) and rx_interface != interface
-        and not should_use_rdma(stream_data))
+        and not should_use_rdma(stream_data) and not pcap.settings_of(stream_data))
     if (not stream_data["flow_tracking_enabled"] or stream_data.get("rx_pci_bdf")
             or rx_interface in psutil.net_if_stats()):
         return None

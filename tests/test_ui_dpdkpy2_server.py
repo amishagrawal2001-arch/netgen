@@ -68,8 +68,6 @@ def test_scapy_sends_what_start_says(lab, on_wire, monkeypatch, tmp_path, kind):
     lab.card("ngt0", "0000:01:00.0")
     lab.program(rc=0)
     monkeypatch.setattr(gen, "_DPDK_AVAILABLE", True)
-    sent = []
-    monkeypatch.setattr("utils.pcap.sendp", lambda packets, **_kw: sent.append(packets))
     more, why = NOT_FOR_DPDK[kind]
     more = more(tmp_path) if callable(more) else more
     ipv6 = {"ipv6_source": "2001:db8::1", "ipv6_destination": "2001:db8::2"}
@@ -80,7 +78,7 @@ def test_scapy_sends_what_start_says(lab, on_wire, monkeypatch, tmp_path, kind):
     assert said["actual_engine"] == "scapy" and why in said["fallback_reason"]
     del stream["stream_id"]
     frames = on_wire(**stream)
-    assert frames or sent
+    assert frames
     assert lab.calls() == []
 
 
