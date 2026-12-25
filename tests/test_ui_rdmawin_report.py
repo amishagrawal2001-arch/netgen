@@ -6,6 +6,7 @@ import re
 import pytest
 
 from utils.rdma_report import build_html_report
+from utils.rdma_perf import _format_rc_error
 from utils.rdma_results import settings_used, summarize, why_failed, worker_row
 
 
@@ -71,6 +72,31 @@ def test_nothing_is_guessed_when_perftest_said_nothing():
     said = why_failed({"returncode": 1, "error": "perftest exited rc=1 with no diagnostic output. "
                                                  "Common causes: PFC/ECN mismatch, wrong GID"})
     assert said == "perftest ended without a reason (rc=1)"
+
+
+def printed(*lines):
+    """What perftest prints before a test, and ``lines``."""
+    ruler = "-" * 87
+    return ["*" * 36, "* Waiting for client to connect... *", "*" * 36, ruler,
+            "                    RDMA_Write Bidirectional BW Test",
+            " Number of qps   : 1\t\tTransport type : IB", " GID index       : 3", ruler,
+            " local address: LID 0000 QPN 0x0109 PSN 0x1b1f4d", ruler,
+            " #bytes     #iterations    BW peak[Gb/sec]    BW average[Gb/sec]   MsgRate[Mpps]", *lines]
+
+
+@pytest.mark.parametrize("rc, lines, said", [
+    (-15, [], "perftest was ended on the server (signal 15)"),
+    (-9, [" 65536      1000           40.00              39.90              0.076"],
+     "perftest was ended on the server (signal 9)"),
+    (-15, [" Failed to modify QP 77 to RTR"], "Failed to modify QP 77 to RTR"),
+    (1, [], "perftest ended without a reason (rc=1)"),
+    (1, [" Port number 1 state is Down", " Couldn't set the link layer"], "Port number 1 state is Down"),
+    (1, [" Mtu of the other side is not the same"], "Mtu of the other side is not the same"),
+])
+def test_what_perftest_prints_in_every_run_is_no_reason(rc, lines, said):
+    """The reason was a row of dashes or stars. The text is what the server
+    makes of the output."""
+    assert why_failed({"returncode": rc, "error": _format_rc_error(rc, printed(*lines))}) == said
 
 
 @pytest.mark.parametrize("p99, worst", [((55.0, 80.0, 10.4), 80.0), ((None, 7.0), 7.0), ((None, None), None)])

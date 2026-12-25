@@ -144,6 +144,21 @@ say(bar=text(d._results_card), left=running(), start=d._start_btn.isEnabled())
     assert out["left"] == [] and out["start"]
 
 
+@pytest.mark.parametrize("window", ["blast()", 'topology("A mlx5_0", "B mlx5_0")'], ids=["blast", "topology"])
+def test_a_test_that_is_ended_from_outside_says_so(window):
+    """The reason was a row of dashes: the first line of what perftest prints
+    in every run."""
+    out = run_rdma(f"""
+A.lasts = B.lasts = None; d = {window}; d._start_btn.click(); wait(lambda: len(running()) == 2)
+w.show_rdma_jobs_dialog(); j = [x for x in app.topLevelWidgets() if x.windowTitle() == "RDMA perftest Jobs"][0]
+wait(lambda: j._table.rowCount() == 2); row = [r for r in range(2) if j._table.item(r, 2).text() == "client"][0]
+j._table.selectRow(row); j._stop_btn.click(); wait(lambda: d._run_log); pump(.1)
+say(status=text(d._status_label), bar=text(d._results_card), row=d._run_log[0]["rows"][0]["error"])
+""")
+    why = "perftest was ended on the server (signal 15)"
+    assert out["row"] == why and why in out["status"] and why in out["bar"]
+
+
 def test_a_stopped_run_is_stopped_and_not_failed():
     out = run_rdma(REPORT + """
 A.lasts = B.lasts = None; d = blast(); d._start_btn.click(); wait(lambda: len(running()) == 2); pump(.2)

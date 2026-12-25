@@ -34,19 +34,26 @@ _RC_PREFIX = re.compile(r"^\s*perftest exited rc=-?\d+:?\s*")
 _REAL_ERROR = re.compile(
     r"\b(error|fail\w*|couldn't|could not|cannot|can't|unable|refused|denied|"
     r"invalid|no such|not found|timed? ?out|closed|reset|in use|unavailable|"
-    r"unsupported|not supported)\b", re.IGNORECASE)
+    r"unsupported|not supported|state is down)\b", re.IGNORECASE)
+# What perftest prints in every run: rulers, "* Waiting for client ... *" (the
+# server can cut off its start), "Send BW Test", and the table.
+_USUAL = re.compile(r"[-*\s]*|.*\*|.*\b(BW|Latency) Test|#bytes\b.*|[\d.\s]+")
 
 
 def why_failed(job: Dict[str, Any]) -> str:
     """The first real error line of a job that ended badly."""
     rc = job.get("returncode")
     text = str(job.get("reason") or job.get("error") or "")
-    said_nothing = "with no diagnostic" in text
-    lines = [line.strip() for line in _RC_PREFIX.sub("", text).splitlines()
-             if line.strip()]
-    line = next((x for x in lines if _REAL_ERROR.search(x)), lines[0] if lines else "")
-    if not line or said_nothing:
-        if is_number(rc) and rc < 0:
+    lines = [line.strip() for line in _RC_PREFIX.sub("", text).splitlines()]
+    lines = [line for line in lines if not _USUAL.fullmatch(line)]
+    line = next((x for x in lines if _REAL_ERROR.search(x)), "")
+    killed = is_number(rc) and rc < 0
+    if "with no diagnostic" in text:
+        line = ""
+    elif not line and lines and not killed:
+        line = lines[0]
+    if not line:
+        if killed:
             return f"perftest was ended on the server (signal {-rc})"
         return "perftest ended without a reason" + (
             f" (rc={rc})" if is_number(rc) else "")

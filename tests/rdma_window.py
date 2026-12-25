@@ -11,7 +11,13 @@ from tests.client_window import run_client
 _BEFORE = r'''
 import re, html, itertools
 from urllib.parse import parse_qs, urlsplit
+from utils.rdma_perf import _format_rc_error
 _NUMBERS = itertools.count(1)
+RULER = "-" * 87
+PRINTED = ["*" * 36, "* Waiting for client to connect... *", "*" * 36, RULER, "                    Send BW Test",
+           " Number of qps   : 1\t\tTransport type : IB", " GID index       : 3", RULER,
+           " local address: LID 0000 QPN 0x0109 PSN 0x1b1f4d", RULER,
+           " #bytes     #iterations    BW peak[Gb/sec]    BW average[Gb/sec]   MsgRate[Mpps]"]
 
 
 class Rdma(Server):
@@ -99,7 +105,7 @@ class Rdma(Server):
         job = self.jobs[r.body["job_id"]]
         if job["running"]:
             job.update(running=False, finished_at=time.time(), returncode=-15,
-                       error="perftest exited rc=-15 with no diagnostic. Common causes: wrong GID")
+                       error=_format_rc_error(-15, PRINTED))
         return {"status": "stopped", "job": self.look(job)}
 
     def do_test_ifaces_validate(self, r):
