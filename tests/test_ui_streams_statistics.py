@@ -301,3 +301,32 @@ w.clear_cached_statistics(); tick(1, True)
 wait(lambda: sent(1)); pump(2.3); say(after=sent(1))
 """)
     assert out["first"] and out["other"] and out["after"] == ["0"]
+
+
+def test_latency_is_measured_only_for_streams_that_dpdk_sends():
+    """The server reads every packet of the port for it. A Scapy stream lost
+    most of its rate to that, and has no timestamps to measure."""
+    out = run("""
+S = w.stream_statistics_table
+def stream(sid, port, **more):
+    return dict(stream_id=sid, stream_name=sid, interface=port, status="running",
+                tx_count=9, rx_count=9, tx_rate=1.0, rx_rate=1.0,
+                enable_timestamps=True, **more)
+SERVERS[1].answers["/api/streams/stats"] = {"active_streams": [
+    stream("b1", "ens1f0np0", dpdk_enable=False),
+    stream("b2", "ens2f0np0", dpdk_enable=True, runtime_engine="scapy"),
+    stream("b3", "ens3f0np0", dpdk_enable=True)]}
+SERVERS[1].answers["/api/latency/stats"] = lambda r: {"ok": True, "p50_us": None}
+w.server_tree.itemWidget(w.server_tree.topLevelItem(1), 2).setChecked(True)
+def asked():
+    return sum(one[1] == "/api/latency/stats" for one in SERVERS[1].asked)
+wait(lambda: S.rowCount() == 3 and asked()); before, n = asked(), len(SERVERS[1].asked)
+rounds = lambda: sum(one[1] == "/api/streams/stats" for one in SERVERS[1].asked[n:])
+wait(lambda: rounds() >= 3)
+say(cells={S.item(r, 0).text(): S.item(r, 9).text() for r in range(S.rowCount())},
+    tips=[S.item(r, 9).toolTip()[:23] for r in range(S.rowCount())],
+    per_round=(asked() - before) / rounds())
+""")
+    assert sorted(out["cells"].values()) == ["off", "off", "—"]
+    assert out["tips"].count("Scapy sends this stream") == 2
+    assert out["per_round"] <= 1.5      # one port, not three

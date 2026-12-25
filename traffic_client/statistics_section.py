@@ -594,6 +594,14 @@ class ThroughputChart(QWidget):
         p.end()
 
 
+def has_timestamps(stream):
+    """Whether the packets of a stream carry the time at which they were sent.
+    Only the DPDK sender puts it in."""
+    return bool((stream.get("enable_timestamps") or stream.get("latency_enabled"))
+                and stream.get("dpdk_enable")
+                and stream.get("runtime_engine") != "scapy")
+
+
 class StatisticsFetchWorker(QThread):
     """Background worker for fetching statistics to prevent UI blocking."""
     
@@ -663,11 +671,12 @@ class StatisticsFetchWorker(QThread):
                         # makes a single extra HTTP call. The endpoint is
                         # idempotent — it lazily starts the sampler on
                         # first call, then returns cached rolling stats.
+                        # It reads every packet, which costs a Scapy stream on
+                        # the server most of its rate, so not for nothing.
                         latency_by_iface = {}
                         unique_ifaces = {
                             s.get("interface") for s in stream_stats
-                            if s.get("interface")
-                            and (s.get("enable_timestamps") or s.get("latency_enabled"))
+                            if s.get("interface") and has_timestamps(s)
                         }
                         for iface in unique_ifaces:
                             if self._should_stop:
@@ -3583,8 +3592,9 @@ class TrafficGenClientStatisticsSection():
             #             yet). Muted gray.
             #   - "X.YY us" : real reading, color-coded by magnitude
             #             (green <100us, amber <1ms, red ≥1ms).
-            #   - "off" : stream wasn't sent with --enable-timestamps and
-            #             therefore can't have NLAT-tagged frames. Muted.
+            #   - "off" : stream wasn't sent with --enable-timestamps, or not
+            #             with DPDK, and therefore can't have NLAT-tagged
+            #             frames. Muted.
             lat = stream.get("_latency") or {}
             ts_enabled = bool(stream.get("enable_timestamps") or stream.get("latency_enabled"))
             p50 = lat.get("p50_us")
@@ -3594,6 +3604,11 @@ class TrafficGenClientStatisticsSection():
                 lat_tip = ("Latency timestamps disabled for this stream.\n"
                            "Re-create the stream with the 'Enable timestamps' "
                            "checkbox set to measure one-way latency.")
+            elif p50 is None and not has_timestamps(stream):
+                lat_text = "off"
+                lat_color = QColor("#9ca3af")
+                lat_tip = ("Scapy sends this stream. Latency is measured only "
+                           "for streams that DPDK sends.")
             elif p50 is None:
                 lat_text = "—"
                 lat_color = QColor("#9ca3af")
