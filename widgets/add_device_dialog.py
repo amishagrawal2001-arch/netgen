@@ -1360,8 +1360,10 @@ class AddDeviceDialog(QDialog):
         if self.vxlan_enable_checkbox.isChecked():
             enabled_protocols.append("VXLAN")
         
-        # Update dropdown
+        # Update dropdown. Without signals: iBGP is the current entry for a
+        # moment, and that would copy the local AS over the remote AS.
         current_selection = self.protocol_dropdown.currentText()
+        self.protocol_dropdown.blockSignals(True)
         self.protocol_dropdown.clear()
         self.protocol_dropdown.addItems(enabled_protocols)
         
@@ -1370,6 +1372,7 @@ class AddDeviceDialog(QDialog):
             self.protocol_dropdown.setCurrentText(current_selection)
         elif enabled_protocols:
             self.protocol_dropdown.setCurrentText(enabled_protocols[0])
+        self.protocol_dropdown.blockSignals(False)
         
         # Trigger protocol change to show/hide config
         if enabled_protocols:
@@ -1464,6 +1467,10 @@ class AddDeviceDialog(QDialog):
             self.ipv6_gateway_input: "2001:db8::1",
             self.loopback_ipv6_input: "2001:ff00::1",
         }
+        if self.mode == "edit":
+            # A device without a loopback stays without one
+            del IPV4_DEFAULTS[self.loopback_ipv4_input]
+            del IPV6_DEFAULTS[self.loopback_ipv6_input]
 
         def _restore_if_empty(family_on, defaults):
             if not family_on:
@@ -3171,6 +3178,14 @@ class AddDeviceDialog(QDialog):
                 )
                 _vlan_val = self.vlan_input.text().strip() if hasattr(self, "vlan_input") else ""
                 _iface_val = iface.strip()
+                # Another server can have the same port and VLAN ("TG 1 - ens1f0").
+                _tg, _sep, _ = _iface_val.partition(" - ")
+                _same_server = [
+                    dev for dev in self._existing_devices
+                    if not _sep or str(dev.get("interface") or "").partition(" - ")[0].strip() == _tg.strip()
+                ]
+                _own = next((dev for dev in self._existing_devices if self._exclude_device_id
+                             and dev.get("device_id") == self._exclude_device_id), {})
                 # normalize "TG 0 - Port: ensXfYnpZ" → "ensXfYnpZ" so
                 # the L2-scoped check matches how the server stores it.
                 if " - " in _iface_val:
@@ -3184,7 +3199,7 @@ class AddDeviceDialog(QDialog):
                 # segment and collide on BGP TCP/179, OSPF raw sockets,
                 # and ISIS PF_PACKET binds.
                 _iface_vlan_hit = find_iface_vlan_conflict(
-                    _iface_val, _vlan_val, self._existing_devices,
+                    _iface_val, _vlan_val, _same_server,
                     exclude_id=self._exclude_device_id,
                 )
                 if _iface_vlan_hit:
@@ -3211,8 +3226,12 @@ class AddDeviceDialog(QDialog):
                 for _field, _val, _if, _vl in _dup_checks:
                     if not _val:
                         continue
+                    # A loopback has to be unique on all servers. One that was
+                    # there before must not stop an edit of something else.
+                    _peers = (self._existing_devices if _if is None and _val != _own.get(_field)
+                              else _same_server)
                     _hit = find_conflict(
-                        _field, _val, self._existing_devices,
+                        _field, _val, _peers,
                         exclude_id=self._exclude_device_id,
                         interface=_if, vlan_id=_vl,
                     )

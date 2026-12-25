@@ -398,10 +398,6 @@ def test_devices_tab_treats_already_absent_response_as_success(env, monkeypatch,
     server_body = server_resp.get_json()
 
     from widgets import devices_tab as dt_mod
-    from PyQt5.QtWidgets import QMessageBox
-
-    warnings = []
-    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warnings.append(a))
 
     class _Resp:
         def __init__(self, code, body):
@@ -419,17 +415,14 @@ def test_devices_tab_treats_already_absent_response_as_success(env, monkeypatch,
 
     monkeypatch.setattr(dt_mod.requests, "post", _fake_post)
 
-    stub = types.SimpleNamespace(
-        get_server_url=lambda silent=True, device_info=None: "http://srv:5050",
-        _normalize_iface_label=lambda s: s,
-    )
-    dt_mod.DevicesTab._remove_device_from_server(
-        stub,
+    stub = types.SimpleNamespace(_normalize_iface_label=lambda s: s)
+    problem = dt_mod.DevicesTab._remove_device_from_server(
+        stub, "http://srv:5050",
         {"Interface": "ngt0", "VLAN": "0", "IPv4": "", "IPv6": "", "protocols": []},
         REAL_ID,
         "t2-devA",
     )
-    assert warnings == []
+    assert problem == ""
 
 
 # ─────────────── review follow-up: details.cleanup.frr_container is truthful

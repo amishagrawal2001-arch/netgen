@@ -455,10 +455,10 @@ def test_prompt_add_isis_seeds_per_device_net(qapp):
     parent.devices_table.selectedItems.return_value = [sel]
     parent.devices_table.item.return_value.text.return_value = "dev1"
     parent.COL = {"Device Name": 0}
-    parent.main_window.all_devices = {"ens4np0": [{
+    parent._device_of_row.return_value = {
         "Device Name": "dev1", "VLAN": "", "Interface": "ens4np0",
         "IPv4": "10.0.0.5", "Loopback IPv4": "192.168.1.1",
-    }]}
+    }
     handler.parent = parent
 
     seen = {}
@@ -490,6 +490,9 @@ class _Item:
     def text(self):
         return self._t
 
+    def data(self, role):
+        return None
+
     def setText(self, t):
         self._t = t
 
@@ -511,12 +514,12 @@ def _table_edit(text, stored, column=8):
     parent._processing_isis_cell_change = False
     parent.isis_table = _Table({0: _Item("dev1"), 2: _Item("IPv4"),
                                 column: _Item(text)})
-    parent.main_window.all_devices = {"ens4np0": [device]}
+    parent._device_of_row.return_value = device
     handler.parent = parent
     handler.on_isis_table_cell_changed(0, column)
     parent._update_device_protocol.assert_called_once()
-    name, proto, cfg = parent._update_device_protocol.call_args.args
-    assert (name, proto) == ("dev1", "IS-IS")
+    edited, proto, cfg = parent._update_device_protocol.call_args.args
+    assert edited is device and proto == "IS-IS"
     return cfg
 
 

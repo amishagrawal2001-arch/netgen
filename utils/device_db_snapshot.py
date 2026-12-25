@@ -15,6 +15,8 @@ from typing import Any, Callable, Dict, Hashable, Optional, Tuple
 
 from PyQt5.QtCore import QObject, QThread, pyqtSignal
 
+from utils.devices_tab_rows import device_key
+
 logger = logging.getLogger(__name__)
 
 PENDING = "pending"
@@ -59,7 +61,9 @@ def _uses_protocol_tables(device: Dict[str, Any]) -> bool:
 
 
 def _row_key(table, row, cols):
-    return tuple(table.item(row, c).text() if table.item(row, c) else None for c in cols)
+    # Column 0 is the device: by its id, two servers can have one of the same name
+    return tuple(device_key(table, row) if c == 0 else table.item(row, c).text() if table.item(row, c) else None
+                 for c in cols)
 
 
 def _capture_view(table, cols):

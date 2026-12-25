@@ -58,6 +58,7 @@ def qapp():
 class _FakeItem:
     def __init__(self, text): self._t = text
     def text(self): return self._t
+    def data(self, role): return None
     def row(self): return 0
 
 
@@ -78,7 +79,7 @@ def _make_bgp_handler(device_dict, af, ip):
     parent = MagicMock()
     parent.bgp_table = _FakeBgpTable(device_dict["Device Name"], af, ip)
     parent.main_window.all_devices = {"iface1": [device_dict]}
-    parent._find_device_by_name = MagicMock(return_value=device_dict)
+    parent._find_device = MagicMock(return_value=device_dict)
     parent.update_bgp_table = MagicMock()
     parent.get_server_url = MagicMock(return_value="http://fake")
     handler.parent = parent
@@ -220,7 +221,7 @@ def _make_isis_handler(device_dict, af):
     parent = MagicMock()
     parent.isis_table = _FakeIsisTable(device_dict["Device Name"], af)
     parent.main_window.all_devices = {"iface1": [device_dict]}
-    parent._find_device_by_name = MagicMock(return_value=device_dict)
+    parent._find_device = MagicMock(return_value=device_dict)
     parent.get_server_url = MagicMock(return_value="http://fake")
     handler.parent = parent
     handler.update_isis_table = MagicMock()

@@ -127,12 +127,14 @@ def test_device_start_and_apply_do_not_repeat_it(env, p):
 
 @BOTH
 def test_another_server_can_not_confirm_it(env, p):
-    """The device's own server is not in this client: the selected one gets
-    the request (as before), but its 200 says nothing about the family."""
+    """The device's own server is not in this client: the selected one is not
+    asked, and the family stays on the list."""
     device = _add(env, p, iface="TG 1 - ngt1")
     _delete(env, p, "ipv6")
     _remove_server_tg1(env)
-    p.apply(env)
+    env.posts.clear()
+    assert "its server (TG 1) is not in this client" in p.apply(env)
+    assert env.posts == []
     assert _config(p, device)[LIST] == ["ipv6"]
 
 
