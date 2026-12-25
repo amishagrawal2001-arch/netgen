@@ -3,6 +3,34 @@
 from utils.rocev2 import build_rocev2_payload  # ✅ Required import
 from scapy.all import Ether, IP, IPv6, UDP, Raw
 
+def uec_payload(qp, pasid, stream_data):
+    """What a UEC packet carries, without what fills the frame."""
+    protocol_data = stream_data.get("protocol_data", {}) or {}
+    uec           = stream_data.get("uec", {}) or protocol_data.get("uec", {}) or {}
+    roce_cfg      = stream_data.get("rocev2", {}) or protocol_data.get("rocev2", {}) or {}
+
+    # Base payload
+    base_payload = f"UEC QP={qp} PASID={pasid}".encode()
+
+    # Optional RoCEv2 “embedding” inside payload (your earlier behavior)
+    if uec.get("enable_rocev2", False):
+        # Create a modified stream_data with QP value for RoCEv2 BTH
+        # The build_rocev2_payload function expects stream_data and reads QP from it
+        rocev2_stream_data = stream_data.copy()
+        # Ensure protocol_data.rocev2 exists and has the QP value
+        if "protocol_data" not in rocev2_stream_data:
+            rocev2_stream_data["protocol_data"] = {}
+        if "rocev2" not in rocev2_stream_data["protocol_data"]:
+            rocev2_stream_data["protocol_data"]["rocev2"] = {}
+        # Set the destination QP for RoCEv2 BTH (use UEC's QP value)
+        rocev2_stream_data["protocol_data"]["rocev2"]["rocev2_destination_qp"] = qp
+        # Preserve other RoCEv2 settings from roce_cfg
+        rocev2_stream_data["protocol_data"]["rocev2"].update(roce_cfg)
+        # Build RoCEv2 payload (BTH header)
+        rocev2_blob = build_rocev2_payload(rocev2_stream_data)
+        base_payload += b"\n" + rocev2_blob + b"\n"
+    return base_payload
+
 def generate_uec_rocev2_packet(src_mac, dst_mac, qp, pasid, stream_data, src_ip=None, dst_ip=None, src_ipv6=None, dst_ipv6=None,
                                vlan_id=None):
     protocol_sel  = stream_data.get("protocol_selection", {}) or {}
@@ -11,7 +39,6 @@ def generate_uec_rocev2_packet(src_mac, dst_mac, qp, pasid, stream_data, src_ip=
     ipv4_cfg      = protocol_data.get("ipv4", {}) or {}
     ipv6_cfg      = protocol_data.get("ipv6", {}) or {}
     uec           = stream_data.get("uec", {}) or protocol_data.get("uec", {}) or {}
-    roce_cfg      = stream_data.get("rocev2", {}) or protocol_data.get("rocev2", {}) or {}
 
     # Resolve L3
     l3_protocol = (stream_data.get("L3")
@@ -35,26 +62,7 @@ def generate_uec_rocev2_packet(src_mac, dst_mac, qp, pasid, stream_data, src_ip=
     ecn_map = {"Not-ECT": 0b00, "ECT(1)": 0b01, "ECT(0)": 0b10, "CE": 0b11}
     ecn = ecn_map.get(uec.get("ecn", "Not-ECT"), 0)
 
-    # Base payload
-    base_payload = f"UEC QP={qp} PASID={pasid}".encode()
-
-    # Optional RoCEv2 “embedding” inside payload (your earlier behavior)
-    if uec.get("enable_rocev2", False):
-        # Create a modified stream_data with QP value for RoCEv2 BTH
-        # The build_rocev2_payload function expects stream_data and reads QP from it
-        rocev2_stream_data = stream_data.copy()
-        # Ensure protocol_data.rocev2 exists and has the QP value
-        if "protocol_data" not in rocev2_stream_data:
-            rocev2_stream_data["protocol_data"] = {}
-        if "rocev2" not in rocev2_stream_data["protocol_data"]:
-            rocev2_stream_data["protocol_data"]["rocev2"] = {}
-        # Set the destination QP for RoCEv2 BTH (use UEC's QP value)
-        rocev2_stream_data["protocol_data"]["rocev2"]["rocev2_destination_qp"] = qp
-        # Preserve other RoCEv2 settings from roce_cfg
-        rocev2_stream_data["protocol_data"]["rocev2"].update(roce_cfg)
-        # Build RoCEv2 payload (BTH header)
-        rocev2_blob = build_rocev2_payload(rocev2_stream_data)
-        base_payload += b"\n" + rocev2_blob + b"\n"
+    base_payload = uec_payload(qp, pasid, stream_data)
 
     # Build L2
     pkt = with_vlan(Ether(src=src_mac, dst=dst_mac), stream_data, vlan_id)

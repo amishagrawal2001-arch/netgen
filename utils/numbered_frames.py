@@ -41,6 +41,21 @@ def _up_to_the_crc(frame, mark_of, first, start):
     return make
 
 
+def with_number(frame, first, way):
+    """number -> frame, from the ``frame`` with the number ``first``. ``way``: what
+    numbered_frames() has found out for a frame of this size. None when the mark
+    is not there."""
+    mark_of, to_the_crc, check = way
+    if mark_of is None:
+        return lambda _number: frame        # it has no room for a number
+    start = frame.find(mark_of(first))
+    if start < 0:
+        return None
+    return _with_number(
+        frame, _up_to_the_crc(frame, mark_of, first, start) if to_the_crc else mark_of,
+        first, start, check)
+
+
 def numbered_frames(build, marks, first, udp, ways=None):
     """number -> frame, for each number with as many digits as ``first``.
 
@@ -62,12 +77,8 @@ def numbered_frames(build, marks, first, udp, ways=None):
     if ways and size in ways:
         other = high if first != high else low
         samples[other] = build(other)
-        mark_of, to_the_crc, check = ways[size]
-        start = frame.find(mark_of(first)) if mark_of else -1
-        make = _with_number(
-            frame, _up_to_the_crc(frame, mark_of, first, start) if to_the_crc else mark_of,
-            first, start, check) if start >= 0 else lambda _number: frame
-        if make(other) == samples[other]:
+        make = with_number(frame, first, ways[size])
+        if make and make(other) == samples[other]:
             return make
     for n in {low, low + (high - low) * 7 // 11, high} - set(samples):
         samples[n] = build(n)
@@ -86,13 +97,14 @@ def numbered_frames(build, marks, first, udp, ways=None):
             changed = [place for other in samples.values() if len(other) == len(frame)
                        for place in range(len(frame))
                        if not start <= place < end and other[place] != frame[place]]
-            checks = [(min(changed), zero), (min(changed) - 1, zero)] if changed else [None]
-            for check in checks:
-                if check and not 0 <= check[0] <= start - 2:
-                    continue
-                make = _with_number(frame, changing, first, start, check)
-                if all(make(n) == other for n, other in samples.items()):
-                    if ways is not None:
-                        ways[size] = mark_of, to_the_crc, check
-                    return make
+            # A checksum is at an even place: all headers have an even length. Perhaps
+            # only its second byte is another one in these samples.
+            check = (min(changed) // 2 * 2, zero) if changed else None
+            if check and check[0] > start - 2:
+                continue
+            make = _with_number(frame, changing, first, start, check)
+            if all(make(n) == other for n, other in samples.items()):
+                if ways is not None:
+                    ways[size] = mark_of, to_the_crc, check
+                return make
     return build

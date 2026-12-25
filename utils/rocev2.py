@@ -32,6 +32,24 @@ def address_in_gid(rocev2_cfg, side, gid, ipv6):
         return None if address.ipv4_mapped else str(address)
     return str(address.ipv4_mapped) if address.ipv4_mapped else None
 
+def rocev2_values(stream_data, pkt_cfg, n):
+    """What is another one in turn in the packets of generate_rocev2_packet()."""
+    pd = stream_data.get("protocol_data", {}) or {}
+    cfg = pd.get("rocev2", {}) or {}
+
+    def nth(name):
+        values = pkt_cfg.get(name) or [None]
+        return values[n % len(values)]
+    values = {"src_mac": nth("mac_src_list"), "dst_mac": nth("mac_dst_list"),
+              "vlan_id": nth("vlan_ids"), "qp": int(nth("qp_dst_list") or 0) & 0xFFFFFF}
+    for side, short in (("source", "src"), ("destination", "dst")):
+        gid = nth(f"gid_{short}_list")
+        values[f"{short}_ip"] = (
+            address_in_gid(cfg, side, gid, ipv6=False) or nth(f"ipv4_{short}_list"))
+        values[f"{short}_ipv6"] = (
+            address_in_gid(cfg, side, gid, ipv6=True) or nth(f"ipv6_{short}_list"))
+    return values
+
 def _tos_from_ipv4(ipv4_cfg):
     # DSCP/ECN handling compatible with your generic builder
     tos_mode = ipv4_cfg.get("tos_dscp_mode", "TOS")

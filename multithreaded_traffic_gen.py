@@ -27,8 +27,8 @@ from scapy.all import sendp
 from scapy.base_classes import Gen
 
 from utils.helpers import is_interface_up
-from utils.rocev2 import address_in_gid, generate_rocev2_packet
-from utils.uec import generate_uec_rocev2_packet
+from utils.rocev2 import address_in_gid, generate_rocev2_packet, rocev2_values
+from utils.uec import generate_uec_rocev2_packet, uec_payload
 from utils.generic import (
     _apply_frame_size, build_generic_packet, get_packet_config, next_frame_size)
 from utils.rdma_perf import start_ibperf_server
@@ -38,7 +38,7 @@ from utils.udp import payload_pattern
 from scapy.layers.inet import UDP
 from scapy.layers.inet6 import IPv6
 from utils.arp import generate_arp_packet
-from utils.numbered_frames import numbered_frames
+from utils.frames_in_turn import FramesInTurn
 from utils.rx_socket import AllThatWaits, Frame, roomy_socket, wait_until_open
 from utils.tx_line import AT_ONCE, tx_line
 
@@ -2370,74 +2370,30 @@ def generate_packets(stream_data, interface, stop_event):
     # A packet that is left out or can't be sent gives its number back, or it
     # would look lost: each round begins with sent_numbers, see next_round().
     seq = sent_numbers = 0
-    ready = {}      # {(packet, digits of the number): number -> frame}
-    marks = [lambda n: _whole_mark(stream_id, n), lambda n: _short_mark(stream_id, n)]
-    ways = {}       # where the number and the checksum are, see numbered_frames()
+    in_turn = None
 
-    def frames_of(pkt, plain, count):
-        """The frames of a packet that is sent ``count`` times, each with a
-        number of its own when the loss is measured. ``plain``: its bytes."""
-        nonlocal seq
-        if not flow_tracking_enabled:
-            return [plain] * count
-        frames, end = [], seq + count
-        while seq < end:
-            digits = len(str(seq))
-            make = ready.get((plain, digits))
-            if make is None:
-                if len(ready) >= 2 * KEPT_PACKETS:
-                    ready.clear()
-                make = ready[plain, digits] = numbered_frames(
-                    lambda n: bytes(_append_sig_with_seq(
-                        pkt.copy(), stream_id, n, True, payload_pattern(stream_data))),
-                    marks, seq, UDP in pkt, ways)
-            upto = min(end, 10 ** digits)
-            frames += map(make, range(seq, upto))
-            seq = upto
-        return frames
-
-    kept, upcoming, latest = {}, 0, None    # {(which one, its size): (packet, bytes)}
-
-    def next_frames(build, kinds):
+    def next_frames(build, kinds, values):
         """The frames of a batch. Each has the next addresses and ports, and a
         size of its own. ``build(n, size)`` makes the packet with the nth ones,
-        and after ``kinds`` packets they begin again. A packet is made once.
-        When there is no time for more new ones, the last one goes out again."""
-        nonlocal upcoming, latest
-        one_size = None if frame_type in ("Random", "IMIX") else next_frame_size(stream_data)
-        if kinds == 1 and one_size:
-            if latest is None:
-                pkt = build(0, None)
-                latest = pkt, bytes(pkt)
-            return frames_of(*latest, batch_size)
-        # Up to half of the time until all are made. When there are more than can
-        # be kept, that never ends, and the other streams need the time too.
-        until = time.perf_counter() + (
-            interval / 4 if len(kept) >= KEPT_PACKETS else max(interval / 2, 0.01))
-        frames, new = [], 0
-        while len(frames) < batch_size:
-            size = one_size or next_frame_size(stream_data)
-            one = kept.get((upcoming % kinds, size))
-            has_frames = one and (not flow_tracking_enabled
-                                  or (one[1], len(str(seq))) in ready)
-            if not has_frames and new and time.perf_counter() >= until:
-                frames += frames_of(*latest, 1)
-                continue
-            if one is None:
-                pkt = build(upcoming % kinds, size)
-                one = pkt, bytes(pkt)
-                if len(kept) >= KEPT_PACKETS:
-                    del kept[next(iter(kept))]      # the oldest one
-                kept[upcoming % kinds, size] = one
-            new += not has_frames
-            upcoming, latest = upcoming + 1, one
-            frames += frames_of(*one, 1)
+        ``values(n)`` says them, and after ``kinds`` packets they begin again."""
+        nonlocal seq, in_turn
+        if in_turn is None:
+            in_turn = FramesInTurn(
+                build, kinds, lambda: next_frame_size(stream_data),
+                frame_type in ("Random", "IMIX"), values,
+                number=flow_tracking_enabled and (lambda pkt, n: bytes(_append_sig_with_seq(
+                    pkt.copy(), stream_id, n, True, payload_pattern(stream_data)))),
+                marks=[lambda n: _whole_mark(stream_id, n), lambda n: _short_mark(stream_id, n)],
+                most=KEPT_PACKETS, clock=lambda: time.perf_counter())
+        frames = in_turn.next(batch_size, seq, interval)
+        if flow_tracking_enabled:
+            seq += batch_size
         return frames
 
-    def next_batch(build, kinds):
+    def next_batch(build, kinds, values=None):
         """next_frames(), or None: they can't be built, and the stream ends."""
         try:
-            return next_frames(build, kinds)
+            return next_frames(build, kinds, values)
         except Exception as e:
             logging.error(f"[TX] The packets of '{stream_name}' can't be built: {e}")
             stream_tracker.set_stream_field(
@@ -2764,12 +2720,15 @@ def generate_packets(stream_data, interface, stop_event):
         def build(n, size):
             return _apply_frame_size(
                 generate_rocev2_packet(stream_data, pkt_cfg=pkt_cfg, index=n)[0], stream_data, size)
+
+        def values(n):
+            return rocev2_values(stream_data, pkt_cfg, n)
         kinds = _different(*pkt_cfg.values())
 
         while not stop_event.is_set():
             next_round()
 
-            to_send = next_batch(build, kinds)
+            to_send = next_batch(build, kinds, values)
             if to_send is None:
                 return
             try:
@@ -2852,6 +2811,10 @@ def generate_packets(stream_data, interface, stop_event):
                 pasid_range[n % len(pasid_range)], stream_data, src_ip=one["src_ip"],
                 dst_ip=one["dst_ip"], src_ipv6=one["src_ipv6"], dst_ipv6=one["dst_ipv6"],
                 vlan_id=one["vlan_id"]), stream_data, size)
+
+        def values(n):
+            return {**_the_nth(pkt_cfg, n), "payload": uec_payload(
+                qp_range[n % len(qp_range)], pasid_range[n % len(pasid_range)], stream_data)}
         kinds = _different(*pkt_cfg.values(), qp_range, pasid_range)
 
         logging.info(f"[UEC] TX loop enter - QP range: {qp_start}-{qp_end}, PASID range: {pasid_start}-{pasid_end}, Spray: {enable_spray}")
@@ -2880,7 +2843,7 @@ def generate_packets(stream_data, interface, stop_event):
             
             next_round()
 
-            to_send = next_batch(build, kinds)
+            to_send = next_batch(build, kinds, values)
             if to_send is None:
                 return
             try:
@@ -2989,6 +2952,9 @@ def generate_packets(stream_data, interface, stop_event):
 
     def build(n, size):
         return build_generic_packet(stream_data, pkt_cfg, **_the_nth(pkt_cfg, n), size=size)
+
+    def values(n):
+        return _the_nth(pkt_cfg, n)
     kinds, batches = _different(*pkt_cfg.values()), 0
 
     # Use precise timing: track target time instead of fixed sleep
@@ -3021,7 +2987,7 @@ def generate_packets(stream_data, interface, stop_event):
         
         next_round()
 
-        to_send = next_batch(build, kinds)
+        to_send = next_batch(build, kinds, values)
         if to_send is None:
             return
 
