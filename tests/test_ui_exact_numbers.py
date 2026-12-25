@@ -115,6 +115,69 @@ def test_the_queues_of_the_dpdk_sender(numbers):
     assert knows() == UNKNOWN
 
 
+@pytest.fixture
+def queues(numbers):
+    """queues(second, names) -> what the server knows. In that second 10
+    packets of each of these queues came, and then tx_worker says its counts:
+    it has sent 10 on each of its 3 queues."""
+    sniffer, _count, knows = numbers(ONE)
+
+    def comes(second, names, dropped=0, tx_cores=3):
+        for n in range(10 * second, 10 * second + 10):
+            for queue in names:
+                sniffer.gets(dpdk_frame(ONE, n, 128, queue=queue))
+        numbers.tracker.worker_dropped("ngt0", ONE, dropped, tx_cores)
+        return knows()
+    return comes
+
+
+def test_a_queue_of_which_nothing_comes_any_more(queues):
+    """Its numbers do not say how many of its packets are missing."""
+    assert [queues(t, (0, 1, 2)) for t in range(3)] == [(30, 0), (60, 0), (90, 0)]
+    assert [queues(t, (0, 2)) for t in range(3, 8)][1:] == [UNKNOWN] * 4
+    # Nothing comes at all: the lost ones of queue 1 are still not known.
+    assert [queues(t, ()) for t in range(8, 12)] == [UNKNOWN] * 4
+    # Queue 1 lost 9 seconds, and the others 4.
+    assert queues(12, (0, 1, 2)) == (390, 170)
+
+
+def test_a_queue_of_which_nothing_has_come(queues):
+    assert [queues(t, (0, 2)) for t in range(6)][2:] == [UNKNOWN] * 4
+    assert queues(6, (0, 1, 2)) == (210, 60)
+
+
+def test_nothing_comes_for_a_while(queues):
+    """Of no queue: that is known when the next ones come. And they do not all
+    come between the same two counts of a slow sender."""
+    queues(0, (0, 1, 2))
+    assert [queues(t, ()) for t in range(1, 5)] == [(30, 0)] * 4
+    assert queues(5, (0, 1, 2)) == (180, 120)
+    seen = [queues(t, names) for t, names in enumerate(((0, 1), (2,), (0, 1), (2,)), 6)]
+    assert UNKNOWN not in seen
+
+
+def test_the_loss_of_a_stream_with_a_dead_queue(queues):
+    """It was a certain 0.00 % while a third of the packets was lost."""
+    pytest.importorskip("PyQt5")
+    from traffic_client.statistics_section import StreamLoss
+    loss, says, came, counts = StreamLoss("1"), [], 0, (0, 0)
+    for t in range(30):
+        names = (0, 2) if t >= 4 else (0, 1, 2)
+        expected, missing = queues(t, names)
+        came += 10 * len(names)
+        if t % 2:
+            counts = 30 * (t + 1), came
+        says.append(loss.read({
+            "started_at": "1", "status": "Running", "tx_rate": 30.0,
+            "dpdk_enable": True, "_asked_at": t, "seq_expected": expected,
+            "seq_missing": missing}, *counts)[:2])
+    assert says[3] == (0, True)
+    for t, (percent, sure) in enumerate(says[6:], 6):
+        real = 100 * (t - 3) / (3 * t + 3)
+        assert percent is None or percent > real / 2, t
+    assert says[-1][0] == pytest.approx(28.9, abs=6)
+
+
 STREAM = {
     "stream_id": ONE, "name": "s", "L3": "IPv4", "L4": "UDP", "rx_port": "ngt1",
     "flow_tracking_enabled": True, "frame_size": 128,
@@ -236,7 +299,7 @@ def test_a_recorded_stream_between_the_others(sender, tmp_path):
 
 
 def test_the_dpdk_sender_says_what_it_dropped(monkeypatch, tmp_path):
-    """tx_worker says it once a second, next to its count."""
+    """tx_worker says it once a second, next to its count and its queues."""
     from tests import test_stream_dpdk_sender_end as end
     said = []
     monkeypatch.setattr(gen.StreamTracker, "worker_dropped", lambda _s, *a: said.append(a))
@@ -244,11 +307,12 @@ def test_the_dpdk_sender_says_what_it_dropped(monkeypatch, tmp_path):
         returncode=1, stdout="", stderr=""))
     binary = tmp_path / "tx_worker"
     binary.write_text(end.WORKER.format(
-        python=sys.executable, seconds=0.2, at_end="").replace("tx=250 drop=0", "tx=250 drop=9"))
+        python=sys.executable, seconds=0.2, at_end="").replace(
+            "tx=250 drop=0 tx_cores=1", "tx=250 drop=9 frame=64 tx_cores=4"))
     binary.chmod(0o755)
     end.dpdk.run_stream(dict(end.STREAM), "ngt0", threading.Event(), gen.StreamTracker(),
                         tx_worker_bin=str(binary))
-    assert said == [("ngt0", "sender-end", 0), ("ngt0", "sender-end", 9)]
+    assert said == [("ngt0", "sender-end", 0, 0), ("ngt0", "sender-end", 9, 4)]
 
 
 # ---- what the server says ----

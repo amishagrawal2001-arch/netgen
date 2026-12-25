@@ -90,6 +90,8 @@ class NumbersSeen:
         self.came = 0               # different ones
         self.all_numbered = True    # no packet was counted without a number
         self.checked = None         # when tx_worker last said: nothing dropped
+        self.said = 0               # so often tx_worker has said its counts
+        self.rose = {}              # {queue: (sent, at which of these it was new)}
 
     def add(self, queue, number):
         """The caller has the lock, and has looked that it did not come yet."""
@@ -101,11 +103,20 @@ class NumbersSeen:
         sent = sum(self.sent.values())
         return sent, max(0, sent - self.came)
 
-    def worker_dropped(self, packets):
+    def worker_dropped(self, packets, queues=0):
         """tx_worker said how many packets it could not send. They have used
-        up numbers, and must not look lost."""
+        up numbers, and must not look lost. It says this once a second, and
+        each of its ``queues`` sends at least as often. When nothing comes of
+        one while others go on, nobody knows how many of it are missing."""
         with self.lock:
-            self.checked = self._now() if self.sent and not packets else None
+            self.said += 1
+            for queue in {b"%d" % n for n in range(queues)} | self.sent.keys():
+                sent = self.sent.get(queue, 0)
+                if queue not in self.rose or sent > self.rose[queue][0]:
+                    self.rose[queue] = sent, self.said
+            when = [said for _sent, said in self.rose.values()]
+            known = self.sent and not packets and max(when) - min(when) < 2
+            self.checked = self._now() if known else None
 
     def read(self):
         """(sent, missing), or None when the numbers do not tell it."""
@@ -389,11 +400,11 @@ class StreamTracker:
                     s["numbers"] = numbers
                     return
 
-    def worker_dropped(self, interface, stream_id, packets):
+    def worker_dropped(self, interface, stream_id, packets, queues=0):
         """See NumbersSeen.worker_dropped()."""
         row = self.find_stream_by_id(interface, stream_id)
         if row and row.get("numbers"):
-            row["numbers"].worker_dropped(packets)
+            row["numbers"].worker_dropped(packets, queues)
 
     # v0.5.380 (audit stream-gen T5): signal that RX-sniffer drain
     # + teardown is complete for `stream_id`. Called from the RX
