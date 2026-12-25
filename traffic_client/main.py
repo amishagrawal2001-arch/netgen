@@ -2045,8 +2045,8 @@ class TrafficGeneratorClient(
             # (ok, http_status, data_dict_or_text, error_msg)
             done = pyqtSignal(bool, int, object, str)
 
-            def __init__(self, url, parent=None):
-                super().__init__(parent)
+            def __init__(self, url):
+                super().__init__()
                 self._url = url
 
             def run(self):
@@ -2082,7 +2082,7 @@ class TrafficGeneratorClient(
         progress.setAutoReset(False)
         progress.show()
 
-        worker = _ClearAllWorker(server_url, self)
+        worker = _ClearAllWorker(server_url)
         # Permanent keepalive (dodges the PyQt5 5.15 GC race, see
         # _keepalive_worker docstring in menu_actions.py).
         if hasattr(self, "_keepalive_worker"):

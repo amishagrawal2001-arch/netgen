@@ -32,6 +32,8 @@ from PyQt5.QtWidgets import (
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from utils.qthread_keepalive import keep
+from utils.server_errors import request_error_reason, response_reason
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +51,8 @@ class _OrphanFetchThread(QThread):
 
     payload_ready = pyqtSignal(str, list)  # (server_url, orphans)
 
-    def __init__(self, server_url: str,
-                 *, timeout_s: float = 4.0,
-                 parent: Optional[QWidget] = None):
-        super().__init__(parent)
+    def __init__(self, server_url: str, *, timeout_s: float = 4.0):
+        super().__init__()
         self._url = server_url
         self._timeout_s = timeout_s
 
@@ -145,11 +145,13 @@ class OrphanChip(QLabel):
         for url in urls:
             if url in self._in_flight:
                 continue  # let the in-flight fetch land
-            thread = _OrphanFetchThread(url, parent=self)
+            # Never a child of the chip: a thread that still runs when its
+            # parent goes ends the client.
+            thread = _OrphanFetchThread(url)
+            keep(thread)
             thread.payload_ready.connect(self._on_payload)
             thread.finished.connect(
                 lambda u=url: self._in_flight.pop(u, None))
-            thread.finished.connect(thread.deleteLater)
             self._in_flight[url] = thread
             thread.start()
 

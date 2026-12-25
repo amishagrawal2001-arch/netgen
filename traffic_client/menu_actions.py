@@ -405,7 +405,6 @@ class TrafficGenClientMenuAction():
                     url, data, err
                 )
             )
-            w.setParent(self)
             # Keepalive — pattern from elsewhere in this file.
             if hasattr(self, "_keepalive_worker"):
                 self._keepalive_worker(w)
@@ -1416,8 +1415,6 @@ class TrafficGenClientMenuAction():
             # Create new worker if needed
             if not worker_exists or self._save_worker is None:
                 self._save_worker = SaveSessionWorker(self, protocol_data)
-                # CRITICAL: Set parent to ensure proper cleanup
-                self._save_worker.setParent(self)
                 # CRITICAL: Connect finished signal to our handler (NOT deleteLater - handle cleanup manually)
                 self._save_worker.finished.connect(self._on_save_finished)
                 self._save_worker.start()

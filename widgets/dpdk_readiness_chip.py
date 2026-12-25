@@ -34,6 +34,7 @@ from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt5.QtWidgets import QLabel, QWidget
 
 from utils.dpdk_orchestrator import with_true_iommu
+from utils.qthread_keepalive import keep
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +59,8 @@ class _DpdkStatusFetchThread(QThread):
     payload_ready = pyqtSignal(dict)
     failed = pyqtSignal(str)
 
-    def __init__(self, full_url: str, parent: Optional[QWidget] = None,
-                 *, timeout_s: float = 5.0):
-        super().__init__(parent)
+    def __init__(self, full_url: str, *, timeout_s: float = 5.0):
+        super().__init__()
         self._url = full_url
         self._timeout_s = timeout_s
 
@@ -179,15 +179,13 @@ class DpdkReadinessChip(QLabel):
         if self._fetch_in_flight is not None:
             return
 
-        thread = _DpdkStatusFetchThread(full_url, parent=self)
+        # Never a child of the chip: a thread that still runs when its
+        # parent goes ends the client.
+        thread = _DpdkStatusFetchThread(full_url)
+        keep(thread)
         thread.payload_ready.connect(self._on_async_payload)
         thread.failed.connect(self._on_async_failed)
-        # Self-cleanup. Both QThread cleanup AND clearing the dedup
-        # guard fire on the SAME `finished` signal — Qt delivers
-        # signal slots in connection order so deleteLater() runs
-        # after _clear_in_flight (which only touches the bool).
         thread.finished.connect(self._clear_in_flight)
-        thread.finished.connect(thread.deleteLater)
         self._fetch_in_flight = thread
         self._asked_url = url
         thread.start()
@@ -232,29 +230,10 @@ class DpdkReadinessChip(QLabel):
             self.refresh()      # the user picked another server meanwhile
 
     def stop(self) -> None:
-        """Stop the periodic poll and wait briefly for any in-flight
-        worker thread to finish. v0.4.7: previously stop() only
-        stopped the QTimer — any worker still running at chip
-        destruction time triggered Qt's "QThread destroyed while
-        still running" abort. Bounded 2-sec wait covers a normal
-        HTTP timeout; if the worker is stuck longer, we'd rather
-        emit one cleanup warning than block the app forever."""
+        """Stop the periodic poll. A request that still runs ends by
+        itself, it does not belong to the chip."""
         try:
             self._timer.stop()
-        except Exception:
-            pass
-        try:
-            t = self._fetch_in_flight
-            if t is not None:
-                # requestInterruption is advisory; the worker is just
-                # a one-shot HTTP fetch with a 5-sec request timeout,
-                # so we wait for natural completion. 2 sec is enough
-                # for a healthy fetch + comfortably under the 5-sec
-                # HTTP timeout for a stuck one.
-                if hasattr(t, "requestInterruption"):
-                    t.requestInterruption()
-                if hasattr(t, "wait"):
-                    t.wait(2000)
         except Exception:
             pass
 
