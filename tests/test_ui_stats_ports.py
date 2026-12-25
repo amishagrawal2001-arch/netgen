@@ -199,3 +199,19 @@ boot[C] = [0, 0]    # so there was no count of it before its stream
     assert out["two"][2:] == [DASH] * 3 and "Clear Stats" in out["why"]
     assert out["cleared"][2:] == ["10"] * 3 and not out["quiet"]
     assert out["hidden"][2:] == [DASH, DASH, None] and "hidden" in out["why_hidden"]
+
+
+def test_a_stream_that_had_ended_is_not_shown_running():
+    """The toggle sent a stop for it instead of a start."""
+    out = client("""
+seen = []
+for n in range(3):
+    stream_is("b2", "Running", 100 + n, run=2); look(); seen.append([dot("b1"), dot("b2")])
+# An older server lists it only when the other one has ended.
+stream_is("b3", "Stopped", 800, run=1); look(); say(seen=seen, late=dot("b3"))
+""", """
+stream_is("b2", "Running", 100, run=2); stream_is("b1", "Stopped", 700, run=1)
+STREAMS["TG 1 - Port: ens1f0np0"][0]["status"] = "running"      # when it was saved
+write_session()
+""")
+    assert out["seen"] == [["Stopped", "Running"]] * 3 and out["late"] == "Stopped"

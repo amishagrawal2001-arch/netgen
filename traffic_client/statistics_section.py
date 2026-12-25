@@ -2319,13 +2319,15 @@ class TrafficGenClientStatisticsSection():
                     self._stream_counter_history = prev
                 _tx_now = int(stream.get("tx_count", 0) or 0)
                 _rx_now = int(stream.get("rx_count", 0) or 0)
-                _prev_tx, _prev_rx = prev.get(sid_for_history, (0, 0)) if sid_for_history else (0, 0)
+                # At the first look nothing has advanced, whatever they say.
+                _first_look = sid_for_history not in prev
+                _prev_tx, _prev_rx = prev.get(sid_for_history, (_tx_now, _rx_now))
                 _counters_advanced = (
                     sid_for_history is not None
                     and (_tx_now > _prev_tx or _rx_now > _prev_rx)
                 )
-                # Update history for next poll (only when we saw a valid sid)
-                if sid_for_history:
+                # Update history for next poll (only what the server said)
+                if sid_for_history and server_status is not None:
                     prev[sid_for_history] = (_tx_now, _rx_now)
 
                 # v0.5.405 (audit stats-W1): operator-stop pinning.
@@ -2507,7 +2509,8 @@ class TrafficGenClientStatisticsSection():
                         # U2 hysteresis: server EXPLICITLY said stopped
                         # and counters didn't advance. Confirm this signal
                         # but don't flip red until we've seen N in a row.
-                        if _accumulate_stopped_signal():
+                        # The first look at a stream needs no second one.
+                        if _first_look or _accumulate_stopped_signal():
                             new_status = "stopped"
                             # v0.5.410 (audit stream-AA2): server
                             # has caught up and confirmed the sid

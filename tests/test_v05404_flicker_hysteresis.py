@@ -53,7 +53,7 @@ def test_u2_hysteresis_state_and_threshold():
     _idx = src.index("v0.5.404 (audit stats-U1 + U2)")
     # Window widened for v0.5.415 DD11 which grew
     # _accumulate_stopped_signal's body.
-    body = src[_idx:_idx + 8000]
+    body = src[_idx:_idx + 9500]
     # Per-sid confirm cache
     assert "_stopped_confirm_count" in body
     # Threshold = 3
@@ -61,6 +61,7 @@ def test_u2_hysteresis_state_and_threshold():
     # Both explicit-stopped and absent-from-stat_map branches
     # use the same _accumulate_stopped_signal gate.
     assert "def _accumulate_stopped_signal" in body
+    assert "if _first_look or _accumulate_stopped_signal():" in body
     assert "if _accumulate_stopped_signal():" in body
 
 
