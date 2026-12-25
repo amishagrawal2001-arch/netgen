@@ -28,6 +28,7 @@ import ipaddress
 from utils.address_increment import (
     can_be_an_address, increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac,
     numbered_name)
+from widgets.scroll_body import wheel_scrolls
 
 HINT_STYLE = "color: #6b7280; font-size: 11px;"
 WARNING_STYLE = "color: #b45309;"
@@ -128,6 +129,7 @@ class AddDeviceDialog(QDialog):
 
         # Set scroll content
         self.scroll_area.setWidget(self.scroll_content)
+        wheel_scrolls(self.scroll_area)
         self.main_layout.addWidget(self.scroll_area)
 
         # Add button box. Button label depends on mode: "Add Device"

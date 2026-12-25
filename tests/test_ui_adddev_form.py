@@ -5,7 +5,8 @@ import pytest
 
 from tests.adddev_dialog import APP, dialog, fill, shown
 
-from PyQt5.QtCore import QPoint  # noqa: E402
+from PyQt5.QtCore import QPoint, QPointF, Qt  # noqa: E402
+from PyQt5.QtGui import QWheelEvent  # noqa: E402
 from PyQt5.QtWidgets import QApplication, QCheckBox, QComboBox, QLabel, QLineEdit  # noqa: E402
 
 PROTOCOLS = ("bgp", "ospf", "isis", "dhcp", "rocev2", "vxlan")
@@ -104,6 +105,30 @@ def test_the_form_can_be_used_with_the_keyboard():
     assert 30 < len(places) < 100
     for (y, x), (next_y, next_x) in zip(places, places[1:]):
         assert next_y > y + 6 or (abs(next_y - y) <= 6 and next_x > x), (y, x, next_y, next_x)
+    box.close()
+
+
+def test_the_wheel_changes_no_value():
+    """It is for the form, but in a list that was clicked. (That the form
+    moves can't be seen here: Qt hands on only a real mouse's.)"""
+    box = on_screen(dialog(**EVERYTHING, increment_count=3), 1000, 730)
+
+    def wheel(field):
+        at = QPoint(5, 5)
+        turn = QWheelEvent(QPointF(at), QPointF(field.mapToGlobal(at)), QPoint(0, -120), QPoint(0, -120),
+                           Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False)
+        APP.sendEvent(field, turn)
+        return turn.isAccepted()
+    lists = [box.bgp_type_combo, box.dhcp_mode_combo, box.template_combo, box.mac_byte_combo]
+    for field in lists:
+        field.clearFocus()
+        assert not wheel(field) and field.currentIndex() == 0, field.toolTip()
+        assert not field.focusPolicy() & Qt.WheelFocus & ~Qt.StrongFocus
+    box.increment_count.clearFocus()
+    assert not wheel(box.increment_count) and box.increment_count.value() == 3
+    QApplication.setActiveWindow(box)
+    box.increment_count.setFocus()
+    assert wheel(box.increment_count) and box.increment_count.value() == 2
     box.close()
 
 
