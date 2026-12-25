@@ -175,3 +175,17 @@ def test_both_ways_of_a_pair_go_to_all():
     macs = [one["protocol_data"]["mac"] for one in (there, back)]
     assert [one["mac_destination_address"] for one in macs] == [BROADCAST] * 2
     assert [one["mac_source_address"][-1] for one in macs] == ["a", "b"]
+
+
+def test_custom_leaves_the_ports_of_a_preset():
+    """It set both to 0."""
+    out = run("""
+left("TG 0 - ens1f0np0")
+def look(d):
+    def ports(): return d.udp_source_port_field.text(), d.udp_destination_port_field.text()
+    d.udp_preset_combo.setCurrentText(next(name for name in d._UDP_PRESETS if name.startswith("DNS"))); got = [ports()]
+    d.udp_preset_combo.setCurrentText("Custom"); return got + [ports()]
+say(got=dialog(w.open_add_stream_dialog, look)[0])
+""")
+    dns, custom = out["got"]
+    assert dns[1] == "53" and custom == dns

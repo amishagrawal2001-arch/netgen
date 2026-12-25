@@ -14,8 +14,9 @@ from utils import dpdk_tx_worker as dpdk    # noqa: E402
 
 READY = {**INSTALLED, "interfaces": [NVIDIA], "tx_worker_long_frames": True}
 WINDOW = """
+from widgets.stream_dialog import WARN_STYLE
 def use(d, engine): d.engine_combo.setCurrentIndex(d.engine_combo.findData(engine)); pump(.05)
-def said(d): pump(.05); return d._engine_hint.text(), "#b45309" in d._engine_hint.styleSheet()
+def said(d): pump(.05); return d._engine_hint.text(), d._engine_hint.styleSheet() == WARN_STYLE
 def yellow(d): pump(.3); return "" if d._dpdk_not_ready_banner.isHidden() else d._dpdk_not_ready_banner.text()
 def ask(box): BOXES.append(["", box.windowTitle(), box.informativeText()]); return ANSWER[0]
 QMessageBox.exec_, ANSWER = ask, [QMessageBox.Cancel]
@@ -77,21 +78,36 @@ say(got=new(look, "TG 1 - ens1f0np0"), opened=opened, asked=[sum("/api/dpdk/stat
 
 # ---- a port that DPDK has ----
 
+def test_a_server_without_dpdk_sends_with_scapy():
+    """All that DPDK leaves out is sent then, so there is nothing to ask."""
+    out = run(WINDOW + """
+def look(d):
+    use(d, "dpdk"); d.ttl_field.setText("32"); pump(.3); got = [said(d)]
+    d.port_input.setText("TG 0 - ens1f0np0, TG 1 - ens1f0np0"); pump(.3); got.append(said(d)); d.port_input.setText("TG 0 - ens1f0np0"); return got, ok(d)
+say(got=new(look), boxes=BOXES)
+""", servers(NOTHING, READY))
+    (alone, two), saved = out["got"]
+    assert alone == ["Scapy sends this stream: DPDK can't be used on the server.", True]
+    assert two == ["DPDK does not send: TTL.", True]
+    assert saved and out["boxes"] == []
+
+
 def test_a_port_of_dpdk_is_named_where_the_engine_is_chosen():
     """Only Start said it."""
     out = run(WINDOW + """
 def look(d):
     got = [said(d)]; use(d, "dpdk"); got.append(said(d)); d.l4_tcp.setChecked(True); got.append(said(d))
-    d.port_input.setText("TG 0 - ens1f1np1"); use(d, "scapy"); return got + [said(d)]
+    use(d, "scapy"); got.append(said(d)); d.port_input.setText("TG 0 - ens1f1np1"); return got + [said(d)]
 say(got=new(look, "TG 0 - ens3f0"))
 """, """
 for one in SERVERS[0].answers["/api/interfaces"]:
     if one["name"] == "ens3f0": one.update(status="DPDK", operstate="unknown", dpdk=True, speed=0, mtu=0, mac_address="")
 """ + servers(READY, READY))
-    scapy, by_dpdk, tcp, other = out["got"]
+    scapy, by_dpdk, tcp, neither, other = out["got"]
     assert scapy == ["DPDK has ens3f0, so Scapy can't send there. Choose DPDK here, or unbind the card.", True]
     assert by_dpdk[1] is False
     assert tcp[0].startswith("This stream can't be sent on ens3f0, because DPDK has the card.") and "UDP-only" in tcp[0]
+    assert neither == ["DPDK has ens3f0, so Scapy can't send there. Unbind the card.", True]
     assert "slow" in other[0] and other[1] is False
 
 

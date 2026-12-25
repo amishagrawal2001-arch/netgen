@@ -40,7 +40,7 @@ from widgets.port_picker import HINT_STYLE, NOT_COUNTED, PortBox, PortField, Por
 from widgets.scroll_body import in_scroll_area
 
 MOST_IN_A_ROW = 65536       # addresses, ports or queue pairs of one stream that counts
-WARN_STYLE = "color: #b45309; font-size: 11px;"
+WARN_STYLE = "color: #c2680c; font-size: 11px;"    # on light and on dark
 _LIVE_OK_QSS  = ""  # Qt default — respects platform theme
 _LIVE_BAD_QSS = "QLineEdit { border: 1px solid #dc2626; border-radius: 2px; padding: 0 1px; }"
 
@@ -3661,7 +3661,7 @@ start endpoint pre-flights the engine decision and the GUI shows ONE
 end-of-batch dialog naming every affected stream + the reason. The
 Use-DPDK checkbox tooltip also spells out the supported envelope
 (IPv4 + UDP + ≤1 VLAN tag + no MPLS). <span class="where">Where:
-Stream Edit → Variable Fields → Use DPDK tooltip; warning dialog
+Add/Edit Stream → Engine tab → Send with; warning dialog
 fires after Start.</span></p>
 
 <h3><span class="ver new">0.2.76</span> DPDK readiness chip in the main status bar</h3>
@@ -6174,8 +6174,9 @@ class AddStreamDialog(QDialog):
         self._say(self._engine_hint, *(
             ("RDMA sends a test of its own: protocols, size and rate of this stream are not used.",)
             if engine == "rdma" else
-            (f"DPDK has {these(held)}, so Scapy can't send there. Choose DPDK here, or unbind the "
-             "card.", True) if engine == "scapy" and held else
+            (f"DPDK has {these(held)}, so Scapy can't send there. "
+             + ("Unbind the card." if cannot else "Choose DPDK here, or unbind the card."), True)
+            if engine == "scapy" and held else
             ("Scapy sends through the kernel, which is slow. Use DPDK for high rates.",)
             if engine == "scapy" else
             (f"This stream can't be sent on {these(held)}, because DPDK has the card. {cannot}.", True)
@@ -6219,10 +6220,15 @@ class AddStreamDialog(QDialog):
     def _dpdk_says(self, stream):
         """(why DPDK can't send this stream or None, what it would leave out),
         from the rules of the server"""
-        known = filter(None, (self._dpdk_status.get(split_port(port)[0]) for port in self.chosen_ports()))
-        return (dpdk_compatibility_check(
-            stream, long_frames=all(one.get("tx_worker_long_frames") for one in known)),
-            dpdk_leaves_out(stream))
+        from widgets.dpdk_readiness_chip import classify_dpdk_status
+        asked = [self._dpdk_status.get(split_port(port)[0]) for port in self.chosen_ports()]
+        known = [one for one in asked if one]
+        cannot = dpdk_compatibility_check(
+            stream, long_frames=all(one.get("tx_worker_long_frames") for one in known))
+        if not cannot and known and len(known) == len(asked) and all(
+                classify_dpdk_status(one)[0] == "red" for one in known):
+            cannot = "DPDK can't be used on the server"
+        return cannot, dpdk_leaves_out(stream)
 
     def _speed_of(self, port):
         """In Mbit/s, 0 when nobody knows it, None when it is not known yet"""
