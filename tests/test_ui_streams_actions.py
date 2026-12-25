@@ -101,7 +101,7 @@ def slow_to_end(worker):
 Worker.run = slow_to_end
 def save():
     d = app.activeModalWidget()
-    next(b for b in d.findChildren(QPushButton) if "Save" in b.text()).click()
+    d.buttons.button(QDialogButtonBox.Ok).click()
 QTimer.singleShot(1500, save)
 T.selectRow(0); w.edit_selected_stream(); pump(.7)
 say(top=model("b1")["pcap_stream"]["pcap_file_path"] == FILE)

@@ -64,7 +64,7 @@ say(start=sent("start"), stop=sent("stop"), same=json.dumps(model("a1")) == befo
 """)
     assert out["start"] == [] and out["stop"] == [] and out["same"]
     assert "edited" not in out and out["copied"] == 0
-    assert out["ids"] == [["a1"], [], ["b3"]]
+    assert out["ids"] == [["a1"], ["b3"]]       # Remove took the empty port away
 
 
 def test_the_enabled_tick_is_kept_and_reaches_the_right_stream():

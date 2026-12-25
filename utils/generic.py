@@ -295,10 +295,6 @@ def build_generic_packet(stream_data, pkt_cfg, vlan_id,
         except Exception:
             user_data = b""
 
-        if stream_data.get("flow_tracking_enabled"):
-            sig = f"[{stream_data.get('stream_id')}]".encode()
-            user_data = sig + user_data
-
         if user_data:
             pkt /= Raw(load=user_data)
 

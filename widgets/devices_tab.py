@@ -38,8 +38,8 @@ from utils.server_errors import (
     answer_warnings, applied_line, protocol_errors, request_error_reason, response_reason,
 )
 from .add_device_dialog import AddDeviceDialog
-from .l2_emulation_tab import no_server_text, server_name
-from .port_picker import PastePortDialog, Ports
+from .l2_emulation_tab import no_server_text
+from .port_picker import PastePortDialog, known_ports, port_key, show_port_too, tg_of
 # Audit MED #7: removed `from .unified_add_device_dialog import
 # UnifiedAddDeviceDialog`. The class was imported here but never
 # instantiated anywhere in the codebase, and its form contained
@@ -9165,58 +9165,16 @@ class DevicesTab(QWidget):
             logger.debug(f"[PREFLIGHT] dots: {exc}")
 
     def _tg_of(self, server):
-        """"TG 0" for a server in the server tree."""
-        tree = self.main_window.server_tree
-        servers = getattr(self.main_window, "server_interfaces", None) or []
-        index = tree.indexOfTopLevelItem(server)
-        if 0 <= index < len(servers):
-            return f"TG {servers[index].get('tg_id', '0')}"
-        # update_server_tree() shows it in a widget, not in the item
-        widget = tree.itemWidget(server, 0)
-        label = widget.findChild(QLabel) if widget else None
-        return (label.text().strip() if label else "") or server.text(0).strip()
+        return tg_of(self.main_window, server)
 
     def _port_key(self, item):
-        """"TG 0 - ens1" for a port in the server tree, "" for a server."""
-        server = item.parent()
-        if server is None:
-            return ""
-        tg_id, port = self._tg_of(server), item.text(0).replace("• ", "").strip()
-        return f"{tg_id} - {port}" if tg_id and port else ""
+        return port_key(self.main_window, item)
 
     def _known_ports(self, of=""):
-        """What the server tree has now, for a dialog that asks for a port. The
-        server that is selected there comes first, or that of the port `of`."""
-        tree = self.main_window.server_tree
-        servers = list(map(tree.topLevelItem, range(tree.topLevelItemCount())))
-        selected = {self._tg_of(item.parent() or item) for item in tree.selectedItems()}
-        if " - " in of:
-            selected = {of.partition(" - ")[0].strip()}
-        elif not selected and len(servers) == 1:
-            selected = {self._tg_of(servers[0])}
-        found, its_ports = [], []
-        for server in sorted(servers, key=lambda one: self._tg_of(one) not in selected):
-            ports = []
-            for port in map(server.child, range(server.childCount())):
-                key, tip = self._port_key(port), port.toolTip(0)
-                state = "down" if tip.endswith(" - Down") else "server offline" if "offline" in tip else ""
-                ports.append((key.partition(" - ")[2], state, port.icon(0)))
-                its_ports += [key] if port.isSelected() else []
-            tg = self._tg_of(server)
-            name = server_name(self.main_window, server.text(1)) if server.text(1) else tg
-            found.append((tg.replace("TG ", ""), name, ports))
-        return Ports(found, its_ports, home=selected.pop().replace("TG ", "") if len(selected) == 1 else "")
+        return known_ports(self.main_window, of)
 
     def _show_port_too(self, iface):
-        """The table has only the devices of the ports that are selected in
-        the server tree: select this one with them. (All devices, when none is.)"""
-        tree = getattr(self.main_window, "server_tree", None)
-        if not tree or not any(map(self._port_key, tree.selectedItems())):
-            return
-        for server in map(tree.topLevelItem, range(tree.topLevelItemCount())):
-            for port in map(server.child, range(server.childCount())):
-                if self._port_key(port) == iface:
-                    port.setSelected(True)
+        show_port_too(self.main_window, iface)
 
     def _show_new_devices(self, devices):
         """The table shows and selects them, so that Apply takes them. Returns

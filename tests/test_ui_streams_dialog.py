@@ -14,7 +14,7 @@ def fill(open_it, change):
         if d is None:
             return QTimer.singleShot(20, go)
         change(d)
-        [b for b in d.findChildren(QPushButton) if "Save" in b.text()][0].click()
+        d.buttons.button(QDialogButtonBox.Ok).click()
         closed.append(not d.isVisible())
         if d.isVisible():
             d.reject()

@@ -64,7 +64,7 @@ def generate_uec_rocev2_packet(src_mac, dst_mac, qp, pasid, stream_data, src_ip=
         rocev2_stream_data["protocol_data"]["rocev2"].update(roce_cfg)
         # Build RoCEv2 payload (BTH header)
         rocev2_blob = build_rocev2_payload(rocev2_stream_data)
-        base_payload += b"\n" + rocev2_blob
+        base_payload += b"\n" + rocev2_blob + b"\n"
 
     # Build L2
     if vlan_id > 0:
@@ -99,8 +99,6 @@ def generate_uec_rocev2_packet(src_mac, dst_mac, qp, pasid, stream_data, src_ip=
                   tos=tos)
         pkt /= UDP(sport=12345, dport=4791)
 
-    # Append signature (if your RX counter relies on it)
-    sig = f"[{stream_data.get('stream_id')}]".encode()
-    pkt /= Raw(load=base_payload + sig)
+    pkt /= Raw(load=base_payload)
 
     return pkt

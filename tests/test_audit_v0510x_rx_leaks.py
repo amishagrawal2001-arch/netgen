@@ -67,7 +67,7 @@ def test_auto_start_runs_after_duplicate_name_check():
         "_maybe_start_dpdk_rx_for_stream(\n                stream_id=stream_id"
     )
     dup_name_check_pos = _SERVER_SRC.find(
-        "existing_by_name = stream_tracker.find_streams_by_name"
+        "stream_tracker.find_streams_by_name(\n                interface_name"
     )
     assert auto_start_pos > dup_name_check_pos, (
         "rx_worker auto-spawn must come AFTER the duplicate-by-name "
@@ -83,11 +83,10 @@ def test_auto_start_runs_after_rdma_short_circuit():
     auto_start_pos = _SERVER_SRC.find(
         "_maybe_start_dpdk_rx_for_stream(\n                stream_id=stream_id"
     )
-    # The RDMA short-circuit ends with a `return jsonify(...)` block
-    # whose preceding "actual_engine": "rdma"` marker is a stable
-    # anchor.
+    # The RDMA short-circuit ends with a `continue` after its answer
+    # was added to the list.
     rdma_return_pos = _SERVER_SRC.find(
-        '"actual_engine": "rdma",\n                    })'
+        "else started_streams).append(rdma_result)\n                    continue"
     )
     assert rdma_return_pos > 0, "RDMA short-circuit return not found"
     assert auto_start_pos > rdma_return_pos, (

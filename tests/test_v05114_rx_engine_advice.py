@@ -81,19 +81,33 @@ def test_advice_endpoint_returns_scapy_on_bifurcated():
     assert "Mellanox" in body["reason"]
 
 
-def test_advice_endpoint_returns_dpdk_on_normal_nic():
-    """Standard non-Mellanox NIC → recommended=dpdk."""
+def _advice_on_normal_nic(receiver="/usr/local/bin/rx_worker", pages=1024):
     from run_tgen_server import app
     with patch(
         "utils.nic_counters.is_mellanox_bifurcated_kernel",
         return_value=False,
-    ):
+    ), patch(
+        "utils.dpdk_rx_worker._resolve_rx_worker_bin", return_value=receiver,
+    ), patch("utils.hugepages.for_dpdk", return_value=(pages, "2 MB")):
         with app.test_client() as c:
             r = c.get("/api/interfaces/eth0/rx_engine_advice")
     assert r.status_code == 200
-    body = r.get_json()
+    return r.get_json()
+
+
+def test_advice_endpoint_returns_dpdk_on_normal_nic():
+    """Standard non-Mellanox NIC → recommended=dpdk."""
+    body = _advice_on_normal_nic()
     assert body["recommended"] == "dpdk"
     assert body["bifurcated_mellanox"] is False
+
+
+def test_advice_endpoint_returns_scapy_when_dpdk_is_not_ready():
+    """Without the receiver program or huge pages each start fell back."""
+    body = _advice_on_normal_nic(receiver=None)
+    assert body["recommended"] == "scapy" and "not installed" in body["reason"]
+    body = _advice_on_normal_nic(pages=0)
+    assert body["recommended"] == "scapy" and "huge pages" in body["reason"]
 
 
 def test_advice_endpoint_rejects_path_traversal():
@@ -110,10 +124,11 @@ def test_advice_endpoint_rejects_path_traversal():
             )
 
 
-def test_dialog_defaults_rx_engine_to_recommended_on_add(qapp, monkeypatch):
+def test_dialog_defaults_rx_engine_to_recommended_on_add(qapp, monkeypatch, asks_at_once):
     """v0.5.114: Add Stream (no saved rx_engine) → combo defaults
-    to whatever the server recommends. Test path is normal NIC →
-    recommends 'dpdk' → combo set to dpdk on dialog open."""
+    to whatever the server recommends for the card that receives, when
+    DPDK sends and the loss is measured. A plain stream does not get a
+    DPDK receiver that nobody chose."""
     from widgets.stream_dialog import AddStreamDialog
 
     def _fake_get(url, *a, **kw):
@@ -134,18 +149,30 @@ def test_dialog_defaults_rx_engine_to_recommended_on_add(qapp, monkeypatch):
         stream_data=None,
         server_interfaces=[{
             "tg_id": "0",
-            "address": "http://1.1.1.1:5050",
+            "address": "http://192.0.2.1:5050",
             "online": True,
         }],
     )
+    asked = []
+    monkeypatch.setattr("requests.get", lambda url, **kw: asked.append(url) or _fake_get(url))
     try:
         d.populate_stream_fields({})  # Add path — no saved data
+        assert d.rx_engine_combo.currentData() == "scapy"
+        d.engine_combo.setCurrentIndex(d.engine_combo.findData("dpdk"))
+        assert d.rx_engine_combo.currentData() == "scapy", "nothing is counted"
+        assert not [url for url in asked if "rx_engine_advice" in url]
+        d.rx_port_dropdown.addItem("TG 0 - eth1", "TG 0 - Port: eth1")
+        d.rx_port_dropdown.setCurrentText("TG 0 - eth1")
         assert d.rx_engine_combo.currentData() == "dpdk"
+        assert [url[-33:] for url in asked if "rx_engine_advice" in url] == [
+            "/interfaces/eth1/rx_engine_advice"]
+        d.flow_tracking_checkbox.click()
+        assert d.rx_engine_combo.currentData() == "scapy"
     finally:
         d.deleteLater()
 
 
-def test_dialog_respects_explicit_rx_engine_on_edit(qapp, monkeypatch):
+def test_dialog_respects_explicit_rx_engine_on_edit(qapp, monkeypatch, asks_at_once):
     """Edit path: stream_data has explicit rx_engine="scapy" →
     combo MUST stay at scapy even if server recommends dpdk.
     Operator's choice wins."""
@@ -168,7 +195,7 @@ def test_dialog_respects_explicit_rx_engine_on_edit(qapp, monkeypatch):
         stream_data={"rx_engine": "scapy"},
         server_interfaces=[{
             "tg_id": "0",
-            "address": "http://1.1.1.1:5050",
+            "address": "http://192.0.2.1:5050",
             "online": True,
         }],
     )
@@ -180,7 +207,7 @@ def test_dialog_respects_explicit_rx_engine_on_edit(qapp, monkeypatch):
 
 
 def test_dialog_warning_chip_when_overriding_bifurcated_recommendation(
-    qapp, monkeypatch,
+    qapp, monkeypatch, asks_at_once,
 ):
     """Operator on Mellanox bifurcated NIC sets rx_engine=DPDK
     → server recommends scapy → red warning chip surfaces with
@@ -204,12 +231,14 @@ def test_dialog_warning_chip_when_overriding_bifurcated_recommendation(
         stream_data=None,
         server_interfaces=[{
             "tg_id": "0",
-            "address": "http://1.1.1.1:5050",
+            "address": "http://192.0.2.1:5050",
             "online": True,
         }],
     )
     d.show()
     try:
+        d.rx_port_dropdown.addItem("TG 0 - ens2f1np1", "TG 0 - Port: ens2f1np1")
+        d.rx_port_dropdown.setCurrentText("TG 0 - ens2f1np1")
         # Manually override to DPDK (against recommendation)
         idx = d.rx_engine_combo.findData("dpdk")
         d.rx_engine_combo.setCurrentIndex(idx)

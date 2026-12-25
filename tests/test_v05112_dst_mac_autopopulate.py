@@ -13,9 +13,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+
+pytestmark = pytest.mark.usefixtures("asks_at_once")
 
 
 def _make_dialog(qapp, **kw):
@@ -26,7 +30,7 @@ def _make_dialog(qapp, **kw):
         stream_data=None,
         server_interfaces=[{
             "tg_id": "0",
-            "address": "http://1.1.1.1:5050",
+            "address": "http://192.0.2.1:5050",
             "online": True,
         }],
         **kw,
@@ -37,7 +41,7 @@ def test_dst_auto_button_exists(qapp):
     d = _make_dialog(qapp)
     try:
         assert hasattr(d, "mac_destination_auto_btn")
-        assert d.mac_destination_auto_btn.text() == "Auto"
+        assert d.mac_destination_auto_btn.text() == "Use port MAC"
     finally:
         d.deleteLater()
 
@@ -54,19 +58,19 @@ def test_dst_auto_uses_rx_port_dropdown_selection(qapp, monkeypatch):
         d.rx_port_dropdown.addItem("TG 0 - Port: ens2f1np1")
         d.rx_port_dropdown.setCurrentIndex(0)
 
-        captured = {}
+        asked = []
         class _R:
             ok = True
             def json(self):
                 return {"mac_address": "5c:25:73:3f:30:57"}
         def _capture_get(url, *a, **kw):
-            captured["url"] = url
+            asked.append(url)
             return _R()
         monkeypatch.setattr("requests.get", _capture_get)
 
         d._on_autopopulate_dst_mac()
 
-        assert "/api/interfaces/ens2f1np1/mac" in captured["url"]
+        assert "/api/interfaces/ens2f1np1/mac" in asked[0]
         assert d.mac_destination_address.text() == "5c:25:73:3f:30:57"
     finally:
         d.deleteLater()
@@ -125,25 +129,23 @@ def test_dst_auto_does_not_set_when_server_returns_zero_mac(qapp, monkeypatch):
         d.deleteLater()
 
 
-def test_resolve_rx_iface_handles_various_formats(qapp):
+def test_chosen_rx_handles_various_formats(qapp):
     """Sanity check the iface-name parser across the formats
     that show up in different code paths (canonical, legacy,
     bare iface)."""
     d = _make_dialog(qapp)
     try:
         cases = [
-            ("TG 0 - Port: ens2f1np1", "ens2f1np1"),
-            ("TG 12 - Port: enp24s0f0np0", "enp24s0f0np0"),
-            ("ens5", "ens5"),
-            ("Same as TX Port", "ens2f0np0"),  # = tx iface
+            ("TG 0 - Port: ens2f1np1", "TG 0 - ens2f1np1"),
+            ("TG 12 - Port: enp24s0f0np0", "TG 12 - enp24s0f0np0"),
+            ("ens5", "TG 0 - ens5"),
+            ("ens2f0np0", "Same as TX Port"),
+            ("Same as TX Port", "Same as TX Port"),
         ]
         for ui_text, expected in cases:
             d.rx_port_dropdown.clear()
             d.rx_port_dropdown.addItem(ui_text)
             d.rx_port_dropdown.setCurrentIndex(0)
-            assert d._resolve_rx_iface_name() == expected, (
-                f"input {ui_text!r} → {d._resolve_rx_iface_name()!r}, "
-                f"expected {expected!r}"
-            )
+            assert d.chosen_rx() == expected, ui_text
     finally:
         d.deleteLater()

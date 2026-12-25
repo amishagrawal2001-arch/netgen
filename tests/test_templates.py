@@ -531,22 +531,14 @@ def test_add_stream_dialog_default_height_fits_tallest_tab(qapp):
     """v0.3.11 visibility + compaction: default height sized for
     the tallest tab's content (Protocol Data at sizeHint=465) plus
     tab bar / template combo / button bar / margins = ~617 px
-    minimum. 640 default gives a small buffer; 720 left 130+ px
-    of dead stretch space at the bottom. Pin both floor and
-    ceiling so future drift can't bring back either bug
-    (too-short = clipped, too-tall = wasted space)."""
+    minimum. It is as high as Add Device, so that the table of four
+    ports fits, but never higher than the screen: the buttons would
+    be below its edge."""
     from widgets.stream_dialog import AddStreamDialog
     dlg = AddStreamDialog(parent=None, stream_data={"stream_id": "u"})
-    h = dlg.size().height()
-    assert h >= 620, (
-        f"Dialog default height {h} too short — Protocol Data tab "
-        f"content (sizeHint ~465 + ~150 chrome) will overflow."
-    )
-    assert h <= 700, (
-        f"Dialog default height {h} too tall — visible dead "
-        f"absorber stretch wastes screen space; compact-pass "
-        f"target is ~640."
-    )
+    room = dlg.screen().availableGeometry().height() - 80
+    assert dlg.size().height() == min(760, room)
+    assert 620 <= 760 <= dlg.maximumSize().height()
     assert dlg.maximumSize().height() >= 900, (
         f"Dialog max height {dlg.maximumSize().height()} too short — "
         f"operator can't grow dialog enough on small screens."

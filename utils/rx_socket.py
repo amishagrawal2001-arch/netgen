@@ -17,12 +17,16 @@ from ctypes import byref
 
 from scapy.sessions import DefaultSession
 
-ROOM = 8 << 20              # bytes, for libpcap 32 blocks
+# Bytes for one socket, for libpcap 32 blocks, while so many are open. Linux
+# keeps this memory for it, so with hundreds of streams each one gets less.
+ROOM = 8 << 20
+LESS_ROOM = ((32, ROOM), (128, 2 << 20), (float("inf"), 512 << 10))
 AT_ONCE = 1000              # packets, then it looks whether it has to stop
 _SO_RCVBUFFORCE = 33        # root may pass the limit net.core.rmem_max
 _SOL_PACKET, _PACKET_STATISTICS = 263, 6
 
 _here = threading.local()   # .room: for the socket that this thread opens
+_open = set()               # the ids of the open sockets
 
 
 class Frame:
@@ -123,7 +127,8 @@ def roomy_socket(opened):
         def __init__(self, *args, **kwargs):
             self._lock = threading.Lock()
             self._left_out = self._before = self._behind = 0
-            _here.room = ROOM
+            _here.room = room = next(
+                size for sockets, size in LESS_ROOM if len(_open) < sockets)
             try:
                 super().__init__(*args, **kwargs)
             finally:
@@ -133,7 +138,7 @@ def roomy_socket(opened):
             else:
                 for option in (_SO_RCVBUFFORCE, socket.SO_RCVBUF):
                     try:
-                        self.ins.setsockopt(socket.SOL_SOCKET, option, ROOM)
+                        self.ins.setsockopt(socket.SOL_SOCKET, option, room)
                         break
                     except OSError:
                         continue
@@ -141,6 +146,7 @@ def roomy_socket(opened):
             # stream has not sent anything yet.
             self._look()
             self._before = self._left_out
+            _open.add(id(self))
             opened.append(self)
 
         def recv(self, *args, **kwargs):
@@ -192,6 +198,7 @@ def roomy_socket(opened):
                         self._look()
                     except Exception:
                         pass            # it could not be opened
+                _open.discard(id(self))
                 super().close()
 
     return RoomySocket

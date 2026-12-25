@@ -148,6 +148,22 @@ def test_libpcap_gets_room_before_it_opens_and_only_for_the_receiver(monkeypatch
     assert opened == [one]
 
 
+def test_hundreds_of_receivers_do_not_take_all_memory(running, monkeypatch):
+    """Up to 500 streams can send, and one with a VLAN has two sockets."""
+    monkeypatch.setattr(rx_socket, "_open", set())
+    running()                       # chooses the plain socket
+    roomy = rx_socket.roomy_socket([])
+    many = [roomy() for _ in range(130)]
+    rooms = [one.ins.asked[-1][1] >> 10 for one in many]
+    # The first one is that of running().
+    assert rooms == [8192] * 31 + [2048] * 96 + [512] * 3
+    assert sum(rooms) + 870 * 512 < 1 << 20         # KB: under 1 GB with 1000
+    for one in many:
+        one.close()
+        one.close()
+    assert roomy().ins.asked[-1][1] == 8 << 20      # there is room again
+
+
 def test_what_libpcap_left_out_is_known_after_the_end(monkeypatch):
     left_out = [40]                     # before the filter was set
 

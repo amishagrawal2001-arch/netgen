@@ -13,7 +13,7 @@ say(tips=[T.item(row(s), 1).toolTip() for s in ("a1", "b1")],
 """)
     assert out["tips"] == [f"TG {n} - ens1f0np0  ({out['urls'][n]})"
                            for n in (0, 1)]
-    assert out["texts"] == ["ens1f0np0"] * 2
+    assert out["texts"] == ["TG 0 - ens1f0np0", "TG 1 - ens1f0np0"]
 
 
 def test_a_stream_that_the_server_did_not_stop_is_shown_as_running():

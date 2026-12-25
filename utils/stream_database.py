@@ -459,8 +459,11 @@ class StreamDatabase:
                 (tx_count, rx_count, tx_count, rx_count, rx_engine, bool(rx_too_slow),
                  now, now, stream_id))
 
-    def start_again(self, stream_id: str) -> None:
-        """The stream is restarted with the same id: it counts from 0."""
+    def start_again(self, stream_id: str, interface: Optional[str] = None,
+                    rx_interface: Optional[str] = None,
+                    flow_tracking_enabled: Optional[bool] = None) -> None:
+        """The stream is restarted with the same id: it counts from 0. It can
+        be on other ports now."""
         now = datetime.now(timezone.utc).isoformat()
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
@@ -468,8 +471,12 @@ class StreamDatabase:
                 "updated_at = ?, last_update = ?, stopped_at = NULL, "
                 "tx_count = 0, rx_count = 0, last_tx_count = 0, "
                 "last_rx_count = 0, tx_rate = 0.0, rx_rate = 0.0, "
-                "rx_engine = NULL, rx_too_slow = FALSE WHERE stream_id = ?",
-                (now, now, now, stream_id))
+                "rx_engine = NULL, rx_too_slow = FALSE, interface = COALESCE(?, interface), "
+                "rx_interface = COALESCE(?, rx_interface), "
+                "flow_tracking_enabled = COALESCE(?, flow_tracking_enabled) "
+                "WHERE stream_id = ?",
+                (now, now, now, interface, rx_interface, flow_tracking_enabled,
+                 stream_id))
 
     def stop_stream(self, stream_id: str) -> bool:
         """
