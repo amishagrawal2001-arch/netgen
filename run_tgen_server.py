@@ -2858,6 +2858,9 @@ def restart_stream():
     interface = port.split("Port:")[-1].strip()
     restarted_streams = []
 
+    # As in Stop, all of them end together: one after another they took longer
+    # than the client waits.
+    to_start, to_end = [], []
     for stream_data in streams:
         stream_id = stream_data.get("stream_id")
         stream_name = stream_data.get("name", "Unnamed")
@@ -2865,66 +2868,30 @@ def restart_stream():
         if not stream_id:
             logging.warning(f"Missing stream_id for stream '{stream_name}'. Skipping.")
             continue
+        to_start.append(stream_data)
 
-        # 🛑 Stop previous stream(s)
         # First try by stream_id (most reliable)
         existing = stream_tracker.find_stream_by_id(interface, stream_id)
         if existing:
-            logging.info(f"Stopping stream {stream_id} on {interface} (found by stream_id)")
-            existing["stop_event"].set()
-            
-            # Wait for the thread to actually finish (with timeout)
-            future = existing.get("future")
-            if future:
-                logging.info(f"⏳ Waiting for thread to finish for stream {stream_id}...")
-                try:
-                    future.result(timeout=5.0)
-                    logging.info(f"✅ Thread completed for stream {stream_id}")
-                except Exception as e:
-                    logging.warning(f"⚠️ Thread for stream {stream_id} did not complete within timeout: {e}")
-            
-            # Wait a brief moment for RX sniffer cleanup if flow tracking was enabled
-            if existing.get("flow_tracking_enabled") and existing.get("rx_interface") != interface:
-                import time
-                time.sleep(0.5)  # Brief delay to allow sniffer cleanup thread to unregister
-            
-            stream_tracker.remove_stream_by_id(interface, stream_id, only=existing)
+            rows = [existing]
         else:
             # Fallback: try to find by name (in case stream_id changed or doesn't match)
             logging.warning(f"Stream {stream_id} not found on {interface}, trying to find by name '{stream_name}'")
-            streams_by_name = stream_tracker.find_streams_by_name(interface, stream_name)
-            if streams_by_name:
-                logging.info(f"Found {len(streams_by_name)} stream(s) with name '{stream_name}' on {interface}, stopping all")
-                for s in streams_by_name:
-                    actual_stream_id = s.get("stream_id")
-                    logging.info(f"Stopping stream {actual_stream_id} (name: '{stream_name}') on {interface}")
-                    s["stop_event"].set()
-                    
-                    # Wait for the thread to actually finish (with timeout)
-                    future = s.get("future")
-                    if future:
-                        try:
-                            future.result(timeout=5.0)
-                            logging.info(f"✅ Thread completed for stream {actual_stream_id}")
-                        except Exception as e:
-                            logging.warning(f"⚠️ Thread for stream {actual_stream_id} did not complete within timeout: {e}")
-                    
-                    # Wait for RX sniffer cleanup if needed
-                    if s.get("flow_tracking_enabled") and s.get("rx_interface") != interface:
-                        import time
-                        time.sleep(0.5)
-                    
-                    # Remove each stream
-                    stream_tracker.remove_stream_by_id(interface, actual_stream_id, only=s)
-                
-                # Wait a bit longer to ensure threads have stopped
-                import time
-                time.sleep(0.5)
-            else:
+            rows = stream_tracker.find_streams_by_name(interface, stream_name)
+            if not rows:
                 logging.warning(f"No stream found with stream_id {stream_id} or name '{stream_name}' on {interface}")
+        _tell_to_end(rows)
+        to_end.extend(rows)
 
+    # 🛑 Stop previous stream(s)
+    give_up_at = time.monotonic() + 8.0
+    for row in to_end:
+        logging.info(f"Stopping stream {row['stream_id']} on {interface} to restart it")
+        _wait_for_end_of_stream(row, give_up_at)
+
+    for stream_data in to_start:
+        stream_id = stream_data["stream_id"]
         # 🚀 Restart using updated data
-        stream_data["stream_id"] = stream_id  # Reuse existing ID
         rx_interface = _rx_interface_of(stream_data, interface)
         _maybe_start_dpdk_rx_for_stream(    # the one it had has ended with it
             stream_id=stream_id, rx_interface=rx_interface, stream_data=stream_data)
@@ -3483,6 +3450,14 @@ def start_traffic():
         "started_streams": started_streams
     }), 200
 
+def _tell_to_end(streams):
+    for stream in streams:
+        if stream.get("stop_event"):
+            stream["stop_event"].set()
+        if stream.get("future"):
+            stream["future"].cancel()       # one that still waits for a free thread
+
+
 def _wait_for_end_of_stream(stream, give_up_at):
     """Wait for a stream that was told to stop. When it does not end by
     itself, end its sender and take it out of the tracker."""
@@ -3621,11 +3596,7 @@ def stop_traffic():
             elif stream_name:
                 logging.warning(f"❌ Stream ID '{stream_id}' not found, trying to find by name '{stream_name}' on interface '{interface}'")
                 rows = stream_tracker.find_streams_by_name(interface, stream_name)
-        for row in rows:
-            if row.get("stop_event"):
-                row["stop_event"].set()
-            if row.get("future"):
-                row["future"].cancel()      # one that still waits for a free thread
+        _tell_to_end(rows)
         found.append(rows)
     give_up_at = time.monotonic() + 8.0     # the client waits 15 s for the answer
 

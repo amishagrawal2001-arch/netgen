@@ -197,6 +197,30 @@ def test_a_restarted_stream_has_a_receiver_and_counts_from_0(lab):
     assert lab.shown("a") == (1500, 1500, "dpdk", "Stopped")
 
 
+def test_restarted_streams_end_side_by_side(lab):
+    """After Apply in the client, which waited 8 s for the answer."""
+    names = "a", "b", "c"
+    lab.start(*names, ends_in=1)
+    first = {w["pid"] for w in manager.registry().list()}
+    began = time.monotonic()
+    said = lab.ask("/api/traffic/restart", {
+        "port": "TG 0 - Port: ngt0", "streams": [lab.stream(n) for n in names]})
+    assert time.monotonic() - began < 6
+    assert [(s["stream_id"], s["status"]) for s in said["restarted_streams"]] == [
+        (n, "started") for n in names]
+    assert not first & {w["pid"] for w in manager.registry().list()}
+    lab.wait(lambda: {lab.shown(n) for n in names} == {(0, 1000, "dpdk", "Running")})
+
+
+def test_a_restart_ends_the_stream_that_had_this_name(lab):
+    """The stream has a new id since it was started."""
+    lab.start("a")
+    lab.ask("/api/traffic/restart", {"port": "TG 0 - Port: ngt0", "streams": [
+        {**lab.stream("a"), "stream_id": "new"}]})
+    assert server.stream_tracker.active_keys() == {("ngt0", "new")}
+    assert lab.shown("a") == (1500, 1500, "dpdk", "Stopped")
+
+
 def test_a_stream_that_is_started_again_has_no_old_receiver_count(lab):
     lab.start("a")
     lab.stop("a")
