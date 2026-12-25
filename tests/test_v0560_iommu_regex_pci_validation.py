@@ -31,54 +31,14 @@ def _src() -> str:
     return _SERVER.read_text()
 
 
-def test_iommu_uses_word_boundary_regex():
-    """The `iommu_param` presence check must use word boundaries,
-    not bare substring."""
-    src = _src()
-    # The dpdk_iommu handler.
-    m = re.search(
-        r"def dpdk_configure_iommu\(\)[\s\S]+?(?=\n@app\.route|\ndef [a-z_])",
-        src,
-    )
-    assert m
-    body = m.group(0)
-    # Forbidden pattern: `iommu_param not in current_cmdline`.
-    assert not re.search(
-        r"iommu_param\s+not\s+in\s+current_cmdline",
-        body,
-    ), (
-        "/api/dpdk/iommu still uses substring `iommu_param not in "
-        "current_cmdline` — duplicates accumulate."
-    )
-    # Required: word-boundary regex.
-    assert re.search(
-        r"re\.search\([\s\S]{0,80}?\\b[\s\S]{0,30}?iommu_param",
-        body,
-    ) or re.search(
-        r"re\.escape\(iommu_param\)",
-        body,
-    ), (
-        "/api/dpdk/iommu doesn't use \\b-anchored regex against "
-        "iommu_param — substring false-positives still possible."
-    )
-
-
-def test_iommu_pt_check_uses_word_boundary():
-    """The 'is iommu=pt already present' check must also be
-    word-boundary anchored."""
-    src = _src()
-    m = re.search(
-        r"def dpdk_configure_iommu\(\)[\s\S]+?(?=\n@app\.route|\ndef [a-z_])",
-        src,
-    )
-    body = m.group(0)
-    # Look for `re.search(r'\biommu=pt\b'`.
-    assert re.search(
-        r"re\.search\(r['\"]\\biommu=pt\\b['\"]",
-        body,
-    ), (
-        "iommu=pt presence check not word-boundary anchored"
-    )
+def test_iommu_options_are_found_as_whole_words():
+    """Options with more behind a comma are not torn apart or written twice."""
+    from utils.grub_iommu import changed
+    on = ["intel_iommu=on", "iommu=pt"]
+    line = 'GRUB_CMDLINE_LINUX="intel_iommu=on,igfx_off iommu=pt"'
+    assert changed(line, on) == line
+    assert changed('GRUB_CMDLINE_LINUX="my_iommu=pt"', on) == \
+        'GRUB_CMDLINE_LINUX="my_iommu=pt intel_iommu=on iommu=pt"'
 
 
 def test_cpu_vendor_allowlisted():

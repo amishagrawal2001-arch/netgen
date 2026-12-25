@@ -23577,10 +23577,16 @@ def dpdk_configure_iommu():
     try:
         import subprocess
         import os
-        import re
-        
+        from utils import grub_iommu
+
         data = request.get_json() or {}
         enable = data.get("enable", True)
+        if not isinstance(enable, bool):
+            # The text "false" would switch it on.
+            return jsonify({
+                "success": False,
+                "error": f"enable must be true or false; got {enable!r}",
+            }), 400
         # The admin page can't tell the processor, but this server can. The
         # wrong setting does nothing, so a wrong guess would not be noticed.
         detected = admin_status.cpu_vendor()
@@ -23630,8 +23636,8 @@ def dpdk_configure_iommu():
             if refused:
                 return refused
 
-        grub_file = "/etc/default/grub"
-        
+        grub_file = grub_iommu.GRUB_FILE
+
         # Check if GRUB file exists
         if not os.path.exists(grub_file):
             return jsonify({
@@ -23649,90 +23655,24 @@ def dpdk_configure_iommu():
                 "message": f"Failed to read GRUB file: {str(e)}"
             }), 500
         
-        # Determine IOMMU parameters based on CPU vendor
-        if cpu_vendor == "amd":
-            iommu_param = "amd_iommu=on"
-        else:
-            iommu_param = "intel_iommu=on"
-        
-        iommu_params = f"{iommu_param} iommu=pt"
-        
-        # Find GRUB_CMDLINE_LINUX line
-        lines = grub_content.split('\n')
-        cmdline_line_index = None
-        for i, line in enumerate(lines):
-            if line.startswith("GRUB_CMDLINE_LINUX="):
-                cmdline_line_index = i
-                break
-        
-        if cmdline_line_index is None:
+        on = [f"{cpu_vendor}_iommu=on", "iommu=pt"] if enable else []
+        by_hand = (
+            f'Write {" ".join(on)} into GRUB_CMDLINE_LINUX there, run '
+            f"update-grub and reboot the server." if enable else
+            "Take intel_iommu, amd_iommu and iommu out of it by hand, run "
+            "update-grub and reboot the server.")
+        new_content = grub_iommu.changed(grub_content, on)
+        if new_content is None:
+            why = (f"netgen can't safely change the boot options in "
+                   f"{grub_file} of this server. Nothing was changed. "
+                   f"{by_hand}")
             return jsonify({
-                "success": False,
-                "message": "GRUB_CMDLINE_LINUX not found in GRUB configuration"
-            }), 400
-        
-        # Parse current cmdline
-        cmdline_line = lines[cmdline_line_index]
-        # Extract content between quotes
-        match = re.search(r'GRUB_CMDLINE_LINUX="(.*)"', cmdline_line)
-        if match:
-            current_cmdline = match.group(1)
-        else:
-            # Try without quotes
-            match = re.search(r'GRUB_CMDLINE_LINUX=(.*)', cmdline_line)
-            if match:
-                current_cmdline = match.group(1).strip('"\'')
-            else:
-                current_cmdline = ""
-        
-        # Modify cmdline
-        # v0.5.60 (audit M3): word-boundary regex instead of bare
-        # `in` substring. Pre-fix `iommu_param not in
-        # current_cmdline` matched `intel_iommu=on,igfx_off` as
-        # "intel_iommu=on present", and on a kernel cmdline with
-        # `iommu=pt` already + a typo near `intel_iommu` we'd
-        # append a SECOND `intel_iommu=on iommu=pt` on every
-        # call → duplicates accumulate.
-        if enable:
-            # Anchored boundary check — matches the exact token,
-            # not a substring.
-            _has_iommu_param = bool(re.search(
-                rf'\b{re.escape(iommu_param)}\b',
-                current_cmdline,
-            ))
-            if not _has_iommu_param:
-                if current_cmdline:
-                    new_cmdline = f"{current_cmdline} {iommu_params}"
-                else:
-                    new_cmdline = iommu_params
-            else:
-                # Already enabled, just ensure iommu=pt is there.
-                if not re.search(r'\biommu=pt\b', current_cmdline):
-                    new_cmdline = current_cmdline.replace(iommu_param, iommu_params)
-                else:
-                    new_cmdline = current_cmdline  # Already configured
-        else:
-            # Remove IOMMU parameters
-            new_cmdline = current_cmdline
-            # Remove both intel_iommu=on and amd_iommu=on
-            new_cmdline = re.sub(r'\b(intel_iommu|amd_iommu)=on\b', '', new_cmdline)
-            new_cmdline = re.sub(r'\biommu=pt\b', '', new_cmdline)
-            new_cmdline = re.sub(r'\s+', ' ', new_cmdline).strip()
-        
-        # Update the line
-        lines[cmdline_line_index] = f'GRUB_CMDLINE_LINUX="{new_cmdline}"'
-        if not enable:
-            # The DPDK install writes the same options into the _DEFAULT line.
-            for i, line in enumerate(lines):
-                if line.startswith("GRUB_CMDLINE_LINUX_DEFAULT="):
-                    lines[i] = re.sub(
-                        r'[ ]*\b((intel_iommu|amd_iommu)=on|iommu=pt)\b',
-                        '', line)
+                "success": False, "error": why, "message": why}), 400
         # Whether the running kernel already has what is asked for.
-        options = {iommu_param, "iommu=pt"} if enable else {
-            "intel_iommu=on", "amd_iommu=on", "iommu=pt"}
-        booted = options & set(admin_status.boot_options())
-        reboot_needed = booted != (options if enable else set())
+        options = on or ["intel_iommu=on", "amd_iommu=on", "iommu=pt"]
+        booted = {o for o in options for word in admin_status.boot_options()
+                  if grub_iommu.asks_for(word, o)}
+        reboot_needed = booted != set(on)
 
         # Write back to file
         try:
@@ -23746,8 +23686,8 @@ def dpdk_configure_iommu():
             
             # Write new content
             with open(grub_file, "w") as f:
-                f.write('\n'.join(lines))
-            
+                f.write(new_content)
+
             # Update GRUB
             result = subprocess.run(
                 ["update-grub"],
@@ -23766,6 +23706,18 @@ def dpdk_configure_iommu():
                     "success": False,
                     "message": f"Failed to update GRUB: {result.stderr}"
                 }), 500
+            if enable and grub_iommu.left_out_of_start_menu(on):
+                subprocess.run(["cp", backup_file, grub_file],
+                               check=True, timeout=10)
+                subprocess.run(["update-grub"], capture_output=True,
+                               timeout=30)
+                _admin_audit("iommu", target, rc="fail")
+                why = (f"The IOMMU options in {grub_file} have no effect: "
+                       f"another file, often in {grub_file}.d, sets the boot "
+                       f"options. Nothing was changed. Write {' '.join(on)} "
+                       f"there, run update-grub and reboot the server.")
+                return jsonify({
+                    "success": False, "error": why, "message": why}), 500
 
             admin_status.set_reboot_reason(
                 "IOMMU ", f"IOMMU was turned {target} in the boot settings"
