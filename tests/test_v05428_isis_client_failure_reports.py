@@ -1741,10 +1741,12 @@ def test_the_pool_dialog_keeps_the_type_of_a_pool(env, monkeypatch):
     monkeypatch.setattr(requests, "get", lambda *a, **kw: _response(200, {"pools": pools}))
     monkeypatch.setattr(requests, "delete", lambda *a, **kw: _response(200, {}))
     dialog = dialogs.ManageRoutePoolsDialog(env.mw, [], SERVER)
+
+    def kinds():
+        assert env.spin(dialog.save_button.isEnabled)       # the server has answered
+        return {p["name"]: p["increment_type"] for p in dialog.route_pools}
+
     try:
-        dialog.load_pools_from_database()
-        dialog.populate_pools_table()
-        kinds = lambda: {p["name"]: p["increment_type"] for p in dialog.route_pools}
         assert kinds() == {"net": "network", "hosts": "host", "old": "network"}
         dialog.remove_pool_row(2)
         assert kinds() == {"net": "network", "hosts": "host"}

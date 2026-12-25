@@ -272,8 +272,9 @@ def test_J_attach_dhcp_pools_dispatches_to_worker():
 
 def test_J_apply_dhcp_pools_dispatches_to_worker():
     src = _dhcp_tab_src()
-    body = _slice_method(src, "apply_dhcp_pools")
-    assert body, "apply_dhcp_pools missing"
+    # What Apply does once the server has said which pools the device has
+    body = _slice_method(src, "_apply_pools_of")
+    assert body, "_apply_pools_of missing"
     assert not re.search(
         r"requests\.post\(\s*\n?\s*f?\"?"
         r"\{server_url\}/api/device/dhcp/server/attach_pools\"?",

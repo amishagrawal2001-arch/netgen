@@ -101,7 +101,7 @@ def test_e1_worker_started_and_awaited():
     assert "_worker.finished_ok.connect" in body
     assert "_worker.finished_err.connect" in body
     # Anti-GC guard (matches the refresh path's pattern).
-    assert "isFinished()" in body or "wait(" in body
+    assert "keep(_worker)" in body
 
 
 # ─── E2: Stream stats numeric sort ───
