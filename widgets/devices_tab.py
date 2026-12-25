@@ -7684,6 +7684,10 @@ class DevicesTab(QWidget):
             return
         if len(known_ports.selected) == 1:
             target_interface = known_ports.selected[0]
+            problem = known_ports.read(target_interface)[1]
+            if problem:
+                QMessageBox.warning(self, "No Port", problem)
+                return
         else:
             dialog = PastePortDialog(self, len(copied_devices), known_ports)
             if dialog.exec_() != dialog.Accepted:

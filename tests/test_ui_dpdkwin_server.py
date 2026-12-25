@@ -167,6 +167,97 @@ def test_the_report_lists_such_a_card_once(server, report):  # noqa: F811
     assert "10.0.0.6" in html and "ens9" not in html
 
 
+# ---- streams on a card that DPDK has ----
+
+@pytest.fixture
+def traffic(server, monkeypatch):
+    """start(card, stream ...) -> (code, answer); `launched` has the ids."""
+    from types import SimpleNamespace
+    launched, ended = [], []
+
+    def launch(stream, card):
+        launched.append(stream["stream_id"])
+        return {"stream_id": stream["stream_id"], "interface": card,
+                "stream_name": stream["stream_name"], "status": "started"}
+    monkeypatch.setattr(server.srv, "launch_single_stream", launch)
+    monkeypatch.setattr(server.srv, "stream_db", SimpleNamespace(
+        register_stream=lambda **_k: None, start_again=lambda _id: None))
+    server.streams.find_stream_by_id = lambda card, sid: {
+        "stream_id": sid, "interface": card} if sid == "runs" else None
+    server.streams.find_streams_by_name = lambda *_a: []
+    monkeypatch.setattr(server.srv, "_tell_to_end", ended.extend)
+    monkeypatch.setattr(server.srv, "_wait_for_end_of_stream",
+                        lambda *_a: None)
+    post(server, "/api/dpdk/bind", interface="ens2f0")
+    server.host.bind_to_dpdk("ens2f0", CARD)
+
+    def start(**streams):
+        return post(server, "/api/traffic/start", streams={
+            f"TG 0 - Port: {card}": rows for card, rows in streams.items()})
+
+    def restart(card, *rows):
+        return post(server, "/api/traffic/restart",
+                    port=f"TG 0 - Port: {card}", streams=list(rows))
+    return SimpleNamespace(start=start, restart=restart, launched=launched,
+                           ended=ended)
+
+
+def stream(sid, **more):
+    return {"stream_id": sid, "name": sid, "stream_name": sid,
+            "enabled": True, **more}
+
+
+WHY = "DPDK has ens2f0. Tick Use DPDK in the stream, or unbind the card."
+
+
+def test_a_stream_without_dpdk_is_refused_there(traffic):
+    """It ran without end and sent nothing."""
+    code, answer = traffic.start(ens2f0=[stream("a"), stream("b")])
+    assert code == 409 and answer["error"] == WHY
+    assert answer["code"] == "DPDK_HAS_PORT"
+    assert [(r["stream_id"], r["stream_name"], r["interface"], r["error"])
+            for r in answer["refused_streams"]] == [
+        ("a", "a", "ens2f0", WHY), ("b", "b", "ens2f0", WHY)]
+    assert answer["started_streams"] == traffic.launched == []
+
+
+@pytest.mark.parametrize("engine", [
+    {"dpdk_enable": True}, {"engine": "dpdk"},
+    {"protocol_selection": {"dpdk_enable": True}}])
+def test_a_stream_with_dpdk_starts_there(traffic, engine):
+    code, answer = traffic.start(ens2f0=[stream("a", **engine)])
+    assert code == 200 and traffic.launched == ["a"]
+    assert "refused_streams" not in answer
+
+
+def test_the_other_streams_start_all_the_same(traffic):
+    code, answer = traffic.start(ens2f0=[stream("a")], eno1=[stream("b")])
+    assert code == 200 and traffic.launched == ["b"]
+    assert [r["stream_id"] for r in answer["started_streams"]] == ["b"]
+    assert [r["stream_id"] for r in answer["refused_streams"]] == ["a"]
+    # A disabled one is left out as ever.
+    code, answer = traffic.start(ens2f0=[stream("c", enabled=False)])
+    assert code == 200 and "refused_streams" not in answer
+
+
+def test_a_stream_that_runs_there_is_not_refused(traffic):
+    """Use DPDK was taken out in Edit, and Start came before Apply: the client
+    would show it as stopped."""
+    code, answer = traffic.start(ens2f0=[stream("runs")])
+    assert code == 200 and "refused_streams" not in answer
+    assert traffic.launched == traffic.ended == []
+
+
+def test_a_changed_stream_that_would_send_nothing_runs_on_as_it_was(traffic):
+    code, answer = traffic.restart("ens2f0", stream("runs"))
+    assert (code, answer["error"]) == (409, WHY)
+    assert traffic.ended == traffic.launched == []
+    code, answer = traffic.restart(
+        "ens2f0", stream("runs", dpdk_enable=True), stream("a"))
+    assert code == 200 and traffic.launched == ["runs"]
+    assert [r["stream_id"] for r in answer["refused_streams"]] == ["a"]
+
+
 # ---- a reboot that is asked about ----
 
 @pytest.mark.parametrize("body, code", [

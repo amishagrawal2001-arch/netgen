@@ -1403,6 +1403,38 @@ def _cards_with_dpdk():
     return rows
 
 
+def _refused_by_dpdk(stream_data, interface, stream_name):
+    """The entry of "refused_streams" for a stream that Linux would have to
+    send on a port that DPDK has, or None. It would run and send nothing."""
+    from utils.dpdk_bind_safety import SYS_NET
+    from utils.dpdk_tx_worker import should_use_dpdk
+    from utils.rdma_stream_engine import should_use_rdma
+    if should_use_dpdk(stream_data) or should_use_rdma(stream_data) or \
+            os.path.exists(f"{SYS_NET}/{interface}") or \
+            interface not in [row["name"] for row in _cards_with_dpdk()]:
+        return None
+    logging.warning(f"Stream '{stream_name}' not started: DPDK has {interface}")
+    return {
+        "stream_id": stream_data.get("stream_id"), "stream_name": stream_name,
+        "interface": interface,
+        "error": f"DPDK has {interface}. Tick Use DPDK in the stream, or "
+                 f"unbind the card."}
+
+
+def _with_refused(answer, started, refused):
+    """The answer to a start or a restart, with the streams that were
+    refused. 409 when nothing else is in it."""
+    if not refused:
+        return jsonify(answer), 200
+    answer["refused_streams"] = refused
+    if started:
+        return jsonify(answer), 200
+    answer.update(code="DPDK_HAS_PORT", error=" ".join(
+        dict.fromkeys(row["error"] for row in refused)))
+    answer.pop("message", None)
+    return jsonify(answer), 409
+
+
 def _called_from_page():
     """True for the admin page. Browsers name the page a request comes
     from; the desktop client and scripts do not."""
@@ -2932,7 +2964,7 @@ def restart_stream():
         return jsonify({"error": "Missing port or stream list"}), 400
 
     interface = port.split("Port:")[-1].strip()
-    restarted_streams = []
+    restarted_streams, refused = [], []
 
     # As in Stop, all of them end together: one after another they took longer
     # than the client waits.
@@ -2944,6 +2976,10 @@ def restart_stream():
 
         if not stream_id:
             logging.warning(f"Missing stream_id for stream '{stream_name}'. Skipping.")
+            continue
+        no = _refused_by_dpdk(stream_data, interface, stream_name)
+        if no:
+            refused.append(no)      # it runs on as it was
             continue
         to_start.append(stream_data)
 
@@ -2984,11 +3020,11 @@ def restart_stream():
         interface=interface,
         count=len(restarted_streams),
     )
-    return jsonify({
+    return _with_refused({
         "status": "restarted",
         "interface": interface,
         "restarted_streams": restarted_streams
-    })
+    }, restarted_streams, refused)
 
 
 
@@ -3186,7 +3222,7 @@ def start_traffic():
         stream_names = [s.get("name") or s.get("protocol_selection", {}).get("name", "Unknown") for s in stream_list]
         logging.info(f"[DEBUG START] Received {len(stream_list)} stream(s) for interface '{interface_label}': {stream_names}")
 
-    started_streams = []
+    started_streams, refused = [], []
 
     for interface_label, stream_list in streams.items():
         # Normalize interface name to match stop endpoint normalization
@@ -3244,6 +3280,11 @@ def start_traffic():
             existing = stream_tracker.find_stream_by_id(interface_name, stream_id)
             if existing:
                 logging.warning(f"⚠️ Stream '{stream_name}' already running on {interface_name} with ID {stream_id}")
+                continue
+
+            no = _refused_by_dpdk(stream_data, interface_name, stream_name)
+            if no:
+                refused.append(no)
                 continue
             
             # CRITICAL: Check for existing streams with same name (different stream_id)
@@ -3524,10 +3565,10 @@ def start_traffic():
         count=len(started_streams),
         streams=started_streams,
     )
-    return jsonify({
+    return _with_refused({
         "message": "Traffic streams started successfully.",
         "started_streams": started_streams
-    }), 200
+    }, started_streams, refused)
 
 def _tell_to_end(streams):
     for stream in streams:

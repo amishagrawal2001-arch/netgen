@@ -25,6 +25,8 @@ class Ports:
         self.servers = list(servers)    # [("0", "TG 0 · 192.0.2.10", [(port, state, icon)])]
         self.selected = list(selected)  # "TG 0 - ens1f0" for each port selected there
         self.home = home                # the server of a name without TG, "" if not clear
+        self._with_dpdk = {f"TG {tg} - {port}" for tg, _, ports in self.servers
+                           for port, state, *_ in ports if state == "DPDK"}
 
     def at_start(self):
         """What a new device gets: the selected ports, or the only one there
@@ -53,7 +55,12 @@ class Ports:
             elif known and tg not in known:
                 problem = problem or f"There is no TG {tg}. Choose the port from the list."
             else:
-                found[canonical_iface_key(name, tg_id=tg or None)] = True
+                port = canonical_iface_key(name, tg_id=tg or None)
+                found[port] = True
+                if port in self._with_dpdk:
+                    problem = problem or (
+                        f"DPDK has {name}, and a device needs Linux on its port. Choose "
+                        f"another port, or unbind the card.")
         return list(found), problem
 
 

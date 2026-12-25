@@ -107,3 +107,107 @@ say(lost=[cell(10, A), cell(10, C)], tip=tip(C), sent=cell(1, A))
 """)
     assert out["lost"] == ["—", "—"]
     assert "DPDK has a port of the stream" in out["tip"]
+
+
+# ---- what Linux would have to do on such a card ----
+
+WHY = "DPDK has ens3f0np0. Tick Use DPDK in the stream, or unbind the card."
+REFUSES = f"""
+def answer(r):
+    # As the server does it: a stream without DPDK does not start there.
+    rows = [(p.split(": ")[-1], s) for p, l in r.body["streams"].items() for s in l]
+    said = {{"started_streams": [
+        {{"stream_id": s["stream_id"], "stream_name": s["name"]}}
+        for p, s in rows if p != "ens3f0np0"]}}
+    no = [{{"stream_id": s["stream_id"], "stream_name": s["name"],
+           "interface": p, "error": {WHY!r}}} for p, s in rows if p == "ens3f0np0"]
+    if no: said["refused_streams"] = no
+    return said if said["started_streams"] else (409, dict(said, error={WHY!r}))
+SERVERS[1].answers["/api/traffic/start"] = answer
+"""
+STATE = """
+def state(sid):
+    return [dot(sid), model(sid)["status"], sid in w._streams_in_flight()]
+"""
+
+
+def refusing(code):
+    return run(START + STATE + code, BOUND + REFUSES)
+
+
+def test_a_stream_without_dpdk_is_not_shown_as_running_there():
+    """It was "running" without end and sent 0 packets."""
+    out = refusing("""
+w.server_tree.clearSelection(); before = state("b3")
+T.selectRow(row("b3")); w.start_stream()
+say(sent=sent("start"), before=before, after=state("b3"), boxes=BOXES)
+""")
+    assert out["sent"] == [[1, ["b3"]]]
+    assert out["after"] == out["before"] and out["after"][1] == "stopped"
+    (_kind, title, text), = out["boxes"]
+    assert title == "Failed to Start Streams"
+    assert text.endswith(f"three: {WHY}") and "HTTP" not in text
+
+
+def test_start_all_starts_the_others_and_names_it():
+    out = refusing("""
+w.server_tree.clearSelection(); w.start_all_streams()
+say(states={s: state(s)[1:] for s in ("a1", "b1", "b2", "b3")}, boxes=BOXES)
+""")
+    assert out["states"] == {"a1": ["running", False], "b1": ["running", False],
+                             "b2": ["running", False], "b3": ["stopped", False]}
+    (_kind, title, text), = out["boxes"]
+    assert text.endswith(f"three: {WHY}") and "one" not in text
+
+
+def test_a_change_that_is_refused_leaves_the_stream_as_it_runs():
+    out = refusing("""
+SERVERS[1].answers["/api/traffic/restart"] = (409, {"error": "no", "refused_streams": [
+    {"stream_id": "b3", "stream_name": "three", "error": %r}]})
+w.server_tree.clearSelection()
+model("b3").update(status="running"); w.mark_stream_dirty("b3")
+w.apply_stream()
+say(status=model("b3")["status"], boxes=BOXES, dirty=list(w._dirty_stream_ids))
+""" % WHY)
+    assert out["status"] == "running" and out["dirty"] == ["b3"]
+    text = out["boxes"][-1][2]
+    assert "still running as before" in text and WHY in text
+
+
+ADD = """
+devices = w.findChild(__import__("widgets.devices_tab", fromlist=["x"]).DevicesTab)
+w.server_tree.clearSelection(); w.server_tree.setCurrentItem(card); card.setSelected(True)
+"""
+
+
+def test_a_device_is_not_added_to_it():
+    out = client(ADD + """
+def user():
+    box = app.activeModalWidget()
+    try:
+        box.device_name_input.setText("r1"); box.ok_button.click()
+        say(port=box.iface_input.text(), refused=box.isVisible(), text=BOXES[-1][2])
+        box.iface_input.setText("TG 1 - ens2f0np0"); box.ok_button.click()
+        say(taken=not box.isVisible())
+    finally:
+        if box.isVisible(): box.reject()
+QTimer.singleShot(60, user); devices.prompt_add_device()
+say(ports=[p for p, found in w.all_devices.items() if found])
+""")
+    assert out["port"] == "TG 1 - ens3f0np0" and out["refused"]
+    assert out["text"] == ("DPDK has ens3f0np0, and a device needs Linux on its port. "
+                           "Choose another port, or unbind the card.")
+    assert out["taken"] and out["ports"] == ["TG 1 - ens2f0np0"]
+
+
+def test_a_device_is_not_pasted_to_it():
+    out = client(ADD + """
+w.copied_device = [{"Device Name": "r1", "MAC Address": "02:00:00:00:00:09"}]
+devices.paste_device_to_interface()
+say(boxes=BOXES[:], ports=[p for p, found in w.all_devices.items() if found])
+free.setSelected(True); card.setSelected(False); devices.paste_device_to_interface()
+say(later=[p for p, found in w.all_devices.items() if found])
+""")
+    (_kind, _title, text), = out["boxes"]
+    assert text.startswith("DPDK has ens3f0np0") and out["ports"] == []
+    assert out["later"] == ["TG 1 - ens2f0np0"]

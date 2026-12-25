@@ -54,6 +54,28 @@ def _some(names: list, most: int = 3) -> str:
     return ", ".join(names[:most]) + more
 
 
+def _split_refused(resp, streams: list) -> tuple:
+    """(the streams that the server did not refuse, {why: those it did}), for
+    the answer to a start or a restart. A port that DPDK has is a reason."""
+    try:
+        why = {row["stream_id"]: row["error"]
+               for row in resp.json().get("refused_streams") or ()}
+    except Exception:
+        why = {}
+    others, refused = [], {}
+    for stream in streams:
+        if stream.get("stream_id") in why:
+            refused.setdefault(why[stream["stream_id"]], []).append(stream)
+        else:
+            others.append(stream)
+    return others, refused
+
+
+def _names_of(streams: list) -> str:
+    return _some([s.get("name") or s.get("protocol_selection", {}).get("name", "")
+                  for s in streams])
+
+
 def _pcap_of(stream: dict) -> dict:
     """The PCAP settings of a stream. An older Edit left them only inside
     protocol_selection."""
@@ -157,6 +179,24 @@ class _PcapUploadWorker(QThread):
 
 class TrafficGenClientStreamLogic:
     # ---------- helpers ----------
+
+    def _take_out_refused(self, resp, per_port):
+        """({port: the streams that were not refused}, what to tell the user
+        about the others). Those are not running, and are painted so."""
+        rows = {s.get("stream_id"): row for items in per_port.values() for s, row in items}
+        left, told = {}, []
+        for port, items in per_port.items():
+            others, refused = _split_refused(resp, [s for s, _row in items])
+            if others:
+                left[port] = [(s, rows[s.get("stream_id")]) for s in others]
+            for why, streams in refused.items():
+                told.append(f"{_names_of(streams)}: {why}")
+                for s in streams:
+                    sid = s["stream_id"]
+                    if rows[sid] is not None:
+                        self.update_stream_status(rows[sid], "red", stream_id=sid)
+                    self._streams_in_flight().discard(sid)
+        return left, told
 
     def _post_traffic_async(self, server_url, action, payload, timeout=15):
         """Synchronous-looking wrapper around requests.post that runs the
@@ -900,7 +940,11 @@ class TrafficGenClientStreamLogic:
                     stream_names = [s.get("name") or s.get("protocol_selection", {}).get("name", "Unknown") for s in stream_list]
                     logger.debug(f"[START] Sending {len(stream_list)} stream(s) for port '{port_label}': {stream_names}")
                 resp = self._post_traffic_async(server_url, "start", payload, timeout=10)
-                if not resp.ok:
+                per_port, refused = self._take_out_refused(resp, per_port)
+                errors_for_user += refused
+                if refused and not per_port:
+                    continue
+                if not resp.ok and not refused:
                     body = (resp.text or "").strip()[:300]
                     err_msg = f"{server_url}: HTTP {resp.status_code} {body}"
                     logger.error(f"[HTTP] Failed to start on {err_msg}")
@@ -2058,7 +2102,11 @@ class TrafficGenClientStreamLogic:
                         f"http={getattr(resp, 'status_code', '?')} "
                         f"ok={getattr(resp, 'ok', '?')}"
                     )
-                    if not resp.ok:
+                    per_port, refused = self._take_out_refused(resp, per_port)
+                    _start_all_errors += refused
+                    if refused and not per_port:
+                        continue
+                    if not resp.ok and not refused:
                         # v0.5.408 (audit stream-H5): mirror
                         # start_stream K5 — parse started_streams
                         # from the non-OK body so we only red-flag
@@ -2648,8 +2696,14 @@ class TrafficGenClientStreamLogic:
                             # and then starts one after another.
                             timeout=(8, 15 + len(running_streams))
                         )
+                        running_streams, refused = _split_refused(resp, running_streams)
+                        for why, kept in refused.items():
+                            not_sent.update(s["stream_id"] for s in kept)
+                            self._apply_errors.append(
+                                f"{_names_of(kept)} on {port_label}: not changed, "
+                                f"still running as before. {why}")
                         # Same audit-MED #9 fix as the stop path above.
-                        if resp.ok:
+                        if resp.ok or refused:
                             logger.info(f"Applied updates and restarted {len(running_streams)} running stream(s) on {port_label}")
                             # Mark as running+enabled in memory and ensure interface is set
                             for s in running_streams:
