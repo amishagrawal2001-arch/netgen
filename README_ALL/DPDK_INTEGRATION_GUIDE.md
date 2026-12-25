@@ -36,7 +36,7 @@ The `tx_worker` binary must be built on the server where traffic generation will
 **Option A: Use the build script (Recommended)**
 ```bash
 cd /opt/OSTG/resources/dpdk
-./dpdk_tx_worker.sh --install-deps --rewrite-src
+./dpdk_tx_worker.sh --install-deps
 ```
 
 **Option B: Manual build**

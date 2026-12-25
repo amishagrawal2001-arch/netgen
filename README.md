@@ -1622,9 +1622,10 @@ JSON, allocates `1 + N` lcores on the NIC's NUMA node via
 `_pick_corelist_on_node(numa, count=1+N)`, and passes
 `--tx-cores N` to the binary.
 
-`tx_worker.c` configures `rte_eth_dev_configure(port, 1, N, ...)`,
-sets up N TX queues, and launches a `tx_loop(struct tx_worker_ctx*)`
-per worker via `rte_eal_remote_launch`. Each worker drains its own
+`tx_worker.c` sets up N TX queues (and no RX queue on a card that
+Linux uses too, so Linux keeps the incoming packets), and launches a
+`tx_loop(struct tx_worker_ctx*)` per worker via
+`rte_eal_remote_launch`. Each worker drains its own
 queue, owns its own `seq` counter, and publishes per-burst
 `volatile sent/dropped` counts that the main thread aggregates
 into `STAT` lines once per second.

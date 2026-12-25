@@ -41,6 +41,7 @@
  * surfaces these in /api/streams/stats so the existing UI works
  * unchanged — DPDK RX just becomes "another stats source".
  */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -51,6 +52,9 @@
 #include <time.h>
 #include <inttypes.h>
 #include <arpa/inet.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 
 #include <rte_eal.h>
 #include <rte_ethdev.h>
@@ -67,6 +71,15 @@
 #define RX_QUEUE_SIZE 4096
 #define BURST_SIZE 64
 #define MAX_RX_QUEUES 16
+#define MAX_MTU 9216
+#define FRAME_EXTRA 26        /* Ethernet header, two VLAN tags and checksum */
+/* For jumbo frames, one in each buffer; cards count in steps of 1 KB. Such a
+ * buffer takes a lot of memory, so not many more than the queue holds. */
+#define JUMBO_POOL_SIZE 5119
+#define JUMBO_ROOM ((MAX_MTU + FRAME_EXTRA + 1023) / 1024 * 1024)
+#ifndef SYS_NODES
+#define SYS_NODES "/sys/devices/system/node"
+#endif
 
 /* Signal-safe stop flag — same idiom as tx_worker. */
 static volatile sig_atomic_t g_stop = 0;
@@ -204,6 +217,97 @@ static void aggregate(uint64_t *pkts, uint64_t *bytes,
     }
 }
 
+/* The MTU that Linux has for a card which it shares with DPDK (mlx5), else 0. */
+static int linux_mtu(unsigned int if_index)
+{
+    struct ifreq req;
+    memset(&req, 0, sizeof(req));
+    if (if_index == 0 || !if_indextoname(if_index, req.ifr_name)) return 0;
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return 0;
+    int mtu = ioctl(s, SIOCGIFMTU, &req) == 0 ? req.ifr_mtu : 0;
+    close(s);
+    return mtu;
+}
+
+static int g_linux_mtu;     /* before we came, 0 = Linux does not use the card */
+static int g_port_mtu;      /* what we asked for */
+
+static void put_mtu_back(unsigned int if_index)
+{
+    /* not when somebody else has changed it since */
+    if (g_linux_mtu > 0 && g_linux_mtu != g_port_mtu && linux_mtu(if_index) == g_port_mtu
+        && rte_eth_dev_set_mtu(0, (uint16_t)g_linux_mtu) != 0)
+        fprintf(stderr, "could not put back MTU %d\n", g_linux_mtu);
+}
+
+/* Is it at most half of the free huge pages here? The other half is for the
+ * programs that start after this one, first of all the sender. */
+static int enough_memory(uint64_t bytes)
+{
+    static const unsigned int page_kb[] = {2048, 1048576};
+    uint64_t free_bytes = 0;
+    int known = 0;
+    for (int i = 0; i < 2; i++) {
+        char path[256];
+        unsigned long long pages;
+        snprintf(path, sizeof(path), SYS_NODES "/node%u/hugepages/hugepages-%ukB/free_hugepages",
+                 rte_socket_id(), page_kb[i]);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (fscanf(f, "%llu", &pages) == 1) {
+            free_bytes += pages * page_kb[i] * 1024;
+            known = 1;
+        }
+        fclose(f);
+    }
+    return !known || bytes <= free_bytes / 2;
+}
+
+/* Configure and start port 0 for packets up to `mtu`. */
+static int start_port(const struct rte_eth_dev_info *info, uint16_t num_queues,
+                      uint64_t rss_hf, uint16_t mtu, struct rte_mempool *mp)
+{
+    struct rte_eth_conf port_conf = {0};
+    port_conf.rxmode.mq_mode = rss_hf ? RTE_ETH_MQ_RX_RSS : RTE_ETH_MQ_RX_NONE;
+    port_conf.rxmode.mtu = mtu;
+    port_conf.rx_adv_conf.rss_conf.rss_hf = rss_hf;
+    g_port_mtu = mtu;
+
+    /* bnxt does not start without a send queue. mlx5 does. */
+    uint16_t tx_queues = info->if_index ? 0 : 1;
+    if (rte_eth_dev_configure(0, num_queues, tx_queues, &port_conf) < 0) {
+        fprintf(stderr, "eth_dev_configure failed\n");
+        return -1;
+    }
+    uint16_t nb_rxd = RX_QUEUE_SIZE, nb_txd = 512;
+    if (rte_eth_dev_adjust_nb_rx_tx_desc(0, &nb_rxd, &nb_txd) < 0) {
+        fprintf(stderr, "adjust_nb_rx_tx_desc failed\n");
+        return -1;
+    }
+    /* mlx5 throws away what is longer than the MTU of Linux. Only newer
+     * versions of it have set that in rte_eth_dev_configure(). */
+    int now = linux_mtu(info->if_index);
+    if (now > 0 && now < mtu && rte_eth_dev_set_mtu(0, mtu) != 0)
+        fprintf(stderr, "the port keeps MTU %d: longer packets are not counted\n", now);
+
+    for (uint16_t q = 0; q < num_queues; q++) {
+        if (rte_eth_rx_queue_setup(0, q, nb_rxd, rte_socket_id(), NULL, mp) < 0) {
+            fprintf(stderr, "rx_queue_setup(q=%d) failed\n", q);
+            return -1;
+        }
+    }
+    if (tx_queues && rte_eth_tx_queue_setup(0, 0, nb_txd, rte_socket_id(), NULL) < 0) {
+        fprintf(stderr, "tx_queue_setup failed\n");
+        return -1;
+    }
+    if (rte_eth_dev_start(0) < 0) {
+        fprintf(stderr, "eth_dev_start failed\n");
+        return -1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int eal_args = rte_eal_init(argc, argv);
@@ -271,44 +375,75 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* Mempool sized for the burst + queue depth. */
-    struct rte_mempool *mp = rte_pktmbuf_pool_create(
-        "rxmbuf", MBUF_POOL_SIZE * num_queues, MBUF_CACHE_SIZE,
-        0, RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
+    struct rte_eth_dev_info dev_info;
+    if (rte_eth_dev_info_get(0, &dev_info) != 0) {
+        fprintf(stderr, "eth_dev_info_get failed\n");
+        return 1;
+    }
+
+    /* Ask only for what the card can do. A queue that no core reads would lose
+     * its packets, and without RSS all of them come to the first queue. */
+    uint64_t rss_hf = (RTE_ETH_RSS_IP | RTE_ETH_RSS_UDP | RTE_ETH_RSS_TCP)
+                      & dev_info.flow_type_rss_offloads;
+    int asked = num_queues;
+    num_queues = RTE_MIN(num_queues, (int)dev_info.max_rx_queues);
+    num_queues = RTE_MIN(num_queues, (int)rte_lcore_count() - 1);
+    if (num_queues < 1) {
+        fprintf(stderr, "need at least 2 lcores (-l) and a card that can receive\n");
+        return 1;
+    }
+    if (rss_hf == 0) num_queues = 1;
+    if (num_queues == 1) rss_hf = 0;
+    if (num_queues != asked)
+        fprintf(stderr, "rx-queues=%d clamped to %d\n", asked, num_queues);
+
+    /* Mempool sized for the burst + queue depth, with room for jumbo frames
+     * when the card can take them and there is enough memory. */
+    g_linux_mtu = linux_mtu(dev_info.if_index);
+    const int usual_mtu = RTE_MIN((int)dev_info.max_mtu, RTE_ETHER_MTU);
+    int mtu = RTE_MAX(MAX_MTU, g_linux_mtu);
+    mtu = RTE_MIN(mtu, (int)dev_info.max_mtu);
+    mtu = RTE_MIN(mtu, JUMBO_ROOM - FRAME_EXTRA);
+    int second_mtu = RTE_MAX(usual_mtu, g_linux_mtu);       /* if the first fails */
+    second_mtu = RTE_MIN(second_mtu, mtu);
+    struct rte_mempool *mp = NULL;
+    if (mtu > usual_mtu) {
+        if (enough_memory((uint64_t)JUMBO_POOL_SIZE * num_queues * (JUMBO_ROOM + 512)))
+            mp = rte_pktmbuf_pool_create(
+                "rxmbuf_jumbo", JUMBO_POOL_SIZE * num_queues, MBUF_CACHE_SIZE,
+                0, JUMBO_ROOM + RTE_PKTMBUF_HEADROOM, rte_socket_id());
+        if (!mp) fprintf(stderr, "too few free huge pages for long frames\n");
+    }
+    if (!mp) {
+        mtu = second_mtu = usual_mtu;
+        mp = rte_pktmbuf_pool_create(
+            "rxmbuf", MBUF_POOL_SIZE * num_queues, MBUF_CACHE_SIZE,
+            0, RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
+    }
     if (!mp) {
         fprintf(stderr, "mempool create failed\n");
         return 1;
     }
 
-    /* Port config — RX-only, promisc on so we see every frame
-     * regardless of dst MAC. */
-    struct rte_eth_conf port_conf = {0};
-    port_conf.rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
-    port_conf.rx_adv_conf.rss_conf.rss_hf =
-        RTE_ETH_RSS_IP | RTE_ETH_RSS_UDP | RTE_ETH_RSS_TCP;
-
-    if (rte_eth_dev_configure(0, num_queues, 0, &port_conf) < 0) {
-        fprintf(stderr, "eth_dev_configure failed\n");
-        return 1;
-    }
-    for (int q = 0; q < num_queues; q++) {
-        if (rte_eth_rx_queue_setup(
-                0, q, RX_QUEUE_SIZE, rte_socket_id(),
-                NULL, mp) < 0) {
-            fprintf(stderr, "rx_queue_setup(q=%d) failed\n", q);
-            return 1;
-        }
-    }
-    if (rte_eth_dev_start(0) < 0) {
-        fprintf(stderr, "eth_dev_start failed\n");
-        return 1;
-    }
-    rte_eth_promiscuous_enable(0);
-
     /* Signal handlers — SIGINT/SIGTERM stop cleanly so the launcher
-     * gets the final summary line. */
+     * gets the final summary line, and Linux its MTU back. */
     signal(SIGINT,  on_sig);
     signal(SIGTERM, on_sig);
+
+    /* RX-only, promisc on so we see every frame regardless of dst MAC. */
+    int rc = start_port(&dev_info, num_queues, rss_hf, (uint16_t)mtu, mp);
+    if (rc < 0 && second_mtu < mtu) {
+        put_mtu_back(dev_info.if_index);
+        mtu = second_mtu;
+        rc = start_port(&dev_info, num_queues, rss_hf, (uint16_t)mtu, mp);
+    }
+    if (rc < 0) {
+        put_mtu_back(dev_info.if_index);
+        return 1;
+    }
+    if (mtu <= RTE_ETHER_MTU)
+        fprintf(stderr, "frames above 1518 bytes are not counted\n");
+    rte_eth_promiscuous_enable(0);
 
     /* Launch worker per RX queue on dedicated lcores. */
     unsigned int lcore = rte_get_next_lcore(-1, 1, 0);
@@ -394,6 +529,8 @@ int main(int argc, char **argv)
     fflush(stdout);
 
     rte_eth_dev_stop(0);
+    put_mtu_back(dev_info.if_index);
     rte_eth_dev_close(0);
+    rte_eal_cleanup();
     return 0;
 }
