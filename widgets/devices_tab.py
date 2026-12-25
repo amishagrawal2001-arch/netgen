@@ -10,7 +10,7 @@ from PyQt5.QtWidgets import (
     QScrollArea
 )
 
-from PyQt5.QtGui import QIcon, QPixmap, QFont, QPalette, QColor
+from PyQt5.QtGui import QIcon, QPainter, QPixmap, QFont, QPalette, QColor
 from PyQt5.QtCore import QItemSelection, QItemSelectionModel, QSize, Qt, QTimer, pyqtSignal, QThread
 import contextlib, os, json,logging,re,requests,ipaddress,uuid,copy,time
 import subprocess
@@ -778,6 +778,19 @@ class IndividualArpCheckWorker(QThread):
         
         # Signal completion
         self.finished.emit()
+
+
+def _dot(colour):
+    """A round dot, as an icon."""
+    picture = QPixmap(24, 24)
+    picture.fill(Qt.transparent)
+    painter = QPainter(picture)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(colour))
+    painter.drawEllipse(6, 6, 12, 12)
+    painter.end()
+    return QIcon(picture)
 
 
 class MultiDeviceResultsDialog(QDialog):
@@ -2661,12 +2674,11 @@ class DevicesTab(QWidget):
                     from PyQt5.QtCore import QSignalBlocker
                     with QSignalBlocker(tbl):
                         item.setText(str(prev))
-                    if not new_value.startswith("●"):       # that is _apply_preflight_dots()
-                        why = ("is not in the subnet of this device"
-                               if "Gateway" in header_name and self.validate_cell_value(header_name, new_value)
-                               else "is not valid")
-                        self.main_window.statusBar().showMessage(
-                            f"{header_name}: '{new_value}' {why}, kept '{prev}'", 6000)
+                    why = ("is not in the subnet of this device"
+                           if "Gateway" in header_name and self.validate_cell_value(header_name, new_value)
+                           else "is not valid")
+                    self.main_window.statusBar().showMessage(
+                        f"{header_name}: '{new_value}' {why}, kept '{prev}'", 6000)
                 return
 
             # Persist + mark dirty.
@@ -4330,18 +4342,21 @@ class DevicesTab(QWidget):
         put("Loopback IPv4", loopback_ipv4 if loopback_ipv4 else "")
         put("Loopback IPv6", loopback_ipv6 if loopback_ipv6 else "")
 
-    @staticmethod
-    def _add_client_keys(row, again=False):
+    CLIENT_KEYS = (
+        ("Device Name", "device_name"), ("VLAN", "vlan"), ("MAC Address", "mac_address"),
+        ("IPv4", "ipv4_address"), ("IPv6", "ipv6_address"),
+        ("IPv4 Gateway", "ipv4_gateway"), ("Gateway", "ipv4_gateway"), ("IPv6 Gateway", "ipv6_gateway"),
+        ("Loopback IPv4", "loopback_ipv4"), ("Loopback IPv6", "loopback_ipv6"), ("MTU", "mtu"),
+    )
+
+    @classmethod
+    def _add_client_keys(cls, row, again=()):
         """v0.5.428: a device this client first sees in the server's database
         has only the column names. Without its name nothing here finds it.
-        `again`: another client moved it, and what is here is of before."""
-        for key, column in (
-            ("Device Name", "device_name"), ("VLAN", "vlan"), ("MAC Address", "mac_address"),
-            ("IPv4", "ipv4_address"), ("IPv6", "ipv6_address"),
-            ("IPv4 Gateway", "ipv4_gateway"), ("Gateway", "ipv4_gateway"), ("IPv6 Gateway", "ipv6_gateway"),
-            ("Loopback IPv4", "loopback_ipv4"), ("Loopback IPv6", "loopback_ipv6"), ("MTU", "mtu"),
-        ):
-            if again and key != "Device Name":
+        `again`: the columns that another client changed. What is here for
+        them is of before."""
+        for key, column in cls.CLIENT_KEYS:
+            if column in again and (row.get(column) or key != "Device Name"):
                 row.pop(key, None)
             value = str(row.get(column) or ("0" if key == "VLAN" else ""))
             if column in ("ipv4_address", "ipv6_address", "ipv4_gateway", "ipv6_gateway"):
@@ -4520,12 +4535,16 @@ class DevicesTab(QWidget):
                         self.isis_handler.keep_unapplied_isis(existing, row, fetched_at)
                         if "isis_config" in row:
                             existing.pop("is_is_config", None)     # an old copy of it
+                        # The name counts also when the last answer is not known
+                        changed = {"device_name"} | {
+                            column for _key, column in self.CLIENT_KEYS if column in row
+                            and str(existing.get(column, row[column]) or "") != str(row[column] or "")}
                         existing.update(row)
                         self._take_status(existing, row)
                         if moved:
                             self._move_to_list(existing, iface)
                             existing["Interface"] = iface
-                            self._add_client_keys(existing, again=True)
+                        self._add_client_keys(existing, again=row if moved else changed)
                     else:
                         # Server-side device new to us — add it,
                         # mark as already applied (no _is_new).
@@ -9140,74 +9159,33 @@ class DevicesTab(QWidget):
         return merged
 
     def _apply_preflight_dots(self, by_device):
-        """Paint a per-device red/amber/green dot in front of each
-        Device Name cell, driven by the preflight bar's by_device
-        breakdown (v0.2.78).
-
-        ``by_device`` shape: ``{device_name: {error: n, warning: n,
-        ok: n, ...}}`` — matches what the /api/preflight/check endpoint
-        returns. Devices missing from the dict get no prefix (they
-        haven't been touched by any preflight check).
-
-        Idempotent: re-applying overwrites the prefix, so this can run
-        every time the bar refreshes without piling up dots.
-        """
+        """A red, amber or green dot in front of each device name, by what
+        preflight found: {device name: {"error": n, "warning": n, "ok": n}}.
+        It is an icon: the text of the cell is the name itself, which the
+        user edits and much here looks up."""
         try:
-            from PyQt5.QtGui import QColor
-            if not isinstance(by_device, dict):
+            from utils.qt_table_guard import table_has_open_editor
+            # A cell that is painted loses what is being typed into it. The
+            # next answer of preflight comes soon.
+            if not isinstance(by_device, dict) or table_has_open_editor(self.devices_table):
                 return
-            table = getattr(self, "devices_table", None)
-            if table is None:
-                return
-            col = self.COL.get("Device Name", 0)
-            for row in range(table.rowCount()):
-                item = table.item(row, col)
+            column = self.COL.get("Device Name", 0)
+            for row in range(self.devices_table.rowCount()):
+                item = self.devices_table.item(row, column)
                 if item is None:
                     continue
-                # The display string may carry a leading dot from the
-                # last apply — strip it so we don't pile up emoji.
-                raw_name = item.text()
-                for prefix in ("●  ", "○  "):
-                    if raw_name.startswith(prefix):
-                        raw_name = raw_name[len(prefix):]
-                        break
-                stats = by_device.get(raw_name)
-                if not stats:
-                    # No findings for this device — strip any stale dot.
-                    item.setText(raw_name)
-                    continue
-                n_err = int(stats.get("error", 0))
-                n_warn = int(stats.get("warning", 0))
-                # Severity wins: error > warning > ok-only > unknown.
-                if n_err > 0:
-                    dot_color = "#b91c1c"  # red
-                    tip = (f"{n_err} preflight error"
-                           f"{'' if n_err == 1 else 's'}"
-                           + (f", {n_warn} warning"
-                              f"{'' if n_warn == 1 else 's'}"
-                              if n_warn else ""))
-                elif n_warn > 0:
-                    dot_color = "#b45309"  # amber
-                    tip = (f"{n_warn} preflight warning"
-                           f"{'' if n_warn == 1 else 's'}")
-                else:
-                    dot_color = "#166534"  # green
-                    tip = "preflight: clean"
-                item.setText(f"●  {raw_name}")
-                item.setForeground(QColor(dot_color))
-                # Keep the existing tooltip if there was one + append
-                # preflight info on a new line so users hovering for
-                # device meta don't lose context.
-                existing_tip = item.toolTip()
-                if existing_tip and "preflight" not in existing_tip.lower():
-                    item.setToolTip(f"{existing_tip}\nPreflight: {tip}")
-                else:
-                    item.setToolTip(f"Preflight: {tip}")
+                found = by_device.get(item.text().strip())
+                errors, warnings = (int((found or {}).get(kind, 0)) for kind in ("error", "warning"))
+                colour = ("#b91c1c" if errors else "#b45309" if warnings else "#166534") if found else ""
+                tip = ", ".join(f"{count} {kind}{'' if count == 1 else 's'}"
+                                for count, kind in ((errors, "error"), (warnings, "warning")) if count) or "clean"
+                item.setIcon(_dot(colour) if colour else QIcon())
+                item.setData(Qt.ForegroundRole, QColor(colour) if colour else None)
+                other = [line for line in item.toolTip().split("\n") if line and not line.startswith("Preflight: ")]
+                item.setToolTip("\n".join(other + ([f"Preflight: {tip}"] if colour else [])))
             self._show_changed_names()
-        except Exception:
-            # Painter is purely advisory — never let a colouring bug
-            # block the table from rendering.
-            pass
+        except Exception as exc:        # a colour is no reason to stop
+            logger.debug(f"[PREFLIGHT] dots: {exc}")
 
     def _port_key(self, item):
         """"TG 0 - ens1" for a port in the server tree, "" for a server."""

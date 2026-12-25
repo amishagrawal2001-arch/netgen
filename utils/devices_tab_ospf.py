@@ -1372,61 +1372,32 @@ class OSPFHandler:
                     # "1" get "0.0.0.1" stored, matching what FRR puts
                     # on the wire so subsequent `show ip ospf` output
                     # lines up with the saved config.
-                    if new_area_id:
-                        from utils.ospf_area import validate_ospf_area_id
-                        _ok, _norm, _err = validate_ospf_area_id(new_area_id)
-                        if not _ok:
-                            QMessageBox.warning(
-                                self.parent, "Invalid Area ID",
-                                f"'{new_area_id}' is not a valid OSPF "
-                                f"area ID.\n\nAccepted forms:\n"
-                                f"  • Integer 0–4294967295\n"
-                                f"  • Dotted-decimal A.B.C.D (each "
-                                f"octet 0–255)\n\nError: {_err}"
-                            )
-                            # Revert to original value
-                            if is_ipv6:
-                                original_area = ospf_config.get("area_id_ipv6") or ospf_config.get("area_id", "0.0.0.0")
-                            else:
-                                original_area = ospf_config.get("area_id_ipv4") or ospf_config.get("area_id", "0.0.0.0")
-                            area_id_item.setText(original_area)
-                            return
-                        # Normalise: if the operator typed the short
-                        # integer form, swap it for the dotted form in
-                        # the cell so the stored config + the display
-                        # match.
-                        if _norm != new_area_id:
-                            area_id_item.setText(_norm)
-                            new_area_id = _norm
-                    
-                    # CRITICAL: Skip update if area ID is empty or "0.0.0.0" - don't process empty/invalid values
-                    # This prevents overwriting valid config with zeros when user is typing or when table shows default
-                    # Only skip if the existing config has a non-zero value (to allow setting 0.0.0.0 explicitly)
-                    # IMPORTANT: Get existing area from the full existing config, not from ospf_config which might be incomplete
-                    if not new_area_id or new_area_id == "0.0.0.0":
-                        # Get the full existing config to check current values
-                        existing_ospf_config_for_check = None
-                        if isinstance(device_info.get("protocols"), dict):
-                            existing_ospf_config_for_check = device_info["protocols"].get("OSPF", {})
-                        else:
-                            existing_ospf_config_for_check = device_info.get("ospf_config", {})
-                        
-                        # Check if existing config has a non-zero value - if so, skip this update
-                        existing_area = None
+                    from utils.ospf_area import validate_ospf_area_id
+                    _ok, _norm, _err = validate_ospf_area_id(new_area_id)
+                    if not _ok:
+                        QMessageBox.warning(
+                            self.parent, "Invalid Area ID",
+                            f"'{new_area_id}' is not a valid OSPF "
+                            f"area ID.\n\nAccepted forms:\n"
+                            f"  • Integer 0–4294967295\n"
+                            f"  • Dotted-decimal A.B.C.D (each "
+                            f"octet 0–255)\n\nError: {_err}"
+                        )
+                        # Revert to original value
                         if is_ipv6:
-                            existing_area = existing_ospf_config_for_check.get("area_id_ipv6") if existing_ospf_config_for_check else None
-                            if not existing_area:
-                                existing_area = existing_ospf_config_for_check.get("area_id", "0.0.0.0") if existing_ospf_config_for_check else "0.0.0.0"
+                            original_area = ospf_config.get("area_id_ipv6") or ospf_config.get("area_id", "0.0.0.0")
                         else:
-                            existing_area = existing_ospf_config_for_check.get("area_id_ipv4") if existing_ospf_config_for_check else None
-                            if not existing_area:
-                                existing_area = existing_ospf_config_for_check.get("area_id", "0.0.0.0") if existing_ospf_config_for_check else "0.0.0.0"
-                        
-                        # If existing area is non-zero and new area is zero/empty, skip update
-                        # This prevents overwriting valid config with zeros
-                        if existing_area and existing_area != "0.0.0.0" and (not new_area_id or new_area_id == "0.0.0.0"):
-                            return
-                    
+                            original_area = ospf_config.get("area_id_ipv4") or ospf_config.get("area_id", "0.0.0.0")
+                        area_id_item.setText(original_area)
+                        return
+                    # Normalise: if the operator typed the short
+                    # integer form, swap it for the dotted form in
+                    # the cell so the stored config + the display
+                    # match.
+                    if _norm != new_area_id:
+                        area_id_item.setText(_norm)
+                        new_area_id = _norm
+
                     # Update only the selected address family's area ID
                     # CRITICAL: Only update the specific address family's area ID
                     # Do NOT update the other address family or generic area_id unless explicitly needed
