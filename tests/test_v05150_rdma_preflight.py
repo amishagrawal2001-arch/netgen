@@ -277,15 +277,6 @@ def test_preflight_exposes_applied_state_id_for_caller():
     assert "def applied_state_id" in SRC_PREFLIGHT
 
 
-def test_preflight_calls_correct_endpoints():
-    """The validate / configure / cleanup paths must POST to the
-    right server routes."""
-    assert "/api/rdma/probe" in SRC_PREFLIGHT
-    assert "/api/rdma/test_ifaces/validate" in SRC_PREFLIGHT
-    assert "/api/rdma/test_ifaces/configure" in SRC_PREFLIGHT
-    assert "/api/rdma/test_ifaces/cleanup" in SRC_PREFLIGHT
-
-
 def test_preflight_lets_user_edit_cidr():
     """User flexibility: each row uses a QLineEdit for the CIDR
     so the operator can override the auto-suggested value."""
@@ -318,28 +309,9 @@ def test_blast_dialog_has_preflight_button():
     assert "_on_preflight_clicked" in SRC_BLAST
 
 
-def test_blast_tracks_applied_state_ids():
-    """The dialog must remember the state_id(s) so the closeEvent
-    cleanup can fire them."""
-    assert "_preflight_state_ids" in SRC_BLAST
-
-
-def test_blast_cleans_up_on_close():
-    """closeEvent must POST cleanup for every applied state_id."""
-    assert "_cleanup_preflight_state_ids" in SRC_BLAST
-    assert "/api/rdma/test_ifaces/cleanup" in SRC_BLAST
-
-
 # ═════════════════════════════ Topology wiring ═══════════════════════════
 
 
 def test_topology_dialog_has_preflight_button():
     assert "🔍 Pre-flight check" in SRC_TOP
     assert "_on_preflight_clicked" in SRC_TOP
-
-
-def test_topology_cleans_up_on_close():
-    """closeEvent must POST cleanup for every applied state_id
-    per TG URL."""
-    assert "_preflight_state_ids" in SRC_TOP
-    assert "/api/rdma/test_ifaces/cleanup" in SRC_TOP

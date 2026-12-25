@@ -1109,7 +1109,8 @@ class TrafficGeneratorClient(
                   f"isRunning={save_worker.isRunning() if save_worker else 'N/A'}")
         
         # Force quit the application after a short delay to allow cleanup
-        self._schedule_force_quit()
+        from widgets.rdma_run import end_windows
+        end_windows(self._schedule_force_quit)
         event.ignore()  # Don't accept the event yet, wait for force_quit
     
     def _schedule_force_quit(self, delay=100):

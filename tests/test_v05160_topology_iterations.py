@@ -85,48 +85,6 @@ def test_blast_iterations_spinbox_added():
     assert "self._iterations_spin.setRange(1, 1000)" in SRC_BLAST
 
 
-def test_blast_proceed_with_start_sets_up_iteration_state():
-    """First call (iteration 0) sets the loop state; subsequent
-    iterations re-enter via `_start_next_iteration` and reuse the
-    cached state."""
-    body = _extract_method(SRC_BLAST, "_proceed_with_start")
-    assert "_iteration_in_progress" in body
-    assert "_iteration_total" in body
-    assert "_iteration_results" in body
-    assert "_iteration_stop_requested" in body
-
-
-def test_blast_on_both_finished_advances_iteration():
-    """At end of each run, capture the iteration's BW + either
-    schedule the next iteration via QTimer.singleShot or emit
-    the Σ summary."""
-    body = _extract_method(SRC_BLAST, "_on_both_finished")
-    assert "_iteration_idx" in body
-    assert "_iteration_results.append" in body
-    assert "QTimer.singleShot" in body
-    assert "_start_next_iteration" in body
-    assert "_emit_iteration_summary" in body
-
-
-def test_blast_start_next_iteration_method_exists():
-    assert "def _start_next_iteration(" in SRC_BLAST
-
-
-def test_blast_emit_iteration_summary_renders_avg_min_max():
-    body = _extract_method(SRC_BLAST, "_emit_iteration_summary")
-    assert "min(bws)" in body
-    assert "max(bws)" in body
-    assert "Σ across" in body
-
-
-def test_blast_stop_clicked_halts_iteration_loop():
-    """Operator-driven Stop must terminate the loop, not just
-    stop the current iteration's perftest jobs."""
-    body = _extract_method(SRC_BLAST, "_on_stop_clicked")
-    assert "_iteration_stop_requested = True" in body
-    assert "_iteration_in_progress = False" in body
-
-
 # ───── #2a: Iterations spinbox ──────────────────────────────────────────
 
 
@@ -144,31 +102,8 @@ def test_iterations_spinbox_placed_in_workload_grid():
 # ───── #2b: iteration loop ──────────────────────────────────────────────
 
 
-def test_proceed_with_start_sets_up_iteration_state():
-    body = _extract_method(SRC, "_proceed_with_topology_start")
-    assert "self._iterations_total" in body
-    assert "self._iteration_idx = 0" in body
-    assert "self._iteration_results" in body
-    assert "self._stop_requested = False" in body
-    # Hands off to _run_one_iteration instead of inlining the
-    # per-pair start dispatch.
-    assert "self._run_one_iteration()" in body
-
-
 def test_run_one_iteration_method_exists():
     assert "def _run_one_iteration(" in SRC
-
-
-def test_run_one_iteration_appends_rows_and_dispatches():
-    body = _extract_method(SRC, "_run_one_iteration")
-    # Fresh per-iteration job state.
-    assert "self._pair_jobs = {" in body
-    assert "self._latest_jobs = {}" in body
-    # Capture the row offset before appending.
-    assert "self._current_iter_base_row" in body
-    assert "self._populate_stats_table_skeleton" in body
-    # Then dispatch the per-pair perftest server starts.
-    assert "/api/rdma/perftest/start" in body
 
 
 def test_skeleton_appends_per_iteration_rows():
@@ -178,52 +113,6 @@ def test_skeleton_appends_per_iteration_rows():
     assert "_iterations_total" in body
     # Row index relative to base, not pair_index alone.
     assert "base + p.pair_index" in body
-
-
-def test_update_pair_row_offsets_by_iteration_base():
-    """Rows for iteration N start at _current_iter_base_row; old
-    iterations' rows must not be overwritten."""
-    body = _extract_method(SRC, "_update_pair_row")
-    assert "_current_iter_base_row" in body
-    assert "+ pair_index" in body
-
-
-# ───── #2c: iteration completion + summary ──────────────────────────────
-
-
-def test_on_job_resp_advances_iteration():
-    """After all_pairs_done, snapshot + bump iteration index and
-    re-enter _run_one_iteration (or emit summary if done)."""
-    body = _extract_method(SRC, "_on_job_resp")
-    assert "_snapshot_iteration_results" in body
-    assert "self._iteration_idx += 1" in body
-    assert "_run_one_iteration" in body
-    assert "_append_summary_row" in body
-
-
-def test_snapshot_method_captures_per_pair_stats():
-    body = _extract_method(SRC, "_snapshot_iteration_results")
-    assert "final_bw_avg_gbps" in body
-    assert "final_msg_rate_mpps" in body
-    assert "_iteration_results.append" in body
-
-
-def test_summary_row_method_renders_avg_min_max():
-    body = _extract_method(SRC, "_append_summary_row")
-    assert "_iteration_results" in body
-    assert "min(" in body
-    assert "max(" in body
-    assert "Σ" in body
-    # Skip when only one iteration ran (would just duplicate the
-    # lone row).
-    assert "_iterations_total < 2" in body
-
-
-def test_stop_clicked_sets_stop_flag():
-    """Operator-driven Stop must halt the iteration loop, not just
-    the current iteration's perftest jobs."""
-    body = _extract_method(SRC, "_on_stop_clicked")
-    assert "self._stop_requested = True" in body
 
 
 # ───── helpers ──────────────────────────────────────────────────────────

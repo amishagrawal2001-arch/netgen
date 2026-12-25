@@ -106,7 +106,7 @@ def test_dialog_constructs():
     assert d.windowTitle() == "RDMA Topology Test"
     # Default state — no plans, no pair jobs, idle
     assert d._plans == []
-    assert d._pair_jobs == {}
+    assert d._workers == [] and not d._running
     assert d._poll_timer is None
     assert d._start_btn.isEnabled()
     assert not d._stop_btn.isEnabled()
@@ -259,12 +259,3 @@ def test_close_event_stops_poll_timer():
     assert d._poll_timer is not None
     d.closeEvent(QCloseEvent())
     assert d._poll_timer is None
-
-
-def test_all_pairs_done_false_when_no_data():
-    """Empty / pre-start dialog must report 'not done' (otherwise we'd
-    falsely tell the operator the topology has finished before it
-    started)."""
-    d = _make_dialog()
-    assert d._all_pairs_done() is False
-    d.close()

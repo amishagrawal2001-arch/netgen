@@ -82,7 +82,7 @@ def test_show_qp_verify_help_falls_back_to_placeholder():
 
 
 def test_help_dialog_class_exists():
-    assert "class _QpVerifyHelpDialog(QDialog):" in SRC
+    assert "class _QpVerifyHelpDialog(" in SRC
 
 
 def test_help_dialog_constructor_takes_named_args():

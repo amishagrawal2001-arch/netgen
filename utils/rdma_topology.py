@@ -103,12 +103,15 @@ class RdmaTopologyEndpoint:
     device + ib_port + gid_index identify the HCA port on that TG.
     label is a display-only string for the stats grid; if omitted,
     the dialog renders ``<host>.<device>`` from the tg_url.
+    gid_given is False when nobody chose gid_index: the dialog then takes
+    the one that the card has for its address.
     """
     tg_url: str
     device: str
     ib_port: int = 1
     gid_index: int = 3
     label: Optional[str] = None
+    gid_given: bool = False
 
     def display(self) -> str:
         if self.label:
@@ -129,7 +132,7 @@ class RdmaTopologySpec:
     or their _lat variants).
     workload_opts is the shared params dict (msg_size, qp_count, etc.).
     base_listen_port lets the caller offset to avoid collisions with
-    other running tests.
+    other running tests. 0 leaves the ports to the servers.
     """
     shape: str
     server_endpoints: List[RdmaTopologyEndpoint]
@@ -146,7 +149,8 @@ class RdmaPairPlan:
     handshake_id pairs the two perftest processes; the dialog passes
     the same id to both /api/rdma/perftest/start calls.
 
-    listen_port is the TCP port the server-side perftest will bind;
+    listen_port is the TCP port the server-side perftest will bind
+    (0: the server picks a free one and answers with it);
     the client side passes peer_addr = server endpoint host + this
     port via the handshake.
     """
@@ -192,6 +196,8 @@ def validate_spec(spec: RdmaTopologySpec) -> Optional[str]:
         return (f"shape=pairwise requires equal server + client counts; "
                 f"got {s} server, {c} client")
 
+    if spec.base_listen_port == 0:
+        return None
     if spec.base_listen_port < 1024 or spec.base_listen_port > 65000:
         return (f"base_listen_port {spec.base_listen_port} out of "
                 f"sensible range (1024-65000)")
@@ -253,7 +259,8 @@ def expand_pairs(spec: RdmaTopologySpec) -> List[RdmaPairPlan]:
         nonlocal pair_index
         plans.append(RdmaPairPlan(
             handshake_id=str(uuid.uuid4()),
-            listen_port=spec.base_listen_port + pair_index,
+            listen_port=(spec.base_listen_port + pair_index
+                         if spec.base_listen_port else 0),
             server=server,
             client=client,
             pair_index=pair_index,
@@ -301,15 +308,16 @@ def server_start_payload(plan: RdmaPairPlan, test: str,
     server-side TG. Mirrors what RdmaBlastFlowDialog._on_start_clicked
     passes for the single-pair case."""
     body: Dict[str, Any] = {
+        **workload_opts,
         "role": "server",
         "test": test,
         "device": plan.server.device,
         "ib_port": int(plan.server.ib_port),
         "gid_index": int(plan.server.gid_index),
         "handshake_id": plan.handshake_id,
-        "listen_port": int(plan.listen_port),
     }
-    body.update(workload_opts)
+    if plan.listen_port:
+        body["listen_port"] = int(plan.listen_port)
     return body
 
 
@@ -320,6 +328,7 @@ def client_start_payload(plan: RdmaPairPlan, test: str,
     client-side TG. peer_addr is the server TG host (resolved by the
     handshake exchange the dialog drives)."""
     body: Dict[str, Any] = {
+        **workload_opts,
         "role": "client",
         "test": test,
         "device": plan.client.device,
@@ -329,7 +338,6 @@ def client_start_payload(plan: RdmaPairPlan, test: str,
         "listen_port": int(plan.listen_port),
         "peer_addr": peer_addr,
     }
-    body.update(workload_opts)
     return body
 
 

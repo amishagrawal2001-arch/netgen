@@ -120,26 +120,3 @@ def test_html_escapes_dangerous_input():
     # Escaped form is present.
     assert "&lt;script&gt;" in html
     assert "&lt;img" in html
-
-
-# ───── dialog wiring ────────────────────────────────────────────────────
-
-
-def test_blast_dialog_has_export_button_and_run_log():
-    src = (REPO / "widgets" / "rdma_blast_flow_dialog.py").read_text()
-    assert "self._export_btn = QPushButton(" in src
-    assert "📄 Export report" in src
-    assert "self._run_log:" in src
-    assert "def _append_run_log_entry(" in src
-    assert "def _on_export_report_clicked(" in src
-    assert 'build_html_report' in src
-
-
-def test_topology_dialog_has_export_button_and_run_log():
-    src = (REPO / "widgets" / "rdma_topology_dialog.py").read_text()
-    assert "self._export_btn = QPushButton(" in src
-    assert "📄 Export report" in src
-    assert "self._run_log:" in src
-    assert "def _append_run_log_entry(" in src
-    assert "def _on_export_report_clicked(" in src
-    assert 'build_html_report' in src

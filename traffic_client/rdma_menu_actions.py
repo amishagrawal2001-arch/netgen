@@ -176,45 +176,12 @@ class TrafficGenClientRDMAMenuActions:
             except Exception:
                 pass
 
-        # Sibling-device conflict guard — surface (tg_url, device)
-        # pairs already claimed by other RDMA blast dialogs.
-        #
-        # v0.5.178: Only claim from siblings that have a CURRENTLY
-        # RUNNING perftest. Pre-fix, an idle dialog window with the
-        # HCA still selected (e.g. after the operator clicked Stop)
-        # tripped the warning on every subsequent Start in another
-        # dialog. Operators reported the false alarm as a bug — the
-        # tracker was over-eagerly conflating "dialog window open"
-        # with "HCA is busy".
-        #
-        # A dialog is actively contending iff at least one side has
-        # a job_id (Start fired) AND that side hasn't yet flipped
-        # to finished. Both sides idle / closed / both finished =
-        # the dialog is no longer competing for HCA resources, so
-        # we don't claim its selection.
-        def _is_live(d):
-            srv_live = (getattr(d, "_server_job_id", None)
-                        and not getattr(d, "_server_finished", False))
-            cli_live = (getattr(d, "_client_job_id", None)
-                        and not getattr(d, "_client_finished", False))
-            return bool(srv_live or cli_live)
-
+        # Sibling-device conflict guard: the (tg_url, device) pairs that other
+        # RDMA blast windows test with right now. A window that is only open
+        # does not claim its cards.
         def _siblings(excluding=dlg):
-            claimed = set()
-            for d in self._rdma_blast_dialogs:
-                if d is excluding:
-                    continue
-                if not _is_live(d):
-                    continue
-                # Server side
-                sd = d._server_device_combo.currentData() if hasattr(d, "_server_device_combo") else None
-                if sd:
-                    claimed.add((d._server_tg_url, sd))
-                # Client side
-                cd = d._client_device_combo.currentData() if hasattr(d, "_client_device_combo") else None
-                if cd:
-                    claimed.add((d._client_tg_url, cd))
-            return claimed
+            return set().union(*(d.cards_in_use() for d in self._rdma_blast_dialogs
+                                 if d is not excluding))
         dlg.set_sibling_iface_provider(_siblings)
 
         self._rdma_blast_dialogs.append(dlg)
@@ -259,28 +226,8 @@ class TrafficGenClientRDMAMenuActions:
 
         dlg = RdmaTopologyDialog(parent=self, known_servers=known_servers)
 
-        # Pre-populate the endpoint editors with sensible starter
-        # text using the currently-selected servers' URLs (if any) +
-        # an mlx5_0 placeholder. Operator usually adjusts; this just
-        # saves them from typing the very first line by hand.
-        # (v0.5.143: fixed latent typo — was self._selected_servers().)
-        try:
-            selected = self._get_selected_servers() or []
-            if selected:
-                lines = []
-                for srv in selected:
-                    url, _label = self._server_url_label(srv)
-                    if url:
-                        lines.append(f"{url} mlx5_0")
-                if lines:
-                    dlg._server_edit.setPlainText("\n".join(lines))
-                    # And mirror for the client side as a starting
-                    # point (loopback) — operator can edit.
-                    dlg._client_edit.setPlainText("\n".join(lines))
-        except Exception:
-            # Pre-population is convenience, not contract — silently
-            # skip if the selection API doesn't exist on this build.
-            pass
+        # The selected servers are a starting point that can be edited.
+        dlg.prefill([url for url, _label in self._selected_rdma_servers()])
 
         if not hasattr(self, "_rdma_topology_dialogs"):
             self._rdma_topology_dialogs = []

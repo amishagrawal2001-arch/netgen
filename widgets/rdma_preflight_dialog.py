@@ -1,35 +1,31 @@
-"""widgets/rdma_preflight_dialog.py — v0.5.150 RDMA Pre-flight check.
+"""RDMA Pre-flight check of the Blast and Topology windows.
 
-Opens before Start fires on the Blast / Topology dialogs. Probes
-every endpoint via `/api/rdma/probe`, surfaces port-state /
-link-layer / IP / GID for each, detects the classic same-host
-same-subnet routing trap, and lets the operator apply temporary
-test IPs (with full validation) without leaving the dialog.
-
-Lifecycle:
-* On Validate → `/api/rdma/test_ifaces/validate` (no side effects).
-* On Apply → `/api/rdma/test_ifaces/configure` (runtime-only,
-  state-tracked).
-* Returns `state_id` to the parent so it can clean up on dialog
-  close, perftest job finish, or Stop button.
-
-The dialog never persists anything to the operator's permanent
-config. Reboot → all changes vanish.
+Asks each server about the cards of a test (port state, addresses, GIDs) and
+about perftest, says what would keep the test from working, and can give the
+cards temporary test addresses. Each address goes to the server that has the
+card. Nothing is written to the configuration of a server: a restart, or
+"Clean up applied", takes the addresses away.
 """
 from __future__ import annotations
 
-import json
-from typing import Any, Dict, List, Optional, Tuple
+import ipaddress
+from html import escape
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5 import sip
+from PyQt5.QtCore import QTimer
 from PyQt5.QtGui import QColor, QFont
 from PyQt5.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame,
-    QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QTableWidget,
+    QCheckBox, QDialogButtonBox, QGroupBox, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QMessageBox, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from utils.rdma_results import best_gid, gid_rows, gid_text
+from widgets.rdma_run import (
+    GROUP_STYLE, Tinted, answer_error, bar_style, colour, hint, is_overlap,
+    pick_test_addresses, remove_addresses, request, tint,
+)
 
 # Endpoint shape passed in by parent dialogs. Tuple of
 # (label, tg_url, hca, ib_port). label is "Server"/"Client" or a
@@ -66,35 +62,41 @@ def _request_async(parent, method: str, url: str, body: Optional[dict],
 # ─────────────────────────────────────────── dialog
 
 
-class RdmaPreflightDialog(QDialog):
-    """Per-endpoint probe + optional test-IP apply.
+_HEADERS = ("Endpoint", "HCA", "Iface", "Port state", "Test CIDR", "Notes",
+            "Existing IPs", "Link", "RoCE v2 GIDs")
+_CIDR, _NOTE = _HEADERS.index("Test CIDR"), _HEADERS.index("Notes")
 
-    Constructor takes a list of endpoints and a single "config"
-    TG URL — the URL we POST configure/cleanup to. For same-host
-    Blast / Topology setups all endpoints share one TG; for
-    cross-TG topologies the caller can apply config independently
-    per side (one preflight dialog per host).
-    """
+
+class RdmaPreflightDialog(Tinted):
+    """Checks the cards of a test and can give them test addresses.
+
+    ``gid_indexes`` has the chosen GID index of each endpoint, None for the
+    automatic one. After it is closed, the caller takes ``applied_state_ids()``
+    and ``applied_addresses()`` and removes them when its test is over."""
 
     def __init__(
         self,
         endpoints: List[Endpoint],
-        config_url: str,
         *,
+        gid_indexes: Optional[Sequence[Optional[int]]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("RDMA Pre-flight Check")
         self.setMinimumSize(820, 560)
-        self._endpoints = list(endpoints)
-        self._config_url = config_url.rstrip("/")
-        # state_id from the last successful Apply — caller pulls
-        # this via `applied_state_id()` and is responsible for
-        # cleanup when the test ends or the dialog closes.
-        self._applied_state_id: Optional[str] = None
-        # Latest probe result per (tg_url, hca) — keyed for the
-        # same-subnet trap detector.
-        self._probes: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._endpoints = [(label, url.rstrip("/"), hca, port)
+                           for label, url, hca, port in endpoints]
+        self._gid_indexes = list(gid_indexes or [None] * len(self._endpoints))
+        self._closed = False
+        self._round = 0                 # answers of an older round are late
+        # What the servers said, by (server, card, port). Two rows can have
+        # the same card, so this can have fewer entries than the table.
+        self._probes: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+        self._probe_errors: List[str] = []
+        self._perftest_missing: List[str] = []
+        # Set here and not removed yet: {server: {state_id}}
+        self._state_ids: Dict[str, Set[str]] = {}
+        self._addresses: Dict[Tuple[str, str], str] = {}
 
         self._build_ui()
         QTimer.singleShot(0, self._probe_all)
@@ -105,88 +107,49 @@ class RdmaPreflightDialog(QDialog):
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
+        self.setStyleSheet(GROUP_STYLE)
 
-        self.setStyleSheet(
-            "QGroupBox {"
-            "  font-weight: 600; color: #334155;"
-            "  border: 1px solid #cbd5e1; border-radius: 4px;"
-            "  margin-top: 9px; padding: 6px 8px 8px 8px;"
-            "}"
-            "QGroupBox::title {"
-            "  subcontrol-origin: margin; subcontrol-position: top left;"
-            "  left: 8px; padding: 0 4px;"
-            "}"
-        )
-
-        # Header.
-        hdr = QLabel(
-            "<span style='font-size:13px; font-weight:600; color:#0f172a;'>"
-            "RDMA Pre-flight Check</span>&nbsp;&nbsp;"
-            "<span style='color:#64748b; font-size:11px;'>"
-            "Verifies each endpoint and (when the same-host "
-            "loopback trap is detected) offers a temporary IP "
-            "fix — no persistent config changes."
-            "</span>"
-        )
-        hdr.setWordWrap(True)
+        hdr = QLabel("<span style='font-size:13px; font-weight:600;'>"
+                     "RDMA Pre-flight Check</span>")
         root.addWidget(hdr)
+        about = hint("Looks at each side of the test, and can set temporary "
+                     "addresses. They are not written to the configuration of "
+                     "the server.")
+        about.setWordWrap(True)
+        root.addWidget(about)
 
-        # v0.5.154: per-endpoint probe table is now the single
-        # source of truth — Test CIDR + Notes columns inline
-        # (operator no longer scrolls to a separate config
-        # GroupBox to fix IPs).
         probe_box = QGroupBox("Endpoints")
         pl = QVBoxLayout(probe_box)
         pl.setContentsMargins(6, 4, 6, 6)
-        pl.addWidget(QLabel(
-            "<span style='color:#475569; font-size:11px;'>"
-            "Edit <b>Test CIDR</b> on any row to override the "
-            "auto-suggested fix. The CIDR is applied with "
-            "<code>ip addr add &lt;cidr&gt; dev &lt;iface&gt; "
-            "label &lt;iface&gt;:ng</code> — the "
-            "<code>ng</code> label tags every IP we add so "
-            "cleanup never touches operator-managed addresses."
-            "</span>"
-        ))
+        how = hint("Write an address into <b>Test CIDR</b> to set it for the time "
+                   "of the test, for example 10.42.0.1/24. Netgen marks the "
+                   "addresses that it sets and removes only those.")
+        how.setWordWrap(True)
+        pl.addWidget(how)
         self._probe_table = QTableWidget()
-        # v0.5.154: columns 7 → 9: added Test CIDR + Notes.
-        self._probe_table.setColumnCount(9)
-        self._probe_table.setHorizontalHeaderLabels([
-            "Endpoint", "HCA", "Iface", "Port state",
-            "Link", "Existing IPs", "RoCEv2 GIDs",
-            "Test CIDR", "Notes",
-        ])
+        self._probe_table.setColumnCount(len(_HEADERS))
+        self._probe_table.setHorizontalHeaderLabels(_HEADERS)
+        self._probe_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._probe_table.horizontalHeader().setSectionResizeMode(
             QHeaderView.Interactive)
         self._probe_table.horizontalHeader().setStretchLastSection(True)
-        # v0.5.154: row height set to fit the QLineEdit cell
-        # widget without scrolling.
-        self._probe_table.verticalHeader().setDefaultSectionSize(28)
+        # The first column has two lines: the side and its server.
+        self._probe_table.verticalHeader().setDefaultSectionSize(
+            2 * self.fontMetrics().lineSpacing() + 12)
         self._probe_table.setRowCount(len(self._endpoints))
-        for r, ep in enumerate(self._endpoints):
-            label, url, hca, ib_port = ep
-            self._probe_table.setItem(
-                r, 0, QTableWidgetItem(f"{label}\n{url}"))
-            self._probe_table.setItem(
-                r, 1, QTableWidgetItem(f"{hca} (port {ib_port})"))
-            self._probe_table.setItem(r, 2, QTableWidgetItem("(probing…)"))
+        for r, (label, url, hca, ib_port) in enumerate(self._endpoints):
+            self._set_text(r, 0, f"{label}\n{url}")
+            self._set_text(r, 1, f"{hca} (port {ib_port})")
         self._probe_table.resizeColumnsToContents()
         pl.addWidget(self._probe_table)
         root.addWidget(probe_box, 1)
 
-        # Verdict banner — fills in after probes return.
+        # What the check found.
         self._verdict = QLabel("")
         self._verdict.setWordWrap(True)
-        self._verdict.setStyleSheet(
-            "padding: 6px 8px; border-radius: 4px;"
-        )
         root.addWidget(self._verdict)
 
-        # v0.5.154: the separate "Temporary IP configuration"
-        # GroupBox is gone — Test CIDR + Notes are now columns 7
-        # and 8 of the probe table. Only the action row + options
-        # remain.
-        self._config_rows: List[Dict[str, Any]] = []  # populated by _populate_config
+        self._config_rows: List[Dict[str, Any]] = []
 
         opts_row = QHBoxLayout()
         self._rp_check = QCheckBox(
@@ -207,24 +170,21 @@ class RdmaPreflightDialog(QDialog):
         btn_row = QHBoxLayout()
         self._validate_btn = QPushButton("Validate")
         self._validate_btn.setToolTip(
-            "Check the proposed CIDRs (in the Test CIDR column) "
-            "without applying. Surfaces format errors, same-"
-            "subnet trap, existing route conflicts. Results "
-            "appear inline in the Notes column."
+            "Ask the servers whether these addresses can be set, without "
+            "setting them. What they say is shown under Notes."
         )
         self._validate_btn.clicked.connect(self._on_validate)
         btn_row.addWidget(self._validate_btn)
 
         self._apply_btn = QPushButton("Apply (temporary)")
         self._apply_btn.setStyleSheet(
-            "QPushButton { background-color: #0ea5e9; color: white; "
+            "QPushButton { background-color: #0369a1; color: white; "
             "padding: 4px 10px; border-radius: 3px; font-weight: 600; }"
-            "QPushButton:disabled { background-color: #94a3b8; }"
+            "QPushButton:disabled { background-color: #64748b; }"
         )
         self._apply_btn.setToolTip(
-            "Validate, then apply the test IPs via `ip addr add` "
-            "with `<iface>:ng` labels. Runtime only — nothing "
-            "is written to /etc/network or netplan."
+            "Check the addresses, then set them until the test window is "
+            "closed. Each address is set on the server of its row."
         )
         self._apply_btn.clicked.connect(self._on_apply)
         btn_row.addWidget(self._apply_btn)
@@ -232,8 +192,8 @@ class RdmaPreflightDialog(QDialog):
         self._cleanup_btn = QPushButton("Clean up applied")
         self._cleanup_btn.setEnabled(False)
         self._cleanup_btn.setToolTip(
-            "Undo the most recent Apply on this dialog (removes "
-            "the test IPs + restores rp_filter)."
+            "Remove all addresses that were set in this window, and put "
+            "rp_filter back."
         )
         self._cleanup_btn.clicked.connect(self._on_cleanup)
         btn_row.addWidget(self._cleanup_btn)
@@ -241,543 +201,501 @@ class RdmaPreflightDialog(QDialog):
         btn_row.addStretch(1)
         root.addLayout(btn_row)
 
-        # v0.5.152: Option C-A: "📌 Keep" toggle. When checked, the
-        # parent dialog's closeEvent SKIPS the auto-cleanup for any
-        # state_id applied via this preflight session. Lets the
-        # operator iterate on test params without re-applying IPs
-        # every time. Cleanup then happens manually via the button
-        # above, the orphans endpoint, or reboot.
+        # When ticked, the parent does not remove the addresses at its end.
         keep_row = QHBoxLayout()
         self._keep_check = QCheckBox(
             "📌 Keep these test IPs after this dialog closes"
         )
         self._keep_check.setToolTip(
-            "When checked, the parent Blast/Topology dialog will "
-            "NOT auto-clean these test IPs on close. The IPs stay "
-            "applied until you click 'Clean up applied' above, run "
-            "POST /api/rdma/test_ifaces/cleanup with state_id=null, "
-            "or reboot the server.\n\n"
-            "Useful when iterating on test params — saves the "
-            "round-trip of re-applying IPs every Start."
+            "When checked, the Blast/Topology window will NOT remove these "
+            "test IPs when it is closed. They stay until you click 'Clean up "
+            "applied' here or restart the server.\n\n"
+            "Useful to try several settings without setting the addresses "
+            "for each test."
         )
         keep_row.addWidget(self._keep_check)
         keep_row.addStretch(1)
         root.addLayout(keep_row)
 
-        # Status line + close button.
         self._status = QLabel("")
-        self._status.setStyleSheet("color: #64748b; font-size: 11px;")
+        self._status.setStyleSheet("font-size: 11px;")
         self._status.setWordWrap(True)
         root.addWidget(self._status)
 
         close_btns = QDialogButtonBox(QDialogButtonBox.Close)
         close_btns.rejected.connect(self.accept)
-        close_btns.button(QDialogButtonBox.Close).clicked.connect(self.accept)
         root.addWidget(close_btns)
+
+    def _set_text(self, row: int, column: int, text: str) -> None:
+        item = QTableWidgetItem(text)
+        item.setToolTip(text)
+        self._probe_table.setItem(row, column, item)
+
+    def _say(self, kind: str, html: str) -> None:
+        tint(self._status, kind, html)
+
+    def _gone(self) -> bool:
+        return sip.isdeleted(self) or self._closed
 
     # ──────────────────────────── probe phase
 
     def _probe_all(self) -> None:
-        for row, ep in enumerate(self._endpoints):
-            _label, url, hca, ib_port = ep
-            self._probe_one(row, url, hca, ib_port)
+        self._round += 1
+        this = self._round
+        self._probes.clear()
+        self._probe_errors.clear()
+        self._perftest_missing.clear()
+        self._verdict.setText("Checking the servers…")
+        self._verdict.setStyleSheet("")
+        waiting = {(url, hca, port) for _label, url, hca, port in self._endpoints}
+        waiting |= {(url,) for url, _hca, _port in waiting}
 
-    def _probe_one(self, row: int, url: str, hca: str, ib_port: int) -> None:
-        def _on_done(data, err, _row=row, _url=url, _hca=hca):
-            try:
-                self._probe_table.rowCount()
-            except RuntimeError:
+        def answered(key, data, err):
+            if this != self._round or self._closed:
                 return
-            if err or (data and data.get("error")):
-                msg = err or (data.get("error") if data else "error")
-                self._probe_table.setItem(
-                    _row, 2, QTableWidgetItem("error"))
-                self._probe_table.setItem(
-                    _row, 3, QTableWidgetItem(str(msg)))
-                return
-            self._probes[(_url, _hca)] = data
-            iface = data.get("kernel_iface") or "(unknown)"
-            state = data.get("state") or ""
-            link = data.get("link_layer") or ""
-            ips = data.get("ip_addresses") or []
-            gids = [
-                g for g in (data.get("gids") or [])
-                if "RoCE v2" in (g.get("type") or "")
-                or "RoCEv2" in (g.get("type") or "")
-            ]
-            ip_text = ", ".join(ips) if ips else "(none)"
-            if gids:
-                gid_text = ", ".join(
-                    f"idx={g.get('index')} ndev={g.get('ndev') or '?'}"
-                    for g in gids[:3]
-                )
-                if len(gids) > 3:
-                    gid_text += f", +{len(gids) - 3} more"
-            else:
-                gid_text = "(no RoCEv2 GIDs — operator may need "\
-                           "to assign an IP)"
-            self._probe_table.setItem(_row, 2, QTableWidgetItem(iface))
-            state_item = QTableWidgetItem(state or "?")
-            if state == "ACTIVE":
-                state_item.setForeground(QColor("#15803d"))
-            elif state in ("DOWN", "PORT_DOWN"):
-                state_item.setForeground(QColor("#b91c1c"))
-            self._probe_table.setItem(_row, 3, state_item)
-            self._probe_table.setItem(_row, 4, QTableWidgetItem(link))
-            self._probe_table.setItem(_row, 5, QTableWidgetItem(ip_text))
-            self._probe_table.setItem(_row, 6, QTableWidgetItem(gid_text))
-            self._probe_table.resizeColumnsToContents()
-            self._on_probe_finished_maybe()
+            waiting.discard(key)
+            error = answer_error(data, err)
+            if len(key) == 3:
+                if error:
+                    self._probe_errors.append(
+                        f"Could not check {key[1]} on {key[0]}: {error}")
+                else:
+                    self._probes[key] = data
+                self._fill_rows(key, error)
+            elif error:
+                self._probe_errors.append(
+                    f"Could not check perftest on {key[0]}: {error}")
+            elif not data.get("installed"):
+                self._perftest_missing.append(key[0])
+            if not waiting:
+                self._render_verdict_and_populate()
 
-        _request_async(
-            self, "GET",
-            f"{url.rstrip('/')}/api/rdma/probe?device={hca}&port={ib_port}",
-            None, _on_done, timeout=6.0,
-        )
+        for key in list(waiting):
+            path = (f"probe?device={key[1]}&port={key[2]}" if len(key) == 3
+                    else "perftest/installed")
+            _request_async(self, "GET", f"{key[0]}/api/rdma/{path}", None,
+                           lambda d, e, key=key: answered(key, d, e), timeout=6.0)
 
-    def _on_probe_finished_maybe(self) -> None:
-        # Wait until ALL probes returned before deciding on the
-        # verdict + populating the config rows.
-        if len(self._probes) < len(self._endpoints):
-            return
-        self._render_verdict_and_populate()
+    def _rows_of(self, card: Tuple[str, str, int]) -> List[int]:
+        return [r for r, ep in enumerate(self._endpoints) if tuple(ep[1:]) == card]
+
+    def _fill_rows(self, card: Tuple[str, str, int], error: str) -> None:
+        """What a server said about a card, in every row that has this card."""
+        probe = self._probes.get(card) or {}
+        v2 = [row for row in gid_rows(probe.get("gids")) if row[1] == "RoCE v2"]
+        for row in self._rows_of(card):
+            self._set_text(row, 2, "?" if error else probe.get("kernel_iface") or "(unknown)")
+            self._set_text(row, 3, "not checked" if error else probe.get("state") or "?")
+            self._set_text(row, 6, ", ".join(probe.get("ip_addresses") or []) or
+                           ("" if error else "(none)"))
+            self._set_text(row, 7, probe.get("link_layer") or "")
+            self._set_text(row, 8, ", ".join(
+                f"{index}: {address}" for index, _kind, address in v2) or
+                ("" if error else "(none)"))
+            state = probe.get("state")
+            if state:
+                self._probe_table.item(row, 3).setForeground(QColor(
+                    colour(self, "good" if state == "ACTIVE" else "bad")))
 
     def _render_verdict_and_populate(self) -> None:
-        # Group probes by (tg_url) — same host = potential trap.
-        by_host: Dict[str, List[Dict[str, Any]]] = {}
-        for (url, _hca), probe in self._probes.items():
-            by_host.setdefault(url, []).append(probe)
-
-        trap_hosts: List[Tuple[str, List[Dict[str, Any]]]] = []
-        for url, probes in by_host.items():
-            if len(probes) < 2:
-                continue
-            # Are any two probes' kernel ifaces in the same subnet?
-            seen_nets: Dict[str, Dict[str, Any]] = {}
-            for p in probes:
-                for cidr in p.get("ip_addresses") or []:
-                    if ":" in cidr.split("/")[0]:  # skip IPv6
-                        continue
-                    try:
-                        import ipaddress
-                        net = str(ipaddress.IPv4Interface(cidr).network)
-                    except Exception:
-                        continue
-                    if net in seen_nets:
-                        trap_hosts.append((url, probes))
-                        break
-                    seen_nets[net] = p
-                else:
-                    continue
-                break
-
-        # Also: any DOWN port is its own blocker.
-        down_endpoints = [
-            (url, p) for (url, _hca), p in self._probes.items()
-            if p.get("state") not in (None, "ACTIVE", "")
-        ]
-        # And: any endpoint with no IPs at all (so no RoCEv2 GID
-        # can resolve).
-        no_ip_endpoints = [
-            (url, p) for (url, _hca), p in self._probes.items()
-            if not p.get("ip_addresses")
-        ]
-
-        if down_endpoints:
-            ports = ", ".join(
-                f"{p.get('hca')}({p.get('state')})"
-                for _u, p in down_endpoints
-            )
-            self._verdict.setText(
-                f"<b style='color:#b91c1c;'>BLOCKER:</b> port DOWN on: "
-                f"{ports}. perftest will fail at QP setup. Fix link "
-                f"state before configuring IPs."
-            )
-            self._verdict.setStyleSheet(
-                "padding:6px 8px; border-radius:4px; "
-                "background:#fee2e2; color:#7f1d1d;"
-            )
-        elif trap_hosts:
-            self._verdict.setText(
-                "<b style='color:#b45309;'>Same-subnet trap detected.</b> "
-                "Two HCAs on one host share an IP subnet — Linux "
-                "will route between them via <code>lo</code> instead "
-                "of out the wire. Apply different test CIDRs below "
-                "to fix this for the duration of the test."
-            )
-            self._verdict.setStyleSheet(
-                "padding:6px 8px; border-radius:4px; "
-                "background:#fef3c7; color:#78350f;"
-            )
-        elif no_ip_endpoints:
-            ports = ", ".join(
-                p.get("hca", "?") for _u, p in no_ip_endpoints
-            )
-            self._verdict.setText(
-                f"<b style='color:#b45309;'>IP missing</b> on: {ports}. "
-                f"RoCEv2 needs an IP for the GID handshake. Apply "
-                f"test CIDRs below."
-            )
-            self._verdict.setStyleSheet(
-                "padding:6px 8px; border-radius:4px; "
-                "background:#fef3c7; color:#78350f;"
-            )
-        else:
-            self._verdict.setText(
-                "<b style='color:#15803d;'>Pre-flight OK.</b> All "
-                "ports active, no same-subnet trap, every endpoint "
-                "has an IP. perftest should start cleanly."
-            )
-            self._verdict.setStyleSheet(
-                "padding:6px 8px; border-radius:4px; "
-                "background:#dcfce7; color:#14532d;"
-            )
-
+        said = self._verdict_lines()
+        kinds = [kind for kind, _text in said]
+        worst = next((k for k in ("bad", "warn") if k in kinds), "good")
+        self._verdict.setText("<br>".join(text for _kind, text in said))
+        self._verdict.setStyleSheet(bar_style(worst))
         self._populate_config_rows()
 
-    # ──────────────────────────── temporary-IP config UI
+    def _verdict_lines(self) -> List[Tuple[str, str]]:
+        if self._probe_errors:
+            return [("bad", escape(e)) for e in self._probe_errors]
+        said: List[Tuple[str, str]] = []
+        for url in self._perftest_missing:
+            said.append(("bad", f"<b>perftest is not installed</b> on {escape(url)}."))
+        down = [f"{hca} ({probe.get('state') or 'state unknown'})"
+                for (_url, hca, _port), probe in self._probes.items()
+                if probe.get("state") != "ACTIVE"]
+        if down:
+            said.append(("bad", f"<b>BLOCKER:</b> port DOWN on: {escape(', '.join(down))}. "
+                                "The test can't connect. Check the cable and the switch "
+                                "port first."))
+        if self._same_subnet():
+            said.append(("warn",
+                         "<b>Same-subnet trap detected.</b> Two cards of one server have "
+                         "addresses in the same network. Linux then sends their traffic "
+                         "through <code>lo</code>, not out of the port. Give the cards "
+                         "Test CIDRs in different networks."))
+        no_address = [hca for (_url, hca, _port), probe in self._probes.items()
+                      if self._needs_address(probe)]
+        if no_address:
+            said.append(("warn", f"<b>IP missing</b> on: {escape(', '.join(no_address))}. "
+                                 "RoCE v2 needs an address on the card. Apply the Test "
+                                 "CIDRs below."))
+        said += [("warn", text) for text in self._gid_problems()]
+        if not said:
+            said.append(("good", "<b>Pre-flight OK.</b> The ports are active, each side has "
+                                 "an address and a RoCE v2 GID, and perftest is installed. "
+                                 "perftest should start cleanly."))
+        if len(self._probes) < len(self._endpoints) and any(
+                len(self._rows_of(card)) > 1 for card in self._probes):
+            said.append(("good", "The same card is used for both ends: this measures the "
+                                 "card, not the cable."))
+        return said
+
+    @staticmethod
+    def _is_infiniband(probe: Dict[str, Any]) -> bool:
+        return "infiniband" in str(probe.get("link_layer") or "").lower()
+
+    def _needs_address(self, probe: Dict[str, Any]) -> bool:
+        return not self._is_infiniband(probe) and not any(
+            not str(a).lower().startswith("fe80") for a in probe.get("ip_addresses") or [])
+
+    def _same_subnet(self) -> bool:
+        """Do two cards of one server have addresses in the same network?"""
+        seen: Dict[Tuple[str, str], str] = {}
+        for (url, hca, port), probe in self._probes.items():
+            for cidr in probe.get("ip_addresses") or []:
+                net = _network(cidr)
+                if net and seen.setdefault((url, net), f"{hca}/{port}") != f"{hca}/{port}":
+                    return True
+        return False
+
+    def _gid_problems(self) -> List[str]:
+        """The GID index that the test will use, on each side."""
+        said = []
+        for (label, *card), index in zip(self._endpoints, self._gid_indexes):
+            probe = self._probes.get(tuple(card)) or {}
+            if self._is_infiniband(probe) or self._needs_address(probe):
+                continue
+            rows = gid_rows(probe.get("gids"))
+            if index is None:
+                index = best_gid(rows, probe.get("ip_addresses") or [])
+            row = next((r for r in rows if r[0] == index), None)
+            where = escape(f"{label} ({card[1]})")
+            if row is None:
+                there = ", ".join(str(r[0]) for r in rows if r[0] is not None)
+                said.append(f"{where}: " + (
+                    f"there is no GID index {index}. The card has {there}."
+                    if index is not None and there else "the card has no GID."))
+            elif row[1] != "RoCE v2":
+                said.append(f"{where}: GID index {escape(gid_text(row))} is not RoCE v2.")
+        return said
+
+    # ──────────────────────────── test addresses
 
     def _populate_config_rows(self) -> None:
-        """v0.5.153 rewrite: walk every probe's existing IPv4
-        subnets, propose CIDRs that
-          (a) don't collide with any existing iface IP,
-          (b) don't share a subnet with any sibling iface's
-              suggestion (the exact trap operators are escaping),
-          (c) skip ifaces that already have a valid IPv4 — those
-              don't need a test CIDR; the suggestion box is empty
-              with a clarifying note.
-
-        Was: hardcoded `10.42.0.1/24 + 10.42.0.2/24` for the
-        2-iface case → SAME subnet, the literal trap. Operator
-        screenshot showed the validate banner rejecting the dialog's
-        own auto-fill."""
-        import ipaddress as _ip
-
-        seen: List[Tuple[str, str]] = []  # (url, iface)
-        existing_v4: Dict[str, List[_ip.IPv4Network]] = {}
-        for (url, _hca), p in self._probes.items():
-            iface = p.get("kernel_iface")
-            if iface and (url, iface) not in seen:
-                seen.append((url, iface))
-            # Collect existing IPv4 networks per iface for both the
-            # "already has IP" detection and the avoid-collision
-            # picker below.
-            if iface:
-                nets = existing_v4.setdefault(iface, [])
-                for cidr in p.get("ip_addresses") or []:
-                    if ":" in cidr.split("/")[0]:
-                        continue
-                    try:
-                        nets.append(_ip.IPv4Interface(cidr).network)
-                    except Exception:
-                        continue
-
-        # Build the global occupied-subnet set — every existing
-        # IPv4 network across all probed ifaces. Used to skip
-        # those /24s when proposing fresh ones.
-        occupied: set = set()
-        for nets in existing_v4.values():
-            for n in nets:
-                occupied.add(n)
-
-        # Sequential /24s in 10.42.0.0/16 → 10.43, 10.44, … each
-        # iface that NEEDS a test IP gets the next one not in
-        # `occupied` AND not already proposed for a sibling.
-        suggestions: Dict[Tuple[str, str], str] = {}
-        proposed_nets: set = set()
-        next_octet = 42
-        for url, iface in seen:
-            if existing_v4.get(iface):
-                # Already has an IPv4 — leave the CIDR empty so
-                # Apply doesn't try to add yet another IP.
-                continue
-            # Walk forward through 10.<n>.0.0/24 until we find one
-            # not occupied and not proposed.
-            while next_octet < 200:
-                cand = _ip.IPv4Network(f"10.{next_octet}.0.0/24")
-                if (cand not in occupied
-                        and cand not in proposed_nets):
-                    suggestions[(url, iface)] = f"10.{next_octet}.0.1/24"
-                    proposed_nets.add(cand)
-                    break
-                next_octet += 1
-            next_octet += 1
-
-        # Surface whether any iface needs a fix at all. If every
-        # iface already has an IPv4 in a non-conflicting subnet
-        # (i.e. the verdict was "Pre-flight OK"), we still render
-        # the rows but all CIDRs start empty and the note column
-        # explains why.
-        needs_fix = any((url, iface) in suggestions for url, iface in seen)
-        if not needs_fix:
-            self._status.setText(
-                "<span style='color:#0369a1; font-size:11px;'>"
-                "All endpoints already have IPv4 addresses in "
-                "non-conflicting subnets. Apply is only needed if "
-                "you want to add additional test IPs."
-                "</span>"
-            )
-
-        # v0.5.154: inline the Test CIDR + Notes widgets directly
-        # in the probe table. The probe response already populated
-        # rows 0-6; we attach a QLineEdit at column 7 and a QLabel
-        # at column 8 keyed by the iface name. `_config_rows` keeps
-        # tracking refs so collect/clear/issues can read/write
-        # them — same shape as before, just different parent
-        # widget.
+        """A field for a test address in each row. Cards that need an address
+        get a proposal that their server has checked."""
         self._config_rows.clear()
-
-        # Build a quick (iface) → row-index map by walking the
-        # probes (same order they were inserted into the table).
-        url_iface_by_row: List[Tuple[str, str]] = []
-        for (url, _hca), p in self._probes.items():
-            iface = p.get("kernel_iface") or ""
-            url_iface_by_row.append((url, iface))
-
-        for row_idx, (url, iface) in enumerate(url_iface_by_row):
+        by_card: Dict[Tuple[str, str], int] = {}
+        for row_idx, (_label, *card) in enumerate(self._endpoints):
+            probe = self._probes.get(tuple(card)) or {}
+            iface = probe.get("kernel_iface") or ""
+            self._probe_table.removeCellWidget(row_idx, _CIDR)
+            self._probe_table.removeCellWidget(row_idx, _NOTE)
             if not iface:
                 continue
-            cidr_edit = QLineEdit(suggestions.get((url, iface), ""))
+            cidr_edit = QLineEdit()
             cidr_edit.setFont(QFont("Menlo"))
             cidr_edit.setPlaceholderText("(leave empty to skip)")
-            cidr_edit.setStyleSheet(
-                "QLineEdit { border: 1px solid #cbd5e1; "
-                "padding: 2px 4px; border-radius: 3px; }"
-            )
             note_lbl = QLabel("")
-            note_lbl.setStyleSheet(
-                "color:#64748b; font-size:11px; padding: 2px 4px;"
-            )
+            note_lbl.setStyleSheet("font-size:11px; padding: 2px 4px;")
             note_lbl.setWordWrap(True)
-            existing = existing_v4.get(iface) or []
-            if existing:
-                note_lbl.setText(
-                    f"<span style='color:#0369a1;'>"
-                    f"already has IPv4 ({existing[0]}); "
-                    f"leave empty to skip"
-                    f"</span>"
-                )
-            # v0.5.154: install widgets at columns 7 (Test CIDR)
-            # and 8 (Notes) of the probe table itself.
-            self._probe_table.setCellWidget(row_idx, 7, cidr_edit)
-            self._probe_table.setCellWidget(row_idx, 8, note_lbl)
-            self._config_rows.append({
-                "url": url,
-                "iface": iface,
-                "row_idx": row_idx,
-                "cidr_edit": cidr_edit,
-                "note": note_lbl,
-            })
-        # Re-fit columns after the new widgets land.
-        self._probe_table.resizeColumnsToContents()
+            note_lbl.setMinimumWidth(220)
+            row = {"url": card[0], "iface": iface, "row_idx": row_idx,
+                   "cidr_edit": cidr_edit, "note": note_lbl}
+            existing = [a for a in probe.get("ip_addresses") or [] if _network(a)]
+            first = by_card.setdefault((card[0], iface), row_idx)
+            if first != row_idx:
+                self._note(row, "info", "same card as "
+                                        f"{escape(self._endpoints[first][0])}")
+            elif existing:
+                self._note(row, "info", f"already has IPv4 ({escape(existing[0])}); "
+                                        "leave empty to skip")
+            self._border(row, "")
+            self._probe_table.setCellWidget(row_idx, _CIDR, cidr_edit)
+            self._probe_table.setCellWidget(row_idx, _NOTE, note_lbl)
+            self._config_rows.append(row)
+        self._fit_columns()
+        self._propose()
 
-    def _collect_entries(self) -> List[Dict[str, str]]:
-        out = []
+    def _fit_columns(self) -> None:
+        self._probe_table.resizeColumnsToContents()
+        self._probe_table.setColumnWidth(_CIDR, max(
+            [self._probe_table.columnWidth(_CIDR)] +
+            [r["cidr_edit"].fontMetrics().horizontalAdvance(r["cidr_edit"].placeholderText()) + 24
+             for r in self._config_rows]))
+        self._probe_table.setColumnWidth(_NOTE, 230)
+        # Long lists of addresses are in the tool tip.
+        self._probe_table.setColumnWidth(6, min(200, self._probe_table.columnWidth(6)))
+
+    def _propose(self) -> None:
+        """Free networks for the cards without an address. When one side needs
+        an address, the other side gets one of the same network."""
+        need = {(url, probe.get("kernel_iface"))
+                for (url, _hca, _port), probe in self._probes.items()
+                if probe.get("kernel_iface") and self._needs_address(probe)}
+        if not need:
+            if not self._status.text() and self._probes and not self._probe_errors:
+                self._say("info", "Each card has an address already. Apply is only "
+                                  "needed to add one.")
+            return
+        servers = list(dict.fromkeys(r["url"] for r in self._config_rows))
+        cards = [(r["url"], r["iface"]) for r in self._config_rows]
+        cards = [c for c in dict.fromkeys(cards) if len(servers) > 1 or c in need]
+        this = self._round
+
+        def picked(error, addresses):
+            if self._gone() or this != self._round:
+                return
+            if error:
+                self._say("warn", f"No test address to propose: {escape(error)}")
+                return
+            filled = set()
+            for r in self._config_rows:
+                card = (r["url"], r["iface"])
+                if card in filled:
+                    continue
+                filled.add(card)
+                if card in addresses and not r["cidr_edit"].text():
+                    r["cidr_edit"].setText(addresses[card])
+        pick_test_addresses(cards, picked)
+
+    @staticmethod
+    def _note(row: Dict[str, Any], kind: str, html: str) -> None:
+        tint(row["note"], kind, html)
+        row["note"].setToolTip(html)
+
+    def _border(self, row: Dict[str, Any], kind: str) -> None:
+        line = colour(self, kind) if kind else "palette(mid)"
+        row["cidr_edit"].setStyleSheet(
+            f"QLineEdit {{ border: 1px solid {line}; padding: 2px 4px; "
+            "border-radius: 3px; }")
+
+    def _collect_entries(self) -> Dict[str, List[Dict[str, str]]]:
+        """The addresses in the fields, for each server: {url: [entries]}."""
+        out: Dict[str, List[Dict[str, str]]] = {}
         for r in self._config_rows:
             cidr = r["cidr_edit"].text().strip()
-            if not cidr:
-                continue
-            out.append({"name": r["iface"], "cidr": cidr})
+            if cidr:
+                out.setdefault(r["url"], []).append({"name": r["iface"], "cidr": cidr})
         return out
 
     def _clear_notes(self) -> None:
         for r in self._config_rows:
-            r["note"].setText("")
-            # v0.5.154: restore the default border (was bordered
-            # red/amber on previous failures).
-            r["cidr_edit"].setStyleSheet(
-                "QLineEdit { border: 1px solid #cbd5e1; "
-                "padding: 2px 4px; border-radius: 3px; }"
-            )
+            self._note(r, "hint", "")
+            self._border(r, "")
 
-    def _apply_issues_to_rows(
-        self, issues: List[Dict[str, str]]
-    ) -> None:
-        self._clear_notes()
-        for iss in issues:
-            iface = iss.get("iface")
-            sev = iss.get("severity")
-            msg = iss.get("message")
-            colour = "#b91c1c" if sev == "error" else "#b45309"
-            for r in self._config_rows:
-                if r["iface"] == iface:
-                    existing = r["note"].text()
-                    line = (f"<span style='color:{colour};'>"
-                            f"{sev}: {msg}</span>")
-                    r["note"].setText(
-                        existing + ("<br>" if existing else "") + line
-                    )
-                    r["cidr_edit"].setStyleSheet(
-                        f"QLineEdit {{ border: 1px solid {colour};"
-                        f" padding: 2px 4px; border-radius: 3px; }}"
-                    )
+    def _apply_issues_to_rows(self, url: str, issues: List[Dict[str, str]]) -> None:
+        for r in self._config_rows:
+            mine = [i for i in issues if r["url"] == url and i.get("iface") == r["iface"]]
+            if not mine or not r["cidr_edit"].text().strip():
+                continue
+            kind = "bad" if any(i.get("severity") == "error" for i in mine) else "warn"
+            self._note(r, kind, "<br>".join(escape(str(i.get("message"))) for i in mine))
+            self._border(r, kind)
+
+    def _set_busy(self, busy: bool) -> None:
+        self._validate_btn.setEnabled(not busy)
+        self._apply_btn.setEnabled(not busy)
+        self._cleanup_btn.setEnabled(not busy and bool(self._state_ids))
+
+    def _post_all(self, path: str, bodies: Dict[str, List[Dict[str, Any]]], then,
+                  each=None) -> None:
+        """One request per body; ``then({url: [(data, error)]})`` after the
+        last answer, ``each(url, data)`` with every one, also after the end."""
+        waiting = sum(map(len, bodies.values()))
+        answers: Dict[str, List[Tuple[dict, str]]] = {}
+
+        def answered(url, data, err):
+            nonlocal waiting
+            if each:
+                each(url, data or {})
+            if self._gone():
+                return
+            answers.setdefault(url, []).append((data or {}, answer_error(data, err)))
+            waiting -= 1
+            if not waiting:
+                then(answers)
+        for url, items in bodies.items():
+            for body in items:
+                request("POST", f"{url}/api/rdma/test_ifaces/{path}", body,
+                        lambda d, e, url=url: answered(url, d, e))
 
     # ──────────────────────────── Validate
 
-    def _on_validate(self) -> None:
+    def _check_entries(self, then) -> None:
+        """Ask each server about its addresses. ``then(entries, issues)`` when
+        none was refused."""
         entries = self._collect_entries()
         if not entries:
-            self._status.setText(
-                "<span style='color:#b91c1c;'>"
-                "Nothing to validate — fill in at least one CIDR."
-                "</span>"
-            )
+            self._say("bad", "There is nothing to set. Fill in at least one Test CIDR.")
             return
-        self._status.setText("<i>Validating…</i>")
-        self._validate_btn.setEnabled(False)
-
-        def _on_done(data, err):
-            self._validate_btn.setEnabled(True)
-            if err:
-                self._status.setText(
-                    f"<span style='color:#b91c1c;'>{err}</span>")
+        self._clear_notes()
+        for url, items in entries.items():
+            nets = [(e["name"], _network(e["cidr"])) for e in items]
+            twice = next((x for x in nets if x[1] and nets.count(x) > 1), None)
+            if twice:
+                self._say("bad", f"Two addresses of {twice[1]} on {escape(twice[0])} do not "
+                                 "make two ends. Use another network for one of them.")
                 return
-            issues = (data or {}).get("issues") or []
-            self._apply_issues_to_rows(issues)
-            if (data or {}).get("ok"):
-                self._status.setText(
-                    "<span style='color:#15803d;'>"
-                    "Validation passed — safe to Apply."
-                    "</span>"
-                )
-            else:
-                self._status.setText(
-                    f"<span style='color:#b91c1c;'>"
-                    f"Validation failed: {len(issues)} issue(s)."
-                    f"</span>"
-                )
+        self._say("hint", "Asking the servers…")
+        self._set_busy(True)
 
-        _request_async(
-            self, "POST",
-            f"{self._config_url}/api/rdma/test_ifaces/validate",
-            {"ifaces": entries}, _on_done,
-        )
+        def answered(answers):
+            self._set_busy(False)
+            errors, issues = [], []
+            for url, items in answers.items():
+                for data, error in items:
+                    found = data.get("issues") or []
+                    self._apply_issues_to_rows(url, found)
+                    issues += found
+                    bad = sum(i.get("severity") == "error" for i in found)
+                    if error or bad or not data.get("ok"):
+                        errors.append(f"{url}: {error or f'refused {bad or 1} address(es)'}")
+            if errors:
+                self._say("bad", "Nothing was set. " + escape("; ".join(errors)))
+                return
+            then(entries, issues)
+        self._post_all("validate", {u: [{"ifaces": e}] for u, e in entries.items()}, answered)
+
+    def _on_validate(self) -> None:
+        def ok(_entries, issues):
+            if issues:
+                self._say("warn", "The addresses can be set, but look at the notes.")
+            else:
+                self._say("good", "The addresses can be set.")
+        self._check_entries(ok)
 
     # ──────────────────────────── Apply
 
     def _on_apply(self) -> None:
-        entries = self._collect_entries()
-        if not entries:
-            self._status.setText(
-                "<span style='color:#b91c1c;'>"
-                "Nothing to apply — fill in at least one CIDR."
-                "</span>"
-            )
+        self._check_entries(self._apply_checked)
+
+    def _apply_checked(self, entries, issues) -> None:
+        overlaps = [f"{i.get('cidr')} {i.get('message')}" for i in issues if is_overlap(i)]
+        if overlaps and QMessageBox.question(
+                self, "Network already in use",
+                "The server already uses this network:\n\n" + "\n".join(overlaps) +
+                "\n\nWhile the address is set, that network may stop working. "
+                "Set it anyway?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            self._say("hint", "Nothing was set.")
             return
-        self._status.setText("<i>Applying…</i>")
-        self._apply_btn.setEnabled(False)
+        if self._closed:
+            return
+        self._say("hint", "Setting the addresses…")
+        self._set_busy(True)
+        body = {"disable_rp_filter": self._rp_check.isChecked()}
 
-        def _on_done(data, err):
-            self._apply_btn.setEnabled(True)
-            if err:
-                self._status.setText(
-                    f"<span style='color:#b91c1c;'>{err}</span>")
-                return
-            if not (data or {}).get("ok"):
-                issues = (data or {}).get("issues") or []
-                self._apply_issues_to_rows(issues)
-                err_msg = (data or {}).get(
-                    "error", "validation failed; nothing applied")
-                self._status.setText(
-                    f"<span style='color:#b91c1c;'>{err_msg}</span>"
-                )
-                return
-            self._applied_state_id = (data or {}).get("state_id")
-            applied = (data or {}).get("applied") or []
-            applied_errors = (data or {}).get("errors") or []
-            self._clear_notes()
-            for a in applied:
-                for r in self._config_rows:
-                    if r["iface"] == a.get("iface"):
-                        r["note"].setText(
-                            f"<span style='color:#15803d;'>applied "
-                            f"({a.get('cidr')})</span>"
-                        )
-                        r["cidr_edit"].setStyleSheet(
-                            "border: 1px solid #15803d;")
-            for e in applied_errors:
-                for r in self._config_rows:
-                    if r["iface"] == e.get("iface"):
-                        r["note"].setText(
-                            f"<span style='color:#b45309;'>"
-                            f"{e.get('message')}</span>"
-                        )
-            self._cleanup_btn.setEnabled(True)
-            self._status.setText(
-                f"<span style='color:#15803d;'>"
-                f"Applied {len(applied)} test IP(s). "
-                f"state_id={self._applied_state_id}. Re-run the "
-                f"test, then click <b>Clean up applied</b> here "
-                f"or close this dialog to drop the temporary "
-                f"config."
-                f"</span>"
-            )
-            # Re-probe to refresh the table view.
-            QTimer.singleShot(400, self._probe_all)
+        def answered(answers):
+            count, errors = 0, []
+            for url, items in answers.items():
+                for data, error in items:
+                    self._apply_issues_to_rows(url, data.get("issues") or [])
+                    for entry in data.get("applied") or []:
+                        count += 1
+                        self._addresses[(url, entry.get("iface"))] = str(
+                            entry.get("cidr")).split("/")[0]
+                    said = [f"{e.get('iface')}: {e.get('message')}"
+                            for e in data.get("errors") or []]
+                    if error or said:
+                        errors.append(f"{url}: {error or '; '.join(said)}")
+            self._set_busy(False)
+            text = (f"{count} test address(es) set. They are removed when the test "
+                    "window is closed, or with <b>Clean up applied</b>.")
+            if errors:
+                self._say("bad", escape("; ".join(errors)) + (f". {text}" if count else ""))
+            else:
+                self._say("good", text)
+            if count:
+                # The new GIDs come a moment later.
+                QTimer.singleShot(400, self._probe_again)
 
-        _request_async(
-            self, "POST",
-            f"{self._config_url}/api/rdma/test_ifaces/configure",
-            {"ifaces": entries,
-             "disable_rp_filter": self._rp_check.isChecked()},
-            _on_done,
-        )
+        def each(url, data):
+            if not data.get("state_id"):
+                return
+            if not self._gone():
+                self._state_ids.setdefault(url, set()).add(data["state_id"])
+            elif sip.isdeleted(self) or not self.keep_applied():
+                remove_addresses(url, data["state_id"])
+        self._post_all("configure", {u: [{"ifaces": e, **body}] for u, e in entries.items()},
+                       answered, each)
+
+    def _probe_again(self) -> None:
+        if not self._closed:
+            self._probe_all()
 
     # ──────────────────────────── Cleanup
 
     def _on_cleanup(self) -> None:
-        if not self._applied_state_id:
+        applied, self._state_ids = self._state_ids, {}
+        if not applied:
             self._cleanup_btn.setEnabled(False)
             return
-        sid = self._applied_state_id
-        self._status.setText("<i>Cleaning up…</i>")
-        self._cleanup_btn.setEnabled(False)
+        self._say("hint", "Removing the addresses…")
+        self._set_busy(True)
 
-        def _on_done(data, err):
-            if err:
-                self._status.setText(
-                    f"<span style='color:#b91c1c;'>cleanup: {err}</span>")
-                self._cleanup_btn.setEnabled(True)
-                return
-            self._applied_state_id = None
-            removed = (data or {}).get("removed") or []
-            self._status.setText(
-                f"<span style='color:#15803d;'>"
-                f"Removed {len(removed)} test IP(s)."
-                f"</span>"
-            )
-            QTimer.singleShot(400, self._probe_all)
-
-        _request_async(
-            self, "POST",
-            f"{self._config_url}/api/rdma/test_ifaces/cleanup",
-            {"state_id": sid}, _on_done,
-        )
+        def answered(answers):
+            removed, errors = 0, []
+            for url, items in answers.items():
+                failed = [error for _data, error in items if error]
+                removed += sum(len(data.get("removed") or []) for data, _error in items)
+                if failed:
+                    # Try all of this server again with the next click.
+                    self._state_ids[url] = applied[url]
+                    errors.append(f"{url}: {failed[0]}")
+                else:
+                    for card in [c for c in self._addresses if c[0] == url]:
+                        del self._addresses[card]
+            self._set_busy(False)
+            if errors:
+                self._say("bad", "Not all addresses were removed. " + escape("; ".join(errors)))
+            else:
+                self._say("good", f"{removed} test address(es) removed.")
+            QTimer.singleShot(400, self._probe_again)
+        self._post_all("cleanup", {url: [{"state_id": s} for s in ids]
+                                   for url, ids in applied.items()}, answered)
 
     # ──────────────────────────── lifecycle
 
-    def applied_state_id(self) -> Optional[str]:
-        """Caller pulls this on close to know whether to schedule
-        cleanup. None = nothing applied (or already cleaned)."""
-        return self._applied_state_id
+    def answers(self) -> Dict[Tuple[str, str, int], Dict[str, Any]]:
+        """What the servers said, by (server, card, port)."""
+        return dict(self._probes)
+
+    def applied_state_ids(self) -> Dict[str, Set[str]]:
+        """What was set here and not removed again: {server: {state_id}}."""
+        return {url: set(ids) for url, ids in self._state_ids.items() if ids}
+
+    def applied_addresses(self) -> Dict[Tuple[str, str], str]:
+        """{(server, network card): address} of what was set here."""
+        return dict(self._addresses)
 
     def keep_applied(self) -> bool:
-        """v0.5.152: caller reads this on close. When True, the
-        parent dialog must NOT auto-clean the applied state_id —
-        operator wants the IPs to persist until they manually
-        clean (via the dialog's Clean-up button or the orphans
-        endpoint).
-
-        Returns False when the checkbox doesn't exist yet (init
-        order race) or wasn't ticked."""
+        """The user wants the addresses to stay after the test."""
         try:
             return bool(self._keep_check.isChecked())
         except (AttributeError, RuntimeError):
             return False
 
-    def closeEvent(self, event) -> None:
-        # Don't auto-cleanup here — the parent dialog may want to
-        # keep the test IPs in place while the perftest run lives.
-        # The parent reads `applied_state_id()` and triggers
-        # cleanup itself at the right moment.
-        super().closeEvent(event)
+    def _end(self) -> None:
+        """The client ends while this window is open. The caller will not take
+        the addresses any more, so they are removed here."""
+        self._closed = True
+        applied, self._state_ids = self._state_ids, {}
+        if not self.keep_applied():
+            for url, ids in applied.items():
+                for state_id in ids:
+                    remove_addresses(url, state_id)
+
+    def done(self, result: int) -> None:
+        # The caller takes the addresses: the test needs them.
+        self._closed = True
+        super().done(result)
+
+
+def _network(cidr: str) -> str:
+    """The IPv4 network of an address, "" for others."""
+    try:
+        return str(ipaddress.IPv4Interface(str(cidr)).network)
+    except ValueError:
+        return ""
