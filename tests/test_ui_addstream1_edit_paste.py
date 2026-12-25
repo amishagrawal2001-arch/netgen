@@ -210,11 +210,29 @@ say(state=state(), chosen=chosen(), rows=len(T.selectionModel().selectedRows()),
                              ["web_2", "TG 0 - ens2f0np0", True, A(0), A(2)]],
         "TG 0 - ens1f1np1": [["web_1", "TG 0 - ens2f0np0", True, A(1), A(2)]],
         "TG 0 - ens2f0np0": [["web_1", SAME, False, A(2), NONE]],
-        "TG 1 - ens1f0np0": [["web_1", SAME, False, B(0), NONE]]}
+        "TG 1 - ens1f0np0": [["web_1", "TG 0 - ens2f0np0", False, B(0), A(2)]]}
     assert out["ids"] == 5 and out["rows"] == 4 and out["chosen"] == ["web_1"] * 3 + ["web_2"]
     (_, _, text), = out["boxes"]
     assert text.startswith("Pasted 4 stream(s) to TG 0 - ens1f0np0, TG 0 - ens1f1np1, ")
-    assert "web_1 on TG 0 - ens2f0np0, web_1 on TG 1 - ens1f0np0: the RX port can not" in text
+    assert "\n\nweb_1 on TG 0 - ens2f0np0: the RX port can not be used there. " in text
+    assert "\n\nweb_1 on TG 1 - ens1f0np0: the RX port is on another server now, so the loss " in text
+
+
+def test_paste_keeps_an_rx_port_on_another_server():
+    """Add and Edit allow it, but a copy got 'Same as TX Port' and no MAC."""
+    out = run("""
+select("s1"); w.copy_selected_stream(); left("TG 0 - ens1f0np0", "TG 0 - ens1f1np1"); BOXES.clear()
+w.paste_stream_to_interface(); pump(.2); say(state=state(), boxes=BOXES)
+""", """
+STREAMS["TG 0 - Port: ens1f0np0"] = [stream("s1", "web_1", "TG 1 - Port: ens2f0np0",
+    src=mac(0, "ens1f0np0"), dst=mac(1, "ens2f0np0"))]; write_session()
+""")
+    assert out["state"] == {
+        "TG 0 - ens1f0np0": [["web_1", "TG 1 - ens2f0np0", False, A(0), B(2)],
+                             ["web_2", "TG 1 - ens2f0np0", False, A(0), B(2)]],
+        "TG 0 - ens1f1np1": [["web_1", "TG 1 - ens2f0np0", False, A(1), B(2)]]}
+    (_, _, text), = out["boxes"]
+    assert text == "Pasted 2 stream(s) to TG 0 - ens1f0np0, TG 0 - ens1f1np1."
 
 
 def test_paste_asks_for_the_ports_when_none_is_selected():

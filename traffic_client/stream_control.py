@@ -1041,7 +1041,7 @@ class TrafficGenClientStreamControl:
             onto = dialog.chosen()
 
         import copy
-        made, without_rx = [], []
+        made, without_rx, far_rx = [], [], []
         for port in onto:
             taken = names_on(self.streams, port)
             for src in self.copied_streams:
@@ -1049,15 +1049,17 @@ class TrafficGenClientStreamControl:
                 stream.setdefault("protocol_selection", {})["enabled"] = stream["enabled"] = True
                 stream["status"] = "stopped"
                 tx = stream.get("port") or port     # where it was copied
-                rx = its_rx = rx_of(stream, tx)
+                rx = rx_of(stream, tx)
+                its_rx = SAME if loss_of(port, rx) == "not measured" else rx    # the TX port
                 forget_port_macs(stream, tx, rx, self._mac_of_port)
-                if loss_of(port, rx) != "measured":     # the TX port, or on another server
-                    its_rx = SAME
                 [(_, stream)], _ = streams_for_ports(
                     stream, [port], its_rx, taken, self._mac_of_port)
                 taken.add(stream["name"])
                 made.append((port, stream))
-                without_rx += [f"{stream['name']} on {port}"] if rx != its_rx else []
+                if rx != its_rx:
+                    without_rx.append(f"{stream['name']} on {port}")
+                elif loss_of(port, rx) == "other server" != loss_of(tx, rx):
+                    far_rx.append(f"{stream['name']} on {port}")
                 logger.info(f"[PASTE] '{stream['name']}' -> {port}")
 
         # Clean up legacy single-copy to avoid stale state
@@ -1069,6 +1071,9 @@ class TrafficGenClientStreamControl:
         if without_rx:
             text += (f"\n\n{_some(without_rx)}: the RX port can not be used there. It is now "
                      f"'{SAME}', and the loss is not measured. Choose another one in Edit.")
+        if far_rx:
+            text += (f"\n\n{_some(far_rx)}: the RX port is on another server now, so the loss "
+                     "is not measured.")
         QMessageBox.information(self, "Paste Complete", text)
 
     # ---------- what Add, Paste and Edit share ----------
