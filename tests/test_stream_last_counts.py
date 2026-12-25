@@ -164,6 +164,31 @@ def test_a_stream_cannot_be_started_again_until_its_counts_are_kept(db, monkeypa
     assert server.stream_tracker.active_keys() == set()
 
 
+@pytest.mark.parametrize("hangs", [False, True])
+def test_two_threads_that_end_a_stream_keep_its_counts_once(db, monkeypatch, hangs):
+    begins, free, kept = threading.Event(), threading.Event(), []
+    monkeypatch.setattr(server.stream_tracker, "on_ended", lambda row: (
+        kept.append(row), begins.set(), free.wait(10)))
+    monkeypatch.setattr(gen, "_LAST_COUNTS_TIMEOUT_S", 0.3 if hangs else 10)
+    row = new_run(db)
+
+    def ends():
+        server.stream_tracker.remove_stream_by_id("ngt0", "a", only=row)
+        return server.stream_tracker.active_keys()
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(ends)
+        begins.wait(5)
+        second = pool.submit(ends)
+        if not hangs:
+            time.sleep(0.3)
+            assert not second.done() and server.stream_tracker.active_keys()
+            free.set()
+        assert second.result(5) == set()
+        free.set()
+        assert first.result(5) == set()
+    assert kept == [row]
+
+
 def test_a_stream_that_hangs_is_removed_and_the_others_do_not_wait_longer(db, monkeypatch):
     asked = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **kw: (

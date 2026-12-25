@@ -73,6 +73,11 @@ def _resolve_stream_name(stream_data, interface, stream_id):
 # ---------------------------
 # Stream tracking
 # ---------------------------
+# How long a thread waits for another one that keeps the last counts of the same
+# stream. With the 8 s that Stop waits, it is less than the 15 s of the client.
+_LAST_COUNTS_TIMEOUT_S = 5.0
+
+
 class StreamTracker:
     def __init__(self):
         self.active_streams = []
@@ -373,7 +378,9 @@ class StreamTracker:
                  and (only is None or only is s)), None)
             if row is None:
                 return
-            row["ended"] = True
+            ends_already = row.get("ended")
+            if ends_already is None:
+                row["ended"] = threading.Event()
             # The same stream may still be sent on another port.
             goes_on = any(
                 s["stream_id"] == stream_id and not s.get("ended")
@@ -381,7 +388,11 @@ class StreamTracker:
 
         # While the row is here, the stream is not started again: what is kept
         # and cleaned up now cannot be that of a new run.
-        if self.on_ended is not None and not goes_on:
+        if ends_already is not None:
+            # Another thread keeps the last counts. Done twice, the second time
+            # does not find the DPDK receiver any more, and its count was lost.
+            ends_already.wait(_LAST_COUNTS_TIMEOUT_S)
+        elif self.on_ended is not None and not goes_on:
             try:
                 self.on_ended(row)
             except Exception as e:
@@ -399,6 +410,7 @@ class StreamTracker:
                     del self.active_streams[_i]
                     self._stream_keys.discard((interface, stream_id))
                     break
+        row["ended"].set()
 
 
 

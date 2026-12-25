@@ -23,7 +23,8 @@ from utils import dpdk_rx_manager as manager, dpdk_rx_worker, systemd_scope   # 
 from utils.stream_database import StreamDatabase    # noqa: E402
 
 # Prints as rx_worker.c does: 1000 packets while the stream runs, the last 500
-# just after it. {summary}: whether it ends with a summary.
+# just after it. {summary}: whether it ends with a summary, {ends_in}: how many
+# seconds it needs for that.
 RECEIVER = """#!{python}
 import json, signal, sys, time
 run = [1]
@@ -33,7 +34,7 @@ def say(count, **more):
 while run:
     say(1000)
     time.sleep(0.05)
-time.sleep(0.5)
+time.sleep({ends_in})
 if {summary}:
     say(1500, final=True)
 """
@@ -80,8 +81,9 @@ def lab(tmp_path, monkeypatch):
                     "flow_tracking_enabled": True, "rx_port": "ngt1", "L4": "UDP",
                     "rx_engine": "dpdk", "rx_pci_bdf": "0000:01:00.0", "rx_queues": 1}
 
-        def start(self, *names, summary=True, seconds=30):
-            binary.write_text(RECEIVER.format(python=sys.executable, summary=summary))
+        def start(self, *names, summary=True, seconds=30, ends_in=0.5):
+            binary.write_text(RECEIVER.format(
+                python=sys.executable, summary=summary, ends_in=ends_in))
             binary.chmod(0o755)
             said = self.ask("/api/traffic/start", {"streams": {
                 "ngt0": [self.stream(name, seconds) for name in names]}})
@@ -145,6 +147,26 @@ def test_a_receiver_that_dies_keeps_its_last_count(lab):
     os.kill(manager.registry().list()[0]["pid"], signal.SIGKILL)
     lab.stop("a")
     assert lab.shown("a") == (1500, 1000, "dpdk", "Stopped")
+
+
+def test_two_threads_that_end_a_stream_keep_its_count(lab):
+    """Its own, and one that has waited for it long enough. The second did not
+    find the receiver any more, and wrote the 0 of the kernel."""
+    lab.start("a", ends_in=1)
+    row = server.stream_tracker.find_stream_by_id("ngt0", "a")
+    left = []
+
+    def ends():
+        server.stream_tracker.remove_stream_by_id("ngt0", "a", only=row)
+        left.append(server.stream_tracker.active_keys())
+    threads = [threading.Thread(target=ends) for _ in range(2)]
+    threads[0].start()
+    time.sleep(1.2)     # the receiver has 0.3 s left
+    threads[1].start()
+    for thread in threads:
+        thread.join()
+    assert left == [set(), set()]
+    assert lab.shown("a") == (1500, 1500, "dpdk", "Stopped")
 
 
 def test_streams_without_a_kernel_receiver_end_side_by_side(lab):
