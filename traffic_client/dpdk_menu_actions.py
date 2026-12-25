@@ -172,8 +172,9 @@ class TrafficGenClientDPDKMenuActions():
         so there the button only hides the window, and the result is told."""
         if getattr(self, "_server_request", None) is not None:
             QMessageBox.information(
-                self, title, "The server has not answered the last request "
-                "yet. Try again when its result is there.")
+                self, title, "The last request has no answer yet:\n\n"
+                f"{self._server_request.label}\n\n"
+                "Try again when its result is there.")
             return
         question = method == "GET"
         progress = self._make_dpdk_progress(title, label, "Cancel" if question else "Hide")
@@ -182,6 +183,7 @@ class TrafficGenClientDPDKMenuActions():
             progress.setWindowModality(Qt.NonModal)
         worker = _DpdkApiWorker(method, url, json=json, timeout=timeout)
         self._track_dpdk_worker(worker)
+        worker.label = label        # says what is asked, and which server
         self._server_request = worker
 
         def over():
@@ -2319,16 +2321,17 @@ If DPDK still fails:
     def _show_load_modules_result(self, server_address, result, err, refresh_callback):
         if err:
             QMessageBox.critical(self, "Error", self._no_answer(server_address, err))
-        elif result["_status_code"] != 200:
+        elif result["_status_code"] != 200 and "success" not in result:
+            # Refused, before anything was tried.
             QMessageBox.critical(
                 self, "Error", f"The VFIO modules were not loaded on {server_address}.\n\n"
                 f"{body_reason(result, result['_status_code'])}")
-        elif result.get('success'):
+        elif result["_status_code"] == 200 and result.get('success'):
             loaded = result.get('loaded', [])
             QMessageBox.information(
                 self,
                 "Success",
-                f"VFIO modules loaded successfully:\n\n"
+                f"VFIO modules loaded successfully on {server_address}:\n\n"
                 f"{', '.join(loaded)}\n\n"
                 f"You can now bind interfaces to DPDK."
             )
@@ -2339,14 +2342,16 @@ If DPDK still fails:
             # Show detailed error message
             failed = result.get('failed', [])
             loaded = result.get('loaded', [])
-            message = result.get('message', 'Unknown error')
+            message = str(result.get('message') or 'Unknown error')
 
             # Build detailed error message
             error_details = []
             for m in failed:
-                error_details.append(f"  • {m['module']}: {m.get('error', 'Unknown error')}")
+                error = str(m.get('error', 'Unknown error'))
+                if error not in message:    # most servers say it there too
+                    error_details.append(f"  • {m['module']}: {error}")
 
-            msg = f"{message}\n\n"
+            msg = f"Server: {server_address}\n\n{message}\n\n"
             if error_details:
                 msg += "Module errors:\n" + "\n".join(error_details) + "\n\n"
             if loaded:
@@ -2390,7 +2395,8 @@ If DPDK still fails:
         if err:
             QMessageBox.critical(self, "Error", self._no_answer(server_address, err))
         elif result["_status_code"] != 200:
-            QMessageBox.warning(self, "Hugepages", f"The hugepages were not set.\n\n"
+            QMessageBox.warning(self, "Hugepages",
+                                f"The hugepages were not set on {server_address}.\n\n"
                                 f"{body_reason(result, result['_status_code'])}")
         elif result.get('success'):
             # v0.2.77: show requested vs actually-allocated so
@@ -2403,8 +2409,8 @@ If DPDK still fails:
             page_sz = result.get('page_size', '2MB')
             if allocated is None:
                 # Legacy server — just confirm the request went in.
-                body = (f"Hugepages configured successfully: "
-                        f"{requested} x {page_sz} pages")
+                body = (f"Hugepages configured successfully on "
+                        f"{server_address}: {requested} x {page_sz} pages")
             elif allocated == requested:
                 body = (f"Allocated {allocated} x {page_sz} "
                         f"hugepages on {server_address}.")
@@ -2420,4 +2426,6 @@ If DPDK still fails:
                 )
             QMessageBox.information(self, "Hugepages", body)
         else:
-            QMessageBox.warning(self, "Failed", f"Failed to configure hugepages: {result.get('message', 'Unknown error')}")
+            QMessageBox.warning(self, "Failed",
+                                f"Failed to configure hugepages on {server_address}: "
+                                f"{result.get('message', 'Unknown error')}")

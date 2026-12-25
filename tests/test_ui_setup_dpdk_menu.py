@@ -83,6 +83,7 @@ def test_load_modules():
     assert out["says"] == [f"Loading VFIO modules on {out['url']}..."]
     assert out["sent"] == 1 and not out["blocked"]
     assert out["seen"] == ["Load VFIO Modules", "Success", "Refresh Status?", "DPDK Status"]
+    assert f"loaded successfully on {out['url']}:" in out["boxes"][0][2]
 
 
 def test_load_modules_refused():
@@ -157,6 +158,47 @@ wait(lambda: SEEN.count("DPDK Status") == 2, 5)
     assert out["status"] == [f"TG 0 ({out['url']}):"]
 
 
+# What the server says when modprobe fails, as run_tgen_server.py builds it.
+MODPROBE = ("modprobe rc=1; journalctl says: modprobe: ERROR: could not insert "
+            "'{}': Operation not permitted; Main process exited, code=exited, "
+            "status=1/FAILURE")
+FAILED = [{"module": m, "error": MODPROBE.format(m)} for m in ("vfio", "vfio-pci")]
+CAUSES = """
+
+Possible causes:
+1. Systemd service has ProtectKernelModules=true (check systemd service file)
+2. Service doesn't have sudo permissions
+3. Modules not available in kernel (check: lsmod | grep vfio)
+4. IOMMU not enabled (required for vfio-pci)
+
+Try manually: sudo modprobe vfio && sudo modprobe vfio-pci"""
+
+
+@pytest.mark.parametrize("message, failed, listed", [
+    ("Failed to load modules: " + ", ".join(
+        f"{f['module']}: {f['error']}" for f in FAILED) + CAUSES, FAILED, 0),
+    ("modprobe command not found. Cannot load kernel modules.",
+     [{"module": "vfio", "error": "modprobe not found"}], 1),
+    ("Failed to load modules: " + "the reason " * 40 + "ends here", None, 0),
+], ids=["modprobe fails", "no modprobe", "another error"])
+def test_a_failed_load_is_told_in_full(message, failed, listed):
+    answer = {"success": False, "message": message, "loaded": []}
+    if failed:
+        answer["failed"] = failed
+    out = client("""
+user("Failed to Load VFIO Modules", "OK",
+     then=lambda window: say(text=window.findChild(QTextEdit).toPlainText()))
+w._perform_load_modules(SERVERS[0].url, afterwards=lambda: SEEN.append("afterwards"))
+wait(lambda: "afterwards" in SEEN)
+""", {"/api/dpdk/load_modules": (500, answer)})
+    assert out["seen"] == ["Failed to Load VFIO Modules", "afterwards"]
+    assert message in out["text"] and out["url"] in out["text"]
+    # Each error once: the message of the server has them already.
+    assert out["text"].count("Module errors:") == listed
+    for f in failed or ():
+        assert out["text"].count(f["error"]) == 1
+
+
 def test_nothing_is_started_twice():
     """Also not by another entry: the first one still changes the server."""
     out = client("""
@@ -172,7 +214,9 @@ say(loads=len(asked("/api/dpdk/load_modules")), pages=asked("/api/dpdk/hugepages
       "/api/dpdk/hugepages": {"success": True, "requested": 64, "actual_allocated": 64}})
     assert out["loads"] == 1
     assert out["pages"] == [{"num_pages": 64, "page_size": "2MB"}]
-    assert "has not answered the last request" in out["boxes"][0][2]
+    for _kind, _title, text in out["boxes"][:2]:
+        assert "no answer yet" in text
+        assert f"Loading VFIO modules on {out['url']}..." in text
 
 
 def test_hide_only_hides_what_changes_the_server():
@@ -195,6 +239,7 @@ say(sent=len(asked("/api/dpdk/load_modules")))
 @pytest.mark.parametrize("answer, title, said", [
     ({"success": True, "requested": 64, "actual_allocated": 64}, "Hugepages", "Allocated 64"),
     ({"success": True, "requested": 64, "actual_allocated": 9}, "Hugepages", "Partial"),
+    ({"success": True}, "Hugepages", "configured successfully"),
     ((409, {"error": "not enough free memory"}), "Hugepages", "not enough free memory"),
     ({"success": False, "message": "no room"}, "Failed", "no room"),
 ])
@@ -208,6 +253,7 @@ say(says=says)
     assert out["says"] == [f"Setting 64 hugepages on {out['url']}..."]
     assert not out["blocked"]
     assert out["seen"] == [title] and said in out["boxes"][0][2]
+    assert out["url"] in out["boxes"][0][2]
 
 
 # ── IOMMU ───────────────────────────────────────────────────────────
