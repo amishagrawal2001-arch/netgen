@@ -85,3 +85,66 @@ say(quits=wait(lambda: 1 in quits), questions=len(ASKED), unsaved=quits.count("u
     assert "database is locked" in more
     assert out["quits"] and out["questions"] == 2
     assert out["unsaved"] == 2                  # the user stayed in between
+
+
+# ---- a flow whose server is gone ----
+
+LEFT = """
+from tests.ui_streams import TWO_SERVERS
+exec(TWO_SERVERS.split("SERVERS.append")[0])
+w.streams = {"TG 1 - Port: ens1f0np0": [stream("b1", "one", stream_name="one")]}
+w.update_stream_table(); w.server_tree.clearSelection(); pump(.3)
+tip = w.all_streams_toggle_btn.toolTip
+def boxes():
+    return [b for b in app.topLevelWidgets() if isinstance(b, QMessageBox) and b.isVisible()]
+d = blast(); d.begin(); button(d, "Stop Flow")
+A["/api/traffic/stop"] = (500, {"error": "away"})
+d.reject(); wait(boxes); box, = boxes()
+say(asked_about=box.text(), before=tip())
+def start_all():
+    w.server_tree.clearSelection(); w._toggle_all_streams()
+    return [s["stream_id"] for b in sent("/api/traffic/start", 1)
+            for l in b["streams"].values() for s in l]
+"""
+
+
+def test_a_flow_that_the_user_knows_of_does_not_keep_start_all_away():
+    out = client(LEFT + """
+box.button(QMessageBox.Close).click(); pump(.2)
+say(after=tip(), started=start_all(), during=tip())
+A["/api/traffic/stop"] = stop
+w._toggle_all_streams()     # Stop All tries the flow once more
+say(stopped=wait(lambda: not RUNS and not w.blast_flows()))
+""")
+    assert "still runs" in out["asked_about"] and "Stop ALL" in out["before"]
+    assert "Start" in out["after"] and out["started"] == ["b1"]
+    assert "Stop ALL" in out["during"]
+    assert out["stopped"]
+
+
+def test_a_removed_server_takes_its_flow_along():
+    out = client(LEFT + """
+quits = []; w._schedule_force_quit = lambda *_: quits.append(1)
+w._ask_about_unsaved = lambda: True
+item = w.server_tree.topLevelItem(0)
+w.server_tree.clearSelection(); w.server_tree.setCurrentItem(item); item.setSelected(True)
+w.remove_selected_server(); pump(.3)
+say(after=tip(), left=w.blast_flows(), started=start_all())
+SERVERS[0].asked.clear(); w.close()
+say(quits=quits, stops=len(sent("/api/traffic/stop")), asked=ASKED)
+""")
+    assert "Start" in out["after"] and out["left"] == []
+    assert out["started"] == ["b1"]
+    assert out["quits"] == [1] and out["stops"] == 0 and out["asked"] == []
+
+
+def test_quitting_still_asks_about_a_flow_that_the_user_knows_of():
+    out = client(LEFT + """
+quits = []; w._schedule_force_quit = lambda *_: quits.append(1)
+w._ask_about_unsaved = lambda: True
+box.button(QMessageBox.Close).click(); pump(.2)
+w.close(); wait(lambda: ASKED); say(asked=ASKED, quits=quits, tip=tip())
+""")
+    assert "still runs" in out["asked"][0][0] and out["quits"] == []
+    # "Stop All tries again to stop it", says the question.
+    assert "Stop ALL" in out["tip"]

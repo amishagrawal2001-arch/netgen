@@ -702,6 +702,8 @@ class TrafficGenClientMenuAction():
                 ]
                 server_login.remove(
                     server_address, others=[s["address"] for s in self.server_interfaces])
+                if hasattr(self, "forget_blast_flows"):
+                    self.forget_blast_flows(server_address)
 
                 # Remove related entries from removed_interfaces. The text of
                 # the tree item is empty (the name is a widget), so by number.

@@ -1456,8 +1456,11 @@ class TrafficGenClientStreamLogic:
 
     def _any_stream_running(self) -> bool:
         """True if at least one stream is currently running, or a flow of a
-        Blast a Flow window, which has no row in the table."""
-        if getattr(self, "blast_flows", list)():
+        Blast a Flow window, which has no row in the table. One that could not
+        be stopped does not count once the user was told: else Start All would
+        be away until its server answers again."""
+        if any(not flow.get("told")
+               for flow in getattr(self, "blast_flows", list)()):
             return True
         for stream_list in getattr(self, "streams", {}).values():
             for s in stream_list:

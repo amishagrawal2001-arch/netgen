@@ -345,6 +345,15 @@ class TrafficGenClientDPDKMenuActions():
         for flow in list(getattr(self, "_blast_flows_left", {}).values()):
             self.stop_blast_flow(flow)
 
+    def forget_blast_flows(self, server_address):
+        """This server is removed from the client. What runs there goes on,
+        and nothing here waits for it any more."""
+        left = getattr(self, "_blast_flows_left", {})
+        for key, flow in list(left.items()):
+            if flow["server"] == server_address.rstrip("/"):
+                del left[key]
+        self._blast_flows_changed()
+
     def stop_blast_flow(self, flow, starting=None):
         """Stop the flow of a Blast a Flow window that is closed, and say so
         when that does not work."""
@@ -353,6 +362,7 @@ class TrafficGenClientDPDKMenuActions():
             self._blast_flows_left, self._blast_stops = {}, set()
         key = flow["stream_id"]
         self._blast_flows_left[key] = flow
+        flow["told"] = False
         if key in self._blast_stops:
             return          # on its way
         self._blast_stops.add(key)
@@ -378,6 +388,12 @@ class TrafficGenClientDPDKMenuActions():
         box.setInformativeText(f"It could not be stopped: {flow['error']}")
         again = box.addButton("Stop It Now", QMessageBox.AcceptRole)
         again.clicked.connect(lambda: self.stop_blast_flow(flow))
+
+        def closed(_result):
+            if box.clickedButton() is not again:
+                flow["told"] = True     # it must not keep Start All away
+                self._blast_flows_changed()
+        box.finished.connect(closed)
         box.setModal(False)     # the work in the window goes on
         box.setAttribute(Qt.WA_DeleteOnClose)
         box.show()
