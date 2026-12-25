@@ -99,6 +99,21 @@ class PortField(QLineEdit):
             return problem or "Choose the port for the device."
         return "" if self.several or len(chosen) == 1 else "A device is on one port only."
 
+    def half_typed(self):
+        """(the last name, the port it would be) when the user typed only a
+        part of a name of the server tree, else ("", ""). The port is "" when
+        it is not clear on which server."""
+        text = self.text().strip()
+        typed = re.split("[,;]", text)[-1].strip()
+        name = canonical_iface_key(_WITH_TG.sub(r"\2", typed))
+        port = "".join(self.ports.read(typed)[0])
+        known = {f"TG {tg} - {one}": one.lower() for tg, _, ports in self.ports.servers
+                 for one, *_ in ports}
+        if (not name or text == self._as_it_was or port in known
+                or not any(name.lower() in one for one in known.values())):
+            return "", ""
+        return name, port
+
     def choose(self, ports):
         self.setText(", ".join(ports))
         self.setCursorPosition(0)       # the first name, not the end of the last
@@ -177,6 +192,7 @@ class _PortList(QFrame):
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list.itemClicked.connect(lambda row, _column: self._take(row))
         layout.addWidget(self.list)
+        self._half_typed = ""   # the port in the field that is searched for
         self._rows = {}         # {"TG 0 - ens1f0": its row}
         self._servers = []      # [(the row with the name of the server or None, the rows of its ports)]
         self._fill()
@@ -226,6 +242,7 @@ class _PortList(QFrame):
 
     def open(self):
         """Below the field, or above it where the screen ends"""
+        name, self._half_typed = self.field.half_typed()
         self._show_ticks()
         self.search.clear()
         self._filter("")
@@ -245,13 +262,19 @@ class _PortList(QFrame):
         at.setX(max(screen.left(), min(at.x(), screen.right() - self.width())))
         self.move(at)
         self.show()
+        self.search.setText(name)
         self.search.setFocus()
         self.list.scrollToItem(self.list.currentItem() or self.list.topLevelItem(0))
+
+    def _chosen(self):
+        """The ports in the field, without the half-typed one: that is what
+        the user searches for, and what is ticked replaces it."""
+        return [port for port in self.field.chosen() if port != self._half_typed]
 
     def _show_ticks(self):
         if not self.field.several:
             return
-        chosen = self.field.chosen()
+        chosen = self._chosen()
         for port, row in self._rows.items():
             row.setCheckState(0, Qt.Checked if port in chosen else Qt.Unchecked)
         self._how_many.setText(f"{len(chosen)} chosen")
@@ -281,7 +304,7 @@ class _PortList(QFrame):
             self.close()
         elif port:
             row.setCheckState(0, Qt.Unchecked if row.checkState(0) == Qt.Checked else Qt.Checked)
-            typed = [one for one in self.field.chosen() if one not in self._rows]
+            typed = [one for one in self._chosen() if one not in self._rows]
             self.field.choose([one for one, its_row in self._rows.items()
                                if its_row.checkState(0) == Qt.Checked] + typed)
             self._show_ticks()

@@ -113,6 +113,39 @@ def test_a_click_on_the_tick_box_ticks_too():
     assert seen == ["TG 1 - ens1f0", "TG 1 - ens1f0, TG 1 - eno1", "TG 1 - eno1", ""]
 
 
+@pytest.mark.parametrize("typed, search, home, chosen", [
+    ("ens1f", "ens1f", "0", []),
+    ("TG 0 - eno1, bond0;tg 1 - Port: NS1F", "NS1F", "0", ["TG 0 - eno1", "TG 0 - bond0"]),
+    ("ens1f1", "ens1f1", "", []),       # on both servers
+])
+def test_the_start_of_a_name_is_searched_for(typed, search, home, chosen):
+    """It stayed in the field, as a port that no server has."""
+    a = Window(typed, home=home)
+    assert a.list.search.text() == search and "eno1" not in a.lines()
+    assert a.list._how_many.text() == f"{len(chosen)} chosen"
+    a.keys(Qt.Key_Escape)
+    assert a.field.text() == typed      # nothing was chosen
+    a.open()
+    a.click("TG 1 - ens1f1")
+    assert a.field.chosen() == ["TG 1 - ens1f1"] + chosen
+    assert a.list._how_many.text() == f"{len(chosen) + 1} chosen"
+
+
+def test_a_whole_name_is_not_searched_for():
+    for typed, port in (("TG 0 - eno1, ens1f1", "TG 0 - ens1f1"), ("bond0", "TG 0 - bond0")):
+        a = Window(typed)
+        assert a.list.search.text() == "" and len(a.lines()) == 8
+        a.click("TG 1 - ens1f0")
+        assert port in a.field.chosen()
+    a = Window("ens1f", several=False)      # Edit Device: the device is on it
+    assert a.list.search.text() == ""
+    a.list.close()
+    a.field.setText("ens1f1, eno")
+    a.open()
+    a.keys(Qt.Key_Return)
+    assert a.field.text() == "TG 1 - eno1"
+
+
 def test_the_name_of_a_server_is_no_port():
     a = Window()
     head = a.list.list.topLevelItem(0)
