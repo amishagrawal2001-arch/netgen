@@ -112,6 +112,66 @@ has(SERVERS[1])
     assert out["tunnel"] is None and out["bgp"] is None and out["protocols"] == []
 
 
+def test_a_device_that_is_applied_meanwhile_stays():
+    """The older answer does not have it. Its server has."""
+    out = run_devices(HELP + '''
+slow(0)
+d.reload_devices_from_server(); pump(.3)
+w.all_devices["TG 0 - ens1f0np0"].append({"device_id": "a3", "Device Name": "a3", "Interface": "TG 0 - ens1f0np0",
+    "IPv4": "10.0.3.1", "protocols": [], "_is_new": True, "_needs_apply": True})
+w.all_devices["TG 0 - ens1f0np0"].append({"device_id": "a4", "Device Name": "a4", "Interface": "TG 0 - ens1f0np0"})
+d.update_device_table(w.all_devices)
+select("a3"); d.apply_button.click()
+say(applied=wait(lambda: device("a3")["_is_new"] is False), mark=device("a3")["_needs_apply"], early=d._reload_running)
+wait(lambda: not background.busy()); pump(.3)
+say(ids=ids(), shown=sorted(r[0] for r in rows(d.devices_table)))
+d.reload_devices_from_server(); wait(lambda: not background.busy()); pump(.2)
+say(later=ids())
+''', BOTH)
+    assert out["applied"] and not out["mark"] and out["early"]
+    assert out["ids"] == out["shown"] == ["a1", "a3", "b2"]         # a4 is on no server
+    assert out["later"] == ["a1", "b2"]                             # and now a3 is not either
+
+
+@pytest.mark.parametrize("quiet", [True, False], ids=["event", "F5"])
+def test_what_is_being_typed_into_a_cell_stays(quiet):
+    out = run_devices(HELP + f"QUIET = {quiet}" + '''
+slow(0, .5)
+ROWS[1]["devices"].append(row("b4"))
+name = cell("a1", d.COL["Device Name"])
+d.devices_table.setCurrentItem(name); d.devices_table.editItem(name); pump(.1)
+field = d.devices_table.viewport().findChild(QLineEdit); field.clear(); QTest.keyClicks(field, "new-na")
+d.reload_devices_from_server(quiet=QUIET)
+wait(lambda: not background.busy()); pump(.8)
+say(typed=field.text())
+d.reload_devices_from_server(quiet=True)        # one more change on a server
+QTest.keyClicks(field, "me"); QTest.keyClick(field, Qt.Key_Return); pump(.1)
+say(stored=device("a1")["Device Name"], shown=cell("a1", d.COL["Device Name"]).text())
+say(new=wait(lambda: "b4" in ids()), still=device("a1")["Device Name"])
+wait(lambda: not background.busy()); pump(.2); say(rounds=asked(0))
+''', BOTH + "from PyQt5.QtWidgets import QLineEdit\nfrom PyQt5.QtCore import Qt")
+    assert out["typed"] == "new-na"
+    assert out["stored"] == out["shown"] == out["still"] == "new-name"
+    assert out["new"] and out["rounds"] == 2
+
+
+def test_a_refresh_during_that_of_an_event_is_told_too():
+    out = run_devices(HELP + '''
+slow(0, .6, (503, {"error": "the server is starting"}))
+w.statusBar().showMessage("Applied")
+d.reload_devices_from_server(quiet=True); pump(.2)
+say(event=bar())
+d.reload_devices_from_server(); say(at_once=bar())
+d.reload_devices_from_server(quiet=True)
+wait(lambda: asked(0) == 2); pump(.2); say(second=bar())
+wait(lambda: not background.busy()); pump(.2)
+say(after=bar(), rounds=asked(0))
+''', BOTH)
+    assert out["event"] == "Applied"
+    assert out["at_once"] == out["second"] == "Refreshing the devices from 2 servers…"
+    assert "Refresh failed for TG 0: the server is starting" in out["after"] and out["rounds"] == 2
+
+
 def test_the_client_closes_during_a_refresh():
     out = run_devices(HELP + '''
 import gc

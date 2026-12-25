@@ -1707,7 +1707,8 @@ class DevicesTab(QWidget):
         self._sse_workers = {}      # {server address: its follower}
         self._sse_refresh_pending = False
         self._removed_at = {}       # {device id: when it was taken out of the list}
-        self._reload_running = self._reload_again = False       # see reload_devices_from_server
+        self._reload_running = False        # see reload_devices_from_server
+        self._reload_again = set()          # `quiet` of the calls that came meanwhile
         self.selected_iface_name = ""
 
         # Create simple tab widget like main window
@@ -4404,13 +4405,18 @@ class DevicesTab(QWidget):
                 "No servers configured — nothing to refresh.",
             )
             return
-        if self._reload_running:
-            # Its answers can be of before what happened now: one more, afterwards
-            self._reload_again = True
-            return
-        self._reload_running, self._reload_again = True, False
         asked = [(srv["address"], srv.get("tg_id", "0")) for srv in servers
                  if srv.get("online", True) and srv.get("address")]
+        count = "the server" if len(asked) == 1 else f"{len(asked)} servers"
+        doing = "" if quiet or not asked else f"Refreshing the devices from {count}…"
+        if self._reload_running:
+            # Its answers can be of before what happened now: one more, afterwards
+            self._reload_again.add(quiet)
+            if doing:
+                tell(self, doing)
+            return
+        self._reload_running = True
+        self._reload_again.clear()
 
         def ask(server):
             """In a thread: (address, TG id, when it was asked, its devices or None, why not)."""
@@ -4431,6 +4437,12 @@ class DevicesTab(QWidget):
             return address, tg_id, fetched_at, devices, error
 
         def merge(answers, _error):
+            from utils.qt_table_guard import table_has_open_editor
+            if table_has_open_editor(self.devices_table):
+                # A cell that is painted loses what is being typed into it
+                QTimer.singleShot(500, lambda: getattr(self.main_window, "_is_closing", False)
+                                  or merge(answers, _error))
+                return
             self._reload_running = False
             # Not of one that was removed meanwhile, with its session or alone
             now = {(srv.get("address"), srv.get("tg_id", "0"))
@@ -4442,11 +4454,9 @@ class DevicesTab(QWidget):
                 tell(self, f"Refresh failed for {'; '.join(failed)}. "
                            f"{'Its' if len(failed) == 1 else 'Their'} devices are shown as they were.", 15000)
             if self._reload_again:
-                self.reload_devices_from_server(quiet=True)
+                self.reload_devices_from_server(quiet=all(self._reload_again))
 
-        count = "the server" if len(asked) == 1 else f"{len(asked)} servers"
-        in_background(self, lambda: side_by_side(ask, asked), merge,
-                      doing="" if quiet or not asked else f"Refreshing the devices from {count}…")
+        in_background(self, lambda: side_by_side(ask, asked), merge, doing=doing)
 
     def _merge_reloaded(self, answers):
         """Put what the servers answered into all_devices, see above.
@@ -4466,14 +4476,14 @@ class DevicesTab(QWidget):
         # protocol tables (OSPF most visibly) kept their stale
         # "Up"/green rendering until the next monitor tick.
         any_server_ok = False
-        answered = set()        # the devices of the others are not known
+        answered = {}           # {TG id: when it was asked}: the devices of the others are not known
         for addr, tg_id, fetched_at, server_devices, error in answers:
             if server_devices is None:
                 logger.warning(f"[RELOAD] {addr} fetch failed: {error}")
                 continue
             # Server answered cleanly (even if its list is []).
             any_server_ok = True
-            answered.add(str(tg_id))
+            answered[str(tg_id)] = fetched_at
 
             for dev in server_devices:
                 if not isinstance(dev, dict):
@@ -4612,6 +4622,10 @@ class DevicesTab(QWidget):
                         if _dev.get("_needs_apply") or _dev.get("_is_new"):
                             # In-flight edit — keep even if not seen
                             # on server yet.
+                            _kept.append(_dev)
+                            continue
+                        if _dev.get("_applied_at", 0) >= answered[str(extract_tg(_iface))]:
+                            # Added by an Apply that the answer does not know yet.
                             _kept.append(_dev)
                             continue
                         if _did in merged_seen_ids:
