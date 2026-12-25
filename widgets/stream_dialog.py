@@ -5807,6 +5807,7 @@ class AddStreamDialog(QDialog):
 
         # Dynamic updates for Packet View
         self.connect_protocol_data_to_packet_view()
+        self._opened_as = self._made_by_user()
         (self.stream_name if self.port_input.text() else self.port_input).setFocus()
 
     @staticmethod
@@ -7852,6 +7853,35 @@ class AddStreamDialog(QDialog):
             if box.exec_() != QMessageBox.Save:
                 return  # stay open
         super().accept()
+
+    # ----------------------------- Keys and Cancel -----------------------------
+
+    def keyPressEvent(self, event):  # noqa: N802 - Qt override
+        """Enter ends the field, as in a table. Ctrl+Return (Cmd+Return on a
+        Mac) saves."""
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def _made_by_user(self):
+        """What Cancel would lose: not what the window fills in by itself."""
+        made = self._fields()
+        for side in ("source", "destination"):
+            if self._mac_by.get(side) != "typed":
+                del made["protocol_data"]["mac"][f"mac_{side}_address"]
+        if not self._rx_engine_chosen:
+            del made["rx_engine"]
+        return self.port_input.text(), self.chosen_rx(), made
+
+    def reject(self):
+        """Esc, Cancel and the button that closes the window."""
+        what = "the changes of this stream" if self.editing else "this stream"
+        if self._made_by_user() != self._opened_as and QMessageBox.question(
+                self, "Discard Changes" if self.editing else "Discard Stream", f"Discard {what}?",
+                QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Cancel:
+            return
+        super().reject()
 
     def populate_stream_fields(self, stream_data=None):
         stream_data = stream_data or {}
