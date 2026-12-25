@@ -31,6 +31,7 @@ from utils.devices_tab_background import in_background, side_by_side, tell, wait
 from utils.devices_tab_rows import device_key, select_again
 from utils.pending_apply import apply_begins, apply_ended, changed_families, edited
 from utils.qthread_keepalive import keep
+from utils.sse_client import SSEWorker
 from utils.server_errors import (
     answer_warnings, applied_line, protocol_errors, request_error_reason, response_reason,
 )
@@ -1690,7 +1691,7 @@ class DevicesTab(QWidget):
         # device_started/stopped/removed, stream_*) trigger a coalesced
         # full device-table refresh so cells reflect live state without
         # the old 30s poll loop.
-        self._sse_worker = None
+        self._sse_workers = {}      # {server address: its follower}
         self._sse_refresh_pending = False
         self._removed_at = {}       # {device id: when it was taken out of the list}
         self._reload_running = self._reload_again = False       # see reload_devices_from_server
@@ -4644,51 +4645,19 @@ class DevicesTab(QWidget):
     # SSE live-updates
     # ------------------------------------------------------------------
     def _ensure_sse_worker(self):
-        """Start the SSE consumer if not already running. Idempotent
-        across multiple reload_devices_from_server() calls — reused so
-        we don't stack workers when the operator clicks F5 repeatedly."""
-        # Guard against a tombstoned QThread wrapper (same pattern the
-        # topology tab uses).
-        try:
-            if self._sse_worker is not None:
-                if self._sse_worker.isRunning():
-                    return
-                self._sse_worker = None
-        except RuntimeError:
-            self._sse_worker = None
-
-        # Pick the first online server as the event source. With
-        # multi-server deployments we'd want one worker per server,
-        # but today the single-server case is the operational norm.
-        servers = getattr(self.main_window, "server_interfaces", []) or []
-        url_base = None
-        for s in servers:
-            if s.get("online", True):
-                url_base = (s.get("address") or "").rstrip("/")
-                if url_base:
-                    break
-        if not url_base:
-            return
-
-        try:
-            from utils.sse_client import SSEWorker
-        except Exception as exc:
-            logger.debug(f"[DEVICES] SSE client unavailable: {exc}")
-            return
-
-        worker = SSEWorker(f"{url_base}/api/events/stream")
-        worker.event.connect(self._on_sse_event)
-        worker.disconnected.connect(self._on_sse_disconnected)
-        # No finished→deleteLater (QThread teardown race → SIGABRT on
-        # PyQt5 5.15.11 + Python 3.14). Global keepalive owns lifetime.
-        try:
-            from utils.qthread_keepalive import keep
-            keep(worker)
-        except Exception:
-            pass
-        self._sse_worker = worker
-        worker.start()
-        logger.debug(f"[DEVICES] SSE worker started → {url_base}")
+        """Follow the live events of each online server, and of no other. One
+        that is followed already goes on, however often F5 is pressed."""
+        online = {(server.get("address") or "").rstrip("/")
+                  for server in getattr(self.main_window, "server_interfaces", None) or []
+                  if server.get("online", True)} - {""}
+        for url in set(self._sse_workers) - online:
+            self._sse_workers.pop(url).stop()
+        for url in online - {url for url, worker in self._sse_workers.items() if worker.isRunning()}:
+            worker = self._sse_workers[url] = keep(SSEWorker(f"{url}/api/events/stream"))
+            worker.event.connect(self._on_sse_event)
+            worker.disconnected.connect(self._on_sse_disconnected)
+            worker.start()
+            logger.debug(f"[DEVICES] SSE worker started → {url}")
 
     def _on_sse_event(self, event_type: str, payload: dict):
         """Server-pushed event handler. Coalesces multiple events
@@ -11014,20 +10983,14 @@ class DevicesTab(QWidget):
         """Clean up timers and worker threads before application exit."""
         logger.info("Cleaning up all worker threads...")
 
-        # SSE worker first — its stop() forcibly closes the in-flight
-        # response, unblocking iter_lines() in milliseconds. Without
-        # this the GUI close could hang up to heartbeat_interval (15s).
-        try:
-            if self._sse_worker is not None:
-                logger.info("Stopping devices-tab SSE worker...")
-                try:
-                    self._sse_worker.stop()
-                    if self._sse_worker.isRunning():
-                        self._sse_worker.wait(1500)
-                except RuntimeError:
-                    pass
-        except Exception as exc:
-            logger.debug(f"SSE worker shutdown failed: {exc}")
+        # The followers of the live events first. stop() ends the read that is
+        # under way, else the close could hang until the next heartbeat (15s).
+        followers = list(self._sse_workers.values())
+        for worker in followers:
+            worker.stop()
+        give_up = time.monotonic() + 1.5
+        for worker in followers:
+            worker.wait(max(0, int((give_up - time.monotonic()) * 1000)))
 
         timer_attrs = [
             "status_timer",

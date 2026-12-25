@@ -117,7 +117,7 @@ def test_ensure_fresh_noop_when_fresh_fetches_when_stale(qapp, monkeypatch):
     with patch.object(_SnapshotWorker, "start") as start:
         snap.ensure_fresh("ospf", lambda: None)
         assert start.call_count == 0
-        snap._fetched_at = time.monotonic() - (snapmod.FRESH_SEC + 1)
+        snap._of[SERVER].fetched_at = time.monotonic() - (snapmod.FRESH_SEC + 1)
         snap.ensure_fresh("ospf", lambda: None)
         assert start.call_count == 1
 
@@ -1181,7 +1181,7 @@ def test_unreached_tail_ids_keep_their_rows_or_read_pending_and_go_first(qapp):
     with patch.object(snapmod, "_SnapshotWorker") as W:
         snap.request_refresh("bgp", lambda: None)
     assert W.call_args.args == (SERVER, ["c", "d", "a"])   # missed ones first
-    snap._worker = None
+    snap._of[SERVER].worker = None
     snap._on_done({"server": SERVER, "ok": True, "error": "",
                    "rows": {"a": {"device_id": "a"}, "d": {"device_id": "d"}}, "unreached": []})
     assert snap.lookup("d")[0] == FOUND and snap.lookup("c") == (MISSING, None)
