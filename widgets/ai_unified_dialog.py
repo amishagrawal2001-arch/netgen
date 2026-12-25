@@ -33,6 +33,11 @@ NO_AGENT_AI = ("Agent Mode needs a cloud AI, Ollama is not enough. Turn on Cloud
                f"{AI_SETTINGS}: with an API key, and Hybrid as the mode. Or switch "
                "Agent Mode off: Standard Mode works without an AI model.")
 
+# In what the server returns when no AI model wrote the code.
+NO_CODE_MARKS = ("TODO: Implement", "TODO: Add YAML configuration",
+                 '"todo": "Add configuration based on requirements"',
+                 "code generation not yet implemented")
+
 
 def agent_refusal(response):
     """Why the agent did not answer. The server's own text also offers
@@ -3321,6 +3326,12 @@ class AIUnifiedDialog(QDialog):
     def _format_code_plain(self, code, normalize=False, try_format=False, require_format=False):
         """Return plain text code (optionally normalized/formatted)."""
         snippet = (code or "")
+        # Good code keeps its lines: the repair below guesses the indents, and
+        # can move a line into the block before it.
+        if self._validate_python_syntax(snippet):
+            if try_format and self.format_python_with_black:
+                snippet = self._format_with_black(snippet) or snippet
+            return snippet.strip("\n")
         if normalize:
             snippet = self._normalize_code_text(snippet)
         if try_format and self.format_python_with_black:
@@ -5242,15 +5253,14 @@ class AIUnifiedDialog(QDialog):
         
         # Validate server URL before creating worker
         if not self.server_url:
-            self.code_results.clear()
-            self.code_results.append("❌ Error: Server URL is not configured. Please select a server from the server tree.")
+            self.code_results.setPlainText("❌ Error: Server URL is not configured. Please select a server from the server tree.")
             if hasattr(self, 'code_generate_btn'):
                 self.code_generate_btn.setEnabled(True)
             return
         
-        self.code_results.clear()
-        self.code_results.append("💻 Generating code... This may take 10-30 seconds...")
-        self.code_results.append("⏳ Please wait, the UI will remain responsive...")
+        self.code_results.setPlainText(
+            "💻 Generating code... This may take 10-30 seconds...\n"
+            "⏳ Please wait, the UI will remain responsive...")
         
         # Use worker thread to prevent UI freezing
         self.code_worker = CodeGenerationWorker(
@@ -5264,18 +5274,28 @@ class AIUnifiedDialog(QDialog):
     
     def display_generated_code(self, code):
         """Display generated code"""
-        self.code_results.clear()
-        try_format = getattr(self, "_last_code_language", "") == "python"
-        formatted = self._format_code_plain(code, normalize=True, try_format=try_format, require_format=False)
-        if try_format and not self._validate_python_syntax(formatted):
-            self.code_results.setPlainText("⚠️ Code failed a quick syntax check. Showing raw output for review.\n\n" + formatted)
-            return
-        self.code_results.setPlainText(formatted)
+        import re
+        blocks = re.findall(r"```[^\n`]*\n(.*?)```", code, re.DOTALL)
+        if len(blocks) == 1:
+            code = blocks[0]
+        note = ""
+        # Only Python can be repaired; it would break the lines of the others.
+        if self._last_code_language == "python":
+            formatted = self._format_code_plain(code, normalize=True, try_format=True)
+            if self._validate_python_syntax(formatted):
+                code = formatted
+            else:
+                note = "⚠️ Code failed a quick syntax check. Showing raw output for review.\n\n"
+        if any(mark in code for mark in NO_CODE_MARKS):
+            # In short lines: this field does not wrap.
+            note = ("No AI model answered, this is only an empty frame.\n"
+                    + textwrap.fill(HOW_TO_GET_AI, 100) + "\n\n")
+        self.code_results.setPlainText(note + code.strip("\n"))
         self.code_results.verticalScrollBar().setValue(0)
     
     def display_code_error(self, error_message):
         """Display code generation error"""
-        self.code_results.appendPlainText(f"\n❌ Error: {error_message}")
+        self.code_results.setPlainText(f"❌ Error: {error_message}")
 
     def on_code_generation_finished(self):
         """Re-enable button after generation"""
