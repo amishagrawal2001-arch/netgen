@@ -27,7 +27,7 @@ v0.5.75 ships:
 
   * Server `/api/dpdk/bind`: refuse with HTTP 409 + code
     `NO_PMD` when the current kernel driver is in the
-    no-PMD set (tg3, e1000, e1000e, e100, r8169, atlantic).
+    no-PMD set (tg3, e1000, e100, r8169, atlantic).
     Reads the driver via sysfs symlink. `force=true`
     overrides (operator may have an out-of-tree PMD).
 
@@ -84,7 +84,7 @@ def test_dpdk_bind_refuses_no_pmd_drivers():
     )
     # And the module-scope definition must exist and include the
     # canonical no-PMD drivers.
-    for drv in ("tg3", "e1000", "e1000e", "r8169"):
+    for drv in ("tg3", "e1000", "r8169"):
         assert f'"{drv}"' in src, (
             f"_NO_PMD_DRIVERS missing {drv}"
         )

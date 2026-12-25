@@ -504,6 +504,10 @@ def _dpdk_problems(health):
         yield "warn", (f"DPDK {dpdk.get('version')} is installed, but netgen "
                        f"is made for {dpdk.get('target_version')}. If DPDK "
                        f"streams do not start, run Install DPDK again.")
+    if dpdk.get("old_programs"):
+        yield "warn", ("The DPDK programs of netgen on this server are from an "
+                       "older version. DPDK streams run, but some faults of that "
+                       "version stay. Rebuild DPDK.")
 
 
 # Linux drivers of network cards that can do RDMA. A card is known by them

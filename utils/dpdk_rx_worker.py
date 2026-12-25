@@ -41,7 +41,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
-from utils.dpdk_tx_worker import remove_run_dir, why_it_ended
+from utils.dpdk_tx_worker import _file_has, remove_run_dir, why_it_ended
 
 LOG = logging.getLogger(__name__)
 
@@ -123,6 +123,39 @@ class RxHandle:
     _stderr_lines: list = field(default_factory=list)
     _stderr_reader: Optional[threading.Thread] = None
     file_prefix: str = ""
+    # The longest IP packet of the stream, to know whether it is counted.
+    longest_packet: int = 0
+    # What it says about itself: see _notice().
+    _receives: threading.Event = field(default_factory=threading.Event)
+    link_is_up: bool = True
+    started_late: bool = False
+    no_long_frames: bool = False
+
+    def has_ended(self) -> bool:
+        """Its output is closed, or there is no reader and it has ended."""
+        if self._reader is None:
+            return self.proc.poll() is not None
+        return not self._reader.is_alive()
+
+    def wait_until_ready(self, link_within: float) -> None:
+        """Until it counts what arrives, or has ended. What is sent before that
+        would look lost. A card gets its link only some time after its start:
+        wait ``link_within`` seconds for it at most, as there may be no cable."""
+        if self._reader is None:
+            return              # nobody reads what it says
+        give_up_at = time.monotonic() + READY_WITHIN_S
+        while not self._receives.wait(0.02):
+            if self.has_ended():
+                return
+            if time.monotonic() > give_up_at:
+                self.started_late = True
+                return
+        give_up_at = time.monotonic() + link_within
+        while not (self.link_is_up or self.has_ended() or time.monotonic() > give_up_at):
+            time.sleep(0.02)
+
+    def misses_long_frames(self) -> bool:
+        return self.no_long_frames and self.longest_packet > 1500
 
     def rate(self) -> Optional[float]:
         """Packets of the stream per second, from the last two heartbeats.
@@ -149,7 +182,20 @@ class RxHandle:
         if silent > SILENT_AFTER_S and self.final() is None:
             return (f"The DPDK receiver has not reported for {silent:.0f} "
                     f"seconds, so its count can be too low.")
+        if self.misses_long_frames():
+            return LONG_FRAMES_MISSED
+        if not self.link_is_up and self.final() is None:
+            return ("The RX port has no link, so nothing is received. "
+                    "Check the cable and the other side.")
+        if self.started_late:
+            return (f"The DPDK receiver needed more than {READY_WITHIN_S:.0f} seconds "
+                    f"to start, so the first packets can be missing in its count.")
         return None
+
+    def missed(self) -> int:
+        """So many packets came that it was too slow for. Not all have to be
+        of its stream."""
+        return missed_in(self.final() or self.latest())
 
     def why_it_ended(self) -> str:
         return why_it_ended("The DPDK receiver", [
@@ -228,6 +274,36 @@ class RxHandle:
 
 # It reports once per second.
 SILENT_AFTER_S = 3.0
+READY_WITHIN_S = 10.0
+LONG_FRAMES_MISSED = (
+    "The DPDK receiver counts no frames above 1518 bytes: there are too few free "
+    "huge pages, or the card can't receive them. Set more huge pages with Setup DPDK.")
+
+
+def missed_in(counts: dict) -> int:
+    """So many packets came that rx_worker had no time or no memory for."""
+    try:
+        return int(counts.get("hw_imissed") or 0) + int(counts.get("hw_rx_nombuf") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _notice(handle: "RxHandle", line: str) -> None:
+    """What rx_worker says about itself besides its counts. An older one says
+    nothing about the link."""
+    if "queue worker(s) on port" in line or line.endswith(" link=up"):
+        handle.link_is_up = not line.endswith("link=down")
+        handle._receives.set()
+    elif line.startswith("frames above 1518 bytes are not counted"):
+        handle.no_long_frames = True
+
+
+def _knows_option(binary: str, option: str) -> bool:
+    """Whether this rx_worker has the option: an older one would end."""
+    try:
+        return _file_has(binary, option)
+    except OSError:
+        return False
 
 
 def is_error_line(line: str) -> bool:
@@ -261,6 +337,7 @@ def _stderr_reader(handle: RxHandle) -> None:
             line = raw.rstrip("\n")
             if not line:
                 continue
+            _notice(handle, line)
             with _LATEST_LOCK:
                 handle._stderr_lines.append(line)
                 if len(handle._stderr_lines) > STDERR_TAIL_LINES:
@@ -304,6 +381,9 @@ def _stdout_reader(handle: RxHandle) -> None:
                 else:
                     handle._previous, handle._latest = handle._latest, d
                     handle._latest_at = time.monotonic()
+                    if "link" in d:
+                        handle.link_is_up = d["link"] == "up"
+            handle._receives.set()
     except Exception as exc:
         LOG.warning("[dpdk-rx %s] reader thread crashed: %s",
                     handle.stream_id, exc)
@@ -325,6 +405,7 @@ def start_rx_worker(
     dst_ip: Optional[str] = None,
     duration_s: int = 0,
     extra_eal_args: Optional[list[str]] = None,
+    frame_size: Optional[int] = None,
 ) -> RxHandle:
     """Spawn rx_worker as a subprocess capturing stdout. Returns a
     RxHandle the caller polls for counter updates.
@@ -343,6 +424,8 @@ def start_rx_worker(
         always counts every frame the port receives (useful for
         validating "did the wire deliver?").
     duration_s: 0 = run until SIGTERM; >0 = self-stop after N sec.
+    frame_size: of the stream, with the checksum. For long frames it
+        takes fewer queues when there is little memory.
     """
     binary = _resolve_rx_worker_bin()
     if not binary:
@@ -386,6 +469,8 @@ def start_rx_worker(
            "-l", lcores,
            "-n", "4",
            "--file-prefix", file_prefix,
+           # Else its huge pages stay taken after its end.
+           "--huge-unlink",
            "-a", pci_bdf]
     if extra_eal_args:
         eal.extend(extra_eal_args)
@@ -403,6 +488,8 @@ def start_rx_worker(
         app.extend(["--dst-ip", str(dst_ip)])
     if duration_s > 0:
         app.extend(["--duration", str(int(duration_s))])
+    if frame_size and _knows_option(binary, "frame-size"):
+        app.extend(["--frame-size", str(int(frame_size))])
 
     cmd = eal + app
     # v0.5.169: wrap in systemd-run --scope for cgroup lifecycle
@@ -459,6 +546,7 @@ def start_rx_worker(
         stream_id=stream_id, proc=proc, cmd=cmd,
         started_at=time.monotonic(),
         pgid=_pgid, unit=_unit_name, file_prefix=file_prefix,
+        longest_packet=(frame_size or 0) - 18 - (0 if vlan is None else 4),
     )
     t = threading.Thread(
         target=_stdout_reader, args=(handle,),

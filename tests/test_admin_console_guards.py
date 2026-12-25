@@ -323,7 +323,8 @@ def test_a_forced_bind_of_the_management_card_is_not_saved(server):
     assert saved_binds(server) == []
     # Unbind still knows which driver to give it back to.
     post(server, "/api/dpdk/unbind", {"pci": "0000:01:00.0", **typed})
-    assert server.host.commands[-1][-2:] == ["--kernel-driver", "tg3"]
+    unbound, = [c for c in server.host.commands if "unbind" in c]
+    assert unbound[-2:] == ["--kernel-driver", "tg3"]
 
 
 def test_an_older_saved_bind_of_the_management_card_goes(server):

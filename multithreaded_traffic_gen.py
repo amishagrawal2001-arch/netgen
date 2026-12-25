@@ -221,6 +221,7 @@ class StreamTracker:
                 "flow_tracking_enabled": stream.get("flow_tracking_enabled", False),
                 "future": stream.get("future"),  # Track Future object to wait for thread completion
                 "frame_size": stream.get("frame_size", 64),  # Store frame_size for statistics
+                "card": stream.get("card"),     # that DPDK holds, see other_user_of()
                 "tx_count": 0,
                 "rx_count": 0,
                 # v0.5.380 (audit stream-gen T5): RX-drain coordination
@@ -2326,46 +2327,21 @@ def generate_packets(stream_data, interface, stop_event):
         except Exception:
             pass
 
-    # ---- Check if interface is available for Scapy (not bound to DPDK) ----
-    # If DPDK handoff didn't happen, we need to ensure the interface is available for Scapy
+    # ---- Scapy needs a port that Linux has ----
     try:
         import subprocess
-        # Check if interface exists in kernel
-        result = subprocess.run(
-            ["ip", "link", "show", interface],
-            capture_output=True,
-            text=True,
-            timeout=2
-        )
-        if result.returncode != 0:
-            # Interface doesn't exist - check if it's bound to DPDK
-            try:
-                # Get PCI address from interface name
-                pci_path = f"/sys/class/net/{interface}/device"
-                import os
-                if os.path.exists(pci_path):
-                    pci = os.path.basename(os.path.realpath(pci_path))
-                    # Check if bound to vfio-pci
-                    driver_path = f"/sys/bus/pci/devices/{pci}/driver"
-                    if os.path.exists(driver_path):
-                        driver = os.path.basename(os.path.realpath(driver_path))
-                        if driver == "vfio-pci":
-                            logging.error(
-                                f"[Scapy] Interface '{interface}' (PCI: {pci}) is bound to DPDK (vfio-pci). "
-                                f"Cannot use Scapy backend. Please unbind it from DPDK first using: "
-                                f"DPDK menu -> Unbind Interface, or use DPDK backend instead."
-                            )
-                            return  # Exit early - can't generate packets
-            except Exception:
-                pass
-            # If we can't determine the reason, log a generic error
-            logging.error(
-                f"[Scapy] Interface '{interface}' not found. "
-                f"It may be bound to DPDK. Please unbind it first or use DPDK backend."
-            )
-            return  # Exit early - can't generate packets
+        missing = subprocess.run(["ip", "link", "show", interface], capture_output=True,
+                                 text=True, timeout=2).returncode != 0
     except Exception as e:
+        missing = False
         logging.debug(f"[Scapy] Interface check failed: {e}")
+    if missing:
+        why = (f"{interface} is not a port of this server any more, or DPDK has it. "
+               f"Scapy can't send there.")
+        logging.error("[Scapy] stream '%s': %s", stream_name, why)
+        stream_tracker.set_stream_field(interface, stream_id, "last_error", why)
+        on_stream_stopped(interface, stream_id, reason="error")
+        return
 
     # ---- per-packet signature helper (Scapy only) ----
     # A packet that is left out or can't be sent gives its number back, or it

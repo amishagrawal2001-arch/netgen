@@ -204,7 +204,8 @@ for s in SERVERS:
     assert out["got"] == [
         "", f"{load}. {slow}", f"{load}.", f"{load} for each port.",
         "50 % of 25 Gbit/s at 64 bytes = 18.6 Mpps.",       # its server noted the speed
-        "Load (%) can't be used on ens3f0: netgen doesn't know the speed of its link. Use PPS or Bit Rate.",
+        "Load (%) can't be used on ens3f0: netgen doesn't know the speed of its link. "
+        "Use PPS or Bit Rate, or bind the card again while its port is up.",
         f"Port speed unknown, 1 Gbit/s is assumed. 50 % of 1 Gbit/s at 64 bytes = 744,047 packets per second. {slow}",
         "100 Mbit/s at 64 bytes = 148,809 packets per second.", "", slow, ""]
 

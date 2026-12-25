@@ -102,6 +102,7 @@ def test_dpdk_stream_spawn_succeeds_returns_pid():
 
     fake_registry = MagicMock()
     fake_registry.start.return_value = {"pid": 12345}
+    fake_registry._handles = {}
     fake_registry_factory = MagicMock(return_value=fake_registry)
 
     with patch(
@@ -131,6 +132,7 @@ def test_dpdk_stream_uses_operator_supplied_pci_bdf_override():
 
     fake_registry = MagicMock()
     fake_registry.start.return_value = {"pid": 99}
+    fake_registry._handles = {}
     fake_registry_factory = MagicMock(return_value=fake_registry)
 
     with patch(

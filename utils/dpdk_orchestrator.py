@@ -651,7 +651,7 @@ _BIFURCATED_DRIVERS = frozenset({
 # Linux drivers whose cards DPDK cannot use. The server refuses to bind them
 # with the same list (_NO_PMD_DRIVERS in run_tgen_server.py).
 _NO_DPDK_DRIVERS = frozenset({
-    "tg3", "e1000", "e1000e", "e100", "r8169", "atlantic",
+    "tg3", "e1000", "e100", "r8169", "atlantic",
 })
 # PCI vendor ID for Mellanox/NVIDIA — fallback signal when the
 # server's interfaces payload reports the vendor but not the

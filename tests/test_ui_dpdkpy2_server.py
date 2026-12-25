@@ -248,7 +248,7 @@ def started_with(lab, monkeypatch):      # noqa: F811
     asked = []
     monkeypatch.setattr(manager, "registry", lambda: types.SimpleNamespace(
         start=lambda **kw: asked.append(kw) or {"pid": 7}, _handles={},
-        cores_in_use=set, trouble_for=lambda _sid: None))
+        cores_in_use=set, trouble_for=lambda _sid: None, on_card=lambda _bdf: []))
 
     def ask(stream, port="ngt1"):
         asked.clear()
@@ -353,3 +353,17 @@ def test_the_speed_is_noted_when_dpdk_takes_a_card(server_with_cards):
     assert (note["speed_mbps"], note["kernel_driver"]) == (100000, "ice")
     os.rename(host.net / "ens2f0", host.net / "gone")
     assert dpdk._read_link_speed_mbps("ens2f0") == 100000
+
+
+def test_the_speed_of_a_port_that_is_down_is_noted_too(server_with_cards):
+    """/sys has none then, and "Load (%)" was refused for ever after."""
+    host, srv = server_with_cards.host, server_with_cards.srv
+    (host.net / "ens2f0" / "speed").write_text("-1\n")
+    host.answers.append((lambda cmd: list(cmd)[:2] == ["ethtool", "ens2f0"], 0,
+                         "Settings for ens2f0:\n\tSpeed: 25000Mb/s\n\tLink detected: no\n"))
+    srv._ETHTOOL_CACHE.clear()
+    answer = server_with_cards.client.post(
+        "/api/dpdk/bind", json={"interface": "ens2f0"},
+        environ_base={"REMOTE_ADDR": "10.9.9.9"})
+    assert answer.status_code == 200, answer.get_json()
+    assert srv._load_bind_history()["0000:2b:00.0"]["speed_mbps"] == 25000

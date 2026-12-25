@@ -39,6 +39,13 @@ def cores_of(handles) -> set:
     return out
 
 
+def card_of(handle) -> str:
+    """The address of the card that this worker uses, from its command line."""
+    cmd = getattr(handle, "cmd", None)
+    cmd = [str(word) for word in cmd] if isinstance(cmd, (list, tuple)) else []
+    return cmd[cmd.index("-a") + 1].lower() if "-a" in cmd[:-1] else ""
+
+
 class RxRegistry:
     """Singleton-by-import process registry. Thread-safe."""
 
@@ -70,6 +77,7 @@ class RxRegistry:
         src_ip: Optional[str] = None,
         dst_ip: Optional[str] = None,
         duration_s: int = 0,
+        frame_size: Optional[int] = None,
     ) -> dict:
         """Start an rx_worker for stream_id. Returns a small status
         dict; caller surfaces it via the HTTP response. Raises
@@ -110,7 +118,7 @@ class RxRegistry:
                 rx_queues=rx_queues, vlan=vlan,
                 dst_port=dst_port, src_port=src_port,
                 src_ip=src_ip, dst_ip=dst_ip,
-                duration_s=duration_s,
+                duration_s=duration_s, frame_size=frame_size,
             )
         except Exception:
             # Spawn failed — release the reservation so a retry works.
@@ -227,6 +235,18 @@ class RxRegistry:
         handle = self._handle(stream_id)
         return handle.trouble() if handle else None
 
+    def missed_by(self, stream_id: str) -> int:
+        """So many packets came that the worker of the stream was too slow for."""
+        handle = self._handle(stream_id)
+        return handle.missed() if handle else 0
+
+    def on_card(self, pci_bdf: str) -> list:
+        """The ids of the streams whose workers use this card."""
+        with self._lock:
+            handles = list(self._handles.items())
+        return [stream_id for stream_id, handle in handles
+                if handle is not self._SPAWNING and card_of(handle) == pci_bdf.lower()]
+
     def cores_in_use(self) -> set:
         """The cores of all workers that run or start now."""
         with self._lock:
@@ -280,7 +300,7 @@ def registry() -> RxRegistry:
 
 
 def cores_of_receivers() -> set:
-    return _REGISTRY.cores_in_use()
+    return registry().cores_in_use()
 
 
 def reset_registry_for_tests() -> None:

@@ -43,15 +43,15 @@ def counts(*names, times):
 
 
 HOST = {"--src-ip": "10.0.0.1", "--dst-ip": "10.0.0.2"}
-SIZE_128 = {"--size": "128", "--vlan": None}
+SIZE_128 = {"--size": "124", "--vlan": None}      # the card adds the FCS
 LINE_RATE = {**SIZE_128, "--pps": "0"}
 # What tx_worker is told
 BY_DPDK = {
-    "udp_line_rate_64b": {**LINE_RATE, **HOST, "--size": "64"},
-    "udp_line_rate_1500b": {**LINE_RATE, **HOST, "--size": "1500"},
+    "udp_line_rate_64b": {**LINE_RATE, **HOST, "--size": "60"},
+    "udp_line_rate_1500b": {**LINE_RATE, **HOST, "--size": "1496"},
     "dpdk_blast_e2e": {**LINE_RATE, **HOST},
     "dpdk_loopback_check": {**SIZE_128, **HOST, "--pps": "100000"},
-    "lag_hash_test": {**LINE_RATE, "--size": "512", "--src-ip": "10.0.0.1", "--dst-ip": "10.0.1.1",
+    "lag_hash_test": {**LINE_RATE, "--size": "508", "--src-ip": "10.0.0.1", "--dst-ip": "10.0.1.1",
                       "--src-port": "1024", **counts("src-ip", "dst-ip", times=250),
                       **counts("src-port", times=4096), "--dst-port-count": None},
     "latency_probe": {**SIZE_128, **HOST, "--pps": "1000", "--src-port": "20001",

@@ -7,6 +7,7 @@ import sqlite3
 import json
 import logging
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Any
 from pathlib import Path
@@ -38,6 +39,8 @@ class StreamDatabase:
                 # deployment layouts.
                 db_path = "/opt/netgen/database.db"
         self.db_path = db_path
+        # {(stream id, "tx_rate" or "rx_rate"): (count, when it became that)}
+        self._last_change = {}
         self.ensure_db_directory()
         self.init_database()
         logger.info(f"[STREAM DB] Initialized stream database at {self.db_path}")
@@ -248,6 +251,23 @@ class StreamDatabase:
             logger.error(f"[STREAM DB] Failed to register stream {stream_id}: {e}")
             return False
     
+    # A slow stream can have no new packet in one look of 2 seconds. After this
+    # time without one there is no rate any more.
+    RATE_STAYS_S = 3.0
+
+    def _rate_while_the_same(self, stream_id: str, column: str, count: int,
+                             before: Optional[float]) -> float:
+        """The rate for a count that has not changed since the last look."""
+        now = time.monotonic()
+        seen = self._last_change.get((stream_id, column))
+        if seen is None or seen[0] != count:
+            seen = self._last_change[stream_id, column] = (count, now)
+        return (before or 0.0) if now - seen[1] < self.RATE_STAYS_S else 0.0
+
+    def _forget_changes(self, stream_id: str) -> None:
+        for column in ("tx_rate", "rx_rate"):
+            self._last_change.pop((stream_id, column), None)
+
     def update_stream_statistics(self, stream_id: str, tx_count: int, rx_count: int,
                                 tx_rate: Optional[float] = None, rx_rate: Optional[float] = None) -> bool:
         """
@@ -280,6 +300,11 @@ class StreamDatabase:
                     # Debug logging
                     logger.info(f"[STREAM DB] Updating stats for {stream_id}: tx_count={tx_count} (prev_tx={prev_tx}, last_tx={last_tx}), rx_count={rx_count} (prev_rx={prev_rx}, last_rx={last_rx}), last_update={last_update_str}")
                     
+                    if tx_count != last_tx:
+                        self._last_change[stream_id, "tx_rate"] = (tx_count, time.monotonic())
+                    if rx_count != last_rx:
+                        self._last_change[stream_id, "rx_rate"] = (rx_count, time.monotonic())
+
                     # Calculate rates if not provided
                     if tx_rate is None or rx_rate is None:
                         # Initialize last_update if it's None (first update)
@@ -330,12 +355,9 @@ class StreamDatabase:
                                                 (stream_id,)
                                             )
                                             rate_row = cursor_rate.fetchone()
-                                            if rate_row and rate_row[0] and rate_row[0] > 0:
-                                                tx_rate = rate_row[0]
-                                                logger.debug(f"[STREAM DB] Preserving existing tx_rate for {stream_id}: {tx_rate:.2f} pps")
-                                            else:
-                                                tx_rate = 0.0
-                                                logger.warning(f"[STREAM DB] ⚠️ Cannot calculate tx_rate for {stream_id}: counts unchanged (tx_count={tx_count}, base_tx={base_tx}, last_tx={last_tx}, prev_tx={prev_tx})")
+                                            tx_rate = self._rate_while_the_same(
+                                                stream_id, "tx_rate", tx_count,
+                                                rate_row and rate_row[0])
                                     
                                     if rx_rate is None:
                                         # Same logic for RX - always use last_rx_count
@@ -357,12 +379,9 @@ class StreamDatabase:
                                                 (stream_id,)
                                             )
                                             rate_row = cursor_rate.fetchone()
-                                            if rate_row and rate_row[0] and rate_row[0] > 0:
-                                                rx_rate = rate_row[0]
-                                                logger.debug(f"[STREAM DB] Preserving existing rx_rate for {stream_id}: {rx_rate:.2f} pps")
-                                            else:
-                                                rx_rate = 0.0
-                                                logger.warning(f"[STREAM DB] ⚠️ Cannot calculate rx_rate for {stream_id}: counts unchanged (rx_count={rx_count}, base_rx={base_rx})")
+                                            rx_rate = self._rate_while_the_same(
+                                                stream_id, "rx_rate", rx_count,
+                                                rate_row and rate_row[0])
                                 elif time_diff > 0:
                                     # Less than 1 second - rate would be inaccurate, keep previous rate or 0
                                     # Get current rates from DB to preserve them
@@ -448,6 +467,7 @@ class StreamDatabase:
                         rx_too_slow: bool = False) -> None:
         """The stream has ended: what it had sent and received. The periodic
         update is up to 2 seconds older, which looks like lost packets."""
+        self._forget_changes(stream_id)
         now = datetime.now(timezone.utc).isoformat()
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
@@ -505,6 +525,7 @@ class StreamDatabase:
         # (they're historical totals the operator wants to keep
         # visible for the final tally); only the per-second rates
         # are cleared.
+        self._forget_changes(stream_id)
         try:
             now = datetime.now(timezone.utc).isoformat()
 

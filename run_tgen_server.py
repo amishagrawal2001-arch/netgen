@@ -162,14 +162,22 @@ def _pick_rx_lcores(
     srv06 multi-stream rx_rate collapse to 14 Mpps (vs 24 Mpps
     solo) with imissed=5.8B because two rx_workers both used
     lcores 0-16. Skip reserved cores so each rx_worker gets
-    exclusive ownership."""
+    exclusive ownership. When the node has too few, those of the
+    other nodes follow, and the reserved ones come last."""
+    from utils.dpdk_tx_worker import cores_in_order
     needed = queue_count + 1
-    cpus = _numa_cpulist_for_pci(pci_bdf)
-    if cpus and reserved:
-        cpus = [c for c in cpus if c not in reserved]
-    if not cpus or len(cpus) < needed:
+    near, others = _cores_for_pci(pci_bdf)
+    cpus = cores_in_order(near, others, reserved or set())
+    if len(cpus) < needed:
         return ",".join(str(i) for i in range(needed))
     return ",".join(str(i) for i in cpus[:needed])
+
+
+def _cores_for_pci(pci_bdf: str) -> "tuple[list[int], list[int]]":
+    """(the cores next to this card, all others), as far as they are known."""
+    from utils.dpdk_tx_worker import online_cores
+    near = _numa_cpulist_for_pci(pci_bdf) or []
+    return near, [cpu for cpu in online_cores() if cpu not in near]
 
 
 def _collect_used_lcores() -> set[int]:
@@ -873,6 +881,7 @@ _end_notes = {}
 def _keep_last_counts(row):
     """A stream has ended: by Stop, its duration or an error. Its DPDK
     receiver ends now too, after the last packets, and has the count."""
+    from utils.dpdk_rx_worker import missed_in
     notes = _notes_of(row)
     if notes:
         _end_notes[row["stream_id"]] = notes
@@ -884,7 +893,8 @@ def _keep_last_counts(row):
     numbers = row.get("numbers")
     stream_db.set_last_counts(
         row["stream_id"], row.get("tx_count", 0), rx_count, rx_engine,
-        rx_engine == "scapy" and bool(numbers) and numbers.too_slow())
+        missed_in(counted) > 0 if rx_engine == "dpdk"
+        else bool(numbers) and numbers.too_slow())
     # For the answer to Stop and Restart: a client may not see them in the
     # statistics, because the next run has the same id.
     run = stream_db.get_stream_by_id(row["stream_id"])
@@ -2184,8 +2194,9 @@ def _maybe_start_dpdk_rx_for_stream(
     # Resolve PCI BDF: an explicit override from the stream config, else
     # the card of the port, also of one that DPDK has.
     from utils.dpdk_tx_worker import (
-        _frame_size, _iface_to_bdf, _resolve_target_pps, resolve_engine,
-        unknown_card)
+        _compute_line_pps, _frame_size, _iface_to_bdf, _resolve_target_pps,
+        card_of_dpdk, give_back_cores, resolve_actual_tx_cores, resolve_engine,
+        take_cores, unknown_card, why_not_on_port)
     from utils.vlan_helpers import resolve_tx_vlan_id
     pci_bdf = (stream_data.get("rx_pci_bdf") or "").strip().lower()
     if not pci_bdf:
@@ -2215,6 +2226,12 @@ def _maybe_start_dpdk_rx_for_stream(
             "pid": None,
         }
 
+    no = why_not_on_port(rx_interface) if not stream_data.get("rx_pci_bdf") else None
+    no = no or _why_dpdk_cannot_count(stream_data)
+    if no:
+        logging.warning(f"[DPDK-RX] no rx_worker for stream {stream_id}: {no}")
+        return {"requested": True, "actual": "scapy", "reason": no, "pid": None}
+
     # The receiver looks for what the sender sends. The Scapy receiver goes by
     # the same selection, which leaves out all that changes from packet to
     # packet.
@@ -2230,15 +2247,6 @@ def _maybe_start_dpdk_rx_for_stream(
              else None for port in (wanted["sport"], wanted["dport"])]
 
     vlan_value = resolve_tx_vlan_id(stream_data)
-    vlan_mode = (stream_data.get("protocol_selection") or {}).get("VLAN") \
-        or stream_data.get("VLAN")
-    if vlan_value is None and not vlan_mode:
-        # stream_data["vlan"] (lowercase) is the legacy shape some saved
-        # streams use.
-        try:
-            vlan_value = int(stream_data.get("vlan"))
-        except (TypeError, ValueError):
-            pass
     if not by_dpdk and \
             stream_data["protocol_data"].get("vlan", {}).get("vlan_increment"):
         vlan_value = None
@@ -2258,7 +2266,7 @@ def _maybe_start_dpdk_rx_for_stream(
     # when the NIC's NUMA node has the cores to spare, leaving 2
     # for system + main-loop. NUMA-bind avoids the QPI penalty
     # for cross-socket lcore→queue traffic.
-    def _auto_rx_queues_for_pps(pps: int) -> tuple[int, str]:
+    def _auto_rx_queues_for_pps(pps: int, taken: set) -> int:
         # Conservative pps-per-queue ceiling on ConnectX-6 with
         # 512B frames. Real measured ~6.4 Mpps at single queue
         # (srv06 v0.5.125 test). Use 6 Mpps as the threshold.
@@ -2270,21 +2278,33 @@ def _maybe_start_dpdk_rx_for_stream(
         # at 1B+ on every Line Rate stream. Treat 0 the same as
         # the top bucket: max queues, max lcores. Operator can
         # override down if they don't want the full fleet.
+        if pps == 0 and not by_dpdk:
+            return 1            # Scapy sends it, that is slow
+        if pps == 0:            # Line Rate: that of the link, if it is known
+            for port in (stream_data.get("interface"), rx_interface):
+                pps = pps or _compute_line_pps(port, _frame_size(stream_data))
         if pps == 0 or pps >= 30_000_000:
             # v0.5.133: count concurrent DPDK streams BEFORE this
             # one. Pre-v0.5.133 a 2nd stream's tx_worker EAL would
             # fail with "Cause: mbuf_pool" because the 1st stream
             # already consumed most hugepages with 16-queue mempools.
             active = _count_active_dpdk_rx()
-            cap = _line_rate_queue_cap(pci_bdf, active_dpdk_streams=active)
-            # v0.5.134: skip lcores already pinned by other rx_workers
-            # so two DPDK processes never share the same physical CPU.
-            return cap, _pick_rx_lcores(
-                pci_bdf, cap, reserved=_collect_used_lcores(),
-            )
-        queues = 4 if pps >= 18_000_000 else 2 if pps >= 6_000_000 else 1
-        return queues, _pick_rx_lcores(
-            pci_bdf, queues, reserved=_collect_used_lcores())
+            queues = _line_rate_queue_cap(pci_bdf, active_dpdk_streams=active)
+        else:
+            queues = 4 if pps >= 18_000_000 else 2 if pps >= 6_000_000 else 1
+        # No more than there are cores for: one less for its main thread, and
+        # those that the sender will take.
+        near, others = _cores_for_pci(pci_bdf)
+        if near or others:
+            free = len({*near, *others} - taken) - 1
+            if by_dpdk:
+                try:
+                    free -= 1 + resolve_actual_tx_cores(
+                        stream_data, stream_data.get("interface"))[0]
+                except ValueError:
+                    pass        # a rate that can't be used: it will not start
+            queues = max(1, min(queues, free))
+        return queues
     explicit_rxq = stream_data.get("rx_queues")
     explicit_lcores = stream_data.get("rx_lcores")
     if explicit_rxq is not None:
@@ -2292,12 +2312,6 @@ def _maybe_start_dpdk_rx_for_stream(
             auto_rx_queues = max(1, min(16, int(explicit_rxq)))
         except (TypeError, ValueError):
             auto_rx_queues = 1
-        auto_lcores = (
-            str(explicit_lcores)
-            if explicit_lcores
-            else _pick_rx_lcores(pci_bdf, auto_rx_queues,
-                                 reserved=_collect_used_lcores())
-        )
     else:
         try:
             # v0.5.253 (audit DPDK-2): pass iface + frame_size so the
@@ -2305,16 +2319,27 @@ def _maybe_start_dpdk_rx_for_stream(
             # provisioning RX queues from a 120x-too-low pps estimate
             # was the second-order symptom of the load-% baseline bug.
             _fs = _frame_size(stream_data)
-            _tgt_pps = int(_resolve_target_pps(stream_data, iface=rx_interface, frame_size=_fs) or 0)
+            _tgt_pps = int(_resolve_target_pps(
+                stream_data, iface=stream_data.get("interface") or rx_interface,
+                frame_size=_fs) or 0)
         except Exception:
             _tgt_pps = 0
-        auto_rx_queues, auto_lcores = _auto_rx_queues_for_pps(_tgt_pps)
-        if auto_rx_queues > 1:
-            logging.info(
-                f"[DPDK-RX] auto-scaling rx_queues={auto_rx_queues} "
-                f"lcores={auto_lcores} for target {_tgt_pps:,} pps "
-                f"(single queue caps at ~6 Mpps for 512B frames)"
-            )
+        auto_rx_queues = None
+
+    # v0.5.134: skip lcores already pinned by other rx_workers and
+    # tx_workers, so two DPDK processes never share the same physical CPU.
+    # Nobody else picks some until this one is known to run.
+    def _pick(starting: set) -> str:
+        nonlocal auto_rx_queues
+        taken = starting | _collect_used_lcores()
+        if auto_rx_queues is None:
+            auto_rx_queues = _auto_rx_queues_for_pps(_tgt_pps, taken)
+        return str(explicit_lcores or "") or _pick_rx_lcores(
+            pci_bdf, auto_rx_queues, reserved=taken)
+    starts_as = f"rx {stream_id}"
+    auto_lcores, _ = take_cores(starts_as, _pick)
+    logging.info(f"[DPDK-RX] stream {stream_id}: rx_queues={auto_rx_queues} "
+                 f"lcores={auto_lcores}")
 
     kwargs = dict(
         stream_id=stream_id,
@@ -2326,33 +2351,44 @@ def _maybe_start_dpdk_rx_for_stream(
         dst_port=ports[1],
         src_ip=wanted["src_ip"],
         dst_ip=wanted["dst_ip"],
+        frame_size=_longest_frame(stream_data),
     )
 
     try:
         from utils.dpdk_rx_manager import registry as _rx_registry
+        from utils.dpdk_rx_worker import LONG_FRAMES_MISSED
         info = _rx_registry().start(**kwargs)
         logging.info(
             f"[DPDK-RX] auto-spawned rx_worker for stream {stream_id} "
             f"on {rx_interface} (pid={info.get('pid')})"
         )
-        # v0.5.118: give the worker ~600 ms to either start emitting
-        # heartbeats OR die. If it died, capture its stderr tail
+        # The sender starts after this: what arrives before the worker
+        # receives would look lost. Between two cards of this server that
+        # DPDK holds, the link comes only when the sender starts too; it
+        # waits for it itself.
+        # v0.5.118: If it died, capture its stderr tail
         # into the outcome so the operator sees the cause in the
         # start response instead of having to journalctl. The
         # heartbeat-emit path is fine — the worker stays alive
         # and we report actual=dpdk normally.
         try:
-            import time as _t
             _reg = _rx_registry()
-            _t.sleep(0.6)
             _handle = _reg._handles.get(stream_id)
+            if _handle is not None:
+                _sends_from = card_of_dpdk(stream_data.get("interface"))
+                _handle.wait_until_ready(
+                    link_within=1.0 if by_dpdk and _sends_from else 5.0)
+            if _handle is not None and _handle.misses_long_frames():
+                _reg.stop(stream_id)
+                return {"requested": True, "actual": "scapy",
+                        "reason": LONG_FRAMES_MISSED, "pid": None}
             if _handle is not None and not _handle.is_running():
                 tail = _handle.stderr_tail(n=8)
                 tail_str = " | ".join(tail) if tail else "(no stderr)"
                 exit_code = _handle.proc.poll()
                 logging.warning(
-                    f"[DPDK-RX] rx_worker for {stream_id} died within "
-                    f"600ms (rc={exit_code}). stderr tail: {tail_str}"
+                    f"[DPDK-RX] rx_worker for {stream_id} died at its "
+                    f"start (rc={exit_code}). stderr tail: {tail_str}"
                 )
                 return {
                     "requested": True,
@@ -2407,6 +2443,46 @@ def _maybe_start_dpdk_rx_for_stream(
             "reason": f"rx_worker spawn failed: {exc}",
             "pid": None,
         }
+    finally:
+        give_back_cores(starts_as)      # the registry has those that run
+
+
+def _longest_frame(stream_data: dict) -> int:
+    """Only Scapy sends a stream with frames of several sizes."""
+    from utils.dpdk_tx_worker import _frame_size, resolve_engine
+    chosen = stream_data.get("protocol_selection") or {}
+    if (chosen.get("frame_type") or stream_data.get("frame_type")) == "Random" and \
+            resolve_engine(stream_data)[0] != "dpdk":
+        try:
+            return int(chosen.get("frame_max") or stream_data.get("frame_max"))
+        except (TypeError, ValueError):
+            pass
+    return _frame_size(stream_data)
+
+
+def _why_dpdk_cannot_count(stream_data: dict) -> Optional[str]:
+    """Why rx_worker sees none of the packets of a stream, or None: it looks
+    for IPv4 right after the Ethernet header or one VLAN tag."""
+    chosen = stream_data.get("protocol_selection") or {}
+    l3 = str(stream_data.get("L3") or chosen.get("L3") or "").strip().upper()
+    l2 = str(stream_data.get("L2") or chosen.get("L2") or "").strip().upper()
+    what = next((name for name, sent in (
+        ("IPv6", l3 in ("IPV6", "IP6")), ("ARP", l3 == "ARP"),
+        ("MPLS", l2 == "MPLS" or stream_data.get("mpls_labels")),
+    ) if sent), None)
+    return (f"the DPDK receiver counts IPv4 only, and this stream is {what}. "
+            f"Use an RX port that Linux has") if what else None
+
+
+def _receiver_in_answer(result: dict, outcome: Optional[dict]) -> None:
+    """Which receiver counts a stream, for the answer to Start and Restart."""
+    outcome = outcome or {}
+    result["rx_engine_requested"] = "dpdk" if outcome.get("requested") else "scapy"
+    result["rx_engine_actual"] = outcome.get("actual") or "scapy"
+    if outcome.get("reason"):
+        result["rx_engine_fallback_reason"] = outcome["reason"]
+    if outcome.get("pid"):
+        result["rx_engine_pid"] = outcome["pid"]
 
 
 def _maybe_stop_dpdk_rx_for_stream(*, stream_id: str) -> Optional[dict]:
@@ -2642,6 +2718,11 @@ def stream_stats():
             is_actually_running = False
             if interface and stream_id:
                 is_actually_running = (interface, stream_id) in tracker_stream_keys
+            if db_status == "Running" and not is_actually_running:
+                # It may have ended between the two looks above. Then its last
+                # counts are there now; those of before are up to 2 s older.
+                stream = stream_db.get_stream_by_id(stream_id) or stream
+                db_status = stream.get("status", "Unknown")
 
             # History: v0.5.393 (audit streams J1) kept DB-"Running"
             # rows missing from the tracker "Running" when tx/rx_count
@@ -2767,6 +2848,7 @@ def stream_stats():
                 # rx_pps counts all that reaches the port. None: not known.
                 s["rx_rate"] = _rxreg.rate_for(sid)
                 s["rx_engine"] = "dpdk"
+                s["rx_too_slow"] = _rxreg.missed_by(sid) > 0
                 s["rx_engine_detail"] = {
                     "hw_imissed": snap.get("hw_imissed"),
                     "hw_ierrors": snap.get("hw_ierrors"),
@@ -3166,9 +3248,10 @@ def restart_stream():
         stream_id = stream_data["stream_id"]
         # 🚀 Restart using updated data
         rx_interface = stream_data["rx_interface"]
-        _maybe_start_dpdk_rx_for_stream(    # the one it had has ended with it
+        receiver = _maybe_start_dpdk_rx_for_stream(     # the one it had has ended with it
             stream_id=stream_id, rx_interface=rx_interface, stream_data=stream_data)
         result = launch_single_stream(stream_data, interface)
+        _receiver_in_answer(result, receiver)
         if result.get("status") == "started":
             stream_db.start_again(
                 stream_id, interface, rx_interface, stream_data["flow_tracking_enabled"])
@@ -3333,9 +3416,16 @@ def _set_receiver(stream_data, interface):
             or rx_interface in psutil.net_if_stats()):
         return None
     if str(stream_data.get("rx_engine") or "").strip().lower() == "dpdk":
-        from utils.dpdk_tx_worker import _iface_to_bdf, unknown_card
-        return None if _iface_to_bdf(rx_interface) else \
-            f"RX port: {unknown_card(rx_interface)}."
+        from utils.dpdk_tx_worker import (
+            _iface_to_bdf, in_use, other_user_of, unknown_card)
+        card = _iface_to_bdf(rx_interface)
+        if not card:
+            return f"RX port: {unknown_card(rx_interface)}."
+        # Scapy can't count instead: Linux does not have this port.
+        user = other_user_of(card, stream_data.get("stream_id"),
+                             stream_tracker.active_streams)
+        no = in_use(rx_interface, user) if user else _why_dpdk_cannot_count(stream_data)
+        return f"RX port: {no}, or do not measure the loss." if no else None
     return (f"RX port {rx_interface} is not on this server, or DPDK has it. "
             "Choose another RX port, or do not measure the loss.")
 
@@ -3352,15 +3442,23 @@ def _sending_engine(stream_data, interface):
     from multithreaded_traffic_gen import engine_for
     from utils.dpdk_bind_safety import held_by_dpdk
     from utils.dpdk_tx_worker import (
-        _iface_to_bdf, dpdk_leaves_out, resolve_actual_tx_cores, why_not_on_port)
+        _iface_to_bdf, dpdk_leaves_out, in_use, old_programs, other_user_of,
+        resolve_actual_tx_cores, why_not_on_port, wrong_value)
     engine, reason = engine_for(stream_data, interface)
     out = {"actual_engine": engine}
     if engine == "dpdk":
+        user = other_user_of(_iface_to_bdf(interface), stream_data.get("stream_id"),
+                             stream_tracker.active_streams)
+        wrong = wrong_value(stream_data) or (in_use(interface, user) if user else None)
+        if wrong:
+            raise ValueError(f"{wrong}.")
         cores, picked = resolve_actual_tx_cores(stream_data, interface)
         out.update(actual_tx_cores=cores, tx_cores_auto_picked=picked)
         left_out = dpdk_leaves_out(stream_data)
         if left_out:
             out["dpdk_leaves_out"] = left_out
+        if old_programs():
+            out["dpdk_old_programs"] = old_programs()
         return out
     bdf = _iface_to_bdf(interface)
     if bdf and held_by_dpdk(bdf):
@@ -3393,6 +3491,7 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
     """v0.5.396 (audit streams M2): body split from
     launch_single_stream so the outer function can hold the
     reservation across the whole spawn + tracker-add cycle."""
+    from utils.dpdk_tx_worker import card_of_dpdk
     stop_event = Event()
 
     rx_interface = _rx_interface_of(stream_data, interface)
@@ -3424,7 +3523,8 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
         "rx_thread": rx_thread,
         "rx_interface": rx_interface,
         "flow_tracking_enabled": flow_tracking,
-        "frame_size": frame_size  # Store frame_size for statistics
+        "frame_size": frame_size,  # Store frame_size for statistics
+        "card": card_of_dpdk(interface),    # no other stream can use it
     })
     # After the row is there: the thread uses it, and a short stream has ended
     # at once. Track the Future so we can wait for thread completion.
@@ -3669,23 +3769,7 @@ def start_traffic():
                     # spawn error), the client renders a toast pointing
                     # them at the reason instead of leaving them to
                     # diff /var/log against the iface configuration.
-                    try:
-                        if isinstance(_rx_outcome, dict):
-                            result["rx_engine_requested"] = (
-                                "dpdk" if _rx_outcome.get("requested")
-                                else "scapy"
-                            )
-                            result["rx_engine_actual"] = (
-                                _rx_outcome.get("actual") or "scapy"
-                            )
-                            if _rx_outcome.get("reason"):
-                                result["rx_engine_fallback_reason"] = (
-                                    _rx_outcome["reason"]
-                                )
-                            if _rx_outcome.get("pid"):
-                                result["rx_engine_pid"] = _rx_outcome["pid"]
-                    except Exception:
-                        pass
+                    _receiver_in_answer(result, _rx_outcome)
 
                 # Register stream in database only if launch was successful
                 if result and result.get("status") == "started" and not result.get("error"):
@@ -19992,7 +20076,7 @@ def dpdk_status():
                 pass
         
         from utils import hugepages as _hp
-        from utils.dpdk_tx_worker import sends_long_frames
+        from utils.dpdk_tx_worker import old_programs, sends_long_frames
         hugepages_available, hugepage_size = _hp.for_dpdk()
         hugepages_configured = hugepages_available > 0
 
@@ -20108,6 +20192,7 @@ def dpdk_status():
             "dpdk_installed": dpdk_installed,
             "tx_worker_exists": tx_worker_exists,
             "tx_worker_long_frames": sends_long_frames(),
+            "old_programs": old_programs(),
             "hugepages_configured": hugepages_configured,
             "hugepages_available": hugepages_available,
             # None: not known
@@ -20743,7 +20828,9 @@ def dpdk_bind():
 
         # The speed is gone too then.
         from utils.dpdk_tx_worker import _read_link_speed_mbps
-        link_mbps = _read_link_speed_mbps(interface)
+        # Linux doesn't say it while the port is down, the card does.
+        link_mbps = _read_link_speed_mbps(interface) or \
+            _ethtool_link_fallback(interface).get("speed_mbps") or 0
 
         # v0.3.1: serialise bind under the global DPDK lock so two
         # concurrent /api/dpdk/bind requests on the same PCI don't
@@ -22015,8 +22102,7 @@ def _detect_pci_class(pci):
 # v0.5.75 /api/dpdk/bind guard; centralized here.
 _NO_PMD_DRIVERS = {
     "tg3",       # BCM5717/19/20 NetXtreme — bnxt only covers NetXtreme-E
-    "e1000",     # legacy 82540/82573
-    "e1000e",    # I219/I218
+    "e1000",     # legacy 82540/82573; the cards with e1000e do work
     "e100",      # ancient 82557/8/9
     "r8169",     # Realtek
     "atlantic",  # Aquantia
@@ -25690,6 +25776,8 @@ def api_admin_health():
         "docker_service": services.get("docker"),
     }
     out["dpdk"]["vendor_copy"] = vendor_copy
+    from utils.dpdk_tx_worker import old_programs
+    out["dpdk"]["old_programs"] = old_programs() if out["dpdk"].get("installed") else []
     out["hugepages"]["saved"] = _hugepages.saved_for_next_start()
     out["dpdk"]["ready"], out["dpdk"]["next_step"] = (
         admin_status.dpdk_next_step(out, vendor_copy))
@@ -28770,7 +28858,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     const isOwnAddress = (cidr) => String(cidr).split('/')[0].toLowerCase() === location.hostname.replace(/^\[|\]$/g, '').toLowerCase();
     const isManagement = (i) => i.management === true || (hasName(i) && addressesOf(i.name).some(isOwnAddress));
 
-    const NO_DPDK_DRIVER = new Set(['tg3', 'e1000', 'e1000e', 'e100', 'r8169', 'atlantic']);
+    const NO_DPDK_DRIVER = new Set(['tg3', 'e1000', 'e100', 'r8169', 'atlantic']);
     const DPDK_DRIVERS = ['vfio-pci', 'uio_pci_generic', 'igb_uio'];
     const hasDpdk = (i) => DPDK_DRIVERS.includes(String(i.driver || '').toLowerCase()) || ['dpdk-bound', 'bound'].includes(String(i.status || '').toLowerCase());
     const linuxDriver = (i) => [i.driver, i.kernel_driver].map(x => String(x || '').toLowerCase()).find(x => x && x !== 'unknown') || '';
@@ -32601,6 +32689,46 @@ def _hide_old_ai_script():
                         f"and every user can read it: {exc}")
 
 
+def _end_what_ran_before() -> None:
+    """The streams of an earlier netgen have ended together with it."""
+    try:
+        from utils.dpdk_orphans import remove_left_folders
+        logging.info(f"[STARTUP CLEANUP] Removed {remove_left_folders()} folder(s) of "
+                     f"DPDK programs that have ended")
+    except Exception as e:
+        logging.warning(f"[STARTUP CLEANUP] Folders of DPDK programs: {e}")
+
+    # Cleanup stale streams on startup (after reboot, no streams are actually running)
+    try:
+        running_streams = stream_db.get_all_streams(status="Running")
+        if running_streams:
+            logging.info(f"[STARTUP CLEANUP] Found {len(running_streams)} stream(s) marked as 'Running' in database - marking as 'Stopped' (server was rebooted)")
+            for stream in running_streams:
+                stream_id = stream.get("stream_id")
+                if stream_id:
+                    try:
+                        stream_db.stop_stream(stream_id)
+                        _end_notes[stream_id] = {"last_error": (
+                            "netgen was restarted while this stream ran. The counts are "
+                            "from up to 2 seconds before, so packets can look lost.")}
+                        logging.info(f"[STARTUP CLEANUP] Marked stream {stream_id} ({stream.get('stream_name', 'Unknown')}) as Stopped")
+                    except Exception as e:
+                        logging.warning(f"[STARTUP CLEANUP] Failed to mark stream {stream_id} as Stopped: {e}")
+            logging.info(f"[STARTUP CLEANUP] Cleanup completed - all stale streams marked as Stopped")
+        else:
+            logging.info("[STARTUP CLEANUP] No stale streams found in database")
+        
+        # Also clean up old stopped streams on startup (older than 24 hours)
+        try:
+            deleted = stream_db.cleanup_old_stopped_streams(hours=24)
+            if deleted > 0:
+                logging.info(f"[STARTUP CLEANUP] Cleaned up {deleted} old stopped stream(s) from database")
+        except Exception as cleanup_error:
+            logging.warning(f"[STARTUP CLEANUP] Failed to cleanup old stopped streams: {cleanup_error}")
+    except Exception as e:
+        logging.error(f"[STARTUP CLEANUP] Error cleaning up stale streams: {e}")
+
+
 def _prune_vrf_table_map_at_startup() -> None:
     """v0.5.428 (srv01 VRF table-id leak): drop vrf_table_map.json
     entries for device_ids no longer in the device DB (leaked by the
@@ -32843,33 +32971,8 @@ def main(argv=None):
     except Exception as e:
         logging.warning(f"[STARTUP RDMA AUTO-INSTALL] could not start thread: {e}")
 
-    # Cleanup stale streams on startup (after reboot, no streams are actually running)
-    try:
-        running_streams = stream_db.get_all_streams(status="Running")
-        if running_streams:
-            logging.info(f"[STARTUP CLEANUP] Found {len(running_streams)} stream(s) marked as 'Running' in database - marking as 'Stopped' (server was rebooted)")
-            for stream in running_streams:
-                stream_id = stream.get("stream_id")
-                if stream_id:
-                    try:
-                        stream_db.stop_stream(stream_id)
-                        logging.info(f"[STARTUP CLEANUP] Marked stream {stream_id} ({stream.get('stream_name', 'Unknown')}) as Stopped")
-                    except Exception as e:
-                        logging.warning(f"[STARTUP CLEANUP] Failed to mark stream {stream_id} as Stopped: {e}")
-            logging.info(f"[STARTUP CLEANUP] Cleanup completed - all stale streams marked as Stopped")
-        else:
-            logging.info("[STARTUP CLEANUP] No stale streams found in database")
-        
-        # Also clean up old stopped streams on startup (older than 24 hours)
-        try:
-            deleted = stream_db.cleanup_old_stopped_streams(hours=24)
-            if deleted > 0:
-                logging.info(f"[STARTUP CLEANUP] Cleaned up {deleted} old stopped stream(s) from database")
-        except Exception as cleanup_error:
-            logging.warning(f"[STARTUP CLEANUP] Failed to cleanup old stopped streams: {cleanup_error}")
-    except Exception as e:
-        logging.error(f"[STARTUP CLEANUP] Error cleaning up stale streams: {e}")
-    
+    _end_what_ran_before()
+
     # Start BGP monitoring
     try:
         bgp_monitor.start_monitoring()

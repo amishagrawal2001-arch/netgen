@@ -131,7 +131,7 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setattr(systemd_scope, "build_systemd_run_prefix", lambda **kw: [])
     monkeypatch.setenv("TX_WORKER_BIN", str(lab.binary))
     dpdk_rx_manager.reset_registry_for_tests()
-    dpdk._sender_cores.clear()
+    dpdk._taken_cores.clear()
     yield lab
     for end in lab.ends:
         end()
@@ -331,7 +331,7 @@ def test_long_frames_need_a_program_that_can_send_them(lab):
     assert dpdk.dpdk_compatibility_check(long, long_frames=True) is None
     lab.program(more="# calls rte_eth_dev_set_mtu")
     assert dpdk.resolve_engine(long, "ens1f0") == ("dpdk", None)
-    assert option(lab.start("ens1f0", frame_size=9000), "--size") == "9000"
+    assert option(lab.start("ens1f0", frame_size=9000), "--size") == "8996"
     assert dpdk.dpdk_compatibility_check(long, long_frames=False)
 
 
