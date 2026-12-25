@@ -176,13 +176,12 @@ def test_merged_seeds_empty_peer_set():
 def test_stream_loop_records_peer_mapping():
     """For each stream, both endpoints learn about the other so the
     loss row can find its peer from either side."""
-    # Loose check that the bi-directional peer wiring exists.
-    assert (
-        'merged_statistics[tx_iface]["peer_ifaces"].add(rx_iface)' in SRC
-    )
-    assert (
-        'merged_statistics[rx_iface]["peer_ifaces"].add(tx_iface)' in SRC
-    )
+    from traffic_client.statistics_section import link_ports
+    stats = {name: {"peer_ifaces": set(), "sends_to": set()} for name in "ab"}
+    link_ports(stats, "a", "b")
+    assert stats["a"] == {"peer_ifaces": {"b"}, "sends_to": {"b"}}
+    assert stats["b"] == {"peer_ifaces": {"a"}, "sends_to": set()}
+    assert "link_ports(statistics, " in SRC
 
 
 def test_renderer_calls_helper_not_stream_aggregates():

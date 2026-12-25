@@ -353,8 +353,8 @@ class TrafficGenClientStreamLogic:
         Stats took off the last run no longer holds. ``started``: its answer."""
         baselines = getattr(self, "_stream_baselines", None) or {}
         for entry in started or []:
-            if entry.get("stream_id") in baselines and not entry.get("error"):
-                baselines[entry["stream_id"]].update(tx_count=0, rx_count=0)
+            if not entry.get("error"):
+                baselines.pop(entry.get("stream_id"), None)
 
     def _stop_stream_by_id(self, server_url, interface, stream_id, row_idx=None):
         """POST a stop for a single stream_id, update UI + local state (do NOT flip 'enabled').

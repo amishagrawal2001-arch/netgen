@@ -106,6 +106,173 @@ def compute_iface_pair_loss(own_phy_tx, own_phy_rx, peer_phy_tx, peer_phy_rx):
     return lost, loss_pct
 
 
+def link_ports(statistics, tx_iface, rx_iface):
+    """A stream goes from the one port to the other."""
+    for iface, peer in ((tx_iface, rx_iface), (rx_iface, tx_iface)):
+        if iface in statistics:
+            statistics[iface]["peer_ifaces"].add(peer)
+    if tx_iface in statistics:
+        statistics[tx_iface]["sends_to"].add(rx_iface)
+
+
+def linked_ports(iface, peers_of):
+    """This port and all that streams connect it with, also over others."""
+    found, todo = set(), [iface]
+    while todo:
+        port = todo.pop()
+        if port not in found:
+            found.add(port)
+            todo.extend(peers_of(port))
+    return found
+
+
+class StreamLoss:
+    """Loss % of one run of a stream, from its counts at each look.
+
+    A packet that was sent and not received is lost, or still on its way: the
+    receiver counts it up to half a second later. And a DPDK worker says its
+    count only once a second, so either count can be the older one. So one look
+    only tells how much is lost at the least and at the most. The smallest
+    "most" of the last looks is close: at one of them little was on its way.
+    """
+    ON_WAY = 0.6        # seconds: the half second and a little more
+    WORKER = 1.2        # seconds: that old can the count of a DPDK worker be
+    COPY = 2.1          # seconds: and the server's copy of the sender's count
+    LOOKS = 4           # about 8 seconds: the server counts every 2 seconds
+    NOT_YET = None, True, "Known a few seconds after the start."
+
+    def __init__(self, run=None):
+        self.run = run          # started_at of the server
+        self.asked_at = self.tx = self.rx = 0
+        self.looks = []         # the last ones: tx, rx, rate, ..., see _running()
+        self.sure = deque(maxlen=30)    # lost for sure, at the last 30 s
+        self.least = 0
+        self.rate = 0.0         # the highest one of the last looks
+        self.value = self.NOT_YET
+
+    def read(self, stream, tx, rx, missing=None, ahead=0):
+        """(loss in %, or None while it is not known; False when it may also
+        be less; a text about it). ``tx`` and ``rx``: since the start or since
+        Clear Stats. ``missing``: tx - rx, and what may be lost since then.
+        ``ahead``: see ahead_at_click()."""
+        asked_at = stream.get("_asked_at", 0)
+        if asked_at < self.asked_at:
+            return self.value           # the late answer of the slower poll
+        if stream.get("started_at") != self.run or tx < self.tx:
+            self.__init__(stream.get("started_at"))
+        running = str(stream.get("status") or "running").lower() == "running"
+        missing = tx - rx if missing is None else missing
+        if not running and rx < self.rx:
+            # An older server forgets the count of a DPDK receiver at the end.
+            self.value = self.value[:2] + (
+                "This is from while the stream ran: the server does not have "
+                "the count of its receiver any more.",)
+        elif running and tx > 0:
+            self.value = self._running(tx, rx, missing, ahead, stream)
+        elif tx > 0:
+            self.value = self._ended(tx, tx - rx, missing, ahead)
+        self.asked_at, self.tx, self.rx = asked_at, tx, max(rx, self.rx)
+        return self.value
+
+    @classmethod
+    def on_way(cls, stream, rate):
+        """So many packets can be on their way when the receiver is read."""
+        age = cls.WORKER if stream.get("rx_engine") == "dpdk" else 0
+        return rate * (cls.ON_WAY + age) + 1
+
+    @classmethod
+    def ahead_at_click(cls, stream, rate):
+        """By so many packets the receiver's count can be ahead of the
+        sender's. Clear Stats takes these off the received ones only."""
+        age = (cls.WORKER if stream.get("dpdk_enable") else 0) + (
+            cls.COPY if stream.get("rx_engine") == "dpdk" else 0)
+        return int(rate * age + 1) if age else 0
+
+    @staticmethod
+    def _ended(tx, lost, missing, ahead):
+        if lost <= ahead and missing > 0:
+            return min(100.0, missing * 100.0 / tx), False, (
+                f"{missing:,} packets were not received. They were lost "
+                f"before or after Clear Stats.")
+        lost = max(0, min(lost, missing)) if lost > ahead else 0
+        return lost * 100.0 / tx, True, (
+            f"{lost:,} of {tx:,} packets were not received.")
+
+    def _running(self, tx, rx, missing, ahead, stream):
+        rate = stream.get("tx_rate") or 0.0
+        if rate <= 0:
+            return self.value
+        # A DPDK receiver is read when the client asks, its sender up to 2 s
+        # before. The next count of the sender is late enough for "most".
+        rx_is_newer = stream.get("rx_engine") == "dpdk"
+        tx_is_old = bool(stream.get("dpdk_enable"))
+        received = tx - missing
+        looks = self.looks
+        if looks and looks[-1]["tx"] == tx:     # the same count of the server
+            same = looks.pop()
+            if rx_is_newer:
+                missing = max(missing, same["missing"])
+        elif looks and looks[-1]["gap"] is None:
+            looks[-1]["gap"] = tx - looks[-1]["received"]
+        looks.append({"tx": tx, "rx": rx, "missing": missing, "rate": rate,
+                      "received": received,
+                      "gap": None if rx_is_newer else missing})
+        del looks[:-self.LOOKS]
+        # One look can have a rate that is too low: the stream began in the
+        # middle of the 2 s, or a worker said its count only once in them.
+        self.rate = max(look["rate"] for look in looks)
+        on_way = self.on_way(stream, self.rate)
+        known = [look for look in looks if look["gap"] is not None]
+        for look in known:
+            look["most"] = max(0, look["gap"] + (
+                self.rate * self.WORKER + 1 if tx_is_old else 0))
+        if known:       # it was not lost when fewer are missing now
+            self.sure = deque((lost for lost in self.sure
+                               if lost <= known[-1]["most"]), self.sure.maxlen)
+        if len(looks) > 1:
+            self.sure.append(tx - rx - ahead - on_way)
+        self.least = max([0, *self.sure])
+
+        start = [{"tx": 0, "rx": 0}] if len(looks) < self.LOOKS else []
+        silent = max((tx - look["tx"] for look in start + looks
+                      if look["rx"] == rx), default=0)
+        if silent > self.rate * (3 if rx_is_newer else self.ON_WAY) + 1:
+            return 100.0, True, "Nothing is received now."
+        if not known:
+            return self.NOT_YET
+        least = self.least / tx
+        # The looks of before the loss would make "most" too small. That is
+        # seen late with a DPDK receiver, so take only the last one.
+        if least and rx_is_newer:
+            known = known[-1:]
+        share = min(1.0, min(look["most"] / look["tx"] for look in known))
+        close = 0 < least and share <= 3 * least
+        if close:               # it is between the two
+            share = (least + max(least, share)) / 2
+
+        # It may lose more now than before, as far as that is sure.
+        sure, now = share, None
+        for look in looks[:-1]:
+            sent = tx - look["tx"]
+            if (missing - on_way - look["most"]) / sent > sure:
+                sure = (missing - on_way - look["most"]) / sent
+                now = min(1.0, (missing - look["missing"]) / sent)
+        if now is not None:
+            return now * 100.0, True, (
+                f"The loss of the last seconds. Since the start or Clear "
+                f"Stats it is {share * 100.0:.2f}%.")
+        packets = f"{round(share * tx):,} of {tx:,} packets"
+        if close:
+            return share * 100.0, True, f"About {packets} were not received."
+        if (share > 0 or tx_is_old) and len(looks) < self.LOOKS:
+            return self.NOT_YET
+        return share * 100.0, share <= 0, (
+            f"At most {packets} are lost. It can be fewer{'' if least else ' or none'}:\n"
+            f"what is sent and what is received is not counted at the same\n"
+            f"moment. The exact loss is shown when the stream has ended."
+            if share > 0 else "")
+
+
 class ThroughputChart(QWidget):
     """Lightweight rolling-line chart for live throughput.
 
@@ -1105,6 +1272,51 @@ class TrafficGenClientStatisticsSection():
         except Exception as e:
             logger.debug(f"[RESET STATS] chart clear failed: {e}")
 
+    def _forget_counts(self, tg_id):
+        """Drop what was counted on the server that had this TG number."""
+        self.__dict__.get("_counted_servers", {}).pop(tg_id, None)
+        for name in ("_last_statistics", "_all_statistics", "_iface_baselines",
+                     "_idle_counts", "_busy_ports", "_stream_pairs",
+                     "_port_counts", "_stream_runs", "_first_answers"):
+            cache = self.__dict__.get(name) or {}
+            for key in [k for k in cache if k.startswith(f"TG {tg_id} - ")]:
+                cache.pop(key)
+        last = self.__dict__.get("_last_stream_stats") or {}
+        for sid in [sid for sid, stream in last.items()
+                    if str(stream.get("_tg_id")) == str(tg_id)]:
+            for name in ("_last_stream_stats", "_stream_counter_history",
+                         "_stopped_confirm_count", "_client_stopped_streams",
+                         "_stream_baselines", "_latched_loss_pct"):
+                (self.__dict__.get(name) or {}).pop(sid, None)
+
+    def _open_servers(self):
+        """An answer can be of a server that is not in this session."""
+        return [(s.get("tg_id"), s.get("address"))
+                for s in getattr(self, "server_interfaces", None) or []]
+
+    def forget_former_servers(self):
+        """Another session can have another server with the same TG number, or
+        none. Its ports have the same names, but nothing in common."""
+        counted = self.__dict__.setdefault("_counted_servers", {})
+        now = dict(self._open_servers())
+        gone = [tg_id for tg_id, address in counted.items()
+                if now.get(tg_id) != address]
+        for tg_id in gone:
+            self._forget_counts(tg_id)
+        counted.update(now)
+        return gone
+
+    def show_statistics_of_new_session(self):
+        """A session was opened: nothing of the servers of before is left."""
+        self._stream_counter_history = {}
+        if not self.forget_former_servers():
+            return
+        if getattr(self, "_last_statistics", None):
+            self.update_statistics_table(self._last_statistics)
+        else:
+            self.reset_statistics_table_structure()
+        self.update_stream_statistics_table([])
+
     def prune_server_stats(self, server_address, tg_id):
         """Drop every cache + table cell belonging to a removed TGen.
 
@@ -1150,20 +1362,9 @@ class TrafficGenClientStatisticsSection():
         except (AttributeError, TypeError):
             pass
 
-        # 2. Persistent display caches keyed by "TG <id> - <iface>"
+        # 2. Persistent display caches
         if tg_prefix is not None:
-            for cache_attr in ("_last_statistics", "_iface_baselines",
-                               "_idle_counts", "_stream_pairs",
-                               "_port_counts", "_stream_runs",
-                               "_stream_baselines", "_latched_loss_pct"):
-                try:
-                    cache = getattr(self, cache_attr, None)
-                    if isinstance(cache, dict):
-                        stale = [k for k in cache if isinstance(k, str) and k.startswith(tg_prefix)]
-                        for k in stale:
-                            cache.pop(k, None)
-                except Exception:
-                    pass
+            self._forget_counts(tg_id)
 
         # 3. self.streams is the source-of-truth dict for the Stream
         #    configuration table on the main page. It's keyed by port
@@ -1373,67 +1574,113 @@ class TrafficGenClientStatisticsSection():
         # same dead endpoint.
         self._record_stats_failure(server)
     
-    def _keep_port_counts(self, prefix, stream_stats, statistics):
+    def _keep_port_counts(self, prefix, stream_stats, statistics, answered):
         """What a port sent and received, over all runs of its streams. The
         server lists what runs, or, when nothing does, what has stopped
         lately: the sum of that falls when one stream stops and jumps when the
         last one does. A run that ended before this client looked is left out."""
         ports = self.__dict__.setdefault("_port_counts", {})
         runs = self.__dict__.setdefault("_stream_runs", {})
+        # The server's time of the first answer.
+        first = self.__dict__.setdefault("_first_answers", {})
+        if answered and prefix not in first:
+            first[prefix] = max((str(stream.get(when) or "") for stream in stream_stats
+                                 for when in ("started_at", "last_update", "updated_at")),
+                                default="")
+        listed = set()
         for stream in stream_stats:
             key = prefix + str(stream.get("stream_id"))
+            listed.add(key)
             running = str(stream.get("status") or "running").lower() == "running"
             now = [int(stream.get(count) or 0) for count in ("tx_count", "rx_count")]
-            was_running, last = runs.get(key, (False, now))
-            runs[key] = running, now
-            if not (running or was_running):
-                continue
+            start = stream.get("started_at")
+            before = runs.get(key)
+            if before is None:
+                new_run = running or str(start or "") > first.get(prefix, "")
+            else:
+                # Without started_at: it runs, and did not at the last look.
+                new_run = start != before["start"] or (
+                    running and (now[0] < (before["counts"] or now)[0]
+                                 or not (start or before["running"])))
+            old = [0, 0] if new_run else (before or {}).get("counts") or now
+            counted = [max(pair) for pair in zip(old, now)]
+            runs[key] = {"start": start, "running": running, "counts": counted}
             try:
                 size = int(stream.get("frame_size", 64))
             except (ValueError, TypeError):
                 size = 64
             rx_port = stream.get("rx_interface") or stream.get("rx_port") or ""
-            for port, count, size_count, new, old in (
-                    (stream.get("interface"), "tx", "sent_bytes", now[0], last[0]),
-                    (rx_port.split(":")[-1].strip(), "rx", "received_bytes", now[1], last[1])):
-                if running and (not was_running or new < old):
-                    old = 0     # a new run
-                counts = ports.setdefault(f"{prefix}{port}", dict.fromkeys(
-                    ("tx", "rx", "sent_bytes", "received_bytes"), 0))
-                counts[count] += max(0, new - old)
-                counts[size_count] += max(0, new - old) * size
+            rx_port = rx_port.split(":")[-1].strip()
+            if rx_port and (running or new_run):    # or it ended since the last look
+                link_ports(statistics, f"{prefix}{stream.get('interface')}",
+                           f"{prefix}{rx_port}")
+            for port, count, size_count, more in (
+                    (stream.get("interface"), "tx", "sent_bytes", counted[0] - old[0]),
+                    (rx_port, "rx", "received_bytes", counted[1] - old[1])):
+                if more or running or new_run:
+                    counts = ports.setdefault(f"{prefix}{port}", dict.fromkeys(
+                        ("tx", "rx", "sent_bytes", "received_bytes"), 0))
+                    counts[count] += more
+                    counts[size_count] += more * size
+        if answered:
+            for key, run in runs.items():
+                if key.startswith(prefix):
+                    run["listed"] = key in listed
+                    # An older server leaves a stream out when it has ended.
+                    run["running"] = run["running"] and run["listed"]
         for iface, stats in statistics.items():
             if iface.startswith(prefix):
                 stats.update(dict.fromkeys(("tx", "rx", "sent_bytes", "received_bytes"), 0))
                 stats.update(ports.get(iface, {}))
 
     def _count_loss_from_stream_start(self, prefix, statistics, answered):
-        """Packets Lost compares the counters of the two ports of a stream.
-        They run since the server booted, so take them from the last look
-        before the stream, and keep the pair when it has stopped."""
+        """Packets Lost compares the counters of the ports of a stream. They
+        run since the server booted, so take them from the last look before
+        the stream, and keep the ports together when it has stopped."""
         idle = self.__dict__.setdefault("_idle_counts", {})
         pairs = self.__dict__.setdefault("_stream_pairs", {})
         baselines = self.__dict__.setdefault("_iface_baselines", {})
-        for iface, stats in statistics.items():
-            if not iface.startswith(prefix):
-                continue
-            running = bool(stats["peer_ifaces"])
+        look = self._stats_look
+        ports = [iface for iface in statistics if iface.startswith(prefix)]
+        in_use = {iface for iface in ports if statistics[iface]["peer_ifaces"]}
+        were_in_use = self.__dict__.setdefault("_busy_ports", {}).get(prefix, set())
+        if answered:
+            self._busy_ports[prefix] = in_use
+        before = dict(pairs)
+        for iface in in_use:
+            start = idle.pop(iface, None)
+            group = linked_ports(
+                iface, lambda port: before.get(port, {}).get("peer_ifaces", ()))
+            if group.isdisjoint(were_in_use):
+                # Nothing ran on these ports: count from the last look.
+                if start:
+                    baselines.setdefault(iface, {}).update(start)
+                for port in group - in_use | {iface}:
+                    pairs.pop(port, None)
+            # What was counted stays, so the ports of before still belong to it.
+            kept = pairs.get(iface, {})
+            pairs[iface] = {key: statistics[iface][key] | kept.get(key, set())
+                            for key in ("peer_ifaces", "sends_to")}
+        for iface in ports:
+            stats = statistics[iface]
             now = {key: stats[key] for key in ("phy_tx", "phy_rx")}
-            if running:
-                pairs[iface] = stats["peer_ifaces"]
-                if iface in idle:
-                    baselines.setdefault(iface, {}).update(idle.pop(iface))
-            else:
-                stats["peer_ifaces"] = pairs.get(iface, set())
-                if answered and any(now.values()):
-                    idle[iface] = now
+            if iface not in in_use and answered and any(now.values()):
+                idle[iface] = dict(now, look=look, midway=False)
+            stats.update(pairs.get(iface, {}))
             if (stats["peer_ifaces"] and any(now.values())
                     and "phy_tx" not in baselines.get(iface, {})):
                 # First seen in the middle of a stream: count from here.
-                baselines.setdefault(iface, {}).update(now)
+                baselines.setdefault(iface, {}).update(now, look=look, midway=True)
 
     def _on_stats_fetch_finished(self):
         """Process all fetched data and update UI when worker finishes."""
+        # One number for all servers: Clear Stats begins them together.
+        self._stats_look = getattr(self, "_stats_look", 0) + 1
+        self.forget_former_servers()
+        servers = self._open_servers()
+        self._pending_stats_data = {
+            address: data for address, data in self._pending_stats_data.items()
+            if ((data.get("server") or {}).get("tg_id"), address) in servers}
         merged_statistics = {}
         all_stream_stats = []
 
@@ -1469,6 +1716,7 @@ class TrafficGenClientStatisticsSection():
                     "phy_tx": int(interface.get("tx", 0) or 0),
                     "phy_rx": int(interface.get("rx", 0) or 0),
                     "peer_ifaces": set(),
+                    "sends_to": set(),
                     # v0.5.139: per-iface cumulative loss aggregation.
                     # Retained for back-compat (other callers may
                     # still inspect them), but no longer used by the
@@ -1514,16 +1762,6 @@ class TrafficGenClientStatisticsSection():
                 tx_iface = f"TG {tg_id} - {tx_port}"
                 rx_port_clean = rx_port_raw.split(":")[-1].strip() if rx_port_raw else None
                 rx_iface = f"TG {tg_id} - {rx_port_clean}" if rx_port_clean else None
-
-                # v0.5.144: record the pair so the loss renderer can
-                # ground-truth iface loss against the peer's PHY RX,
-                # not the stream's undercounted rx_count.
-                if (rx_iface
-                        and str(stream.get("status") or "running").lower() == "running"
-                        and tx_iface in merged_statistics
-                        and rx_iface in merged_statistics):
-                    merged_statistics[tx_iface]["peer_ifaces"].add(rx_iface)
-                    merged_statistics[rx_iface]["peer_ifaces"].add(tx_iface)
 
                 # The server reports per-stream tx_rate / rx_rate already in
                 # frames-per-second (delta-based, computed from successive
@@ -1609,10 +1847,13 @@ class TrafficGenClientStatisticsSection():
                     stream_entry["stream_id"] = stream_id
                     stream_entry["flow_tracking_enabled"] = flow_tracking
 
-            self._keep_port_counts(f"TG {tg_id} - ", stream_stats, merged_statistics)
+            answered = data.get("streams_answered", False)
+            self._keep_port_counts(
+                f"TG {tg_id} - ", stream_stats, merged_statistics, answered)
+            # Without its ports this look says nothing about which are in use.
             self._count_loss_from_stream_start(
                 f"TG {tg_id} - ", merged_statistics,
-                data.get("streams_answered", False))
+                answered and bool(data.get("interfaces")))
 
         self._all_statistics = merged_statistics
         # Step 3: Filter by selected TGs (from checkboxes) AND currently selected TG in tree
@@ -1881,6 +2122,7 @@ class TrafficGenClientStatisticsSection():
         tg_id = server.get("tg_id")
         for stream in stream_stats:
             stream["_tg_id"] = tg_id
+            stream["_server"] = server.get("address")
         self._pending_poll_stream_stats.extend(stream_stats)
         # v0.5.382 (W4): server responded → reset backoff.
         self._record_stats_success(server)
@@ -1915,7 +2157,10 @@ class TrafficGenClientStatisticsSection():
     def _on_poll_finished(self):
         """Process polled stream stats and update UI when worker finishes."""
         # Both polls fill the table, so both leave out the same streams.
-        _filtered = self._without_removed_streams(self._pending_poll_stream_stats)
+        servers = self._open_servers()
+        _filtered = self._without_removed_streams([
+            s for s in self._pending_poll_stream_stats
+            if (s.get("_tg_id"), s.get("_server")) in servers])
         # Update stream statistics table
         logger.debug(f"[DEBUG STREAM STATS POLL] Calling update_stream_statistics_table with {len(_filtered)} stream(s)")
         self.update_stream_statistics_table(_filtered)
@@ -2109,13 +2354,15 @@ class TrafficGenClientStatisticsSection():
                     self._stream_counter_history = prev
                 _tx_now = int(stream.get("tx_count", 0) or 0)
                 _rx_now = int(stream.get("rx_count", 0) or 0)
-                _prev_tx, _prev_rx = prev.get(sid_for_history, (0, 0)) if sid_for_history else (0, 0)
+                # At the first look nothing has advanced, whatever they say.
+                _first_look = sid_for_history not in prev
+                _prev_tx, _prev_rx = prev.get(sid_for_history, (_tx_now, _rx_now))
                 _counters_advanced = (
                     sid_for_history is not None
                     and (_tx_now > _prev_tx or _rx_now > _prev_rx)
                 )
-                # Update history for next poll (only when we saw a valid sid)
-                if sid_for_history:
+                # Update history for next poll (only what the server said)
+                if sid_for_history and server_status is not None:
                     prev[sid_for_history] = (_tx_now, _rx_now)
 
                 # v0.5.405 (audit stats-W1): operator-stop pinning.
@@ -2297,7 +2544,8 @@ class TrafficGenClientStatisticsSection():
                         # U2 hysteresis: server EXPLICITLY said stopped
                         # and counters didn't advance. Confirm this signal
                         # but don't flip red until we've seen N in a row.
-                        if _accumulate_stopped_signal():
+                        # The first look at a stream needs no second one.
+                        if _first_look or _accumulate_stopped_signal():
                             new_status = "stopped"
                             # v0.5.410 (audit stream-AA2): server
                             # has caught up and confirmed the sid
@@ -2607,10 +2855,8 @@ class TrafficGenClientStatisticsSection():
             # the wire actually delivered ~820M. The iface PHY
             # counters (post-v0.5.135) see real frames on the wire.
             #
-            # The pair logic: each iface knows its peer ifaces (built
-            # in stream loop above from tx_iface ↔ rx_iface). Loss
-            # on a pair = max(self.phy_tx, peer.phy_tx) - max(self.phy_rx,
-            # peer.phy_rx). Same number on both halves.
+            # Each iface knows its peer ifaces (see link_ports()). All
+            # that belong together show the same number.
             # v0.5.172: subtract the Clear-Stats PHY baseline so
             # the Lost / Loss % columns reflect "delta since the
             # button was clicked", consistent with every other
@@ -2619,57 +2865,53 @@ class TrafficGenClientStatisticsSection():
             # been clicked, in which case max(0, raw - 0) = raw and
             # behaviour is unchanged.
             baselines = getattr(self, "_iface_baselines", {}) or {}
-            own_base = baselines.get(iface_name, {})
-            own_phy_tx = max(
-                0,
-                int(stats.get("phy_tx", 0) or 0)
-                - int(own_base.get("phy_tx", 0) or 0))
-            own_phy_rx = max(
-                0,
-                int(stats.get("phy_rx", 0) or 0)
-                - int(own_base.get("phy_rx", 0) or 0))
             peers = stats.get("peer_ifaces") or set()
 
-            # v0.5.145 hotfix: peer lookup uses the renderer's input
-            # dict (`statistics`), not `filtered_statistics` /
-            # `merged_statistics`. Those names live in
-            # `_on_stats_fetch_finished` — they're out of scope here
-            # (NameError on cold start, operator-reported).
-            peer_phy_tx = 0
-            peer_phy_rx = 0
-            for peer_name in peers:
-                peer = statistics.get(peer_name)
-                if not peer:
-                    continue
-                # Subtract the peer's baseline too — otherwise a
-                # Clear-Stats on this iface tares its own counters
-                # but the peer's raw cumulative dominates the
-                # pair_tx, so Lost still looks huge.
+            # A port can send to several ports, so take all that streams
+            # connect: what the senders sent, less what the receivers received.
+            # v0.5.145: look them up in this method's own `statistics`.
+            group = linked_ports(iface_name, lambda name: (
+                statistics.get(name) or {}).get("peer_ifaces") or ())
+            receivers = {name for port in group for name in
+                         (statistics.get(port) or {}).get("sends_to") or ()}
+            sent = received = 0
+            for peer_name in group:
+                peer = statistics.get(peer_name) or {}
+                # Without the peer's baseline Clear Stats has no effect here.
                 peer_base = baselines.get(peer_name, {})
-                peer_phy_tx = max(
-                    peer_phy_tx,
-                    max(0, int(peer.get("phy_tx", 0) or 0)
-                        - int(peer_base.get("phy_tx", 0) or 0)))
-                peer_phy_rx = max(
-                    peer_phy_rx,
-                    max(0, int(peer.get("phy_rx", 0) or 0)
-                        - int(peer_base.get("phy_rx", 0) or 0)))
+                if peer.get("sends_to"):
+                    sent += max(0, int(peer.get("phy_tx", 0) or 0)
+                                - int(peer_base.get("phy_tx", 0) or 0))
+                if peer_name in receivers:
+                    received += max(0, int(peer.get("phy_rx", 0) or 0)
+                                    - int(peer_base.get("phy_rx", 0) or 0))
+            lost, loss_pct_iface = compute_iface_pair_loss(sent, received, 0, 0)
 
-            lost, loss_pct_iface = compute_iface_pair_loss(
-                own_phy_tx, own_phy_rx, peer_phy_tx, peer_phy_rx,
-            )
+            # A count that began in the middle of a stream lacks what the
+            # other ports have counted before.
+            bases = [baselines.get(name, {}) for name in group]
+            midway = max((base["look"] for base in bases if base.get("midway")),
+                         default=0)
+            not_known = ""
+            if any(name not in statistics for name in group):
+                not_known = ("Not known: a stream uses a port that is hidden "
+                             "here or gone.")
+            elif any(base.get("look", 0) < midway for base in bases):
+                not_known = ("Not known: the counts of these ports did not "
+                             "begin together.\nClear Stats begins them again.")
 
             # When neither this iface nor any peer has TX activity,
             # the loss row is meaningless — show em-dashes. This
             # avoids the historical "100% loss on pure-RX ifaces"
             # confusion. A port without a stream has nothing to compare:
             # what it sent and what it received are not the same packets.
-            has_traffic = bool(peers) and max(own_phy_tx, peer_phy_tx) > 0
+            has_traffic = bool(peers) and sent > 0 and not not_known
             lost_text = format_number(lost) if has_traffic else "—"
             lost_item = QTableWidgetItem(lost_text)
             lost_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             if has_traffic and lost > 0:
                 lost_item.setForeground(QColor("#ef4444"))  # red — same as errors
+            lost_item.setToolTip(not_known)
             self.statistics_table.setItem(10, col, lost_item)
 
             # (11) Loss % — same source numbers, formatted as percent.
@@ -2689,6 +2931,7 @@ class TrafficGenClientStatisticsSection():
                 loss_pct_item.setForeground(QColor("#f59e0b"))
             elif loss_pct_iface > 0:
                 loss_pct_item.setForeground(QColor("#374151"))
+            loss_pct_item.setToolTip(not_known)
             self.statistics_table.setItem(11, col, loss_pct_item)
 
         # print(f"✅ Traffic statistics updated: {len(statistics)} interfaces, {max_streams} max streams.")
@@ -2887,9 +3130,8 @@ class TrafficGenClientStatisticsSection():
         for stream in stream_stats_list:
             stream_name = stream.get("stream_name", "Unnamed")
             interface = stream.get("interface", "N/A")
-            stream_baselines = getattr(self, "_stream_baselines", {})
             sid = stream.get("stream_id")
-            sb = stream_baselines.setdefault(sid, {}) if sid else {}
+            sb = (getattr(self, "_stream_baselines", None) or {}).get(sid) or {}
             try:
                 raw_tx = int(stream.get("tx_count", 0) or 0)
             except (ValueError, TypeError):
@@ -2898,17 +3140,21 @@ class TrafficGenClientStatisticsSection():
                 raw_rx = int(stream.get("rx_count", 0) or 0)
             except (ValueError, TypeError):
                 raw_rx = 0
-            # Subtract the Clear Stats baseline. A count below it started again
-            # from 0, unless it is only the late answer of the slower poll.
-            base_tx = int(sb.get("tx_count", 0) or 0)
-            base_rx = int(sb.get("rx_count", 0) or 0)
-            if stream.get("_asked_at", 0) >= sb.get("_asked_at", 0):
-                if raw_tx < base_tx:
-                    sb["tx_count"] = base_tx = 0
-                if raw_rx < base_rx:
-                    sb["rx_count"] = base_rx = 0
-            tx_count = max(0, raw_tx - base_tx)
-            rx_count = max(0, raw_rx - base_rx)
+            # Subtract the Clear Stats baseline. A new run starts from 0 again,
+            # but the late answer of the slower poll is not one.
+            if sb and stream.get("_asked_at", 0) >= sb["_asked_at"]:
+                if stream.get("started_at") != sb["run"] or raw_tx < sb["sent"]:
+                    sb.clear()
+                elif raw_rx < sb["received"]:
+                    sb["rx_count"] = 0
+            tx_count = max(0, raw_tx - sb.get("tx_count", 0))
+            rx_count = max(0, raw_rx - sb.get("rx_count", 0))
+            # Packets that were on their way at the click came after it.
+            late = min(rx_count - tx_count, sb.get("on_way", 0))
+            if late > 0:
+                sb["rx_count"] += late
+                sb["on_way"] -= late
+                rx_count -= late
             # Handle tx_rate and rx_rate - they may be None, 0.0, or a float
             tx_rate = stream.get("tx_rate")
             if tx_rate is None:
@@ -2929,92 +3175,17 @@ class TrafficGenClientStatisticsSection():
             stream_id = stream.get("stream_id", "")
             tg_id = stream.get("_tg_id")  # Get TG ID from stream (added during collection)
             
-            # Calculate loss percentage.
-            # v0.3.7: when tx_count == 0 (warmup window or just-started
-            # stream that hasn't TX'd a packet yet) report None instead
-            # of 0.0. Pre-v0.3.7 the 0.0 rendered as "0.00%" in green,
-            # which read as "perfect zero loss" — exactly the opposite
-            # of what's true (no packets sent yet, can't measure).
-            # The renderer at line ~2108 now treats None as the muted
-            # "—" placeholder so the operator sees "not yet measured"
-            # instead of false-positive green.
-            #
-            # v0.5.137/138/140: rate-based loss + Spirent-style latch.
-            #
-            # When the stream is running with both rates observable,
-            # compute rate-based loss `(tx_rate - rx_rate) / tx_rate`
-            # — that answers the operator's real question, "what
-            # fraction of what I'm sending is being dropped?"
-            #
-            # v0.5.140 — Spirent-style latching: when the stream is
-            # not actively running (rates went to 0, or rx_rate is
-            # None), KEEP showing the last observed loss value
-            # instead of dropping to "—". Spirent panels behave the
-            # same way: the loss column freezes on the final value
-            # so the operator can see how the test ended without
-            # racing to read it before the cell wipes.
-            #
-            # Cache is keyed by stream_id and cleared when:
-            #   - The operator clicks Clear Stats (cache purged
-            #     alongside _stream_baselines / _iface_baselines).
-            #   - tx_count drops below the previous reading
-            #     (counter reset = stream restart = new session).
-            _latched = getattr(self, "_latched_loss_pct", None)
-            if _latched is None:
-                self._latched_loss_pct = {}
-                _latched = self._latched_loss_pct
-
-            # v0.5.142: defensive init — `_stream_baselines` is
-            # normally set by the Clear Stats handler in main.py,
-            # but on a cold-start client (no Clear Stats clicked
-            # yet) it doesn't exist. The bookkeeping for the loss
-            # latch's counter-reset detection needs a dict to
-            # hang `_last_tx_for_latch` off; create it lazily.
-            _baselines = getattr(self, "_stream_baselines", None)
-            if not isinstance(_baselines, dict):
-                self._stream_baselines = {}
-                _baselines = self._stream_baselines
-
-            # Detect counter reset → new session → drop the latch.
-            _prev_tx = _baselines.setdefault(
-                stream_id, {}).get("_last_tx_for_latch")
-            if (stream_id and _prev_tx is not None
-                    and isinstance(raw_tx, int) and raw_tx < _prev_tx):
-                _latched.pop(stream_id, None)
-            if stream_id:
-                _baselines.setdefault(stream_id, {})[
-                    "_last_tx_for_latch"] = raw_tx
-
-            if (isinstance(tx_count, int) and tx_count > 0
-                    and tx_rate and tx_rate > 0
-                    and rx_rate is not None):
-                # Running stream with both rates. Clamp the rare
-                # rx_rate > tx_rate case (sample-window phase
-                # offset between rx_worker and tx_worker poll
-                # cycles) to 0 so we don't flash a negative
-                # "loss" that confuses the operator.
-                _diff = tx_rate - rx_rate
-                loss_pct = max(0.0, (_diff / tx_rate) * 100.0)
-                # The receiver counts a packet up to 0.5 s after it was sent.
-                # With so few missing since the start none needs to be lost,
-                # but one sample then says 15 %, and that value would stay.
-                if tx_count - rx_count <= tx_rate * 0.5:
-                    loss_pct = 0.0
-                if stream_id:
-                    _latched[stream_id] = loss_pct
-            elif stream_id and stream_id in _latched:
-                # Spirent-style latch: surface the final loss seen
-                # during the most recent running window. Stays put
-                # until the operator clears stats or restarts the
-                # stream (counter reset above).
-                loss_pct = _latched[stream_id]
-                # All packets of a stream that has ended were received.
-                if rx_count >= tx_count > 0:
-                    loss_pct = 0.0
-            else:
-                # Never had a running sample → no honest loss to
-                # report. Renderer shows the muted "—" placeholder.
-                loss_pct = None
+            # Calculate loss percentage. None is a dash: not known (yet).
+            # Kept by stream, so the last value stays when a stream has ended.
+            loss_pct = None
+            loss_sure, loss_tip = True, ""
+            if flow_tracking and stream_id:
+                if getattr(self, "_latched_loss_pct", None) is None:
+                    self._latched_loss_pct = {}
+                loss = self._latched_loss_pct.setdefault(stream_id, StreamLoss())
+                loss_pct, loss_sure, loss_tip = loss.read(
+                    stream, tx_count, rx_count,
+                    raw_tx - raw_rx - sb.get("lost", 0), sb.get("ahead", 0))
             
             # Format interface name with TG ID if available
             if tg_id is not None:
@@ -3030,6 +3201,8 @@ class TrafficGenClientStatisticsSection():
                 "tx_rate": tx_rate,
                 "rx_rate": rx_rate,
                 "loss_pct": loss_pct,
+                "loss_sure": loss_sure,
+                "loss_tip": loss_tip,
                 "status": status,
                 "flow_tracking": flow_tracking,
                 "dpdk_enable": bool(stream.get("dpdk_enable", False)),
@@ -3370,7 +3543,13 @@ class TrafficGenClientStatisticsSection():
                 loss_color = QColor("#9ca3af")
             else:
                 loss_text = f"{loss_pct:.2f}%"
-                if loss_pct > 50:
+                if 0 < loss_pct < 0.005:
+                    loss_text = "< 0.01%"
+                elif not stream["loss_sure"]:
+                    loss_text = f"≤ {loss_text}"
+                if not stream["loss_sure"]:
+                    loss_color = QColor("#6b7280")  # Gray: may also be none
+                elif loss_pct > 50:
                     loss_color = QColor("#ef4444")  # Red for >50% loss
                 elif loss_pct > 10:
                     loss_color = QColor("#f59e0b")  # Orange for >10%
@@ -3382,6 +3561,8 @@ class TrafficGenClientStatisticsSection():
             loss_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             loss_item.setFont(QFont("", 12, QFont.Bold))
             loss_item.setForeground(loss_color)
+            if stream["flow_tracking"]:
+                loss_item.setToolTip(stream["loss_tip"])
 
             self.stream_statistics_table.setItem(row, 10, loss_item)
 
@@ -3431,7 +3612,12 @@ class TrafficGenClientStatisticsSection():
             _now_col_count = self.stream_statistics_table.columnCount()
             _autosized = getattr(self, "_stream_stats_autosized", False)
             if not _autosized or _now_col_count != _prev_col_count:
+                # Loss % is a dash at first. Its longest text comes later.
+                _loss_item = self.stream_statistics_table.item(0, 10)
+                _loss_text = _loss_item.text()
+                _loss_item.setText("≤ 100.00%")
                 self.stream_statistics_table.resizeColumnsToContents()
+                _loss_item.setText(_loss_text)
                 self._stream_stats_autosized = True
                 self._stream_stats_last_col_count = _now_col_count
         except Exception:
@@ -3720,9 +3906,15 @@ class TrafficGenClientStatisticsSection():
         # update_statistics_table sees on the next poll, so subtracting
         # this snapshot will correctly reset deltas to 0.
         self._iface_baselines = {}
-        # Also of the servers that are not shown now.
-        last = {**(getattr(self, "_all_statistics", None) or {}),
-                **(getattr(self, "_last_statistics", None) or {})}
+        # Also of the servers that are not shown now: "_last_statistics" has
+        # what was shown last, which is older for these.
+        last = {**(getattr(self, "_last_statistics", None) or {}),
+                **(getattr(self, "_all_statistics", None) or {})}
+        # An older server leaves a stream out when it has ended, and lists it
+        # later with its last counts. These are from before the click.
+        for run in (getattr(self, "_stream_runs", None) or {}).values():
+            if not run.get("listed"):
+                run["counts"] = None
         for iface_name, stats in last.items():
             if not isinstance(stats, dict):
                 continue
@@ -3742,19 +3934,33 @@ class TrafficGenClientStatisticsSection():
                 # reported inconsistency on srv06.
                 "phy_tx": int(stats.get("phy_tx", 0) or 0),
                 "phy_rx": int(stats.get("phy_rx", 0) or 0),
+                "look": getattr(self, "_stats_look", 0), "midway": True,
             }
 
         # Per-stream baselines for the Stream Statistics tab.
+        former = getattr(self, "_stream_baselines", None) or {}
+        losses = getattr(self, "_latched_loss_pct", None) or {}
         self._stream_baselines = {}
+        self._latched_loss_pct = {}
         last_stream = getattr(self, "_last_stream_stats", None) or {}
-        for s in last_stream.values():
-            sid = s.get("stream_id")
-            if sid:
-                self._stream_baselines[sid] = {
-                    "tx_count": int(s.get("tx_count", 0) or 0),
-                    "rx_count": int(s.get("rx_count", 0) or 0),
-                    "_asked_at": s.get("_asked_at", 0),
-                }
+        for sid, s in last_stream.items():
+            tx = int(s.get("tx_count", 0) or 0)
+            rx = int(s.get("rx_count", 0) or 0)
+            lost, on_way, ahead = tx - rx, 0, 0
+            if str(s.get("status") or "running").lower() == "running":
+                # Only a part of the missing packets is lost for sure.
+                loss = losses.get(sid) or StreamLoss()
+                rate = max(s.get("tx_rate") or 0, loss.rate)
+                on_way = min(max(0, lost), int(loss.on_way(s, rate)))
+                ahead = loss.ahead_at_click(s, rate)
+                lost = former.get(sid, {}).get("lost", 0) + int(loss.least)
+            self._stream_baselines[sid] = {
+                "tx_count": tx, "rx_count": rx,     # what the table takes off
+                "sent": tx, "received": rx,
+                "on_way": on_way, "lost": lost, "ahead": ahead,
+                "run": s.get("started_at"),
+                "_asked_at": s.get("_asked_at", 0),
+            }
 
         # Visual immediate reset — overwrite each numeric cell with its
         # zero-display placeholder so the user sees the click took effect
@@ -3816,7 +4022,7 @@ class TrafficGenClientStatisticsSection():
                 5: "0.00 pps", 6: "0.00 pps",            # rates (pps)
                 7: "0.00 bps", 8: "0.00 bps",            # rates (bps)
                 9: "—",                                  # latency
-                10: "0.00%",                             # loss
+                10: "—",                                 # loss
             }
             try:
                 rows = self.stream_statistics_table.rowCount()
@@ -3833,12 +4039,7 @@ class TrafficGenClientStatisticsSection():
                             self.stream_statistics_table.setItem(r, c, item)
                         else:
                             item.setText(placeholder)
-                            # Reset loss% color (was red/yellow/green) at
-                            # the new col 10. Latency cell color reset
-                            # happens naturally on the next poll tick.
-                            if c == 10:
-                                item.setForeground(QColor("#10b981"))
-                            elif c == 9:
+                            if c in (9, 10):
                                 item.setForeground(QColor("#9ca3af"))
             except Exception as e:
                 logger.debug(f"[CLEAR STATS] stream table reset failed: {e}")

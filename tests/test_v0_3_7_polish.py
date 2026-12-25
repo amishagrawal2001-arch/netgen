@@ -70,13 +70,16 @@ def test_v0_3_7_renderer_handles_none_loss(stats_src):
     ), "renderer missing 'elif loss_pct is None: → \"—\"' branch"
 
 
-def test_v0_3_7_loss_pct_uses_rate_based_formula(stats_src):
-    """v0.5.137/138: loss is now rate-based, not cumulative. The
-    pre-v0.5.137 (tx_count - rx_count) / tx_count * 100 formula
-    was dropped because cumulative counts give nonsense answers
-    when TX and RX counters started at different times (rx_worker
-    re-spawn). Pin the new rate-based formula instead."""
-    assert "(_diff / tx_rate) * 100.0" in stats_src
+def test_v0_3_7_loss_pct_is_not_made_from_one_look(stats_src):
+    """v0.5.137/138: (tx_count - rx_count) / tx_count of a running
+    stream counts packets that are still on their way as lost, and
+    keeps the value when the counters start again. StreamLoss knows
+    both (see test_ui_stats_loss.py)."""
+    from traffic_client.statistics_section import StreamLoss
+    assert "loss.read(" in stats_src
+    loss, row = StreamLoss(), {"status": "Running", "tx_rate": 1000.0}
+    assert loss.read(row, 2000, 1600)[0] is None
+    assert loss.read(row, 100, 100)[0] == 0.0
 
 
 # ─────────────────────────────────── .whl extension warning
