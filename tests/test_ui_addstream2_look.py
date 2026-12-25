@@ -138,7 +138,7 @@ left("TG 0 - ens1f0np0"); say(got=dialog(w.open_add_stream_dialog, look)[0])
     assert texts.count("Enabled") == 1 and "Enabled:" not in texts
     assert not [one for one in texts if "Media Access Protocol" in one or "ver 4" in one or "ver 6" in one]
     assert all(tips.values()), tips
-    assert tabs == ["Protocol Selection", "Protocol Data", "Engine", "Stream Control", "Packet View", "PCAP Replay"]
+    assert tabs == ["Protocol Selection", "Protocol Data", "Engine: Scapy", "Stream Control", "Packet View", "PCAP Replay"]
 
 
 def test_the_fields_of_a_page_are_below_each_other():

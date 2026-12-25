@@ -395,6 +395,12 @@ class TrafficGenClientStreamLogic:
             stream.get("stream_id"), (None, None))
         return path if pcap.get("pcap_enabled") and local == pcap.get("pcap_file_path") else ""
 
+    def _cannot_send_with_dpdk(self, server_url):
+        """True when the server said lately that it has no DPDK program that
+        sends. Servers answer Start with "dpdk" then, too, and send nothing."""
+        from traffic_client.dpdk_menu_actions import get_cached_dpdk_status
+        return (get_cached_dpdk_status(server_url, ttl_s=120) or {}).get("tx_worker_exists") is False
+
     def _for_server(self, stream, port):
         """The stream as the server gets it: with the path of its PCAP file
         there. The stream itself keeps the user's file, for the next start."""
@@ -866,10 +872,11 @@ class TrafficGenClientStreamLogic:
         # iface, etc). Surface these so the operator stops chasing
         # phantom "stream started but RX counter is 0" bugs.
         rx_fallback_warnings: list = []  # [(stream_name, reason), ...]
+        nothing_sent: list = []     # [(server name, stream_name), ...]
         # What DPDK doesn't do for a stream that it sends
         dpdk_left_out: list = []   # [(stream_name, [what, ...]), ...]
 
-        def _collect_dpdk_warnings(started_entries):
+        def _collect_dpdk_warnings(started_entries, server_url):
             for e in (started_entries or []):
                 name = (e.get("stream_name") or e.get("name") or
                         e.get("stream_id") or "?")
@@ -882,6 +889,14 @@ class TrafficGenClientStreamLogic:
                     cores = e.get("actual_tx_cores")
                     if cores:
                         dpdk_autopick_info.append((name, cores))
+                # A stream without DPDK is slow enough for Scapy to count.
+                if e.get("actual_engine", "dpdk") != "dpdk":
+                    continue
+                if e.get("actual_engine") and self._cannot_send_with_dpdk(server_url):
+                    nothing_sent.append((next(
+                        (f"TG {one.get('tg_id')}" for one in self.server_interfaces
+                         if one.get("address") == server_url), server_url), name))
+                    continue
                 # v0.5.110: rx_engine fallback (requested dpdk,
                 # got scapy) — separate dimension from the TX
                 # fallback above; both can fire on the same
@@ -984,7 +999,7 @@ class TrafficGenClientStreamLogic:
                             if entry.get("stream_id")
                         }
                         self._count_from_zero(partial)
-                        _collect_dpdk_warnings(partial)
+                        _collect_dpdk_warnings(partial, server_url)
                     except Exception:
                         pass
                     for items in per_port.values():
@@ -1020,7 +1035,7 @@ class TrafficGenClientStreamLogic:
                 data = resp.json()
                 started = data.get("started_streams", [])
                 self._count_from_zero(started)
-                _collect_dpdk_warnings(started)
+                _collect_dpdk_warnings(started, server_url)
                 if started:
                     ids_started = set()
                     for entry in started:
@@ -1134,6 +1149,17 @@ class TrafficGenClientStreamLogic:
                 "the meantime.",
             )
 
+        if nothing_sent:
+            servers = " and ".join(dict.fromkeys(server for server, _name in nothing_sent))
+            QMessageBox.warning(
+                self,
+                "Nothing Is Sent",
+                "These streams are to be sent with DPDK, and " + servers + " can't do that:\n\n"
+                + "\n".join(f"• {name}" for _server, name in nothing_sent) +
+                "\n\nEdit the stream and choose Scapy on the tab Engine, or install "
+                "DPDK with Tools → DPDK → Setup DPDK.",
+            )
+
         if dpdk_left_out:
             QMessageBox.information(
                 self,
@@ -1176,7 +1202,7 @@ class TrafficGenClientStreamLogic:
                 f"{len(rx_fallback_warnings)} stream(s) should be received "
                 f"with DPDK, but Scapy counts them:\n\n"
                 + "\n".join(rx_lines) +
-                "\n\nThe streams run. At high rates Scapy can miss packets.\n\n"
+                "\n\nAt high rates Scapy can miss packets.\n\n"
                 "If netgen doesn't know which card the RX port is, bind it "
                 "with Setup DPDK, or give it back to Linux. If the program "
                 "rx_worker is missing, install DPDK again.",
