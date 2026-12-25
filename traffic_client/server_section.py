@@ -12,12 +12,13 @@ from PyQt5.QtWidgets import (
     QFrame, QStyledItemDelegate
 )
 from PyQt5.QtGui import QIcon, QPixmap, QColor, QFont
-from PyQt5.QtCore import Qt, QSize, QTimer
+from PyQt5.QtCore import QItemSelectionModel, QModelIndex, Qt, QSize, QTimer
 
 
 from utils.qicon_loader import qicon, r_icon
 from utils.server_errors import body_reason, response_reason
 from utils.stream_ports import rx_of, why_no_loss
+from utils.table_filter_bar import make_filter_line
 from utils.table_look import ROW_HEIGHT, add_line, set_table_look
 
 
@@ -158,7 +159,14 @@ class TrafficGenClientServerSection():
         layout.setContentsMargins(2, 2, 2, 2)
 
         # Server Tree Section
-        add_line(layout, QWidget())
+        port_filter_line, self._port_filter_input = make_filter_line(
+            "Port / server …",
+            "Shows the ports with this text in their name, and all ports of a "
+            "server with it in its name or address."
+        )
+        self._port_filter_input.textChanged.connect(self._filter_ports)
+        self._open_before_filter = None     # addresses, while there is a filter
+        add_line(layout, port_filter_line)
 
         self.server_tree = QTreeWidget()
         self.server_tree.setColumnCount(3)
@@ -326,8 +334,64 @@ class TrafficGenClientServerSection():
             if self.server_tree.columnWidth(column) > most:
                 self.server_tree.setColumnWidth(column, most)
 
+    def _filter_ports(self, *_):
+        """Show what the filter above the tree asks for: the ports with this
+        text, and whole servers. What is hidden is not selected any more,
+        because Add Stream, Start and others go by the selection."""
+        text = self._port_filter_input.text().strip().lower()
+        if not text and self._open_before_filter is None:
+            return
+        tree, selection = self.server_tree, self.server_tree.selectionModel()
+        servers = [(server, [server.child(i) for i in range(server.childCount())])
+                   for server in map(tree.topLevelItem, range(tree.topLevelItemCount()))]
+        if self._open_before_filter is None:
+            self._open_before_filter = {
+                server.text(1) for server, _ in servers if server.isExpanded()}
+        # A server that was asked for its ports stays until they are there.
+        asked = {one["address"] for one in self.server_interfaces
+                 if one.get("online", True) and one.get("interfaces") is None}
+        shown, hidden, found = [], [], []
+        for server, ports in servers:
+            name = server.data(0, Qt.UserRole).lower()
+            whole = text in name or text in server.text(1).split("://")[-1].lower()
+            fits = [whole or text in f"{name} - {port.text(0).lower()}" for port in ports]
+            for port, fit in zip(ports, fits):
+                (shown if fit else hidden).append(port)
+            (shown if whole or any(fits) or server.text(1) in asked else hidden).append(server)
+            if any(fits):
+                found.append(server)
+        for item in map(tree.itemFromIndex, selection.selectedRows()):
+            if item in hidden:
+                item.setSelected(False)
+        if tree.currentItem() in hidden:    # else the next rebuild selects it
+            selection.setCurrentIndex(QModelIndex(), QItemSelectionModel.NoUpdate)
+        for item in hidden:
+            item.setHidden(True)
+        for item in shown:
+            item.setHidden(False)
+        for server in found if text else []:
+            server.setExpanded(True)
+        if not text:        # as before, but what is selected can be seen
+            for server, ports in servers:
+                server.setExpanded(server.text(1) in self._open_before_filter
+                                   or any(port.isSelected() for port in ports))
+            self._open_before_filter = None
+            for item in tree.selectedItems()[:1]:
+                tree.scrollToItem(item)
+
+    def _show_selected(self):
+        """A dialog has selected a port or a server that the filter hides:
+        show everything again."""
+        tree = self.server_tree
+        for index in tree.selectionModel().selectedRows():  # selectedItems() leaves them out
+            item = tree.itemFromIndex(index)
+            if item.isHidden() or (item.parent() and item.parent().isHidden()):
+                self._port_filter_input.clear()
+                return
+
     def _debounced_selection_changed(self):
         """Debounced wrapper for selection change handler to prevent rapid-fire updates."""
+        self._show_selected()
         # OPTIMIZATION: Use 0ms delay for instant feedback - QTimer.singleShot(0) defers to next event loop cycle
         # This allows the UI to respond immediately while still preventing excessive updates during rapid clicks
         self._selection_update_timer.stop()
@@ -1728,6 +1792,7 @@ class TrafficGenClientServerSection():
             tg_id_layout.addStretch()
             
             server_item = QTreeWidgetItem(["", server_address, ""])
+            server_item.setData(0, Qt.UserRole, tg_id)
             # Hover tooltip surfaces the full address even when the column is too narrow.
             online_label = "Online" if is_online else "Offline"
             server_item.setToolTip(1, f"{server_address}  ({online_label})")
@@ -2081,6 +2146,8 @@ class TrafficGenClientServerSection():
                         self._on_server_selection_changed_combined()
                     QTimer.singleShot(50, trigger_selection_change)
                     break
+
+        self._filter_ports()
 
         # v0.5.388 (D5): restore scroll position AFTER expand +
         # selection (both change item layout).
@@ -2500,6 +2567,7 @@ class TrafficGenClientServerSection():
                             if full_name not in self.removed_interfaces:
                                 port_item = QTreeWidgetItem([port_name, ""])
                                 item.addChild(port_item)
+                        self._filter_ports()
                         break
             else:
                 logger.error(f"Still failed to connect to {addr}")
@@ -2553,6 +2621,7 @@ class TrafficGenClientServerSection():
                 if index >= 0:  # Ensure index is valid
                     parent_item.takeChild(index)
 
+        self._filter_ports()
         if removed_ports:
             logger.info(f"Removed ports: {', '.join(removed_ports)}")
             # Session save removed - only save on explicit user action (Save Session menu or Apply button)
@@ -2683,6 +2752,7 @@ class TrafficGenClientServerSection():
         finally:
             # Always restore signals after selection restoration
             self.server_tree.blockSignals(False)
+        self._show_selected()
 
     def reset_selected_interface(self):
         """Reset the selected interface on the server - removes all IPs, VLANs, and devices."""
