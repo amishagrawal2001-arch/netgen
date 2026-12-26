@@ -2,7 +2,11 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
-## [Unreleased]
+## [0.5.429] - 2026-12-26
+
+Installing a server: what is in the way is said before anything is changed,
+every failure says why, and a failed upgrade puts the old version back. Client
+and server belong together: upgrade both.
 
 ### Added
 
