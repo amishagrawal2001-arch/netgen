@@ -46,6 +46,51 @@ if not os.environ.get("NETGEN_TEST_DOCKER"):
         ContainerCollection.run = ContainerCollection.create = _no_container
 
 
+def _only_our_own_programs():
+    """No test may stop a program that the tests did not start. Some of them
+    use made-up process numbers such as 12345, and a real program can have
+    that number. For the tests, such a process does not exist."""
+    import subprocess
+
+    import psutil
+    if not hasattr(os, "killpg"):
+        return      # Windows
+    me, started, began = os.getpid(), set(), psutil.Process().create_time()
+    start, real = subprocess.Popen.__init__, {n: getattr(os, n) for n in ("kill", "killpg", "getpgid")}
+
+    def popen(self, *args, **kwargs):
+        start(self, *args, **kwargs)
+        started.add(self.pid)
+
+    def is_ours(pid):
+        if pid in (0, me) or pid in started:
+            return True
+        try:
+            process = psutil.Process(pid)
+            if any(p.pid == me for p in process.parents()):
+                return True
+            # Left behind by a program that has ended: it is still in the
+            # process group or the session of that one, or in ours.
+            return process.create_time() >= began and (
+                real["getpgid"](pid) in started | {real["getpgid"](0)}
+                or os.getsid(pid) in started | {os.getsid(0)})
+        except (psutil.Error, OSError, ValueError, OverflowError):
+            return False
+
+    def guarded(name):
+        def call(pid, *signal):
+            if signal != (0,) and not is_ours(pid):
+                raise ProcessLookupError(3, "No such process (not started by the tests)")
+            return real[name](pid, *signal)
+        return call
+    subprocess.Popen.__init__ = popen
+    for name in real:
+        setattr(os, name, guarded(name))
+
+
+_only_our_own_programs()
+
+
 @pytest.fixture(autouse=True)
 def _modules_put_back():
     """Some tests load utils.frr_docker again with a made-up docker. The tests

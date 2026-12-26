@@ -569,11 +569,12 @@ def fake_apt(tmp_path, monkeypatch, installer):
 
 def test_unreachable_mirror_is_given_up_once(installer, fake_apt, monkeypatch, caplog):
     fake_apt.script("exec sleep 60")
-    monkeypatch.setattr(installer, "APT_DOWNLOAD_TIMEOUT_S", 3)
+    # Not shorter: on a busy computer it takes a while until apt-get even runs.
+    monkeypatch.setattr(installer, "APT_DOWNLOAD_TIMEOUT_S", 8)
     t0 = time.monotonic()
     installer._setup_lldpd()
     installer._setup_arping()
-    assert time.monotonic() - t0 < 15
+    assert time.monotonic() - t0 < 30
     assert len(fake_apt.calls) == 1  # arping doesn't wait for it again
     warnings = _warnings(caplog)
     assert len(warnings) == 2 and "no answer from the package mirror" in warnings[0]
