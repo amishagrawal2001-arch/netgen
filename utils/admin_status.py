@@ -298,6 +298,37 @@ def service_states(names, clock=time.monotonic, now=time.time):
     return out
 
 
+def with_restart_notes(engine, late=None, kubernetes=False):
+    """`engine`, with what the restarts of its services mean at this moment:
+    "affects_devices", and "note" in words ("" without restarts).
+
+    Restarts that nobody can notice are no fault of the protocol engine: on
+    a server that also runs Kubernetes, containerd can restart all day while
+    no device uses it. Containers that run already are not stopped by that.
+    `late`: seconds that Docker has not answered for, or None.
+    """
+    answers = engine["docker_ok"] and (late or 0) <= 30
+    unused = answers and engine["containers"]["running"] == 0
+    out = dict(engine)
+    for key, meaning in (
+            ("containerd", "Devices keep running, but starting or changing "
+                           "one can fail at that moment. Try it again then."),
+            ("docker_service", "Devices can stop or lose their sessions.")):
+        service = out.get(key)
+        if not service:
+            continue
+        note = ""
+        if service["restarting"]:
+            note = ("No device uses it now, so nothing is affected." if unused
+                    else meaning if answers
+                    else "Docker may not answer while it restarts.")
+            if kubernetes and key == "containerd":
+                note += " Kubernetes on this server can cause the restarts."
+        out[key] = {**service, "note": note,
+                    "affects_devices": bool(note) and not unused}
+    return out
+
+
 def _docker_client():
     import docker
     return docker.from_env(timeout=2)
@@ -480,13 +511,13 @@ def _engine_problems(engine, late):
         yield "warn", ("The FRR image is missing. The first device that "
                        "starts makes it, which takes a few minutes and may "
                        "need internet access.")
-    for key, name in (("containerd", "containerd"),
+    for key, name in (("containerd", "containerd, which Docker needs,"),
                       ("docker_service", "Docker")):
         service = engine.get(key)
-        if service and service["restarting"]:
+        if service and service["affects_devices"]:
             yield "warn", (f"{name} restarted by itself "
                            f"{_times(service['restarts'])}, last within the "
-                           f"past hour. Devices can lose their sessions.")
+                           f"past hour. {service['note']}")
 
 
 def _dpdk_problems(health):

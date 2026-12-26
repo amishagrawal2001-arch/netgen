@@ -2,6 +2,18 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **The admin console called the protocol engine "Unstable" while no
+  protocol ran.** Restarts of the services below Docker, which Kubernetes on
+  the same server can cause, are a warning only while a device is running.
+  Without one the card says "Ready", and that nothing is affected.
+- With devices running, the warning said that they can lose their sessions
+  when containerd restarts. They keep running; only starting or changing one
+  can fail at that moment.
+
 ## [0.5.429] - 2026-12-26
 
 Installing a server: what is in the way is said before anything is changed,
