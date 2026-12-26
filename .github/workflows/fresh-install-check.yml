@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  PACKAGE_RUN: '51959904062'
+  PACKAGE_RUN: '51960602511'
   GH_TOKEN: ${{ github.token }}
 jobs:
   fresh:
@@ -149,7 +149,7 @@ jobs:
           python .github/fresh_install/console.py dpdk refused="can't reach the internet"
       - name: Then it gets internet, and DPDK is installed from the console
         run: |
-          sudo iptables -D OUTPUT 1; sudo iptables -D OUTPUT 1; ls /var/lib/apt/lists | head -3
+          sudo iptables -D OUTPUT 1; sudo iptables -D OUTPUT 1; ls /var/lib/apt/lists | head -3; sleep 4   # an answer is kept for 2 seconds
           python .github/fresh_install/console.py dpdk
       - uses: actions/upload-artifact@v4
         if: always()
