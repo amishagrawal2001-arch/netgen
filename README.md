@@ -1499,6 +1499,27 @@ software. Per-core ceiling estimates used by the recommender:
 
 ### Installing DPDK on the Linux server
 
+**What the server needs.** The admin console (Install DPDK, Install RDMA
+tools) and the client (Setup DPDK, Setup RDMA) check all of this before
+anything is installed, and say what to fix. By hand:
+`sudo python3 resources/dpdk/install_checks.py dpdk` (or `rdma`).
+
+| | DPDK | RDMA tools |
+|---|---|---|
+| System | Ubuntu or Debian, root | the same |
+| Internet | the package servers of the system, and dpdk.org or github.com; a proxy set for apt counts | the package servers |
+| Packages | `build-essential meson ninja-build pkg-config libnuma-dev libelf-dev python3-pyelftools` can be downloaded (on Ubuntu `meson` needs *universe*) | `rdma-core ibverbs-utils perftest` can be downloaded |
+| NVIDIA/Mellanox cards | the RDMA files; the install sets them up first | — |
+| Other cards | IOMMU, turned on in the BIOS and by "Turn on IOMMU" (needs a reboot) | — |
+| Free disk space | 2 GB | 0.2 GB |
+| Free memory | more than 2 GB (1,024 pages are set aside) | — |
+| Other installs | none is running | the same |
+
+NVIDIA moves its package folder "latest" on to new versions. A server that
+was set up from it then gets 404 errors, or a signature that it doesn't
+know. The installs use the folder of the version that the server has, and
+don't change the server's package sources.
+
 Two paths. Pick by whether you're installing the whole Netgen server
 (DPDK is one step of many) or just want DPDK alone.
 

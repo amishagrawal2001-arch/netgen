@@ -76,10 +76,8 @@ def test_rdma_apt_install_tees_to_log_file():
     the eval + `--fix-missing`), but the tee-to-log semantic must
     survive."""
     s = _RDMA.read_text()
-    # v0.5.369 form: eval "$core_apt_cmd_fix" (the --fix-missing
-    # variant), still wrapped in tee → RDMA_APT_LOG.
     assert re.search(
-        r"eval\s+\"\$core_apt_cmd(_fix)?\"[\s\S]{0,200}?tee\s+\"?\$RDMA_APT_LOG",
+        r"eval\s+\"\$core_apt_cmd[^\"]*\"[\s\S]{0,200}?tee\s+\"?\$RDMA_APT_LOG",
         s,
     ), (
         "install_rdma.sh apt install doesn't `tee` output to "

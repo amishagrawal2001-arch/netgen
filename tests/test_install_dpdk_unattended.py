@@ -48,6 +48,7 @@ STUBS = {
     "reboot": "exit 0",
     "shutdown": "exit 0",
     "systemctl": "exit 0",
+    "lsmod": 'cat "$STATE/lsmod" 2>/dev/null; exit 0',
     "sysctl": "exit 0",
     "dpdk-devbind.py": 'echo "Network devices using kernel driver"; '
                        'echo "0000:01:00.0 \'X710\' if=eno1 drv=i40e unused=vfio-pci *Active*"',
@@ -57,7 +58,10 @@ STUBS = {
 for last; do :; done
 if [ -e "$STATE/installed/$last" ]; then printf 'install ok installed'; else exit 1; fi''',
     "python3": '''
-case "$*" in *elftools*) [ -e "$STATE/installed/python3-pyelftools" ] || exit 1;; esac''',
+case "$*" in
+  *elftools*) [ -e "$STATE/installed/python3-pyelftools" ] || exit 1;;
+  *install_checks.py*) cat "$STATE/checks_$2" 2>/dev/null; exit 0;;
+esac''',
     # A probe is `timeout N bash -c '...' HOST PORT`; else run the command.
     "timeout": '''
 case "$*" in
@@ -104,6 +108,7 @@ if [ -e "$STATE/dpkg_broken" ]; then echo "E: dpkg was interrupted, you must man
 for p in $pkgs; do
   : > "$STATE/installed/$p"
   for tool in "$STATE/tools/$p"/*; do [ -e "$tool" ] && cp -P "$tool" "$BIN/"; done
+  if [ -d "$STATE/files/$p" ]; then cp -R "$STATE/files/$p/." "$ROOT/"; fi
 done
 exit 0''',
 }
@@ -135,6 +140,8 @@ fi
 [ -f "$PKG_CONFIG_PATH/libdpdk.pc" ] || { echo "ERROR: Dependency libdpdk not found"; exit 1; }
 mkdir -p "$dir"; echo "$PKG_CONFIG_PATH" > "$dir/pc"; echo "$LDFLAGS" > "$dir/ldflags"
 basename "$src" > "$dir/name"'''),
+    "perftest": ("ib_send_bw", "exit 0"),
+    "ibverbs-utils": ("ibv_devices", 'cat "$STATE/ibv_devices" 2>/dev/null; exit 0'),
     "ninja-build": ("ninja", '''
 dir=""; install=0
 while [ $# -gt 0 ]; do case "$1" in -C) dir="$2"; shift;; -j) shift;; install) install=1;; esac; shift; done
@@ -166,7 +173,7 @@ chmod 755 "$dir/$name"'''),
 # compiler) must be a stand-in, or a test could change this computer or go
 # to the internet.
 BASIC_TOOLS = ("awk basename bash cat chmod cksum cp cut date df dirname env grep head install ln "
-               "ls mkdir mktemp printf readlink rm sed sh sort tail tee touch tr").split()
+               "ls mkdir mktemp printf readlink rm sed sh sort tail tee touch tr wc").split()
 
 
 class Server:
@@ -198,6 +205,11 @@ class Server:
         (self.root / "sys/kernel/iommu_groups").mkdir(parents=True)
         for d in ("run", "tmp", "opt", "etc/sysctl.d", "usr/local/lib", "usr/include"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
+        for header in ("infiniband/verbs.h", "infiniband/mlx5dv.h", "rdma/rdma_cma.h"):
+            pkg = "librdmacm-dev" if "cma" in header else "libibverbs-dev"
+            path = self.state / "files" / pkg / "usr/include" / header
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("")
         self.set("uris", "http://archive.ubuntu.com/ubuntu/dists/noble/main/Packages\n")
         self.online("archive.ubuntu.com", "dpdk.org", "github.com")
 
@@ -210,13 +222,18 @@ class Server:
         self._tool(self.pkg / "tx_worker/build/tx_worker", "echo stale; exit 127")
         for name in ("dpdk_tx_worker.sh", "verify_dpdk.sh"):
             shutil.copy(DPDK / name, self.pkg)
-        text = (DPDK / "install_dpdk.sh").read_text(encoding="utf-8")
+        self.rdma_script = self._copy_script("install_rdma.sh")
+        self.script = self._copy_script("install_dpdk.sh")
+
+    def _copy_script(self, name: str) -> Path:
+        text = (DPDK / name).read_text(encoding="utf-8")
         # The script adds the system's program folders to the PATH.
         text = re.sub(r"^export PATH=.*$", "", text, flags=re.M)
-        self.script = self.pkg / "install_dpdk.sh"
-        self.script.write_text(re.sub(
+        script = self.pkg / name
+        script.write_text(re.sub(
             r"""(?<![\w.}*/])/(?=(?:proc|sys|etc|usr|opt|run|var|tmp|boot)(?:[/"'\s;)*]|$))""",
             str(self.root) + "/", text, flags=re.M), encoding="utf-8")
+        return script
 
     @staticmethod
     def _tool(path: Path, body: str):
@@ -1021,7 +1038,7 @@ def test_rdma_comes_first_also_when_the_dpdk_here_does_not_fit(server):
 def test_a_person_can_build_it_for_the_other_cards(server):
     server.card("0x15b3")
     server.card("0x8086", "0000:02:00.0")
-    run = server.by_hand(answers={"only for the other cards": "y"})
+    run = server.by_hand(answers={"Set up RDMA now": "n", "only for the other cards": "y"})
     assert run.rc == 0 and builds(run), run
     assert run.last.startswith("DPDK-RESULT ok reason=DPDK can't use the NVIDIA/Mellanox card"), run
 
@@ -1038,7 +1055,7 @@ def test_a_dpdk_without_the_driver_for_the_only_card_is_not_ready(server):
     run = server.run("--auto")
     assert run.rc == 1, run
     assert run.last.startswith("DPDK-RESULT failed reason=DPDK can't use the NVIDIA/Mellanox card"), run
-    assert "Set up RDMA first" in run.last and "completed successfully" not in run.out
+    assert "Install RDMA tools" in run.last and "completed successfully" not in run.out
 
     # With another card DPDK works, and the reason says what doesn't.
     server.card("0x8086", "0000:02:00.0")

@@ -43,6 +43,9 @@ def _apt_invocations(script_path: Path):
     from a script, EXCLUDING lines where apt-get appears inside a
     log_*/echo recovery-text string."""
     src = script_path.read_text()
+    quiet = re.search(r'^apt_quiet="([^"]*)"', src, re.M)
+    if quiet:
+        src = src.replace("$apt_quiet", quiet.group(1))
     blocks = []
     lines = src.split("\n")
     i = 0

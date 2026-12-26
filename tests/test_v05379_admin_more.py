@@ -84,7 +84,7 @@ def test_h1_tab_click_switches_source():
         return {on: t.all('.log-tab').filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.source),
                 says: t.text('#install-status')};
     """, extra=_TABS)
-    assert out == {"on": ["rdma"], "says": "Log of the last RDMA install."}
+    assert out == {"on": ["rdma"], "says": ""}
 
 
 # ─── H2: LLDP Raw ───

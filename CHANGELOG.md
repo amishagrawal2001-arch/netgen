@@ -2,6 +2,31 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **The server is checked before DPDK or the RDMA tools are installed**, in
+  the admin console and in the client: internet, packages, package sources,
+  disk space, memory, cards, other installs. The install can only start when
+  everything needed is there; otherwise the list says what to do. New:
+  `GET /api/admin/install_checks/dpdk` and `/rdma`.
+- **Install DPDK sets up RDMA first** on a server with an NVIDIA/Mellanox
+  card that needs it. It stopped at step 1 before.
+
+### Fixed
+
+- **The RDMA install said "complete" although its tools were missing.** It
+  now ends with an error and names what could not be installed and why. One
+  broken package source still doesn't stop the rest.
+- **RDMA and DPDK packages on servers with NVIDIA's DOCA software.** NVIDIA
+  moves its folder "latest" on to new versions with a new signing key, and
+  all its files gave 404. The installs now use the folder of the version
+  that the server has. Nothing that is installed is replaced or removed.
+- **Admin console**: the DPDK and RDMA cards say why the last install
+  failed. The line above the install log belongs to the log that is chosen;
+  it said "RDMA install finished" above the DPDK log.
+
 ## [0.5.428] - 2026-12-26
 
 Install the server from the client, protocols that do what their buttons

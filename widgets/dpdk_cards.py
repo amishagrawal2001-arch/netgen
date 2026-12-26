@@ -38,6 +38,27 @@ def colored(kind: str, text: str, widget=None) -> str:
     return f"<span style='color:{color(kind, widget)};'>{text}</span>"
 
 
+def checks_html(answer: dict, widget=None) -> str:
+    """What the server needs before an install: the verdict, then one line
+    for each thing."""
+    marks = {"ok": ("✓", "ok"), "note": ("i", "note"), "warn": ("!", "warn"),
+             "stop": ("✗", "bad")}
+    lines = []
+    for row in answer.get("checks") or []:
+        mark, kind = marks.get(row.get("state"), marks["note"])
+        text = (f"{colored(kind, f'<b>{mark}</b>', widget)} "
+                f"<b>{html.escape(str(row.get('name') or ''))}:</b> "
+                f"{html.escape(str(row.get('text') or ''))}")
+        if row.get("fix"):
+            text += colored("note", f"<br>&nbsp;&nbsp;&nbsp;"
+                                    f"{html.escape(str(row['fix']))}", widget)
+        lines.append(text)
+    summary = html.escape(str(answer.get("summary") or ""))
+    return "<br>".join([colored(
+        "ok" if answer.get("can_start") else "bad", f"<b>{summary}</b>",
+        widget), *lines])
+
+
 def host_of(server_url: str) -> str:
     """"192.0.2.1:5050" of "http://192.0.2.1:5050/"."""
     return str(server_url or "").split("://", 1)[-1].rstrip("/")

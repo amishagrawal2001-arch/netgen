@@ -32,6 +32,7 @@ say(boxes=BOXES, waited=IN_WINDOW, url=SERVERS[0].url)
 RDMA = """
 from widgets.setup_rdma_dialog import SetupRdmaDialog
 d = SetupRdmaDialog(SERVERS[0].url, parent=w); d.show()
+wait(lambda: d.install_btn.isEnabled())
 d.install_btn.click(); IN_WINDOW.clear()
 wait(lambda: d._poll_timer is not None); d._poll_timer.setInterval(100)
 """

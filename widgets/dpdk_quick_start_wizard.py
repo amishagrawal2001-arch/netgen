@@ -34,8 +34,8 @@ from PyQt5.QtWidgets import (
 from utils.dpdk_orchestrator import (
     INSTALL_NEEDS_REBOOT, ONLY_VFIO_CARDS, Action, ActionKind, answer_error,
     augment_with_bind_history, card_hint, card_needs_vfio,
-    classify_iface_driver, hugepages_set, install_error,
-    install_runs_already, is_dpdk_ready, missing_for_vfio_cards,
+    classify_iface_driver, hugepages_set, install_checks, install_error,
+    install_reason, install_runs_already, is_dpdk_ready, missing_for_vfio_cards,
     missing_parts, part_state, plan, reboot_note, recommended_hugepages,
     set_hugepages, status_error, too_few_hugepages, why_not_usable,
 )
@@ -523,6 +523,37 @@ class _RunPage(QWizardPage):
             self._run_bind()
             return
 
+        if action.kind == ActionKind.INSTALL_DPDK:
+            self._check_install()
+            return
+        self._send(action)
+
+    def _check_install(self) -> None:
+        """Ask the server whether DPDK can be installed there, before the
+        install starts."""
+        self._detail.setText(
+            "Checking whether DPDK can be installed on this server: internet, "
+            "packages, disk space, memory, cards…")
+        w = _api_worker()(
+            method="GET",
+            url=f"{self._server_url}/api/admin/install_checks/dpdk?fresh=1",
+            timeout=120,
+        )
+        w.done.connect(self._on_install_checks)
+        self._workers.append(w)
+        w.start()
+
+    def _on_install_checks(self, data, err) -> None:
+        found = install_checks(data, err)
+        if found and not found.get("can_start"):
+            stops = [c for c in found["checks"] if c.get("state") == "stop"]
+            self._step_failed(str(found.get("summary") or ""), "\n".join(
+                f"{c.get('name')}: {c.get('text')} {c.get('fix') or ''}".strip()
+                for c in stops))
+            return
+        self._send(self._actions[self._step_idx])
+
+    def _send(self, action: Action) -> None:
         Worker = _api_worker()
         timeout = 600 if action.kind == ActionKind.INSTALL_DPDK else 60
         w = Worker(
@@ -651,8 +682,10 @@ class _RunPage(QWizardPage):
                 "what is installed."))
         else:
             last = "\n".join((data.get("log") or "").splitlines()[-10:])
-            self._step_failed(f"install_dpdk.sh exit {code}", (
-                f"The install ended with error {code}. Log on the server: "
+            reason = install_reason(data.get("log"))
+            self._step_failed(reason or f"install_dpdk.sh exit {code}", (
+                f"{reason or f'The install ended with error {code}.'} "
+                f"Log on the server: "
                 f"{data.get('log_path') or 'not known'}\n{last}"))
 
     def _run_bind(self):

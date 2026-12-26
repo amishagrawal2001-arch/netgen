@@ -69,11 +69,18 @@ KMODS_V0528 = [
 ]
 
 
-def _core_apt_cmd() -> str:
-    src = _INSTALL_RDMA.read_text()
-    m = re.search(r'core_apt_cmd="([\s\S]+?)"', src)
-    assert m, "core_apt_cmd assignment not found in install_rdma.sh"
-    return m.group(1)
+def _with_values(src: str) -> str:
+    """The script with the values of its own variables put in."""
+    for name in ("apt_quiet", "needed_packages", "dpdk_packages",
+                 "extra_packages", "core_packages", "core_apt_cmd"):
+        value = re.search(rf'^{name}="([^"]*)"', src, re.M).group(1)
+        src = src.replace(f"${name}", value)
+    return src
+
+
+def _core_packages() -> list:
+    src = _with_values(_INSTALL_RDMA.read_text())
+    return re.search(r'^core_packages="([^"]+)"', src, re.M).group(1).split()
 
 
 def _mlx_apt_cmd() -> str:
@@ -87,14 +94,14 @@ def _mlx_apt_cmd() -> str:
 
 
 def test_core_batch_contains_every_v0528_package():
-    """All 13 core packages must appear in core_apt_cmd. A
+    """All 13 core packages must be asked for. A
     refactor trimming any of them silently degrades the RDMA
     stack — librdmacm-dev / rdmacm-utils especially: without
     them, RDMA-CM client calls fail at runtime."""
-    cmd = _core_apt_cmd()
-    missing = [p for p in CORE_PACKAGES_V0528 if p not in cmd]
+    names = _core_packages()
+    missing = [p for p in CORE_PACKAGES_V0528 if p not in names]
     assert not missing, (
-        f"core_apt_cmd missing v0.5.28 packages: {missing}. "
+        f"core_packages misses v0.5.28 packages: {missing}. "
         f"This breaks RDMA workflows that depend on them."
     )
 

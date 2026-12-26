@@ -36,14 +36,14 @@ from PyQt5.QtWidgets import (
 from utils.dpdk_orchestrator import (
     INSTALL_NEEDS_REBOOT, ONLY_VFIO_CARDS, Action, ActionKind, answer_error,
     augment_with_bind_history, card_hint, card_needs_vfio,
-    classify_iface_driver, hugepages_set, install_error,
-    install_runs_already, is_dpdk_ready, missing_for_vfio_cards,
+    classify_iface_driver, hugepages_set, install_checks, install_error,
+    install_reason, install_runs_already, is_dpdk_ready, missing_for_vfio_cards,
     missing_parts, part_state, plan, reboot_note, recommended_hugepages,
     set_hugepages, status_error, too_few_hugepages, why_not_usable,
 )
 from widgets.dpdk_cards import (
-    ask, ask_to_bind, ask_to_go_on, card_name, choose_card, color, colored,
-    host_of,
+    ask, ask_to_bind, ask_to_go_on, card_name, checks_html, choose_card,
+    color, colored, host_of,
 )
 
 
@@ -556,12 +556,44 @@ class MakeDpdkReadyDialog(QDialog):
             self._run_btn.setText(self.READY_BUTTON)
             self._run_btn.setEnabled(True)
             return
-        self._detail.setText(
+        next_step = (
             f"Survey complete — {len(self._actions)} action(s) needed. "
             f"Click <b>Run All Steps</b> to proceed." + hint
         )
         self._run_btn.setText("Run All Steps")
+        if any(a.kind == ActionKind.INSTALL_DPDK for a in self._actions):
+            self._check_install(next_step)
+            return
+        self._detail.setText(next_step)
         self._run_btn.setEnabled(bool(self._actions))
+
+    def _check_install(self, next_step: str) -> None:
+        """Ask the server whether DPDK can be installed there. Nothing starts
+        before the user has seen the answer."""
+        self._run_btn.setEnabled(False)
+        self._detail.setText(
+            "Checking whether DPDK can be installed on this server: internet, "
+            "packages, disk space, memory, cards…")
+        Worker = _api_worker()
+        w = Worker(
+            method="GET",
+            url=f"{self._server_url}/api/admin/install_checks/dpdk?fresh=1",
+            timeout=120,
+        )
+        w.done.connect(
+            lambda data, err: self._on_install_checks(data, err, next_step))
+        self._workers.append(w)
+        w.start()
+
+    def _on_install_checks(self, data, err, next_step: str) -> None:
+        found = install_checks(data, err)
+        if found and not found.get("can_start"):
+            self._offer_again(checks_html(found, self))
+            self._run_btn.setText("Check again")
+            return
+        self._detail.setText(next_step + (
+            "<br><br>" + checks_html(found, self) if found else ""))
+        self._run_btn.setEnabled(True)
 
     # ─────────────────────────────── action execution
 
@@ -984,7 +1016,8 @@ class MakeDpdkReadyDialog(QDialog):
                 "what is installed.",
             )
         else:
-            row.set_state("fail", f"install_dpdk.sh exit {rc}")
+            reason = install_reason(data.get("log"))
+            row.set_state("fail", reason[:120] or f"install_dpdk.sh exit {rc}")
             # v0.5.20: render the log tail inline in the detail pane
             # so the operator sees the actual failure reason without
             # ssh-ing to the server. The server's response already
@@ -1009,14 +1042,18 @@ class MakeDpdkReadyDialog(QDialog):
                 )
                 + "</pre>"
             )
+            # The installer says why in its last line. Older ones don't.
+            causes = "" if reason else (
+                "<br><b>Common causes:</b> apt timeout, network "
+                "unreachable during DPDK source clone, missing dev "
+                "packages, libpcap-dev/libnuma-dev not installed.")
             self._detail.setText(
-                colored("bad", f"<b>install_dpdk.sh exited with code "
-                               f"{rc}.</b>", self)
+                colored("bad", f"<b>DPDK was not installed.</b> "
+                               f"{html.escape(reason)}" if reason else
+                        f"<b>install_dpdk.sh exited with code {rc}.</b>",
+                        self)
                 + f"<br><b>Log file on server:</b> "
-                f"<code>{log_path}</code>"
-                f"<br><b>Common causes:</b> apt timeout, network "
-                f"unreachable during DPDK source clone, missing dev "
-                f"packages, libpcap-dev/libnuma-dev not installed."
+                f"<code>{log_path}</code>{causes}"
                 f"<br><br><b>Last {len(tail_lines)} log lines:</b>"
                 f"{tail_html}"
                 f"<p>Click <b>Retry</b> after fixing, or ssh to the "

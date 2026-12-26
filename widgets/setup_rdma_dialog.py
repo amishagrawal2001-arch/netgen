@@ -26,8 +26,11 @@ from PyQt5.QtWidgets import (
 )
 
 from traffic_client.dpdk_menu_actions import _DpdkApiWorker, short_error
-from utils.dpdk_orchestrator import install_error
+from utils.dpdk_orchestrator import (
+    install_checks, install_error, install_reason,
+)
 from utils.server_errors import body_reason, response_reason
+from widgets.dpdk_cards import checks_html
 
 
 class _InstallRdmaWorker(QThread):
@@ -93,35 +96,35 @@ class SetupRdmaDialog(QDialog):
         self._following = ""        # the status line while the install runs
         self._poll_timer = None
         self._install_finished = False
+        self._again = False         # the button checks again
+        self._check_worker = None
+        self._checked = False       # the first look starts with the window
 
         v = QVBoxLayout(self)
 
         intro = QLabel(
-            "<b>Setup RDMA</b><br><br>"
-            "Installs the full RDMA stack on <b>" + self._short_host() + "</b>:"
+            "<b>Setup RDMA</b> on <b>" + self._short_host() + "</b>"
             "<ul>"
-            "<li><b>Userspace libs</b> — <code>libibverbs-dev</code>, "
-            "<code>librdmacm-dev</code>, <code>libibmad-dev</code>, "
+            "<li><b>For RDMA tests:</b> <code>rdma-core</code>, "
+            "<code>ibverbs-utils</code>, <code>perftest</code> (ib_send_bw, "
+            "ib_read_bw, ib_write_bw)</li>"
+            "<li><b>For DPDK with NVIDIA/Mellanox cards:</b> "
+            "<code>libibverbs-dev</code>, <code>librdmacm-dev</code> (from "
+            "old package sources also <code>libmlx5-dev</code>, "
+            "<code>libmlx4-dev</code>)</li>"
+            "<li><b>Extras:</b> <code>rdmacm-utils</code> (rping), "
+            "<code>numactl</code>, <code>infiniband-diags</code>, "
+            "<code>python3-pyverbs</code>, <code>mstflint</code>, "
+            "<code>opensm</code> (stays turned off; one that is there already "
+            "stays as it is), <code>libibmad-dev</code>, "
             "<code>libibumad-dev</code>, <code>libibnetdisc-dev</code></li>"
-            "<li><b>Stack</b> — <code>rdma-core</code></li>"
-            "<li><b>Test tools</b> — <code>perftest</code> (ib_send_bw / "
-            "read_bw / write_bw), <code>numactl</code>, <code>rdmacm-utils</code> "
-            "(rping / ucmatose)</li>"
-            "<li><b>Utilities</b> — <code>ibverbs-utils</code>, "
-            "<code>infiniband-diags</code></li>"
-            "<li><b>Python bindings</b> — <code>python3-pyverbs</code></li>"
-            "<li><b>Subnet manager</b> — <code>opensm</code> "
-            "(installed disabled — enable manually if your IB fabric needs it; "
-            "one that is there already stays as it is)</li>"
-            "<li><b>Firmware tools</b> — <code>mstflint</code></li>"
-            "<li><b>Mellanox dev headers</b> — <code>libmlx5-dev</code> "
-            "(ConnectX-4+), <code>libmlx4-dev</code> (ConnectX-3) — "
-            "optional, may fail without MOFED repo</li>"
+            "<li><b>Kernel modules</b>, also after a reboot: "
+            "<code>ib_uverbs</code>, <code>rdma_cm</code>, "
+            "<code>rdma_ucm</code>, <code>ib_umad</code>, "
+            "<code>iw_cm</code></li>"
             "</ul>"
-            "Loads kernel modules <code>ib_uverbs</code>, <code>rdma_cm</code>, "
-            "<code>rdma_ucm</code>, <code>ib_umad</code>, <code>iw_cm</code> "
-            "and persists them across reboots.<br><br>"
-            "<i>Typical duration: 1-2 minutes.</i>"
+            "Other software of the server is not replaced or removed. This "
+            "takes 1 to 3 minutes. The server is checked first."
         )
         intro.setWordWrap(True)
         intro.setTextFormat(Qt.RichText)
@@ -160,13 +163,51 @@ class SetupRdmaDialog(QDialog):
         except Exception:
             return self.server_url
 
+    def showEvent(self, ev) -> None:
+        super().showEvent(ev)
+        if not self._checked:
+            self._check()
+
+    def _check(self) -> None:
+        """Ask the server whether the tools can be installed there. Nothing
+        starts before the user has seen the answer."""
+        self._checked = True
+        self._again = False
+        self.install_btn.setEnabled(False)
+        self.status_label.setText(
+            "Checking the server: internet, packages, disk space, cards…")
+        self._check_worker = _DpdkApiWorker(
+            "GET", f"{self.server_url}/api/admin/install_checks/rdma?fresh=1",
+            timeout=120)
+        self._check_worker.done.connect(self._on_checks)
+        self._check_worker.start()
+
+    def _on_checks(self, data, err) -> None:
+        self._check_worker = None
+        found = install_checks(data, err)
+        self.install_btn.setEnabled(True)
+        if found is None:       # an older server, its installer finds out
+            self.status_label.setText("Ready to install.")
+            return
+        self.log_view.setLineWrapMode(QTextEdit.WidgetWidth)
+        self.log_view.setHtml(checks_html(found, self))
+        self._again = not found.get("can_start")
+        self.install_btn.setText("Check again" if self._again else "Install")
+        self.status_label.setText(
+            "Fix this on the server, then check again." if self._again else
+            "Ready to install.")
+
     def _on_install_clicked(self) -> None:
         if self._worker and self._worker.isRunning():
+            return
+        if self._again:
+            self._check()
             return
         self.install_btn.setEnabled(False)
         self.progress.setVisible(True)
         self.status_label.setText("POSTing /api/admin/install_rdma...")
         self.log_view.clear()
+        self.log_view.setLineWrapMode(QTextEdit.NoWrap)
 
         # Never a child of the window: closing it would destroy a thread that
         # still runs, and Qt ends the client for that.
@@ -249,14 +290,17 @@ class SetupRdmaDialog(QDialog):
                 self._poll_timer.stop()
             self.progress.setVisible(False)
             rc = body.get("return_code")
+            reason = install_reason(log_text, "RDMA")
             if rc == 0:
                 self.status_label.setText(
+                    f"✓ RDMA install complete. {reason}" if reason else
                     "✓ RDMA install complete. Review the ibv_devices output above."
                 )
                 self.install_btn.setText("Re-install")
                 self.install_btn.setEnabled(True)
             else:
                 self.status_label.setText(
+                    f"✗ RDMA is not ready. {reason}" if reason else
                     f"✗ install_rdma.sh exited rc={rc}. See log above for the failing step."
                 )
                 self.install_btn.setEnabled(True)
@@ -267,7 +311,8 @@ class SetupRdmaDialog(QDialog):
         if self._poll_timer:
             self._poll_timer.stop()
         for signal in (self._worker and self._worker.started_ok,
-                       self._log_worker and self._log_worker.done):
+                       self._log_worker and self._log_worker.done,
+                       self._check_worker and self._check_worker.done):
             try:
                 if signal:
                     signal.disconnect()

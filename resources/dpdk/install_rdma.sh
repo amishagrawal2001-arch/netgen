@@ -16,14 +16,17 @@
 #     shouldn't have to invoke the multi-step DPDK build.
 #
 # What this script does:
-#   1. Verify root
-#   2. apt-install RDMA stack (libibverbs-dev, rdma-core, perftest,
-#      ibverbs-utils, infiniband-diags)
-#   3. apt-install Mellanox-specific libmlx5-dev in a SEPARATE batch
-#      (tolerated to fail on hosts without MOFED apt repo)
-#   4. Load kernel modules (ib_uverbs, rdma_cm, ib_umad)
-#   5. Enable + start rdma-core service if present
-#   6. Verify with `ibv_devices` (lists RDMA-capable interfaces)
+#   1. Installs the RDMA packages (rdma-core, perftest, ibverbs-utils, the
+#      files that DPDK needs for NVIDIA cards, and some extras). It replaces and
+#      removes no other software of the server.
+#   2. Loads the kernel modules, now and at every start
+#   3. Enables the rdma-core service if there is one
+#   4. Looks whether RDMA tests can run
+#
+# The last line of the output always says how it ended:
+#   RDMA-RESULT ok|failed reason=<one sentence>
+# "ok" can have a reason too: something that is still missing. Exit code 0: RDMA
+# tests can run; 1: they can't.
 #
 # What this script does NOT do:
 #   - Touch DPDK source / build / drivers (that's install_dpdk.sh)
@@ -31,18 +34,24 @@
 #   - Configure IOMMU (DPDK + VFIO concern)
 #
 # Invoked by:
-#   - GUI: Tools → RDMA → Setup RDMA... (POST /api/admin/install_rdma)
-#   - CLI: sudo install_rdma.sh [--auto]
+#   - admin console: Install RDMA tools; client: Tools → RDMA → Setup RDMA
+#     (POST /api/admin/install_rdma)
+#   - install_dpdk.sh, on a server with an NVIDIA/Mellanox card
+#   - by hand: sudo install_rdma.sh [--auto]
 # =============================================================================
 
 set -euo pipefail
 
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
+# Colours only for a person at a terminal: in a log file they are noise.
+if [[ -t 1 ]]; then
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[1;33m'
+    BLUE='\033[0;34m'
+    NC='\033[0m'
+else
+    RED='' GREEN='' YELLOW='' BLUE='' NC=''
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -62,6 +71,21 @@ log_step() {
     echo -e "${BLUE}═══════════════════════════════════════════════════════════${NC}"
 }
 
+# Whatever happens, the last line says how it ended.
+RESULT_STATE="failed"
+RESULT_REASON="The RDMA install was stopped before its end."
+SAY_RESULT=0
+WORK=""
+on_exit() {
+    local rc=$?
+    if [[ -n "$WORK" ]]; then rm -rf "$WORK"; fi
+    if [[ $SAY_RESULT -eq 1 ]]; then
+        echo "RDMA-RESULT $RESULT_STATE reason=$(printf '%s' "$RESULT_REASON" | tr '\r\n\t' '   ')"
+    fi
+    exit "$rc"
+}
+trap on_exit EXIT
+
 # CLI flag parsing
 for arg in "$@"; do
     case "$arg" in
@@ -73,130 +97,85 @@ for arg in "$@"; do
     esac
 done
 
+SAY_RESULT=1
 # Step 0: root check
-if [[ $EUID -ne 0 ]]; then
-    log_error "This script must be run as root (use sudo)"
+if [[ "$(id -u)" -ne 0 ]]; then
+    RESULT_REASON="This script must be run as root (use sudo)."
+    log_error "$RESULT_REASON"
     exit 1
 fi
 
 # Step 1: distro check (we currently support apt-based hosts only)
 if ! command -v apt-get >/dev/null 2>&1; then
-    log_error "apt-get not found — this script supports Debian/Ubuntu only."
+    RESULT_REASON="netgen can install the RDMA tools only on Ubuntu and Debian (apt-get is missing here)."
+    log_error "$RESULT_REASON"
     log_error "On RHEL/CentOS/Fedora install manually:"
     log_error "  dnf install -y libibverbs-devel rdma-core perftest \\"
     log_error "                 libibverbs-utils infiniband-diags"
     exit 1
 fi
 
-log_step "Step 1: Install RDMA stack (apt)"
+# Packages must not open a dialog, and must not restart services of other
+# software on this server.
+export DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical
+export APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
 
-# v0.5.28: comprehensive RDMA dep coverage. Operator request after
-# v0.5.27 split: "make sure all the dependencies for rdma should
-# be taken care during Setup RDMA". The v0.5.27 minimum-viable list
-# missed several pieces that operators routinely need:
-#
-#   librdmacm-dev    — RDMA Connection Manager userspace headers.
-#                      perftest binaries link librdmacm at runtime;
-#                      the -dev variant lets the operator compile
-#                      their own RDMA-CM-using code.
-#   libibmad-dev     — InfiniBand MAD (Management Datagram) library.
-#                      Required by ibdiagnet + many infiniband-diags
-#                      utilities at compile time.
-#   libibumad-dev    — userspace MAD interface (paired with libibmad).
-#   libibnetdisc-dev — IB network discovery (used by ibnetdiscover,
-#                      iblinkinfo for fabric topology).
-#   rdmacm-utils     — rping / ucmatose / ucmd — RDMA-CM smoke test
-#                      utilities. Operator's first "does my RDMA
-#                      stack even work" tool, complementing
-#                      ibv_devices for IB verbs.
-#   python3-pyverbs  — Python ibv_* bindings. Used by some RDMA
-#                      diagnostic scripts and lets operators script
-#                      their own probes without writing C.
-#   opensm           — OpenSM subnet manager. REQUIRED on native
-#                      InfiniBand fabrics that don't have a
-#                      switch-managed SM. Harmless on RoCE-only
-#                      hosts (service stays disabled, no traffic).
-#                      We explicitly disable the service so the
-#                      install doesn't take over fabric management
-#                      from any existing SM. One that was there
-#                      before stays as it was.
-#   numactl          — binds a perftest worker to the CPU and the
-#                      memory next to its card.
-#   mstflint         — Mellanox firmware management tools (mstflint,
-#                      mstconfig, mstfwreset). Used to query NIC
-#                      firmware version, change port modes
-#                      (Ethernet ↔ InfiniBand), and apply firmware
-#                      updates. Operator-facing necessity on Mellanox
-#                      hardware.
-core_apt_cmd="DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    -o Dpkg::Options::=--force-confdef \
-    -o Dpkg::Options::=--force-confold \
-    -o APT::Sandbox::User=root \
-    --option Acquire::http::Timeout=30 \
-    libibverbs-dev \
-    librdmacm-dev \
-    libibmad-dev \
-    libibumad-dev \
-    libibnetdisc-dev \
-    rdma-core \
-    perftest \
-    numactl \
-    ibverbs-utils \
-    rdmacm-utils \
-    infiniband-diags \
-    python3-pyverbs \
-    opensm \
-    mstflint"
+log_step "RDMA, part 1 of 4: Packages"
 
-# Mellanox-only — may fail on hosts without MOFED. Failure here is
-# logged but doesn't fail the script: hosts without Mellanox NICs
-# don't need it, and hosts WITH Mellanox NICs but no MOFED repo
-# might already have a working Mellanox stack via in-kernel mlx5.
-#
-# v0.5.28: added libmlx4-dev for ConnectX-3 / ConnectX-2 hardware.
-# libmlx5-dev only covers ConnectX-4 and newer. Operators with
-# older Mellanox NICs (still common in lab gear from the 2014-2018
-# era) need the mlx4 headers separately.
-mlx5_apt_cmd="DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    -o Dpkg::Options::=--force-confdef \
-    -o Dpkg::Options::=--force-confold \
-    -o APT::Sandbox::User=root \
-    --fix-missing \
-    libmlx5-dev \
-    libmlx4-dev"
+# RDMA tests need these.
+needed_packages="rdma-core ibverbs-utils perftest"
+# DPDK needs these to be built for an NVIDIA/Mellanox card.
+dpdk_packages="libibverbs-dev librdmacm-dev"
+# Good to have:
+#   rdmacm-utils     — rping, ucmatose: does RDMA work at all?
+#   numactl          — binds a test program to the CPU next to its card
+#   infiniband-diags — ibstat, ibportstate, iblinkinfo
+#   libib*-dev       — to build tools of one's own
+#   python3-pyverbs  — RDMA from Python scripts
+#   opensm           — InfiniBand subnet manager. For an InfiniBand network
+#                      without one in its switches. Installed but turned off;
+#                      one that was here before stays as it was.
+#   mstflint         — firmware tools for NVIDIA/Mellanox cards
+extra_packages="rdmacm-utils numactl infiniband-diags libibumad-dev libibmad-dev libibnetdisc-dev python3-pyverbs opensm mstflint"
+core_packages="$needed_packages $dpdk_packages $extra_packages"
 
-log_info "Updating apt index..."
-# v0.5.31: -o APT::Sandbox::User=root — see comment block above
-# core_apt_cmd. Required when invoked from netgen-server.service
-# (systemd RestrictSUIDSGID blocks apt's _apt-user privilege drop).
-# v0.5.369 (audit rdma-install-must-not-fail): tee update output to
-# /tmp so we can detect broken external repos below (NO_PUBKEY,
-# 404, "no longer signed") and warn the operator specifically.
+# v0.5.31: APT::Sandbox::User=root is needed when this runs from
+# netgen-server.service (systemd blocks apt's change to its _apt user).
+# --no-remove: apt stops rather than take a package away. --fix-missing: one
+# file that can't be had must not stop the rest.
+apt_quiet="-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 -o DPkg::Lock::Timeout=600"
+core_apt_cmd="DEBIAN_FRONTEND=noninteractive apt-get install -y $apt_quiet --no-remove --fix-missing"
+
+# NVIDIA's package source can have another version than the one that is
+# installed here: its files then give 404, or would replace the network software
+# in use. install_checks.py knows where NVIDIA keeps the version that fits.
+WORK="$(mktemp -d)"
+ask_checks() {
+    python3 "$SCRIPT_DIR/install_checks.py" "$@" 2>/dev/null || true
+}
+APT_SOURCES=""
+while IFS= read -r line; do
+    case "$line" in
+        "SAY "*)     log_info "${line#SAY }" ;;
+        "OPTIONS "*) APT_SOURCES="${line#OPTIONS }" ;;
+    esac
+done < <(ask_checks sources "$WORK")
+
+RDMA_APT_LOG=/tmp/rdma_deps_install.log
 APT_UPDATE_LOG=/tmp/rdma_apt_update.log
+log_info "Updating the package lists (the apt log is $RDMA_APT_LOG)..."
+# v0.5.369 (audit rdma-install-must-not-fail): one broken package source must
+# not stop the install. The other sources still work.
 set +e
-apt-get update -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 2>&1 | tee "$APT_UPDATE_LOG" | tail -3
-_apt_update_rc=${PIPESTATUS[0]}
+# shellcheck disable=SC2086
+apt-get update -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 $APT_SOURCES >"$APT_UPDATE_LOG" 2>&1
+_apt_update_rc=$?
 set -e
+tail -3 "$APT_UPDATE_LOG"
 if [[ $_apt_update_rc -ne 0 ]]; then
-    log_warning "apt-get update failed (rc=$_apt_update_rc) — continuing with cached index"
-fi
-
-# v0.5.369 (audit rdma-install-must-not-fail): surface stale/
-# broken external apt repos. Operator on svl-d-ai-srv04 2026-09-20
-# hit the Mellanox DOCA repo with an expired GPG key + 404s on
-# aux package .debs; the pre-fix flow bailed at Step 1 with exit
-# 2 even though rdma-core (the only essential) was installed.
-if [[ -f "$APT_UPDATE_LOG" ]] && \
-       grep -qE 'NO_PUBKEY|no longer signed|404 +Not Found' "$APT_UPDATE_LOG" 2>/dev/null; then
-    log_warning "Detected broken external apt repo(s):"
-    grep -E 'NO_PUBKEY|no longer signed|404 +Not Found' "$APT_UPDATE_LOG" 2>/dev/null | \
-        head -5 | sed 's/^/  /' | while IFS= read -r _line; do
-            log_warning "$_line"
-        done
-    log_warning "Install will proceed with --fix-missing so 404 fetches are skipped."
-    log_warning "To silence future warnings, fix the repo's GPG key or disable it:"
-    log_warning "  grep -rl <domain> /etc/apt/sources.list.d/"
-    log_warning "  sudo mv <file>.list <file>.list.disabled"
+    log_warning "Not every package source of this server works. Going on with the others."
+    # v0.5.369 (audit rdma-install-must-not-fail): say which one.
+    { grep -E 'NO_PUBKEY|no longer signed|404 +Not Found|^E: ' "$APT_UPDATE_LOG" || true; } | sort -u | head -5
 fi
 
 # An InfiniBand network can depend on the opensm of this server.
@@ -206,93 +185,48 @@ if systemctl list-unit-files 2>/dev/null | grep -q '^opensm\.service' || \
     opensm_was_there=1
 fi
 
-log_info "Installing core RDMA packages..."
-log_info "  libibverbs-dev   — InfiniBand verbs library"
-log_info "  librdmacm-dev    — RDMA Connection Manager library"
-log_info "  libibmad-dev     — InfiniBand MAD library (mgmt datagrams)"
-log_info "  libibumad-dev    — Userspace MAD interface"
-log_info "  libibnetdisc-dev — IB network discovery (fabric topology)"
-log_info "  rdma-core        — Userspace RDMA stack (ib_uverbs etc.)"
-log_info "  perftest         — RDMA perf tools (ib_send_bw / read_bw / write_bw)"
-log_info "  numactl          — binds test programs to CPUs and memory"
-log_info "  rdmacm-utils     — rping / ucmatose (RDMA-CM smoke tests)"
-log_info "  ibverbs-utils    — ibv_devices, ibv_devinfo, ibv_rc_pingpong"
-log_info "  infiniband-diags — ibstat, ibportstate, iblinkinfo"
-log_info "  python3-pyverbs  — Python ibv_* bindings (diagnostic scripting)"
-log_info "  opensm           — InfiniBand subnet manager (disabled by default)"
-log_info "  mstflint         — Mellanox firmware tools (mstflint, mstconfig)"
-
-# v0.5.55 (audit H7): mirror the install_dpdk.sh v0.5.30 lesson —
-# preserve apt output to a file so the wizard / operator can grep
-# the actual failure. Pre-fix the `2>&1` went to terminal only;
-# the operator saw "exit 2" with no log to dig in.
-RDMA_APT_LOG=/tmp/rdma_deps_install.log
-log_info "apt log will be saved to: $RDMA_APT_LOG"
-
-# v0.5.369 (audit rdma-install-must-not-fail): three-tier install
-# so a stale external repo (Mellanox DOCA on srv04, expired GPG
-# key + 404 aux .debs) cannot block the essential rdma-core
-# package. rdma-core is the ONLY hard requirement — it ships the
-# kernel modules Step 2 loads (ib_uverbs, ib_umad, rdma_cm,
-# rdma_ucm, iw_cm). Everything else is nice-to-have userspace
-# tooling.
-#
-#   Tier 1: full batch with --fix-missing (skips unfetchable pkgs)
-#   Tier 2: per-package retry for the essentials only
-#   Tier 3: dpkg-query post-check; if rdma-core is installed,
-#           declare Step 1 done regardless of aux package status.
-#
-# All three tiers run under `set +e` so a non-zero apt exit
-# doesn't abort the script (pre-fix `set -euo pipefail` at L38
-# turned any pkg fetch 404 into an immediate exit).
-core_apt_cmd_fix="${core_apt_cmd} --fix-missing"
-
-set +e
-(umask 077 && eval "$core_apt_cmd_fix" 2>&1 | tee "$RDMA_APT_LOG")
-_core_rc=${PIPESTATUS[0]}
-set -e
-
-if [[ $_core_rc -ne 0 ]]; then
-    log_warning "Batched core install returned rc=$_core_rc — retrying essentials individually"
-    # Per-package fallback so one bad .deb doesn't block the rest.
-    # Focused on the essentials the modprobe + module-persist steps
-    # depend on. If the operator loses ibverbs-utils / perftest to
-    # a broken repo they can still load kernel modules, still run
-    # any Mellanox in-kernel driver, and the admin console will
-    # still surface which utilities are missing.
-    for pkg in rdma-core libibverbs-dev librdmacm-dev perftest numactl rdmacm-utils; do
-        set +e
-        DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            -o Dpkg::Options::=--force-confdef \
-            -o Dpkg::Options::=--force-confold \
-            -o APT::Sandbox::User=root \
-            --fix-missing --no-install-recommends \
-            "$pkg" 2>&1 | tee -a "$RDMA_APT_LOG"
-        _pkg_rc=${PIPESTATUS[0]}
-        set -e
-        if [[ $_pkg_rc -eq 0 ]]; then
-            log_success "$pkg installed (or already at latest)"
-        else
-            log_warning "$pkg install returned rc=$_pkg_rc (see $RDMA_APT_LOG)"
-        fi
-    done
+# Which packages are missing, and which of them can be installed without
+# replacing or removing other software?
+WANTED=""
+LEFT_OUT=""
+answer="$(ask_checks packages "$WORK")"
+if [[ "$answer" == INSTALL* ]]; then
+    while IFS= read -r line; do
+        case "$line" in
+            "INSTALL "*) WANTED="${line#INSTALL }" ;;
+            "LEAVE "*)
+                LEFT_OUT="$LEFT_OUT${line#LEAVE }"$'\n'
+                line="${line#LEAVE }"
+                log_warning "${line%% *} can't be installed: ${line#* }" ;;
+        esac
+    done <<< "$answer"
+else
+    WANTED="$core_packages"
 fi
 
-# Post-condition: rdma-core is the only true essential. Any other
-# package (ibverbs-utils, infiniband-diags, python3-pyverbs,
-# mstflint, opensm) can be missing — Step 2 modprobe + kernel
-# functionality doesn't need them.
-if dpkg-query -W -f='${Status}\n' rdma-core 2>/dev/null | \
-       grep -q '^install ok installed'; then
-    log_success "Core RDMA stack installed (log: $RDMA_APT_LOG)."
+if [[ -z "$WANTED" ]]; then
+    log_success "Nothing to install"
+    : > "$RDMA_APT_LOG"
 else
-    log_warning "rdma-core not installed after all fallbacks — Step 2 modprobe may fail."
-    log_warning "Broken external apt repo is the likely cause."
-    log_warning "Recovery:"
-    log_warning "  1) grep -rl <domain> /etc/apt/sources.list.d/"
-    log_warning "  2) sudo mv <file>.list <file>.list.disabled"
-    log_warning "  3) sudo apt-get update && retry Install RDMA"
-    log_warning "Continuing anyway — modules may already be present in kernel."
+    log_info "Installing: $WANTED"
+    # v0.5.369 (audit rdma-install-must-not-fail): all at once, else one by
+    # one, so that one bad package can't stop the others.
+    set +e
+    (umask 077 && eval "$core_apt_cmd $APT_SOURCES $WANTED" 2>&1 </dev/null | tee "$RDMA_APT_LOG"; exit "${PIPESTATUS[0]}")
+    _core_rc=$?
+    set -e
+    if [[ $_core_rc -ne 0 ]]; then
+        log_warning "Not everything could be installed at once. Trying the packages one by one..."
+        for pkg in $WANTED; do
+            set +e
+            eval "$core_apt_cmd $APT_SOURCES --no-install-recommends $pkg" 2>&1 </dev/null | tee -a "$RDMA_APT_LOG"
+            _pkg_rc=${PIPESTATUS[0]}
+            set -e
+            if [[ $_pkg_rc -ne 0 ]]; then
+                log_warning "$pkg could not be installed (see $RDMA_APT_LOG)"
+            fi
+        done
+    fi
 fi
 
 # v0.5.28: opensm ships with an enabled-by-default service on some
@@ -312,26 +246,21 @@ elif systemctl list-unit-files 2>/dev/null | grep -q '^opensm\.service'; then
     fi
 fi
 
-# Mellanox-specific
-# v0.5.369 (audit rdma-install-must-not-fail): also wrapped in
-# `set +e` — Mellanox userspace headers are optional; failure
-# here MUST not abort the script.
-log_info "Installing Mellanox-specific libmlx5-dev (optional)..."
-set +e
-eval "$mlx5_apt_cmd" 2>&1
-_mlx5_rc=$?
-set -e
-if [[ $_mlx5_rc -eq 0 ]]; then
-    log_success "libmlx5-dev installed."
-else
-    log_warning "libmlx5-dev install failed (likely no MOFED apt repo)."
-    log_warning "If you have Mellanox NICs and want full PMD support, install"
-    log_warning "the Mellanox OFED bundle separately. Continuing — in-kernel"
-    log_warning "mlx5 still works without libmlx5-dev for basic ib_verbs use."
+# Since rdma-core 15 the files for NVIDIA/Mellanox cards are in libibverbs-dev.
+# Older NVIDIA package sources have them in packages of their own.
+mlx5_apt_cmd="$core_apt_cmd $APT_SOURCES libmlx5-dev libmlx4-dev"
+if [[ ! -f /usr/include/infiniband/mlx5dv.h ]] && \
+        apt-cache policy libmlx5-dev 2>/dev/null | grep -q 'Candidate: [0-9]'; then
+    # v0.5.369 (audit rdma-install-must-not-fail): only good to have.
+    if eval "$mlx5_apt_cmd" 2>&1 </dev/null; then
+        log_success "libmlx5-dev installed."
+    else
+        log_warning "libmlx5-dev install failed. RDMA tests work without it."
+    fi
 fi
 
 # Step 2: load kernel modules
-log_step "Step 2: Load RDMA kernel modules"
+log_step "RDMA, part 2 of 4: Kernel modules"
 
 # v0.5.28: expanded kernel module list.
 #   ib_uverbs  — userspace verbs interface (libibverbs needs this)
@@ -351,7 +280,7 @@ rdma_modules=("ib_uverbs" "rdma_cm" "rdma_ucm" "ib_umad" "iw_cm")
 _mods_loaded=0
 _mods_total=${#rdma_modules[@]}
 for mod in "${rdma_modules[@]}"; do
-    if lsmod | awk '{print $1}' | grep -qx "$mod"; then
+    if lsmod 2>/dev/null | awk '{print $1}' | grep -qx "$mod"; then
         log_success "$mod already loaded"
         _mods_loaded=$((_mods_loaded + 1))
     elif modprobe "$mod" 2>/dev/null; then
@@ -383,14 +312,18 @@ current_content=""
 [[ -f "$modules_load_file" ]] && current_content=$(cat "$modules_load_file" 2>/dev/null || true)
 if [[ "$desired_content" != "$current_content" ]]; then
     log_info "Updating $modules_load_file with current RDMA module set"
-    printf '%s\n' "$desired_content" > "$modules_load_file"
-    log_success "Wrote $modules_load_file"
+    if mkdir -p "${modules_load_file%/*}" 2>/dev/null && \
+            { printf '%s\n' "$desired_content" > "$modules_load_file"; } 2>/dev/null; then
+        log_success "Wrote $modules_load_file"
+    else
+        log_warning "Could not write $modules_load_file. After a reboot the modules have to be loaded again."
+    fi
 else
     log_info "$modules_load_file already matches current module set"
 fi
 
 # Step 3: enable rdma-core service
-log_step "Step 3: Enable rdma-core service"
+log_step "RDMA, part 3 of 4: Service"
 
 if systemctl list-unit-files 2>/dev/null | grep -q '^rdma-hw\.target'; then
     if systemctl enable rdma-hw.target 2>&1 | tail -3; then
@@ -410,61 +343,53 @@ else
 fi
 
 # Step 4: verify
-log_step "Step 4: Verify RDMA stack"
+log_step "RDMA, part 4 of 4: Check"
 
-# v0.5.369 (audit rdma-install-must-not-fail): ibv_devices missing
-# is now a warning, not an exit. Pre-fix `exit 3` here bit any
-# operator whose external repo 404'd ibverbs-utils — script died
-# even though the kernel modules Step 2 loaded ARE the actual
-# RDMA plane. Downgrade + continue.
-if ! command -v ibv_devices >/dev/null 2>&1; then
-    log_warning "ibv_devices not on PATH — ibverbs-utils probably 404'd during install."
-    log_warning "Kernel modules loaded above still provide the RDMA plane."
-    log_warning "Install ibverbs-utils separately to enable this diagnostic:"
-    log_warning "  sudo apt-get install -y --fix-missing ibverbs-utils"
-else
-    log_info "Detected RDMA devices:"
-    set +e
-    ibv_devices 2>&1 | tee /tmp/netgen_ibv_devices.log
-    _ibv_rc=${PIPESTATUS[0]}
-    set -e
-    if [[ $_ibv_rc -eq 0 ]]; then
-        dev_count=$(ibv_devices 2>/dev/null | awk 'NR>2 && /[a-z_]/' | wc -l | tr -d ' ')
-        if [[ "$dev_count" -gt 0 ]]; then
-            log_success "Found $dev_count RDMA device(s). Stack is functional."
-        else
-            log_warning "No RDMA devices detected. This is expected if:"
-            log_warning "  - No RDMA-capable hardware is present"
-            log_warning "  - Mellanox NICs need MOFED + Mellanox firmware bound to interfaces"
-            log_warning "  - Soft RoCE (rxe) is not yet configured"
-            log_warning "Run \`lspci | grep -i mellanox\` to check for hardware."
-        fi
+if command -v ibv_devices >/dev/null 2>&1; then
+    log_info "RDMA devices of this server:"
+    # Only a look: it can fail on a server without a card.
+    ibv_devices 2>&1 || log_warning "ibv_devices could not list them"
+    dev_count=$({ ibv_devices 2>/dev/null || true; } | awk 'NR>2 && /[a-z_]/' | wc -l | tr -d ' ')
+    if [[ "$dev_count" -gt 0 ]]; then
+        log_success "Found $dev_count RDMA device(s)."
     else
-        log_warning "ibv_devices returned nonzero — RDMA kernel state may be incomplete."
+        log_warning "No RDMA device was found. The server has no card for RDMA, or its driver is not loaded."
     fi
 fi
 
-if command -v perftest >/dev/null 2>&1 || command -v ib_send_bw >/dev/null 2>&1; then
-    log_success "perftest tools available (ib_send_bw / ib_read_bw / ib_write_bw)"
-else
-    log_warning "perftest binaries not on PATH — netgen RDMA tests will fail"
+# Why a package is missing, from the check before the install.
+why_left_out() {
+    local why
+    why="$(printf '%s' "$LEFT_OUT" | sed -n "s/^$1 //p" | head -1)"
+    echo "${why:-see the apt log $RDMA_APT_LOG}"
+}
+
+# v0.5.369 (audit rdma-install-must-not-fail): the install goes on whatever is
+# missing. But what counts is what is here now, and the user has to be told.
+lost=""
+command -v ibv_devices >/dev/null 2>&1 || lost="$lost ibverbs-utils"
+command -v ib_send_bw >/dev/null 2>&1 || lost="$lost perftest"
+if [[ -n "$lost" ]]; then
+    RESULT_REASON="Not installed:"
+    for pkg in $lost; do
+        RESULT_REASON="$RESULT_REASON $pkg ($(why_left_out "$pkg")),"
+    done
+    RESULT_REASON="${RESULT_REASON%,}. RDMA tests can't run without it."
+    log_step "RDMA Is Not Ready"
+    log_info "Kernel modules: ${_mods_loaded}/${_mods_total} loaded"
+    log_error "$RESULT_REASON"
+    exit 1
 fi
 
-log_step "RDMA install complete"
-# v0.5.369 (audit rdma-install-must-not-fail): final summary so
-# the admin console's log stream renders "N/M modules loaded"
-# even when Step 1 hit --fix-missing skips. Operator can see at
-# a glance whether the essential plane is up.
-if [[ "${_mods_loaded:-0}" -eq "${_mods_total:-5}" ]]; then
-    log_success "Summary: ${_mods_loaded}/${_mods_total} RDMA kernel modules loaded — plane is up."
-else
-    log_warning "Summary: ${_mods_loaded:-0}/${_mods_total:-5} RDMA kernel modules loaded"
-    log_warning "         — some modules missing; check log above."
+RESULT_STATE="ok"
+RESULT_REASON=""
+if [[ ! -f /usr/include/infiniband/verbs.h || ! -f /usr/include/rdma/rdma_cma.h ]]; then
+    RESULT_REASON="RDMA tests can run. DPDK can't be built for NVIDIA cards yet: libibverbs-dev is missing ($(why_left_out libibverbs-dev))."
+elif [[ ${_mods_loaded} -lt ${_mods_total} ]]; then
+    RESULT_REASON="The tools are installed, but the kernel of this server has not all RDMA modules (${_mods_loaded} of ${_mods_total}). On cloud images they are in the package linux-modules-extra-$(uname -r)."
 fi
-log_success "Next: use the Tools → RDMA → Blast a RDMA Flow... wizard in netgen,"
-log_success "or run ibv_rc_pingpong / ib_send_bw manually to validate."
-log_info ""
-log_info "Note: DPDK Mellanox PMD support (drivers/net/mlx5) ALSO requires this"
-log_info "RDMA stack. If you intend to use DPDK with Mellanox NICs, run this"
-log_info "BEFORE Setup DPDK so the mlx5 PMD picks up libibverbs at build time."
+log_step "RDMA Is Ready"
+log_success "The test tools are installed (ib_send_bw, ib_write_bw, ib_read_bw)."
+log_info "Kernel modules: ${_mods_loaded}/${_mods_total} loaded"
+if [[ -n "$RESULT_REASON" ]]; then log_warning "$RESULT_REASON"; fi
 exit 0
