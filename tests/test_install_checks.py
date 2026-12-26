@@ -36,6 +36,9 @@ class Server:
         self.effects = {}           # package: what apt says it would do
         self.sources = {UBUNTU: ""}     # address: what apt says about it
         self.gone = set()           # addresses that give 404
+        self.only_here = set()      # no source has the installed version
+        self.in_cache = set()       # packages whose file is still here
+        self.again_code = 0
         self.answers = {"archive.ubuntu.com:80", "dpdk.org:443",
                         "github.com:443"}
         self.no_modules = set()
@@ -119,7 +122,21 @@ class Server:
         if words[0] == "update":
             return self.update(cmd, sources, env)
         assert words[0] == "install" and "--print-uris" in cmd, cmd
+        if "--reinstall" in cmd:
+            return self.once_more(words[1:], sources)
         return self.plan(words[1:], sources)
+
+    def once_more(self, names, folder):
+        out = ""
+        for name, version in (n.split("=") for n in names):
+            assert self.installed[name] == version, "never another version"
+            if name in self.only_here:
+                out += (f"Reinstallation of {name} is not possible, it cannot "
+                        f"be downloaded.\n")
+            elif name not in self.in_cache:
+                out += (f"'{self.offers[name]}/{name}_{version}_amd64.deb' "
+                        f"{name}_{version}_amd64.deb 1000 SHA\n")
+        return self.again_code, out
 
     def used_sources(self, cmd):
         """The folder with sources that this apt command reads."""
@@ -331,6 +348,51 @@ def test_the_installer_gets_the_options(server, capsys):
     (server.root / "etc/apt/sources.list.d/doca.list").unlink()
     ic.main(["sources", str(server.tmp / "w2")])
     assert capsys.readouterr().out == ""
+
+
+def test_rdma_tools_can_be_installed_again(server, capsys):
+    """"also reinstall RDMA should also be there"."""
+    names = [*ic.RDMA_NEEDED, *ic.RDMA_FOR_DPDK, *ic.RDMA_EXTRAS]
+    server.installed.update({n: "1:2.0-1" for n in names})
+    server.in_cache = {"perftest"}
+    answer = ic.check("rdma", rebuild=True)
+    assert answer["can_start"]
+    row = rows(answer)["again"]
+    assert row["state"] == "ok" and row["text"].startswith("14 packages can be")
+    assert "again" not in rows(ic.check("rdma"))
+    # NVIDIA's own version is in none of the sources, or its file is gone.
+    server.only_here = {"rdma-core"}
+    server.gone = {f"{UBUNTU}/mstflint_1:2.0-1_amd64.deb"}
+    row = rows(ic.check("rdma", rebuild=True))["again"]
+    assert row["state"] == "note" and "12 packages can be" in row["text"]
+    assert "rdma-core (no package source has this version)" in row["text"]
+    assert "mstflint (archive.ubuntu.com no longer has this file)" in row["text"]
+    capsys.readouterr()
+    ic.main(["packages", str(server.tmp), "--again"])
+    said = capsys.readouterr().out.splitlines()
+    again = next(line for line in said if line.startswith("AGAIN ")).split()[1:]
+    assert len(again) == 12 and "perftest=1:2.0-1" in again
+    assert "KEEP rdma-core no package source has this version" in said
+    ic.main(["packages", str(server.tmp)])
+    assert "AGAIN" not in capsys.readouterr().out
+
+
+def test_nothing_can_be_installed_again(server):
+    server.installed.update({n: "9" for n in ic.RDMA_NEEDED})
+    server.only_here = set(ic.RDMA_NEEDED)
+    answer = ic.check("rdma", rebuild=True)
+    assert rows(answer)["again"]["state"] == "warn"
+    assert "only loads the kernel modules" in rows(answer)["again"]["text"]
+    server.again_code = 100
+    row = rows(ic.check("rdma", rebuild=True))["again"]
+    assert "No package can be installed again" in row["text"]
+
+
+def test_installing_again_needs_the_internet(server):
+    server.installed.update({n: "9" for n in ic.RDMA_NEEDED})
+    server.answers = set()
+    assert ic.check("rdma")["can_start"]
+    assert not ic.check("rdma", rebuild=True)["can_start"]
 
 
 def test_the_installer_gets_the_packages(server, capsys):

@@ -132,6 +132,73 @@ def test_the_old_package_for_nvidia_cards(rdma, offered, header, asked):
     assert any("libmlx5-dev" in c for c in installs(run)) is asked
 
 
+# ─── once more ───────────────────────────────────────────────────────────────
+
+def all_here(rdma):
+    rdma.have("perftest", "ibverbs-utils")
+    for name in ("infiniband/verbs.h", "infiniband/mlx5dv.h", "rdma/rdma_cma.h"):
+        rdma.write(f"usr/include/{name}", "")
+
+
+def test_the_packages_are_installed_again(rdma):
+    all_here(rdma)
+    rdma.set("checks_packages",
+             "INSTALL \nAGAIN rdma-core=50.0-2 perftest=24.01 numactl=2.0\n"
+             "KEEP mstflint no package source has this version\n")
+    run = rdma.run("--auto", "--reinstall")
+    assert run.rc == 0 and run.last == "RDMA-RESULT ok reason=", run
+    assert len(installs(run)) == 1, run
+    call = installs(run)[0]
+    assert packages(call) == ["rdma-core=50.0-2", "perftest=24.01", "numactl=2.0"]
+    # The same versions, nothing removed, a deleted settings file comes back,
+    # and a file that can't be had is an error.
+    for option in ("--reinstall", "--no-remove", "--force-confmiss",
+                   "--force-confold"):
+        assert option in call, call
+    assert "--fix-missing" not in call
+    assert "mstflint stays as it is: no package source has this version" in run.out
+    assert run.called("python3")[-1].endswith("--again")
+
+
+def test_only_when_it_was_asked_for(rdma):
+    all_here(rdma)
+    rdma.set("checks_packages", "INSTALL \nAGAIN perftest=24.01\n")
+    run = rdma.run("--auto")
+    assert run.rc == 0 and not any("--again" in c for c in run.called("python3"))
+
+
+def test_an_opensm_at_work_is_left_alone(rdma):
+    """It runs the InfiniBand network of this server."""
+    all_here(rdma)
+    rdma._tool(rdma.bin / "opensm", "")
+    rdma.set("checks_packages", "INSTALL \nAGAIN opensm=3.3 perftest=24.01\n")
+    run = rdma.run("--auto", "--reinstall")     # systemctl says "active"
+    assert [packages(c) for c in installs(run)] == [["perftest=24.01"]], run
+    rdma._tool(rdma.bin / "systemctl", '[ "$1" != is-active ]')
+    run = rdma.run("--auto", "--reinstall")
+    assert packages(installs(run)[-1]) == ["opensm=3.3", "perftest=24.01"]
+
+
+def test_one_that_can_not_be_installed_again_is_named(rdma):
+    all_here(rdma)
+    rdma.set("checks_packages", "INSTALL \nAGAIN rdma-core=50 perftest=24 numactl=2\n")
+    for name in ("perftest=24", "numactl=2"):
+        (rdma.state / "unavailable" / name).write_text("")
+    run = rdma.run("--auto", "--reinstall")
+    assert run.rc == 0, run
+    assert run.last == ("RDMA-RESULT ok reason=The RDMA tools work. Not "
+                        "installed again: perftest, numactl.")
+
+
+def test_no_package_can_be_installed_again(rdma):
+    all_here(rdma)
+    rdma.set("checks_packages", "INSTALL \nAGAIN \nKEEP perftest it is gone\n")
+    run = rdma.run("--auto", "--reinstall")
+    assert run.rc == 0 and installs(run) == [], run
+    assert "no package could be installed again. The log says why" in run.last
+    assert len(run.called("modprobe")) == len(MODULES)
+
+
 # ─── something goes wrong ────────────────────────────────────────────────────
 
 def test_one_package_that_is_gone_does_not_stop_the_others(rdma):

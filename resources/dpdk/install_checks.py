@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""What this server needs before DPDK or the RDMA tools can be installed.
+"""What this server needs before DPDK, the RDMA tools, Docker or Ollama can be
+installed.
 
 The admin console and the client show the answer before an install can start,
-and install_dpdk.sh and install_rdma.sh work with the same one. Nothing here
-changes the server: apt works on a temporary folder.
+and the installers work with the same one. Nothing here changes the server: apt
+works on a temporary folder.
 
-    python3 install_checks.py dpdk|rdma [--rebuild] [--json]
-        The list of checks. Exit code 0: the install can start.
+    python3 install_checks.py dpdk|rdma|docker|ollama [--rebuild] [--json]
+        The list of checks. Exit code 0: the install can start. --rebuild:
+        DPDK shall be built again, or the RDMA tools installed again.
     python3 install_checks.py sources DIR
         For the installers: options that make apt use the NVIDIA packages of
         the version that is installed here. DIR has to stay while they are used.
-    python3 install_checks.py packages DIR
+    python3 install_checks.py packages DIR [--again]
         For install_rdma.sh, after apt-get update: what can be installed.
+        --again: also what is here and can be installed once more.
+    python3 install_checks.py proxy
+        For install_tool.sh: the proxy of this server, if it has one.
 
 Runs with the Python of the server, without any package: 3.8 and newer.
 """
@@ -51,6 +56,11 @@ DPDK_NEEDED = ("build-essential", "meson", "ninja-build", "pkg-config",
 DPDK_ONLY_TO_BUILD_IT = ("libelf-dev", "python3-pyelftools")
 DPDK_SITES = ("dpdk.org:443", "github.com:443")
 DPDK_SOURCE = "/opt/dpdk-build"
+
+# Ollama comes from GitHub, its language model from its own site.
+OLLAMA_SITES = ("github.com:443", "release-assets.githubusercontent.com:443",
+                "registry.ollama.ai:443")
+OLLAMA_TOOLS = ("curl", "zstd")
 
 # Linux drivers of cards that DPDK works with while Linux keeps them.
 STAYS_WITH_LINUX = {"mlx4_core", "mlx5_core", "mana"}
@@ -115,7 +125,8 @@ def installed(names):
 def _here_without_package(name):
     """Some tools can also come from pip or from a hand-made install."""
     program = {"meson": "meson", "ninja-build": "ninja",
-               "pkg-config": "pkg-config", "git": "git"}.get(name)
+               "pkg-config": "pkg-config", "git": "git", "curl": "curl",
+               "zstd": "zstd"}.get(name)
     if program:
         return bool(shutil.which(program))
     if name == "python3-pyelftools":
@@ -626,6 +637,36 @@ def look_at(names, options, broken):
     return result
 
 
+def look_again(names, options, broken):
+    """Which of the installed packages can be installed once more, in the
+    version that is here: ({package: version}, {package: why not})."""
+    here = installed(names)
+    names = [n for n in names if n in here]
+    if not names:
+        return {}, {}
+    # With its version: else apt takes a newer one, and that can replace the
+    # network software of the card maker.
+    code, out = run(["apt-get", "install", "-y", "--reinstall", "--print-uris",
+                     "-o", "Debug::NoLocking=1", *options,
+                     *(f"{n}={here[n]}" for n in names)], 90)
+    if code != 0:
+        why = next((line[3:] for line in (out or "").splitlines()
+                    if line.startswith("E: ")), "apt can't do it")
+        return {}, dict.fromkeys(names, why)
+    lost = {n.split(":")[0]: "no package source has this version" for n in
+            re.findall(r"^Reinstallation of (\S+) is not possible", out, re.M)}
+    files = {url: url.rsplit("/", 1)[-1].split("_")[0] for url in
+             re.findall(r"^'([^']+)' \S+ \d+", out, re.M)}
+    for url, there in files_there(files).items():
+        # Not sure is good enough for a source that works.
+        if there is False or (there is None and _source_of(url, broken)):
+            host = site_of(url).split(":")[0]
+            lost[files[url]] = (f"{host} no longer has this file" if
+                                there is False else f"{host} does not deliver it")
+    return ({n: here[n] for n in names if n not in lost},
+            {n: why for n, why in lost.items() if n in here})
+
+
 # ─── the list of checks ──────────────────────────────────────────────────────
 
 class Checks:
@@ -890,21 +931,42 @@ def _apt_picture(folder, wanted):
         return broken, nvidia.result(), wrong
 
 
-def check_rdma(checks, folder):
+def _check_again(checks, options, broken):
+    """One row about the packages that a repair installs once more."""
+    good, lost = look_again([*RDMA_NEEDED, *RDMA_FOR_DPDK, *RDMA_EXTRAS],
+                            options, broken)
+    whys = {}
+    for name, why in lost.items():
+        whys.setdefault(why, []).append(name)
+    stay = "; ".join(f"{_sentence(names)} ({why})"
+                     for why, names in whys.items())
+    if good:
+        checks.add("again", "Install again", "note" if lost else "ok",
+                   f"{_count(len(good), 'package')} can be installed again, in "
+                   f"the version that is here."
+                   + (f" As they are: {stay}." if lost else ""))
+    elif lost:
+        checks.add("again", "Install again", "warn",
+                   f"No package can be installed again: {stay}. The install "
+                   f"only loads the kernel modules and checks the tools.")
+
+
+def check_rdma(checks, folder, again=False):
     needed = missing_of(RDMA_NEEDED)
     for_dpdk, extras = missing_of(RDMA_FOR_DPDK), missing_of(RDMA_EXTRAS)
     wanted = [*needed, *for_dpdk, *extras]
     _check_system(checks)
     sites = _package_sites()
     good = sites_that_answer({s for s in sites if s != "local"})
-    _check_internet(checks, sites, good, (), (), bool(needed))
+    _check_internet(checks, sites, good, (), (), bool(needed or again))
     if not good and "local" not in sites:
         if wanted and not needed:
             checks.add("packages", "Packages", "warn",
                        f"The test tools are here. Missing: "
                        f"{_sentence(for_dpdk + extras)}.")
     else:
-        broken, nvidia, wrong = _apt_picture(folder, wanted)
+        broken, nvidia, wrong = _apt_picture(folder, wanted or again)
+        options = nvidia["try"] if nvidia else ()
         if wrong:
             checks.add("packages", "Packages", "stop",
                        f"The package system of this server reports: {wrong}",
@@ -912,8 +974,10 @@ def check_rdma(checks, folder):
         else:
             result = _check_packages(
                 checks, "packages", "Packages", needed, for_dpdk + extras,
-                nvidia["try"] if nvidia else (), broken,
+                options, broken,
                 "The test tools and all their packages are already here.")
+            if again:
+                _check_again(checks, options, broken)
             _check_sources(checks, broken, result["sources"], nvidia)
     _check_disk(checks, 200, ("/usr", "/var"))
 
@@ -1048,6 +1112,108 @@ def _check_dpdk_cards(checks, cards, no_dpdk_drivers):
                    "you want to use them with DPDK.")
 
 
+def _check_simple_packages(checks, folder, sites, good, name, packages, ready):
+    """The row about a few packages, when a package server answers."""
+    if packages and not good and "local" not in sites:
+        checks.add("packages", name, "stop",
+                   f"Missing, and no package server answers: "
+                   f"{_sentence(packages)}.")
+        return
+    broken, _, wrong = _apt_picture(folder, packages)
+    if wrong:
+        checks.add("packages", name, "stop",
+                   f"The package system of this server reports: {wrong}",
+                   "Run this on the server to see more: sudo apt-get update")
+        return
+    result = _check_packages(checks, "packages", name, packages, [], (),
+                             broken, ready)
+    _check_sources(checks, broken, result["sources"], None)
+
+
+def check_docker(checks, folder):
+    needed = [] if shutil.which("docker") else ["docker.io"]
+    _check_system(checks)
+    sites = _package_sites()
+    good = sites_that_answer({s for s in sites if s != "local"})
+    _check_internet(checks, sites, good, (), (), bool(needed))
+    if good or "local" in sites or not needed:
+        _check_simple_packages(checks, folder, sites, good, "Docker", needed,
+                               "Docker is already here.")
+        row = next(r for r in checks.rows if r["id"] == "packages")
+        if row["state"] == "stop" and "containerd.io" in row["text"]:
+            row["fix"] = ("This server has the containerd of Docker's own "
+                          "package source. Add Docker from there too: "
+                          "docs.docker.com/engine/install")
+    if shutil.which("kubelet"):
+        checks.add("kubernetes", "Kubernetes", "warn",
+                   "This server is part of a Kubernetes cluster. Docker adds "
+                   "its own firewall rules, which can cut off some pods.",
+                   "Ask who runs the cluster first.")
+    _check_disk(checks, 2048, ("/usr", "/var/lib"))
+    _check_busy(checks)
+
+
+def _has_nvidia_gpu():
+    for folder in glob.glob(_path("/sys/bus/pci/devices/*")):
+        try:
+            with open(os.path.join(folder, "vendor")) as v, \
+                    open(os.path.join(folder, "class")) as c:
+                if v.read().strip() == "0x10de" and \
+                        c.read().startswith("0x03"):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def check_ollama(checks, folder):
+    here = bool(shutil.which("ollama"))
+    _check_system(checks)
+    if os.uname().machine not in ("x86_64", "aarch64"):
+        checks.add("processor", "Processor", "stop",
+                   f"There is no Ollama for {os.uname().machine}.")
+    needed = [] if here else missing_of(OLLAMA_TOOLS)
+    sites = _package_sites() if needed else set()
+    proxy = {site_of(_apt_proxy_cached())} - {""}
+    from_here = proxy or set(OLLAMA_SITES[2:] if here else OLLAMA_SITES)
+    good = sites_that_answer({s for s in sites if s != "local"} | from_here)
+    silent = sorted(s.split(":")[0] for s in from_here - good)
+    if silent:
+        checks.add("internet", "Internet", "stop",
+                   f"No answer from {_sentence(silent)}. Ollama and its "
+                   f"language model come from there."
+                   if not proxy else
+                   f"The proxy of this server ({silent[0]}) does not answer.",
+                   "Give the server internet access, or set your proxy in "
+                   "/etc/apt/apt.conf.d, then check again.")
+    else:
+        checks.add("internet", "Internet", "ok", "Reachable. The sites that "
+                   "have Ollama and its language model answer." if not proxy
+                   else "Through the proxy of this server.")
+    if needed:
+        _check_simple_packages(checks, folder, sites, good & sites,
+                               "Tools for the download", needed, "")
+    # The download, what is in it, and the language model.
+    _check_disk(checks, 3072 if here else 8192,
+                ("/usr/share",) if here else
+                ("/usr/local", "/usr/share", "/var/tmp"))
+    info = dict(re.findall(r"^(\w+):\s+(\d+)", _read("/proc/meminfo"), re.M))
+    free = int(info.get("MemAvailable", 0)) // 1024
+    if free:
+        checks.add("memory", "Memory", "ok" if free >= 4096 else "warn",
+                   f"{_gb(free)} free." + ("" if free >= 4096 else
+                                           " The language model needs about 4 GB "
+                                           "while it answers."))
+    if _has_nvidia_gpu():
+        checks.add("gpu", "GPU", "ok", "An NVIDIA GPU is here. Ollama uses it "
+                   "when its driver is installed.")
+    else:
+        checks.add("gpu", "GPU", "note", "No NVIDIA GPU. The processor does the "
+                   "work: an answer can take a minute.")
+    if needed:
+        _check_busy(checks)
+
+
 def check(kind, rebuild=False, no_dpdk_drivers=()):
     """The answer for the console: {kind, can_start, summary, checks, ...}."""
     started = time.time()
@@ -1056,7 +1222,11 @@ def check(kind, rebuild=False, no_dpdk_drivers=()):
     folder = tempfile.mkdtemp(prefix="netgen_check_")
     try:
         if kind == "rdma":
-            check_rdma(checks, folder)
+            check_rdma(checks, folder, rebuild)
+        elif kind == "docker":
+            check_docker(checks, folder)
+        elif kind == "ollama":
+            check_ollama(checks, folder)
         else:
             check_dpdk(checks, folder, rebuild, no_dpdk_drivers)
     finally:
@@ -1084,9 +1254,10 @@ def tell_sources(folder):
     print("OPTIONS " + " ".join(nvidia["sources"]))
 
 
-def tell_packages(folder):
+def tell_packages(folder, again=False):
     """After apt-get update: INSTALL lists what is missing and can be had,
-    LEAVE says why something can't."""
+    LEAVE says why something can't. AGAIN and KEEP say the same of what is
+    here."""
     options = []
     parts = glob.glob(os.path.join(folder, "nvidia*", "parts"))
     for path in parts[-1:]:
@@ -1094,19 +1265,27 @@ def tell_packages(folder):
                    f"Dir::Etc::sourcelist={os.path.dirname(path)}/sources.list"]
     wanted = missing_of([*RDMA_NEEDED, *RDMA_FOR_DPDK, *RDMA_EXTRAS])
     broken = broken_sources(_update(os.path.join(folder, "check"), options,
-                                    True)[1]) if wanted else {}
+                                    True)[1]) if wanted or again else {}
     result = look_at(wanted, options, broken)
     print("INSTALL " + " ".join(n for n in wanted if n in result["ok"]))
     for name, why in result["not"].items():
         print(f"LEAVE {name} {why}")
+    if again:
+        good, lost = look_again([*RDMA_NEEDED, *RDMA_FOR_DPDK, *RDMA_EXTRAS],
+                                options, broken)
+        print("AGAIN " + " ".join(f"{n}={v}" for n, v in good.items()))
+        for name, why in lost.items():
+            print(f"KEEP {name} {why}")
 
 
 def main(args):
     if len(args) == 2 and args[0] == "sources":
         return tell_sources(args[1])
-    if len(args) == 2 and args[0] == "packages":
-        return tell_packages(args[1])
-    if not args or args[0] not in ("dpdk", "rdma"):
+    if len(args) in (2, 3) and args[0] == "packages":
+        return tell_packages(args[1], "--again" in args)
+    if args == ["proxy"]:
+        return print(_apt_proxy())
+    if not args or args[0] not in ("dpdk", "rdma", "docker", "ollama"):
         print(__doc__)
         return 2
     answer = check(args[0], "--rebuild" in args)

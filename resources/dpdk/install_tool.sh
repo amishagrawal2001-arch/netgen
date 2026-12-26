@@ -1,0 +1,348 @@
+#!/bin/bash
+# =============================================================================
+# install_tool.sh — Docker, or Ollama with its language model
+# =============================================================================
+#   sudo install_tool.sh docker|ollama [--auto]
+#
+# docker: the package docker.io of Ubuntu and Debian. netgen runs every device
+#   that uses BGP, OSPF, IS-IS or DHCP in a container. Nothing is replaced or
+#   removed: a server with the containerd of Docker's own package source has to
+#   get Docker from there.
+#
+# ollama: answers in the AI assistant without a cloud service. Its own install
+#   script also installs NVIDIA drivers, this one leaves the drivers alone. The
+#   program goes to /usr/local, runs as the user "ollama" and answers only on
+#   this server (127.0.0.1:11434). Its language model is 2 GB more.
+#
+# The last line of the output always says how it ended:
+#   DOCKER-RESULT ok|failed reason=<one sentence>      (or OLLAMA-RESULT)
+# "ok" can have a reason too: something that is still missing. Exit code 0: ok.
+#
+# Invoked by the admin console (POST /api/admin/install_tool/docker|ollama).
+# install_checks.py says before if it can work.
+# =============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+: "${HOME:=/root}"
+export HOME
+
+MODEL="${NETGEN_OLLAMA_MODEL:-llama3.2}"
+OLLAMA_RELEASES="https://github.com/ollama/ollama/releases"
+OLLAMA_ADDRESS="http://127.0.0.1:11434"
+
+log_info()    { echo "[INFO] $1"; }
+log_success() { echo "[✓] $1"; }
+log_warning() { echo "[!] $1"; }
+log_error()   { echo "[✗] $1"; }
+log_step() {
+    echo ""
+    echo "═══ $1 ═══"
+}
+
+TOOL=""
+for arg in "$@"; do
+    case "$arg" in
+        docker|ollama) TOOL="$arg" ;;
+        --auto) ;;
+        *) TOOL=""; break ;;
+    esac
+done
+if [[ -z "$TOOL" ]]; then
+    echo "Usage: $0 docker|ollama [--auto]"
+    exit 2
+fi
+
+# Whatever happens, the last line says how it ended.
+RESULT_STATE="failed"
+RESULT_REASON="The install was stopped before its end."
+WORK=""
+on_exit() {
+    local rc=$?
+    if [[ "$WORK" == /var/tmp/netgen-ollama.* ]]; then rm -rf "${WORK:?}"; fi
+    echo "$(printf '%s' "$TOOL" | tr '[:lower:]' '[:upper:]')-RESULT $RESULT_STATE reason=$(printf '%s' "$RESULT_REASON" | tr '\r\n\t' '   ')"
+    exit "$rc"
+}
+trap on_exit EXIT
+
+fail() {
+    RESULT_REASON="$1"
+    log_error "$1"
+    exit 1
+}
+done_with() {
+    RESULT_STATE="ok"
+    RESULT_REASON="${1:-}"
+    if [[ -n "$RESULT_REASON" ]]; then log_warning "$RESULT_REASON"; fi
+    exit 0
+}
+
+if [[ "$(id -u)" -ne 0 ]]; then
+    fail "This script must be run as root (use sudo)."
+fi
+
+# Packages must not open a dialog, and must not restart services of other
+# software on this server.
+export DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical
+export APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
+
+# get_packages NAME...: --no-remove: apt stops rather than take one away.
+APT_LOG=/tmp/netgen_tool_apt.log
+get_packages() {
+    if ! command -v apt-get >/dev/null 2>&1; then
+        fail "netgen can install this only on Ubuntu and Debian (apt-get is missing here)."
+    fi
+    log_info "Updating the package lists..."
+    if ! apt-get update -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 \
+            -o DPkg::Lock::Timeout=600 >"$APT_LOG" 2>&1; then
+        log_warning "Not every package source of this server works. Going on with the others."
+        { grep -E 'NO_PUBKEY|no longer signed|404 +Not Found|^E: ' "$APT_LOG" || true; } | sort -u | head -5
+    fi
+    log_info "Installing: $*"
+    if apt-get install -y --no-remove --no-install-recommends \
+            -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+            -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 \
+            -o DPkg::Lock::Timeout=600 "$@" 2>&1 </dev/null | tee "$APT_LOG"; then
+        return 0
+    fi
+    # apt's own words: what it could not find, or would have to remove.
+    local why
+    why="$({ grep -E '^E: ' "$APT_LOG" || true; } | head -1 | cut -c4-200)"
+    fail "The package system could not install $*: ${why:-see the lines above}"
+}
+
+# ---- Docker -----------------------------------------------------------------
+
+docker_version() {
+    timeout 20 docker version --format '{{.Server.Version}}' 2>/dev/null
+}
+
+install_docker() {
+    log_step "Part 1 of 2: Package"
+    if command -v docker >/dev/null 2>&1; then
+        log_info "Docker is on this server already."
+    else
+        get_packages docker.io ca-certificates
+    fi
+    log_step "Part 2 of 2: Start"
+    systemctl enable --now docker.service 2>&1 | tail -3 || \
+        log_warning "The service of Docker did not start at once."
+    local version="" _
+    for _ in $(seq 1 30); do
+        version="$(docker_version || true)"
+        if [[ -n "$version" ]]; then break; fi
+        sleep 1
+    done
+    if [[ -z "$version" ]]; then
+        { journalctl -u docker.service -n 15 --no-pager 2>/dev/null || true; } | cut -c1-300
+        fail "Docker is installed, but it does not answer. The lines above say why."
+    fi
+    log_success "Docker $version answers."
+    done_with
+}
+
+# ---- Ollama -----------------------------------------------------------------
+
+ollama_version() {
+    { curl -fsS --noproxy '*' -m 5 "$OLLAMA_ADDRESS/api/version" 2>/dev/null || true; } | \
+        sed -n 's/.*"version":"\([^"]*\)".*/\1/p'
+}
+
+# Follows a download, so that the log does not stand still.
+download() {
+    local url="$1" file="$2" total size last=-1 pid tenth
+    total="$({ curl -fsSIL -m 60 "$url" || true; } | tr -d '\r' | \
+        awk 'tolower($1) == "content-length:" {n = $2} END {print n + 0}')"
+    curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 \
+        --speed-limit 1000 --speed-time 120 -C - -o "$file" "$url" &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep 2
+        size="$(stat -c %s "$file" 2>/dev/null || echo 0)"
+        if [[ "$total" -gt 0 ]]; then
+            tenth=$((size * 10 / total))
+            if [[ $tenth -ne $last ]]; then
+                log_info "  $((tenth * 10))% of $((total / 1000000)) MB"
+                last=$tenth
+            fi
+        fi
+    done
+    wait "$pid"
+}
+
+get_ollama() {
+    local arch tag name sum missing=() leave_out=()
+    case "$(uname -m)" in
+        x86_64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) fail "There is no Ollama for this processor ($(uname -m))." ;;
+    esac
+    for name in curl zstd; do
+        command -v "$name" >/dev/null 2>&1 || missing+=("$name")
+    done
+    if [[ ${#missing[@]} -gt 0 ]]; then get_packages "${missing[@]}"; fi
+
+    # One release for the program and for its checksum, also when a new one
+    # comes out right now.
+    tag="$({ curl -fsSI -m 60 "$OLLAMA_RELEASES/latest" || true; } | tr -d '\r' | \
+        sed -n 's|^[Ll]ocation: .*/releases/tag/\([^/ ]*\)$|\1|p')"
+    if [[ -z "$tag" ]]; then
+        fail "GitHub does not say which version of Ollama is the newest. Is github.com reachable from this server?"
+    fi
+    name="ollama-linux-$arch.tar.zst"
+    # Not /tmp: that can be memory.
+    WORK="$(mktemp -d /var/tmp/netgen-ollama.XXXXXX)"
+    log_info "Downloading Ollama $tag ($name)..."
+    if ! download "$OLLAMA_RELEASES/download/$tag/$name" "$WORK/$name"; then
+        fail "Ollama could not be downloaded from github.com. The line above says why."
+    fi
+    sum="$({ curl -fsSL -m 60 "$OLLAMA_RELEASES/download/$tag/sha256sum.txt" || true; } | \
+        awk -v f="./$name" '$2 == f {print $1}')"
+    if [[ -z "$sum" ]]; then
+        fail "The checksum of Ollama could not be downloaded from github.com."
+    fi
+    if [[ "$(sha256sum "$WORK/$name" | cut -d' ' -f1)" != "$sum" ]]; then
+        fail "The download of Ollama is damaged: its checksum is wrong. Try again."
+    fi
+    log_success "Downloaded, the checksum is right."
+
+    if ! grep -qs '^0x10de' /sys/bus/pci/devices/*/vendor; then
+        log_info "No NVIDIA GPU here: the 2.5 GB of files for one are left out."
+        leave_out=(--exclude='lib/ollama/cuda*' --exclude='lib/ollama/mlx_cuda*')
+    fi
+    log_info "Unpacking to /usr/local..."
+    mkdir "$WORK/new"
+    if ! zstd -dc "$WORK/$name" | tar -x --no-same-owner \
+            ${leave_out[@]+"${leave_out[@]}"} -C "$WORK/new"; then
+        fail "The download of Ollama could not be unpacked. Is there enough disk space?"
+    fi
+    if [[ ! -x "$WORK/new/bin/ollama" || ! -d "$WORK/new/lib/ollama" ]]; then
+        fail "The download of Ollama has other files than this script expects."
+    fi
+    # Files of an earlier Ollama without its program: a new one brings its own.
+    mkdir -p /usr/local/bin /usr/local/lib
+    rm -rf /usr/local/lib/ollama
+    # The program last: without it the next try starts from the beginning.
+    if ! mv "$WORK/new/lib/ollama" /usr/local/lib/ollama || \
+            ! install -m 755 "$WORK/new/bin/ollama" /usr/local/bin/ollama; then
+        rm -f /usr/local/bin/ollama
+        fail "Ollama could not be copied to /usr/local. Is there enough disk space?"
+    fi
+    log_success "Ollama $tag is in /usr/local."
+}
+
+start_ollama() {
+    local unit=/etc/systemd/system/ollama.service group _
+    if ! systemctl cat ollama.service >/dev/null 2>&1; then
+        if ! id ollama >/dev/null 2>&1; then
+            useradd -r -s /bin/false -U -m -d /usr/share/ollama ollama
+        fi
+        for group in render video; do
+            if getent group "$group" >/dev/null 2>&1; then
+                usermod -a -G "$group" ollama
+            fi
+        done
+        {
+            echo "[Unit]"
+            echo "Description=Ollama Service"
+            echo "After=network-online.target"
+            echo ""
+            echo "[Service]"
+            echo "ExecStart=$(command -v ollama) serve"
+            echo "User=ollama"
+            echo "Group=ollama"
+            echo "Restart=always"
+            echo "RestartSec=3"
+            echo "Environment=\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\""
+            if [[ -n "$PROXY" ]]; then
+                echo "Environment=\"HTTPS_PROXY=$PROXY\" \"NO_PROXY=localhost,127.0.0.1\""
+            fi
+            echo ""
+            echo "[Install]"
+            echo "WantedBy=multi-user.target"
+        } > "$unit"
+        systemctl daemon-reload
+        log_success "Wrote $unit. Ollama starts with the server."
+    fi
+    systemctl enable --now ollama.service 2>&1 | tail -3 || true
+    for _ in $(seq 1 60); do
+        if [[ -n "$(ollama_version)" ]]; then return 0; fi
+        sleep 1
+    done
+    { journalctl -u ollama.service -n 15 --no-pager 2>/dev/null || true; } | cut -c1-300
+    fail "Ollama is installed, but it does not answer. The lines above say why."
+}
+
+# Prints one line for every tenth, and at the end why it did not work.
+get_model() {
+    python3 - "$OLLAMA_ADDRESS" "$MODEL" <<'PY'
+import json
+import sys
+import urllib.error
+import urllib.request
+
+address, model = sys.argv[1:]
+ask = urllib.request.Request(
+    address + "/api/pull", json.dumps({"model": model}).encode(),
+    {"Content-Type": "application/json"})
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+said, answer = None, {}
+try:
+    with opener.open(ask, timeout=600) as lines:
+        for line in lines:
+            answer = json.loads(line)
+            if answer.get("error"):
+                break
+            total, done = answer.get("total") or 0, answer.get("completed") or 0
+            if total > 50e6:
+                tenth = int(done * 10 / total)
+                if tenth != said:
+                    said = tenth
+                    print(f"[INFO]   {tenth * 10}% of {total // 1000000} MB",
+                          flush=True)
+except urllib.error.HTTPError as exc:
+    answer = {"error": exc.read().decode("utf-8", "replace")[:300]}
+except (OSError, ValueError) as exc:
+    answer = {"error": str(exc)}
+if answer.get("status") != "success":
+    print("[✗] " + str(answer.get("error") or "The download stopped early."))
+    sys.exit(1)
+PY
+}
+
+PROXY=""
+install_ollama() {
+    # The one that the package system uses, when the server has one.
+    PROXY="${https_proxy:-${HTTPS_PROXY:-}}"
+    if [[ -z "$PROXY" ]]; then
+        PROXY="$(python3 "$SCRIPT_DIR/install_checks.py" proxy 2>/dev/null || true)"
+    fi
+    if [[ -n "$PROXY" ]]; then
+        log_info "Using the proxy of this server."
+        export https_proxy="$PROXY"
+    fi
+    log_step "Part 1 of 3: Program"
+    if command -v ollama >/dev/null 2>&1; then
+        log_info "Ollama is on this server already."
+    else
+        get_ollama
+    fi
+    log_step "Part 2 of 3: Service"
+    if ! command -v curl >/dev/null 2>&1; then get_packages curl; fi
+    if [[ -n "$(ollama_version)" ]]; then
+        log_info "It runs already."
+    else
+        start_ollama
+    fi
+    log_success "Ollama $(ollama_version) answers on this server."
+    log_step "Part 3 of 3: Language model"
+    log_info "Downloading $MODEL (2 GB)..."
+    if ! get_model; then
+        done_with "Ollama runs, but its language model $MODEL could not be downloaded. Until it is there the AI assistant can't use Ollama. Try again later, or run on the server: ollama pull $MODEL"
+    fi
+    log_success "$MODEL is here. The AI assistant can use it."
+    done_with
+}
+
+"install_$TOOL"
