@@ -12,10 +12,24 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
   everything needed is there; otherwise the list says what to do. New:
   `GET /api/admin/install_checks/dpdk` and `/rdma`.
 - **Install DPDK sets up RDMA first** on a server with an NVIDIA/Mellanox
-  card that needs it. It stopped at step 1 before.
+  card that needs it. It stopped at step 1 before. The same when DPDK is
+  ticked while the server is installed.
+- **A server that can't have netgen is told so before anything is copied**:
+  another system than Ubuntu 22.04 or 24.04, no systemd, too little disk
+  space, or another program on port 5050, which is named.
+- **A failed upgrade puts the version before back** and starts it again,
+  with its devices and settings. The server stayed down before.
 
 ### Fixed
 
+- **A failed server install says why**, in one or two sentences and with
+  what to do, instead of raw lines from the log. The same for a login or a
+  copy that fails. The last lines of the installer now have it for scripts:
+  `NETGEN-RESULT server=failed  reason=...`
+- **Servers that were just made**: the installer waits while the automatic
+  updates hold the package lock, and gets the package lists when there are
+  none. LLDP and arping were left out there. The end of an install names
+  what BGP, OSPF, IS-IS and DHCP still need, such as Docker.
 - **The RDMA install said "complete" although its tools were missing.** It
   now ends with an error and names what could not be installed and why. One
   broken package source still doesn't stop the rest.

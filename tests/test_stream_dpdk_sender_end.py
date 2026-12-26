@@ -2,7 +2,6 @@
 told to stop or when its duration is over. That count stays: without it, the
 packets of the last second were missing in the statistics."""
 import os
-import signal
 import subprocess
 import sys
 import threading
@@ -86,7 +85,9 @@ def run(tmp_path, monkeypatch):
         return kept, rc, took
     yield run
     if pid.exists():
-        os.kill(int(pid.read_text()), signal.SIGKILL)
+        # Not os.kill(): conftest.py can't tell that this one is ours. It has
+        # a session of its own, and its parent has ended.
+        subprocess.Popen(["/bin/kill", "-9", pid.read_text()]).wait()
 
 
 @pytest.mark.parametrize("seconds, stop_after", [(30, 0.1), (0.3, None)],

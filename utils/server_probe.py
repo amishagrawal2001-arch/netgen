@@ -54,6 +54,9 @@ see() {
 say arch "$(uname -m)"
 say kernel "$(uname -r)"
 say os "$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"')"
+say osid "$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '"')" \
+  "$(sed -n 's/^VERSION_ID=//p' /etc/os-release 2>/dev/null | tr -d '"')"
+if [ -d /run/systemd/system ]; then say systemd yes; else say systemd no; fi
 have python3 && say python "$(python3 --version 2>&1 | tr -d '\r' | sed -n 's/^Python //p')"
 
 unit=; file=; exe=
@@ -112,6 +115,25 @@ case $h in *'"status":"ok"'*)
 &/g' | grep -c '^"status":"Running"')" ;;
   esac ;;
 esac
+
+# Who has the port that netgen needs? Its own service may: it is restarted.
+if have ss; then
+  l=$(lim 5 $as ss -Hltnp 'sport = :5050' 2>/dev/null | head -n 1)
+  if [ -n "$l" ]; then
+    who=
+    for i in $(printf '%s\n' "$l" | tr ',' '\n' | sed -n 's/^pid=\([0-9]*\).*/\1/p'); do
+      case $(cat "/proc/$i/cgroup" 2>/dev/null) in
+        */netgen-server.service*) who=netgen; break ;;
+        */ostg-server.service*) who=older ;;
+        *) case $(tr '\0' ' ' 2>/dev/null <"/proc/$i/cmdline") in
+             *ostg-server*|*run_tgen_server*) who=${who:-byhand} ;;
+           esac ;;
+      esac
+    done
+    name=$(printf '%s\n' "$l" | sed -n 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\2 \1/p')
+    say port "${who:-other} $name"
+  else say port free; fi
+fi
 
 if have docker; then
   v=$(lim 6 $as docker version --format '{{.Server.Version}}' 2>/dev/null | head -n 1)
@@ -186,7 +208,14 @@ else say ollama missing; fi
 
 for d in /opt /tmp; do
   t=$d; [ -d "$t" ] || t=/
-  say space "$d $(df -Pk "$t" 2>/dev/null | awk 'NR==2 && $4 ~ /^[0-9]+$/ {print $4}')"
+  # What a failed attempt left is removed before the next one.
+  case $d in
+    /opt) set -- /opt/netgen-server.failed /opt/netgen-server.new /opt/netgen-server.deleting ;;
+    *) set -- /tmp/netgen-install.* ;;
+  esac
+  old=$(lim 6 $as du -skx "$@" 2>/dev/null | awk '{n += $1} END {print n + 0}')
+  say space "$d $(df -Pk "$t" 2>/dev/null | awk -v old="${old:-0}" \
+    'NR==2 && $4 ~ /^[0-9]+$/ {printf "%.0f", $4 + old}')"
 done
 wait
 say end
@@ -211,6 +240,10 @@ class ServerState:
     arch: str = ""
     kernel: str = ""
     os_name: str = ""
+    os_id: str = ""                 # "ubuntu 24.04"
+    systemd: Optional[bool] = None
+    port: str = ""                  # who has port 5050: free, netgen, older, byhand, other
+    port_owner: str = ""            # "1234 nginx"
     python: str = ""
     version: str = ""               # installed netgen
     unit: str = ""                  # its systemd service, and
@@ -296,6 +329,12 @@ def parse_probe(text: str, host: str = "", user: str = "root") -> ServerState:
             setattr(s, key, value)
         elif key == "os":
             s.os_name = value
+        elif key == "osid":
+            s.os_id = value.lower()
+        elif key == "systemd":
+            s.systemd = value == "yes"
+        elif key == "port":
+            s.port, s.port_owner = first, rest
         elif key == "service":
             s.unit, s.service = first, rest
         elif key == "files":
@@ -336,6 +375,54 @@ def parse_probe(text: str, host: str = "", user: str = "root") -> ServerState:
         elif key == "end":
             s.complete = True
     return s
+
+
+GET_DOCKER = "sudo apt update && sudo apt install docker.io"    # new: no lists yet
+START_DOCKER = "sudo systemctl enable --now docker"
+
+# What the installer in the package insists on. Checked here as well: before
+# 230 MB are copied, and before the server that is there is touched.
+SUPPORTED_SYSTEMS = ("ubuntu 22.04", "ubuntu 24.04")    # SUPPORTED_DISTROS there
+SERVER_PORT = 5050
+# In KB. The unpacked package has 700 MB, and the installer wants 1 GB beside it.
+NEEDED_IN_OPT = 1750 * 1024
+NEEDED_IN_TMP = 260 * 1024
+NEEDED_FOR_DPDK = 2048 * 1024
+
+
+def _in_the_way(s: ServerState) -> List[str]:
+    """What the package can't be installed with, a sentence or two each."""
+    out, host = [], s.host
+    if s.arch and s.arch != "x86_64":
+        out.append(f"{host} has a {s.arch} processor. The server package only runs on x86_64.")
+    if s.os_id and s.os_id not in SUPPORTED_SYSTEMS:
+        out.append(f"{host} runs {s.os_name or s.os_id}. netgen needs Ubuntu 22.04 or 24.04.")
+    if s.systemd is False:
+        out.append(f"{host} does not run systemd, which starts netgen. A container, for "
+                   f"example, has none. Use a real or a virtual server.")
+    if s.port == "older":
+        out.append(f"The older netgen service ostg-server runs on {host} and uses port "
+                   f"{SERVER_PORT}. Its devices are not taken over. To replace it, first run "
+                   f"on the server: sudo systemctl disable --now ostg-server")
+    elif s.port == "byhand":
+        pid = s.port_owner.partition(" ")[0]
+        out.append(f"netgen was started by hand on {host} and uses port {SERVER_PORT}. "
+                   f"Stop it first, on the server: sudo kill {pid}")
+    elif s.port == "other":
+        pid, _, name = s.port_owner.partition(" ")
+        who = f"another program ({name}, process {pid})" if name else "another program"
+        out.append(f"Port {SERVER_PORT} on {host} is used by {who}, and netgen needs it. "
+                   f"Stop that program first.")
+    for place, needed in (("/opt", NEEDED_IN_OPT), ("/tmp", NEEDED_IN_TMP)):
+        free = s.space.get(place)
+        if free is not None and free < needed:
+            out.append(f"Not enough disk space in {place} on {host}: netgen needs "
+                       f"{_size(needed)}, {_size(free)} is free.")
+    return out
+
+
+def _size(kb: int) -> str:
+    return f"{kb / 1048576:.1f} GB" if kb >= 1048576 else f"{kb // 1024} MB"
 
 
 class ProbeError(Exception):
@@ -495,10 +582,12 @@ def checks(s: ServerState) -> List[Check]:
         out.append(Check(OK, "Docker", f"running{version}"))
     elif s.docker == "stopped":
         out.append(Check(WARN, "Docker", "installed but not running. "
-                                         "BGP, OSPF, IS-IS and DHCP need it"))
+                                         "BGP, OSPF, IS-IS and DHCP need it. "
+                                         f"On the server: {START_DOCKER}"))
     elif s.docker == "missing":
         out.append(Check(WARN, "Docker", "not installed. "
-                                         "BGP, OSPF, IS-IS and DHCP need it"))
+                                         "BGP, OSPF, IS-IS and DHCP need it. "
+                                         f"On the server: {GET_DOCKER}"))
     else:
         out.append(Check(UNKNOWN, "Docker", unknown))
 
@@ -537,6 +626,24 @@ def checks(s: ServerState) -> List[Check]:
         out.append(Check(WARN if low else OK, "Free space", text))
     else:
         out.append(Check(UNKNOWN, "Free space", unknown))
+    return out
+
+
+def missing_for_protocols(s: Optional[ServerState]) -> List[str]:
+    """What the installed server still needs for BGP, OSPF, IS-IS and DHCP,
+    a sentence each with what to do. netgen itself runs without it, and finds
+    it as soon as it is there."""
+    out = []
+    if s is not None and s.docker == "missing":
+        out.append("Docker is not installed. BGP, OSPF, IS-IS and DHCP need it. "
+                   f"On the server: {GET_DOCKER}")
+    elif s is not None and s.docker == "stopped":
+        out.append("Docker is not running. BGP, OSPF, IS-IS and DHCP need it. "
+                   f"On the server: {START_DOCKER}")
+    if s is not None and s.vrf is False:
+        out.append("The VRF kernel module is missing. BGP, OSPF and IS-IS need it. "
+                   f"On the server: sudo apt update && "
+                   f"sudo apt install linux-modules-extra-{s.kernel}")
     return out
 
 
@@ -626,9 +733,8 @@ def make_plan(s: ServerState, source: Source, dpdk: bool) -> Plan:
         plan.blockers.append(
             f"User {s.user} needs sudo without a password on {host}. "
             f"Set that up, or log in as root.")
-    if source.kind != "wheel" and s.arch and s.arch != "x86_64":
-        plan.blockers.append(
-            f"{host} has a {s.arch} processor. The server package only runs on x86_64.")
+    if source.kind != "wheel":
+        plan.blockers += _in_the_way(s)
 
     _plan_transfer(plan, s, source)
     if plan.kind == REINSTALL:
@@ -709,6 +815,10 @@ def _plan_dpdk(plan: Plan, s: ServerState, source: Source, wanted: bool) -> None
             f"To get DPDK, use Tools > DPDK > Setup DPDK.")
         return
     plan.dpdk = True
+    if not s.dpdk_ready and s.space.get("/opt", 1 << 40) < NEEDED_IN_OPT + NEEDED_FOR_DPDK:
+        plan.warnings.append(
+            f"DPDK needs {_size(NEEDED_FOR_DPDK)} more in /opt. With too little space only "
+            f"netgen is installed.")
     plan.steps.append(
         "Check DPDK and bring it up to date." if s.dpdk_ready else
         "Install DPDK: 10 to 30 minutes, reserves memory (hugepages).")

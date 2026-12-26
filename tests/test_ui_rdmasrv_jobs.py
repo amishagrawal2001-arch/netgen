@@ -124,8 +124,9 @@ def test_started_means_that_the_server_half_waits(perftest):
 
 
 def test_a_client_that_ends_at_once_is_not_started(perftest):
+    # On a busy computer the pretended perftest needs a while to start.
     said = rdma_perf.start_perftest("client", "send_bw", {
-        **GO, "peer_addr": "127.0.0.1", "listen_port": free_port()})
+        **GO, "peer_addr": "127.0.0.1", "listen_port": free_port()}, client_secs=20)
     assert said["status"] == "error" and "Couldn't connect to 127.0.0.1" in said["error"]
     assert rdma_perf.get_perftest_job(said["job_id"])["returncode"] == 1
 

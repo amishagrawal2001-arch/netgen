@@ -1043,6 +1043,19 @@ class SshInstallWorker(QThread):
                 f"The package was damaged on the way to {self.host}. Try again.")
         self.log_chunk.emit("[client] package copied, checksum matches\n")
 
+    def _copy_problem(self, client, error: Exception) -> str:
+        """Why the files did not get there. SFTP only says "Failure" when the
+        disk is full."""
+        why = str(error) or "the connection was lost"
+        try:
+            free = self._ask(client, "df -Pk /tmp | awk 'NR==2 {print $4}'").split()[-1:]
+            if free and free[0].isdigit() and int(free[0]) < 1024:
+                why = "there is no room in /tmp"
+        except Exception:
+            why = "the connection was lost"
+        return (f"Could not copy the package to {self.host}: {why.rstrip('.')}. "
+                f"Nothing was installed.")
+
     def _copy(self, client, local: str) -> None:
         """SFTP the package over. paramiko waits forever on a connection
         that went silent, so a second thread watches and closes it."""
@@ -1199,6 +1212,12 @@ class SshInstallWorker(QThread):
             self.status.emit("Server installed")
             self.finished_ok.emit(True)
         else:
+            # Older packages give no reason: the window then quotes the log.
+            if self.results.server_reason:
+                # What became of the old version is a paragraph of its own.
+                why = re.sub(r" (?=The version before\b)", "\n\n",
+                             self.results.server_reason, count=1)
+                self.failure_reason = f"netgen was not installed on {self.host}.\n\n{why}"
             self.status.emit(f"Install failed (rc={rc})")
             self.finished_ok.emit(False)
 
@@ -1370,7 +1389,9 @@ class SshInstallWorker(QThread):
             self._other_computer()
             return
         except Exception as e:
-            self.log_chunk.emit(f"[client] [ERROR] SSH connect failed: {e}\n")
+            self.log_chunk.emit(f"[client] SSH connect failed: {e!r}\n")
+            self._fail(f"Can't log in to {self.user}@{self.host}:{self.port}: "
+                       f"{server_probe.login_problem(e)}")
             self.finished_ok.emit(False)
             return
 
@@ -1405,7 +1426,9 @@ class SshInstallWorker(QThread):
                 sftp = client.open_sftp()
             except Exception as e:
                 self.fetching = False
-                self.log_chunk.emit(f"[client] [ERROR] SFTP open failed: {e}\n")
+                self.log_chunk.emit(f"[client] SFTP open failed: {e!r}\n")
+                self._fail(f"Files can't be copied to {self.host}: its SSH server does not "
+                           f"offer SFTP. Nothing was changed there.")
                 client.close()
                 self.finished_ok.emit(False)
                 return
@@ -1519,7 +1542,8 @@ class SshInstallWorker(QThread):
                 return
             except Exception as e:
                 self.fetching = False
-                self.log_chunk.emit(f"[client] [ERROR] SFTP upload failed: {e}\n")
+                self.log_chunk.emit(f"[client] SFTP upload failed: {e!r}\n")
+                self._fail(self._copy_problem(client, e))
                 try:
                     sftp.close()
                 except Exception:
@@ -1646,10 +1670,19 @@ class SshInstallWorker(QThread):
                 f"stat -f %c /opt/netgen-server.bak) && [ \"$t\" -ge \"$n\" ]; then "
                 f"  sudo mv /opt/netgen-server.bak /opt/netgen-server; "
                 f"fi; "
-                f"sudo rm -rf /opt/netgen-server.new /opt/netgen-server.deleting; "
+                f"sudo rm -rf /opt/netgen-server.new /opt/netgen-server.deleting "
+                f"/opt/netgen-server.failed; "
                 f"sudo mkdir -p /opt/netgen-server.new; "
                 f"sudo tar --warning=no-timestamp --strip-components=1 -xzf {tb_name} -C /opt/netgen-server.new || "
-                f"{{ rc=$?; sudo rm -rf /opt/netgen-server.new; exit $rc; }}; "
+                f"{{ rc=$?; "
+                f"  free=$(df -Pk /opt 2>/dev/null | awk 'NR==2 {{print $4}}'); "
+                f"  sudo rm -rf /opt/netgen-server.new; "
+                f"  why='The package could not be unpacked in /opt on the server.'; "
+                f"  if [ \"${{free:-99999}}\" -lt 10240 ]; then "
+                f"why='The disk of the server is full: there is no room in /opt.'; fi; "
+                f"  echo \"[INFO] NETGEN-RESULT server=failed  reason=$why "
+                f"What was installed before is unchanged.\"; "
+                f"  exit $rc; }}; "
                 f"# Back up any prior install (v0.4.x system install OR "
                 f"# previous v0.5.x tarball); the netgen-install script "
                 f"# below will write a fresh systemd unit anyway.\n"
@@ -3845,12 +3878,17 @@ class InstallServerDialog(QDialog):
             for line in dpdk:
                 self._append_log(f"[client] {'[warn] ' if short else ''}{line}\n")
             shown = f"[{host}]" if ":" in host else host
+            # For a new server: netgen runs, but not yet everything in it.
+            todo = server_probe.missing_for_protocols(before)
+            for line in todo:
+                self._append_log(f"[client] [warn] {line}\n")
             title = f"Server installed, {short}" if short else "Server installed"
             self._set_status(title)
             self._tell_result(
-                "warning" if short else "information", title,
+                "warning" if short or todo else "information", title,
                 f"Server installed. It runs at http://{shown}:5050\n\n"
                 + "".join(f"{line}\n" for line in dpdk) + ("\n" if dpdk else "")
+                + "".join(f"{line}\n\n" for line in todo)
                 + "To use the server, add it with Server → Add TGEN Chassis.")
         elif reason:
             # The release may have been replaced meanwhile: the next
@@ -3929,6 +3967,8 @@ class InstallServerDialog(QDialog):
         box = QMessageBox(icon, title, lead, QMessageBox.Ok, self._box_parent())
         box.setTextFormat(Qt.PlainText)
         box.setInformativeText(rest)  # macOS shows only the lead in bold
+        # The texts name commands to run on the server: let people copy them.
+        box.setTextInteractionFlags(Qt.TextSelectableByMouse)
         box.setWindowModality(Qt.NonModal)
         self._boxes.append(box)
         box.finished.connect(lambda _r: self._boxes.remove(box)

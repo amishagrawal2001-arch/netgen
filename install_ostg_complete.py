@@ -1810,7 +1810,7 @@ class NetgenInstaller:
         try:
             self.run_command(
                 f"timeout --kill-after=60 {time_limit} env {settings} "
-                f"bash {shlex.quote(script)} --auto 2>&1 | tee {shlex.quote(log_path)}",
+                f"bash {shlex.quote(script)} --auto --with-rdma 2>&1 | tee {shlex.quote(log_path)}",
                 check=False, timeout=time_limit + 120,
             )
         except subprocess.TimeoutExpired:
@@ -1851,7 +1851,7 @@ class NetgenInstaller:
         if state == "no-internet":
             self.log("   Give the server internet access first.")
         self.log("   To install it: admin console > Install DPDK, or on the server:")
-        self.log(f"   sudo bash {INSTALL_DIR}/resources/dpdk/install_dpdk.sh --auto")
+        self.log(f"   sudo bash {INSTALL_DIR}/resources/dpdk/install_dpdk.sh --auto --with-rdma")
 
     def install_ai_dependencies(self):
         """Install AI/ML dependencies for AI-powered features"""

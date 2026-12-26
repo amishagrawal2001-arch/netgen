@@ -77,8 +77,8 @@ def test_dpdk_installed(installer, capfd):
     assert "completed successfully!" in it.text and "✓ DPDK is installed" in it.text
     assert it.warnings == []
     # In the log window while it runs, and complete in its own file.
-    assert "args=--auto auto=1" in capfd.readouterr().out
-    assert "args=--auto auto=1" in it.dpdk_log.read_text()
+    assert "args=--auto --with-rdma auto=1" in capfd.readouterr().out
+    assert "args=--auto --with-rdma auto=1" in it.dpdk_log.read_text()
 
 
 @pytest.mark.parametrize("state, reason", [

@@ -650,10 +650,11 @@ def test_space_messages_for_a_real_package(lab):
         "the install needs about 854 MB, 600 MB is free.")
 
 
-def test_files_of_an_earlier_failed_unpack_count_as_free(lab):
+@pytest.mark.parametrize("end", ["new", "failed"])
+def test_files_of_an_earlier_failed_try_count_as_free(lab, end):
     """They are removed before the next unpack; refusing would mean
     nobody ever does."""
-    old = lab.root / "opt/netgen-server.new"
+    old = lab.root / f"opt/netgen-server.{end}"
     old.mkdir()
     (old / "big").write_bytes(b"x" * 900_000)
     lab.server.put("df", _df(9000, 0))
@@ -680,8 +681,67 @@ def test_failed_unpack_leaves_nothing_in_opt(lab, from_file):
     got = lab.run(**_file_mode(lab)) if from_file else lab.run()
     assert got.ok == [False] and "installer exit rc=2" in got.log
     assert "No space left on device" in got.log
+    assert got.worker.failure_reason == (
+        "netgen was not installed on lab-1.\n\nThe package could not be unpacked in /opt on the "
+        "server. What was installed before is unchanged.")
     assert os.listdir(lab.root / "opt") == ["netgen-server"]
     assert (server / "old").read_text() == "still here"
+
+
+def test_a_full_disk_is_named(lab):
+    lab.server.put("tar", '#!/bin/sh\nexit 2\n')
+    lab.server.put("df", "#!/bin/sh\necho x\necho /dev/x 9 1 700 1% /\n")
+    got = lab.run(**_file_mode(lab))
+    assert "there is no room in /opt. What was installed" in got.worker.failure_reason
+
+
+@pytest.mark.parametrize("line,reason", [
+    ("[INFO] NETGEN-RESULT server=failed  reason=Port 5050 is used by nginx. Stop it.",
+     "netgen was not installed on lab-1.\n\nPort 5050 is used by nginx. Stop it."),
+    ("[INFO] NETGEN-RESULT server=failed  reason=It stops. The version before (v1) is back.",
+     "netgen was not installed on lab-1.\n\nIt stops.\n\nThe version before (v1) is back."),
+    ("[INFO] NETGEN-RESULT server=failed", ""),      # packages up to v0.5.428
+])
+def test_the_installers_reason_reaches_the_user(lab, line, reason):
+    script = f"#!/bin/sh\necho '2026-12-26 12:00:00,000 {line}'\nexit 9\n"
+    pkg = lab.root / NAME
+    with tarfile.open(pkg, "w:gz") as t:
+        info = tarfile.TarInfo(f"netgen-server-{VERSION}/bin/netgen-install")
+        info.size, info.mode = len(script), 0o755
+        t.addfile(info, io.BytesIO(script.encode()))
+    got = lab.run(release=False, tarball_path=str(pkg))
+    assert got.ok == [False] and "installer exit rc=9" in got.log
+    assert got.worker.failure_reason == reason
+
+
+def test_a_login_that_fails_says_why(lab):
+    def refused(**_kw):
+        raise paramiko.AuthenticationException("Authentication failed.")
+    lab.server.connect = refused
+    got = lab.run(**_file_mode(lab))
+    assert got.ok == [False] and got.worker.failure_reason == (
+        "Can't log in to root@lab-1:22: The server refused the user, or the password or key.")
+
+
+@pytest.mark.parametrize("free,why", [(500, "there is no room in /tmp"), (90_000_000, "Failure")])
+def test_a_copy_that_fails_says_why(lab, free, why):
+    """SFTP has one word for every problem: Failure."""
+    def fail():
+        raise OSError("Failure")
+    lab.server.on_copy = fail
+    lab.server.put("df", f"#!/bin/sh\necho x\necho /dev/x 9 1 {free} 1% /\n")
+    got = lab.run(release=False, tarball_path=_file_mode(lab)["tarball_path"])
+    assert got.ok == [False] and lab.server.untouched()
+    assert got.worker.failure_reason == (
+        f"Could not copy the package to lab-1: {why}. Nothing was installed.")
+
+
+def test_a_server_without_sftp(lab):
+    def none():
+        raise paramiko.SSHException("Channel closed.")
+    lab.server.open_sftp = none
+    got = lab.run(**_file_mode(lab))
+    assert got.ok == [False] and "does not offer SFTP" in got.worker.failure_reason
 
 
 def _file_mode(lab):

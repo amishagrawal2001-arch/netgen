@@ -30,7 +30,7 @@ class Host:
 
     def __init__(self, root: Path):
         self.root, self.bin = root, root / "bin"
-        for d in ("bin", "opt", "tmp", "etc/systemd/system", "run", "sys", "proc"):
+        for d in ("bin", "opt", "tmp", "etc/systemd/system", "run/systemd/system", "sys", "proc"):
             (root / d).mkdir(parents=True)
         for t in TOOLS:
             (self.bin / t).symlink_to(shutil.which(t))
@@ -42,7 +42,8 @@ class Host:
         self.tool("python3", "echo Python 3.12.3")
         self.tool("systemctl", "echo inactive; exit 3")
         self.tool("curl", "exit 0")
-        self.file("etc/os-release", 'NAME=x\nPRETTY_NAME="Ubuntu 24.04.1 LTS"\n')
+        self.file("etc/os-release", 'NAME=x\nPRETTY_NAME="Ubuntu 24.04.1 LTS"\n'
+                  'ID=ubuntu\nVERSION_ID="24.04"\n')
 
     def tool(self, name, script):
         (self.bin / name).unlink(missing_ok=True)
@@ -67,7 +68,7 @@ class Host:
 
     def ask(self, user="root") -> sp.ServerState:
         cmd = sp.probe_command()
-        for place in ("/etc/", "/opt/", "/var/run/", "/usr/", "/lib/systemd", "/sys/", "/proc/"):
+        for place in ("/etc/", "/opt/", "/var/run/", "/usr/", "/lib/systemd", "/sys/", "/proc/", "/run/systemd"):
             cmd = re.sub(rf"(?<![\w*]){re.escape(place)}",
                          f"{self.root}/{place.strip('/').replace('var/run', 'run')}"
                          + ("/" if place.endswith("/") else ""), cmd)
@@ -106,7 +107,8 @@ def test_a_fresh_server(host):
     assert s.os_name == "Ubuntu 24.04.1 LTS" and s.python == "3.12.3"
     assert _list(s) == {
         "netgen server": (sp.NONE, "not installed"),
-        "Docker": (sp.WARN, "not installed. BGP, OSPF, IS-IS and DHCP need it"),
+        "Docker": (sp.WARN, "not installed. BGP, OSPF, IS-IS and DHCP need it. "
+                            "On the server: sudo apt update && sudo apt install docker.io"),
         "VRF kernel module": (sp.UNKNOWN, "could not be checked"),
         "DPDK": (sp.NONE, "not installed"),
         "Ollama (AI assistant)": (sp.NONE, "not installed (optional)"),
@@ -404,6 +406,109 @@ def test_internet(host, tools, internet, can_download):
         assert plan.steps[0].startswith("This computer downloads the full package")
     # Asked to copy: the server does not download, whatever it could.
     assert not sp.make_plan(s, COPY, True).server_downloads
+
+
+# What the installer in the package refuses is found out here: before 230 MB
+# are copied, and before the server that is there is moved away.
+
+
+def _blockers(state, source=None):
+    return sp.make_plan(state, source or RELEASE, False).blockers
+
+
+@pytest.mark.parametrize("release,ok", [
+    ('PRETTY_NAME="Ubuntu 22.04.5 LTS"\nID=ubuntu\nVERSION_ID="22.04"\n', True),
+    ('PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nID=debian\nVERSION_ID="12"\n', False),
+    ('PRETTY_NAME="Ubuntu 26.04 LTS"\nID=ubuntu\nVERSION_ID="26.04"\n', False),
+    ("", True),         # not known: the installer looks again
+])
+def test_a_system_that_netgen_does_not_run_on(host, release, ok):
+    host.file("etc/os-release", release)
+    found = _blockers(host.ask())
+    if ok:
+        assert found == []
+    else:
+        name = re.search('PRETTY_NAME="(.*)"', release).group(1)
+        assert found == [f"lab-1 runs {name}. netgen needs Ubuntu 22.04 or 24.04."]
+    assert _blockers(host.ask(), WHEEL) == []
+
+
+def test_the_systems_are_those_of_the_installer():
+    from tests.test_netgen_install_dpdk_option import load
+    assert {" ".join(s) for s in load("nic").SUPPORTED_DISTROS} == set(sp.SUPPORTED_SYSTEMS)
+
+
+def test_a_container_without_systemd(host):
+    (host.root / "run/systemd/system").rmdir()
+    (reason,) = _blockers(host.ask())
+    assert "does not run systemd" in reason and "container" in reason
+
+
+@pytest.mark.parametrize("name,group,cmdline,words", [
+    ("nginx", "0::/system.slice/nginx.service", "nginx",
+     "Port 5050 on lab-1 is used by another program (nginx, process 77), and netgen needs it."),
+    ("ostg-server", "0::/system.slice/ostg-server.service", "ostg-server",
+     "sudo systemctl disable --now ostg-server"),
+    ("python3", "0::/user.slice/session-1.scope", "python3\0/root/run_tgen_server.py\0",
+     "sudo kill 77"),
+    ("ostg-server", "0::/system.slice/netgen-server.service", "ostg-server", ""),
+])
+def test_another_program_has_the_port(host, name, group, cmdline, words):
+    # A helper of the same service can be listed first.
+    host.tool("ss", f"""printf '%s\\n' 'LISTEN 0 9 *:5050 *:* users:(("{name}",pid=77,fd=5),("sh",pid=78,fd=5))'""")
+    host.file("proc/77/cgroup", group + "\n")
+    host.file("proc/77/cmdline", cmdline)
+    host.file("proc/78/cgroup", "0::/x\n")
+    found = _blockers(host.ask())
+    if words:
+        assert len(found) == 1 and words in found[0]
+    else:
+        assert found == [] and host.ask().port == "netgen"
+    host.tool("ss", "exit 0")
+    assert host.ask().port == "free" and _blockers(host.ask()) == []
+
+
+def test_too_little_space(host):
+    def df(opt, tmp):
+        host.tool("df", f"""case $2 in */opt) n={opt} ;; *) n={tmp} ;; esac
+echo head; echo "/dev/sda1 90000000 1 $n 1% /\"""")
+    df(1_000_000, 90_000_000)
+    (reason,) = _blockers(host.ask())
+    assert reason == ("Not enough disk space in /opt on lab-1: netgen needs 1.7 GB, "
+                      "976 MB is free.")
+    df(90_000_000, 102_400)
+    (reason,) = _blockers(host.ask())
+    assert "in /tmp" in reason and "netgen needs 260 MB, 100 MB is free" in reason
+    # A failed try leaves 700 MB. The next one removes them first.
+    host.tool("du", """case "$*" in *netgen-server.failed*) echo "900000 x"; echo "1 y" ;;
+*/tmp/netgen-install.*) echo "250000 x" ;; esac""")
+    df(1_000_000, 102_400)
+    s = host.ask()
+    assert s.space == {"/opt": 1_900_001, "/tmp": 352_400} and _blockers(s) == []
+
+
+def test_the_folder_in_tmp_is_the_one_that_the_install_makes():
+    from utils import server_release as sr
+    assert sr.REMOTE_DIR_TEMPLATE.rstrip("X") + "*" in sp.probe_command()
+
+
+def test_dpdk_needs_space_too():
+    warned = [w for w in sp.make_plan(_state(
+        space={"/opt": 3 << 20}, dpdk_libs="no", worker="no", hugepages=0), RELEASE, True).warnings
+        if "DPDK needs 2.0 GB more in /opt" in w]
+    assert len(warned) == 1
+    assert not any("more in /opt" in w for w in sp.make_plan(
+        _state(space={"/opt": 3 << 20}), RELEASE, True).warnings), "it is there already"
+
+
+def test_what_the_protocols_still_need():
+    assert sp.missing_for_protocols(_state()) == [] == sp.missing_for_protocols(None)
+    assert sp.missing_for_protocols(_state(docker="unknown", vrf=None)) == []
+    (one,) = sp.missing_for_protocols(_state(docker="missing"))
+    assert "Docker is not installed" in one and "sudo apt install docker.io" in one
+    one, two = sp.missing_for_protocols(_state(docker="stopped", vrf=False, kernel="6.8.0-1-x"))
+    assert "sudo systemctl enable --now docker" in one
+    assert "sudo apt install linux-modules-extra-6.8.0-1-x" in two
 
 
 def test_a_user_without_sudo(host):

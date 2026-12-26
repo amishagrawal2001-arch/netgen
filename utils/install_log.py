@@ -216,19 +216,20 @@ class Results:
     dpdk: Optional[DpdkResult] = None   # None = the log says nothing about it
     only_dpdk: bool = False             # the run was about DPDK alone
     server_ok: bool = False             # the installer said so
+    server_reason: str = ""             # why it failed, whole sentences
 
 
 def parse_results(text: str) -> Results:
     """Read the NETGEN-RESULT lines; for the older wheel installer, which
     has none, the lines it writes about DPDK. The last word counts."""
-    server, dpdk = "", None
+    server, why, dpdk = "", "", None
     for raw in (text or "").splitlines():
         line = clean(raw).strip()
         m = _RESULT_RX.search(line)
         if m:
             part, value, reason = m.group(1), m.group(2), _as_reason(m.group(3))
             if part == "server":
-                server = value
+                server, why = value, " ".join((m.group(3) or "").split())
             elif part == "dpdk":
                 if value == "ok":
                     dpdk = DpdkResult(DPDK_OK, reason)
@@ -247,7 +248,7 @@ def parse_results(text: str) -> Results:
             continue
         dpdk = _wheel_line(line) or dpdk
     return Results(server not in ("", "ok"), dpdk, ONLY_DPDK_MARK in (text or ""),
-                   server == "ok")
+                   server == "ok", "" if server == "ok" else why)
 
 
 # How each of the older installer's own lines about DPDK reads. In the

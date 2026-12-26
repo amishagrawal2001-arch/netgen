@@ -97,14 +97,14 @@ def test_verify_running_dumps_diagnostics_on_timeout():
     operators have to re-ssh to figure out why the service didn't
     come up — the install log just says 'did not respond within 60s'.
     """
+    # What each of them says is in test_netgen_install_errors.py.
     src = _NETGEN_INSTALL.read_text()
-    m = re.search(
-        r"def _verify_running[\s\S]+?(?=^def |\Z)",
-        src,
-        re.MULTILINE,
-    )
-    assert m, "_verify_running function not found"
-    body = m.group(0)
+    body = ""
+    for name in ("_port_problem", "_journal", "_why_not_running"):
+        m = re.search(rf"def {name}\([\s\S]+?(?=^def |\Z)", src, re.MULTILINE)
+        assert m, f"{name} function not found"
+        body += m.group(0)
+    assert re.search(r"if not _verify_running\(\):\s+_stop\(1, _why_not_running\(", src)
     # Must invoke journalctl on timeout.
     assert "journalctl" in body, (
         "_verify_running doesn't dump journalctl on timeout. "
@@ -113,18 +113,18 @@ def test_verify_running_dumps_diagnostics_on_timeout():
     )
     # Must check who's holding port 5050 (the most common reason
     # for the service to be 'started' but unreachable).
-    assert re.search(r":5050|sport.*5050|5050", body), (
+    assert "_listeners(SERVER_PORT)" in body and "SERVER_PORT = 5050" in src, (
         "_verify_running doesn't check who's holding port 5050. "
         "Most v0.4.x → v0.5.x migrations fail here because legacy "
         "ostg-server.service is still active on the port."
     )
     # Must explicitly check for the legacy service.
-    assert "ostg-server.service" in body, (
+    assert "LEGACY_UNIT_NAME" in body and 'LEGACY_UNIT_NAME = "ostg-server.service"' in src, (
         "_verify_running doesn't check for legacy ostg-server.service. "
         "On v0.4.x migrations, that's almost always the blocker."
     )
     # And must surface a remediation hint with the exact command.
-    assert "disable" in body and "ostg-server" in body, (
+    assert "sudo systemctl disable --now {LEGACY_UNIT_NAME}" in body, (
         "_verify_running doesn't give a remediation command. "
         "Operator should see the exact fix in the install log."
     )
