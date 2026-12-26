@@ -53,6 +53,9 @@ def running(lab, monkeypatch):  # noqa: F811
     monkeypatch.setattr("utils.frr_docker.FRRDockerManager", type(
         "Manager", (), {"_vrf_name": lab.manager._vrf_name,
                         "__new__": lambda _cls: lab.frr}))
+    # The shared manager is made on its first use. Not this one for the tests
+    # that come later.
+    monkeypatch.setattr("utils.frr_docker._LazyFRRManager._real", None)
     return lab
 
 
