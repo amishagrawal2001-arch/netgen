@@ -377,7 +377,7 @@ def parse_probe(text: str, host: str = "", user: str = "root") -> ServerState:
     return s
 
 
-GET_DOCKER = "sudo apt install docker.io"
+GET_DOCKER = "sudo apt update && sudo apt install docker.io"    # new: no lists yet
 START_DOCKER = "sudo systemctl enable --now docker"
 
 # What the installer in the package insists on. Checked here as well: before
@@ -642,7 +642,8 @@ def missing_for_protocols(s: Optional[ServerState]) -> List[str]:
                    f"On the server: {START_DOCKER}")
     if s is not None and s.vrf is False:
         out.append("The VRF kernel module is missing. BGP, OSPF and IS-IS need it. "
-                   f"On the server: sudo apt install linux-modules-extra-{s.kernel}")
+                   f"On the server: sudo apt update && "
+                   f"sudo apt install linux-modules-extra-{s.kernel}")
     return out
 
 

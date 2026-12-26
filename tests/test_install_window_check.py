@@ -108,7 +108,7 @@ def test_a_fresh_server(host):
     assert _list(s) == {
         "netgen server": (sp.NONE, "not installed"),
         "Docker": (sp.WARN, "not installed. BGP, OSPF, IS-IS and DHCP need it. "
-                            "On the server: sudo apt install docker.io"),
+                            "On the server: sudo apt update && sudo apt install docker.io"),
         "VRF kernel module": (sp.UNKNOWN, "could not be checked"),
         "DPDK": (sp.NONE, "not installed"),
         "Ollama (AI assistant)": (sp.NONE, "not installed (optional)"),

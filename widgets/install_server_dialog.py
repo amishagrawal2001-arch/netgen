@@ -1214,8 +1214,10 @@ class SshInstallWorker(QThread):
         else:
             # Older packages give no reason: the window then quotes the log.
             if self.results.server_reason:
-                self.failure_reason = (f"netgen was not installed on {self.host}.\n\n"
-                                       f"{self.results.server_reason}")
+                # What became of the old version is a paragraph of its own.
+                why = re.sub(r" (?=The version before\b)", "\n\n",
+                             self.results.server_reason, count=1)
+                self.failure_reason = f"netgen was not installed on {self.host}.\n\n{why}"
             self.status.emit(f"Install failed (rc={rc})")
             self.finished_ok.emit(False)
 
@@ -3965,6 +3967,8 @@ class InstallServerDialog(QDialog):
         box = QMessageBox(icon, title, lead, QMessageBox.Ok, self._box_parent())
         box.setTextFormat(Qt.PlainText)
         box.setInformativeText(rest)  # macOS shows only the lead in bold
+        # The texts name commands to run on the server: let people copy them.
+        box.setTextInteractionFlags(Qt.TextSelectableByMouse)
         box.setWindowModality(Qt.NonModal)
         self._boxes.append(box)
         box.finished.connect(lambda _r: self._boxes.remove(box)

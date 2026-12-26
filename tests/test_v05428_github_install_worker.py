@@ -698,6 +698,8 @@ def test_a_full_disk_is_named(lab):
 @pytest.mark.parametrize("line,reason", [
     ("[INFO] NETGEN-RESULT server=failed  reason=Port 5050 is used by nginx. Stop it.",
      "netgen was not installed on lab-1.\n\nPort 5050 is used by nginx. Stop it."),
+    ("[INFO] NETGEN-RESULT server=failed  reason=It stops. The version before (v1) is back.",
+     "netgen was not installed on lab-1.\n\nIt stops.\n\nThe version before (v1) is back."),
     ("[INFO] NETGEN-RESULT server=failed", ""),      # packages up to v0.5.428
 ])
 def test_the_installers_reason_reaches_the_user(lab, line, reason):
