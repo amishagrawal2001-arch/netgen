@@ -153,6 +153,55 @@ say(gone=gone, server=w.capture_client.server_url == SERVERS[1].url, entries=ent
     assert out["server"] and out["entries"] == [False, True, False]
 
 
+def test_a_capture_needs_one_port():
+    """Of several selected ports it took one without a word."""
+    out = client(MENU + """
+def said(*what):
+    del BOXES[:]; w.server_tree.clearSelection()
+    for item in what: item.setSelected(True)
+    w.start_capture_action.trigger(); pump(.4)
+    return [b[1] for b in BOXES] + [b[2].split(", ")[-1] for b in BOXES]
+top = w.server_tree.topLevelItem(0)
+say(none=said(), server=said(top), two=said(top.child(0), top.child(1)),
+    asked=asked("/api/capture/start"), entries=entries())
+""", CAPTURE)
+    assert out["none"][0] == "No Port Selected"
+    assert out["server"] == ["Select One Port", "not a server."]
+    assert out["two"] == ["Select One Port", "not several."]
+    assert out["asked"] == [] and out["entries"] == [True, False, False]
+
+
+def test_the_menu_says_which_port_is_captured():
+    out = client(MENU + """
+start_capture(); during = w.stop_capture_action.text()
+stop_capture(); say(during=during, after=w.stop_capture_action.text())
+""", CAPTURE)
+    assert out == {"during": "Stop Packet Capture (ens1f0np0)",
+                   "after": "Stop Packet Capture", "stderr": out["stderr"]}
+
+
+def test_an_empty_or_a_broken_capture_is_told():
+    """It said "Capture stopped" and saved a file without packets."""
+    out = client(MENU + """
+RESULT = {"message": "Capture stopped", "filepath": "/captures/a.pcap", "packets": 0}
+SERVERS[0].answers["/api/capture/stop"] = lambda r: RESULT
+SAVE_AS[0] = os.path.join(TMP, "a.pcap")
+def result(**changes):
+    RESULT.update(changes); del BOXES[:]; start_capture(); del BOXES[:]
+    stop_capture(); pump(.5); CAPTURING.clear()
+    return [b[1:] for b in BOXES], os.path.exists(SAVE_AS[0])
+say(empty=result(), empty_ended=result(ended="the disk is almost full"),
+    ended=result(packets=5), good=result(ended=None))
+""", CAPTURE)
+    (box,), saved = out["empty"]
+    assert box[0] == "Nothing Captured" and "DPDK" in box[1] and not saved
+    (box,), saved = out["empty_ended"]
+    assert "ended by itself: the disk is almost full" in box[1] and not saved
+    boxes, saved = out["ended"]
+    assert [b[0] for b in boxes] == ["Capture Ended", "Download Complete"] and saved
+    assert [b[0] for b in out["good"][0]] == ["Download Complete"]
+
+
 # ── devices to and from a file ──────────────────────────────────────
 
 def test_devices_are_exported_from_the_selected_server():

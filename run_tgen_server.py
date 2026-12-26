@@ -40,6 +40,7 @@ from utils import admin_status
 from utils import host_packages as _host_packages
 from utils import hugepages as _hugepages
 from utils import own_calls
+from utils import packet_captures
 from utils.other_sites import from_browser as _from_browser
 from utils.other_sites import other_site as _other_site
 from utils.other_sites import strange_name as _strange_name
@@ -1008,7 +1009,6 @@ executor = ThreadPoolExecutor(max_workers=MAX_STREAMS)
 active_streams = {}
 active_streams_lock = Lock()
 STREAMS = {}
-capture_processes = {}
 
 # v0.5.396 (audit streams M2): TOCTOU guard for launch_single_stream.
 # Pre-fix, /api/traffic/start's `stream_tracker.find_stream_by_id`
@@ -17655,33 +17655,26 @@ def start_capture():
     if _safe_within(capture_dir, filepath) is None:
         return jsonify({"error": "filename escapes captures/ root"}), 400
 
-    if interface in capture_processes:
-        return jsonify({"error": "Capture already running"}), 400
-
-    cmd = ["tcpdump", "-i", interface, "-w", filepath]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    capture_processes[interface] = {"proc": proc, "filepath": filepath}
+    error = packet_captures.start(interface, filepath)
+    if error:
+        return jsonify({"error": error}), 400
     return jsonify({"message": "Capture started", "filepath": filepath})
 
 @app.route("/api/capture/stop", methods=["POST"])
 @require_role("operator")
 def stop_capture():
     # v0.5.365 (audit capture-routes-hardening, S2 companion):
-    # role gate + get_json(silent=True). Interface only used as
-    # a key into `capture_processes` (never reaches the OS
-    # directly here) so the iface regex isn't strictly needed —
-    # but validate anyway for consistency with start.
+    # role gate + get_json(silent=True). The interface is only a
+    # key of the running captures and never reaches the OS here.
     data = request.get_json(silent=True) or {}
     interface = str(data.get("interface") or "").strip()
     if not interface:
         return jsonify({"error": "interface required"}), 400
 
-    entry = capture_processes.pop(interface, None)
-    if not entry:
+    result = packet_captures.stop(interface)
+    if not result:
         return jsonify({"error": "No capture running on interface"}), 400
-
-    entry["proc"].terminate()
-    return jsonify({"message": "Capture stopped", "filepath": entry["filepath"]})
+    return jsonify({"message": "Capture stopped", **result})
 
 
 @app.route("/api/capture/download", methods=["GET"])
