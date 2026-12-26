@@ -308,3 +308,29 @@ for b in (d.focusWidget(), d._unbind_btn, d._reboot_btn):
     b.setFocus(); QTest.keyClick(b, Qt.Key_Return); pump(0.05)
 assert pressed == [], pressed
 """)
+
+
+def test_no_text_is_cut_off():
+    """"ax no-drop pp", and the end of the fingerprint to copy."""
+    windows("""
+from PyQt5.QtCore import Qt
+from widgets.rfc2544_dialog import Rfc2544Dialog
+from widgets.license_dialog import LicenseDialog
+from widgets.ai_troubleshooting_dialog import AITroubleshootingDialog
+def cut(table):
+    head = table.horizontalHeader()
+    return [table.horizontalHeaderItem(c).text() for c in range(table.columnCount())
+            if head.sectionSize(c) < head.sectionSizeHint(c)]
+d = shown(Rfc2544Dialog(w, URL), 760, 520); assert cut(d.results_table) == []
+d.close(); d = shown(topology(), 820, 600); assert cut(d._stats_table) == []
+for latency in (True, False):
+    d._refresh_stats_column_headers(is_lat=latency); pump(0.1); assert cut(d._stats_table) == []
+d.close(); d = shown(LicenseDialog(w))
+for label in d.findChildren(QLabel):
+    assert label.wordWrap() or label.width() >= label.sizeHint().width(), label.text()
+assert "Restart" not in d._status_label.text()
+# The title takes one line, not a third of the window.
+d.close(); d = shown(AITroubleshootingDialog(w))
+title = [l for l in d.findChildren(QLabel) if "Troubleshooting" in l.text()][0]
+assert title.height() < 60, title.height()
+""")

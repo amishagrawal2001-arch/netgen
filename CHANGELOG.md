@@ -41,6 +41,9 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
   one of the list, and eleven entries ignored the choice.
 - **Packet capture**: one that can't start says why, one without packets says
   so and asks for no file name, and the last second of packets is in the file.
+- Texts that were cut off in the RFC 2544, Topology Test, License and AI
+  windows. The License window said to restart the client to activate; its
+  button does it at once. The entries of the Tools menu show their tips.
 - **The admin console called the protocol engine "Unstable" while no
   protocol ran.** Restarts of the services below Docker, which Kubernetes on
   the same server can cause, are a warning only while a device is running.

@@ -45,6 +45,9 @@ class LicenseDialog(QDialog):
         self._license: License = load_license()
         self._build_ui()
         self._refresh()
+        # A width that is set by hand counts more than what the rows need:
+        # the end of the fingerprint was cut off.
+        self.setMinimumWidth(max(560, self.sizeHint().width()))
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -135,7 +138,7 @@ class LicenseDialog(QDialog):
         elif lic.reason == "no license":
             self._status_label.setText(
                 "<b style='color:#b91c1c;'>No license loaded.</b> "
-                "Restart the client to activate.")
+                "Choose Activate License… to sign in or enter one.")
         else:
             self._status_label.setText(
                 f"<b style='color:#b91c1c;'>License problem: "
