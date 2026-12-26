@@ -30,8 +30,8 @@ What this script does, in order:
 
   1. Verify it's running as root (everything below needs it).
   2. Check the server first: supported Ubuntu, the package unpacked
-     completely, free disk space, systemd, Docker. What stops the
-     install is said with what to do about it.
+     completely, free disk space, systemd, port 5050, Docker. What stops
+     the install is said with what to do about it.
   3. Use the folder the package was unpacked to. It isn't moved, so unpack
      it to its final place first: /opt/netgen-server.
      If the folder that was there before has just been renamed to
@@ -50,7 +50,9 @@ What this script does, in order:
      kept as .bak. Then start the service (or restart it).
   7. Create the links /usr/local/bin/netgen-install, netgen-upgrade and
      netgen-uninstall, and /opt/OSTG and /opt/netgen for older paths.
-  8. Wait until /api/health answers.
+  8. Wait until /api/health answers. If the new server does not start and
+     the one before (/opt/netgen-server.bak) was running, that one is put
+     back and started again. The new one is then in /opt/netgen-server.failed.
   9. DPDK:
      * --with-dpdk: install it. The output goes into this log line by line,
        and complete into /var/log/netgen-install-dpdk.log. Without internet
@@ -60,7 +62,7 @@ What this script does, in order:
        again from this version's source, so that both fit together.
 
 The last lines of the output are for programs, one per part:
-  NETGEN-RESULT server=ok|failed
+  NETGEN-RESULT server=ok|failed  reason=<why, only with "failed">
   NETGEN-RESULT dpdk=ok|failed|skipped|no-internet  reason=<a sentence or nothing>
 With "ok" a reason names a card of this server that DPDK can't use yet.
 
@@ -77,6 +79,7 @@ It is safe to run again: it writes the service file again and restarts it.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -101,6 +104,7 @@ from typing import Optional, Tuple
 INSTALL_ROOT_DEFAULT = Path("/opt/netgen-server")
 SYSTEMD_UNIT_PATH = Path("/etc/systemd/system/netgen-server.service")
 SYSTEMD_UNIT_NAME = "netgen-server.service"  # matches v0.4.x for upgrade compat
+LEGACY_UNIT_NAME = "ostg-server.service"     # the first servers
 SERVER_PORT = 5050  # legacy convention; do not change without a migration plan
 LOG_PATH = Path("/var/log/netgen-install.log")
 
@@ -209,13 +213,42 @@ def _run(cmd: list[str], *, check: bool = True,
     )
 
 
+class InstallStopped(SystemExit):
+    """The installation can't go on. ``reason``: one or two plain sentences
+    for the user, with what to do about it."""
+
+    def __init__(self, code: int, reason: str):
+        super().__init__(code)
+        self.reason = reason
+
+
+def _stop(code: int, reason: str) -> None:
+    logger.error(reason)
+    raise InstallStopped(code, reason)
+
+
+def _in_words(exc: BaseException) -> str:
+    """An error that nothing here expected, as a sentence for the user."""
+    if isinstance(exc, subprocess.CalledProcessError):
+        said = " ".join(str(exc.stderr or exc.stdout or "").split())[-200:]
+        return (f"This command ended with code {exc.returncode}: {_command(exc.cmd)}"
+                + (f" ({said})" if said else ""))
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"This command did not end within {exc.timeout:g} seconds: {_command(exc.cmd)}"
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        return "The disk of this server is full. Free some space, then install again."
+    if isinstance(exc, OSError) and exc.errno == errno.EROFS:
+        return f"{exc.filename or 'A file'} can't be written: that disk is read-only."
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _command(cmd) -> str:
+    return cmd if isinstance(cmd, str) else " ".join(map(str, cmd))
+
+
 def _require_root() -> None:
     if os.geteuid() != 0:
-        logger.error(
-            "netgen-install must run as root. "
-            "Retry with: sudo netgen-install"
-        )
-        sys.exit(1)
+        _stop(1, "netgen-install must run as root. Retry with: sudo netgen-install")
 
 
 def _detect_distro() -> tuple[str, str]:
@@ -269,6 +302,44 @@ def _vrf_module_missing() -> bool:
         return False
 
 
+def _listeners(port: int) -> Optional[list]:
+    """[(name, process number)] of the programs that have this port; [] when
+    it is free, None when the server can't tell."""
+    try:
+        out = _run(["ss", "-Hltnp", f"sport = :{port}"],
+                   check=False, capture=True, timeout=15).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not out.strip():
+        return []
+    found = re.findall(r'\("([^"]+)",pid=(\d+)', out)
+    return [(name, int(pid)) for name, pid in dict.fromkeys(found)] or [("", 0)]
+
+
+def _port_problem() -> str:
+    """What keeps the new server from getting its port, "" for nothing."""
+    found = _listeners(SERVER_PORT)
+    if not found:
+        return ""
+    groups = {pid: _read(Path(f"/proc/{pid}/cgroup")) for _, pid in found if pid}
+    if any(f"/{SYSTEMD_UNIT_NAME}" in group for group in groups.values()):
+        return ""       # the version before: it is restarted
+    if any(f"/{LEGACY_UNIT_NAME}" in group for group in groups.values()):
+        return (f"The older netgen service {LEGACY_UNIT_NAME} still runs and uses port "
+                f"{SERVER_PORT}. Turn it off, then install again: "
+                f"sudo systemctl disable --now {LEGACY_UNIT_NAME}")
+    name, pid = found[0]
+    if re.search(r"ostg-server|run_tgen_server", _read(Path(f"/proc/{pid}/cmdline"))):
+        return (f"netgen was started by hand on this server (process {pid}) and uses port "
+                f"{SERVER_PORT}. Stop it, then install again: sudo kill {pid}")
+    services = re.findall(r"([^/\s]+)\.service", groups.get(pid, ""))
+    who = f"another program ({name}, process {pid}" if pid else "another program"
+    if pid:
+        who += f", service {services[-1]})" if services and services[-1] != name else ")"
+    return (f"Port {SERVER_PORT} is used by {who}, and netgen needs it. "
+            f"Stop that program, then install again.")
+
+
 def _preflight(install_root: Path, *, force: bool) -> None:
     """Refuse to install if a hard prereq is missing. Each check
     has a CONCRETE remediation message — never a generic "something
@@ -299,25 +370,21 @@ def _preflight(install_root: Path, *, force: bool) -> None:
             f"&& sudo {canonical}/bin/netgen-install`"
         )
         if not force:
-            logger.error(
-                f"    Refusing to install from a non-canonical "
-                f"location. Override with --force if you really mean "
-                f"it and understand the systemd unit ties to this path."
-            )
-            sys.exit(8)
+            logger.error("    Override with --force if you really mean it and "
+                         "understand that the systemd unit ties to this path.")
+            _stop(8, f"Refusing to install from a non-canonical location: the package is in "
+                     f"{install_root}. Move it to {canonical}, then start "
+                     f"{canonical}/bin/netgen-install.")
 
     # 1. OS supported?
     distro, version = _detect_distro()
     logger.info(f"  - OS: {distro} {version}")
     if (distro, version) not in SUPPORTED_DISTROS and not force:
         logger.error(
-            f"Unsupported OS: {distro} {version}. Supported: "
-            f"{', '.join(f'{d} {v}' for d, v in sorted(SUPPORTED_DISTROS))}."
-        )
-        logger.error(
             "Override with --force-install-unsupported (no warranty)."
         )
-        sys.exit(2)
+        _stop(2, f"Unsupported OS: this server runs {distro} {version}. netgen needs "
+                 f"{' or '.join(f'{d.capitalize()} {v}' for d, v in sorted(SUPPORTED_DISTROS))}.")
 
     # 2. Tarball layout sanity. If the operator extracted incorrectly
     #    or pointed --install-root at the wrong place, fail HERE
@@ -340,7 +407,7 @@ def _preflight(install_root: Path, *, force: bool) -> None:
             "Did you extract it to a different path than the one passed "
             "to --install-root?"
         )
-        sys.exit(3)
+        _stop(3, f"The package is not complete: {missing[0]} is missing. Unpack it again.")
     logger.info(f"  - Tarball layout: ✓ ({install_root})")
 
     # 3. Disk space.
@@ -349,23 +416,24 @@ def _preflight(install_root: Path, *, force: bool) -> None:
         free_gb = st.free / (1024 ** 3)
         logger.info(f"  - Disk free: {free_gb:.1f} GB")
         if free_gb < 1.0:
-            logger.error(
-                f"Less than 1 GB free on {install_root}. "
-                f"systemd unit writes + log space need at least 1 GB."
-            )
-            sys.exit(4)
+            _stop(4, f"Not enough disk space: {free_gb:.1f} GB is free on the disk of "
+                     f"{install_root}, and netgen needs 1 GB there after it was unpacked. "
+                     f"Free some space, then install again.")
     except Exception as exc:
         logger.warning(f"  - Disk check failed: {exc}")
 
     # 4. systemd availability.
     if not Path("/run/systemd/system").exists():
-        logger.error(
-            "systemd not detected (no /run/systemd/system). This "
-            "installer writes a systemd unit; without systemd you'd "
-            "need to start ostg-server manually."
-        )
-        sys.exit(5)
+        _stop(5, "This server does not run systemd, which starts netgen. A container, for "
+                 "example, has none. Install netgen on a real or a virtual server.")
     logger.info("  - systemd: ✓")
+
+    # 4b. The port. The server before, if there is one, is going to be
+    # restarted; anything else there keeps the new one from starting.
+    in_the_way = _port_problem()
+    if in_the_way:
+        _stop(9, in_the_way)
+    logger.info(f"  - Port {SERVER_PORT}: ✓")
 
     # 5. Docker (warning only — netgen runs without it, just no FRR).
     docker_ok = shutil.which("docker") is not None
@@ -403,12 +471,8 @@ def _preflight(install_root: Path, *, force: bool) -> None:
         r = _run([str(venv_py), "--version"], check=True, capture=True)
         logger.info(f"  - Bundled Python: ✓ ({r.stdout.strip() or r.stderr.strip()})")
     except Exception as exc:
-        logger.error(
-            f"Bundled Python at {venv_py} failed to run: {exc}. "
-            f"The tarball is corrupt or was extracted to a path with "
-            f"a different layout."
-        )
-        sys.exit(6)
+        _stop(6, f"The Python of the package does not start on this server: {_in_words(exc)}. "
+                 f"The package is damaged, or this server has another processor than x86_64.")
 
     # 7. Core deps importable from the bundled venv. Same check the
     #    v0.5.0 tarball build workflow does — but the operator might
@@ -423,13 +487,11 @@ def _preflight(install_root: Path, *, force: bool) -> None:
         )
         logger.info("  - Core deps importable: ✓ (flask, scapy, requests, psutil)")
     except subprocess.CalledProcessError as exc:
-        logger.error(
-            f"Bundled venv can't import core dependencies. "
-            f"Most likely cause: Scapy needs libpcap on the host. "
-            f"Install with: apt install libpcap0.8\n"
-            f"Underlying error:\n{exc.stderr or exc.stdout}"
-        )
-        sys.exit(7)
+        said = (exc.stderr or exc.stdout or "").strip()
+        logger.error(f"Bundled venv can't import core dependencies:\n{said}")
+        _stop(7, f"The programs in the package do not start on this server: "
+                 f"{(said.splitlines() or ['no message'])[-1]}. If libpcap is missing: "
+                 f"sudo apt install libpcap0.8")
 
     return None  # all checks passed
 
@@ -438,6 +500,31 @@ def _preflight(install_root: Path, *, force: bool) -> None:
 
 APT_DOWNLOAD_TIMEOUT_S = 120
 _apt_unreachable = False  # set once a download timed out; skip the rest
+# A new server installs its updates by itself in the first minutes, and apt
+# lets only one program work at a time.
+APT_LOCK_WAIT_S = 300
+_apt_lock_waited_s = 0.0
+_APT_LOCKED_RX = re.compile(r"Could not get lock|Unable to acquire the dpkg|Unable to lock")
+# It has no package lists yet, or old ones.
+_APT_NO_LISTS_RX = re.compile(r"Unable to locate package|has no installation candidate|404  Not Found")
+_apt_lists_fetched = False
+
+
+def _apt(cmd: list, env: dict, timeout: Optional[float] = None) -> subprocess.CompletedProcess:
+    """Run apt-get. While another program installs packages, wait for it."""
+    global _apt_lock_waited_s
+    said = False
+    while True:
+        res = _run(cmd, check=False, capture=True, env=env, timeout=timeout)
+        if res.returncode == 0 or not _APT_LOCKED_RX.search(f"{res.stderr}{res.stdout}") \
+                or _apt_lock_waited_s >= APT_LOCK_WAIT_S:
+            return res
+        if not said:
+            said = True
+            logger.info("  Another program is installing packages on this server, such as the "
+                        f"automatic updates. Waiting for it, at most {APT_LOCK_WAIT_S // 60} minutes...")
+        time.sleep(10)
+        _apt_lock_waited_s += 10
 
 
 def _apt_install(package: str) -> Tuple[bool, str]:
@@ -454,9 +541,10 @@ def _apt_install(package: str) -> Tuple[bool, str]:
     nothing left to fetch, and apt can't install a package from a local
     `file:` repository (mounted ISO, offline mirror) with that option.
     """
-    global _apt_unreachable
-    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
-    install = ["apt-get", "install", "-y", "-o", "APT::Sandbox::User=root",
+    global _apt_unreachable, _apt_lists_fetched
+    # C: its messages are read here, in English.
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive", LC_ALL="C")
+    install = ["apt-get", "install", "-y", "-q", "-o", "APT::Sandbox::User=root",
                "-o", "Acquire::Retries=1",
                "-o", "Acquire::http::Timeout=10",
                "-o", "Acquire::https::Timeout=10"]
@@ -471,19 +559,23 @@ def _apt_install(package: str) -> Tuple[bool, str]:
         logger.info(f"  (needs a package mirror; gives up after "
                     f"{APT_DOWNLOAD_TIMEOUT_S} s without one)")
         try:
-            res = _run(
-                install + ["--download-only", package],
-                check=False, capture=True, env=env,
-                timeout=APT_DOWNLOAD_TIMEOUT_S,
-            )
+            res = _apt(install + ["--download-only", package], env, APT_DOWNLOAD_TIMEOUT_S)
+            if res.returncode != 0 and not _apt_lists_fetched \
+                    and _APT_NO_LISTS_RX.search(f"{res.stderr}{res.stdout}"):
+                _apt_lists_fetched = True
+                logger.info("  This server has no current package lists yet: getting them")
+                _apt(["apt-get", "update", *install[4:]], env, APT_DOWNLOAD_TIMEOUT_S)
+                res = _apt(install + ["--download-only", package], env, APT_DOWNLOAD_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             _apt_unreachable = True
             return False, (f"no answer from the package mirror within "
                            f"{APT_DOWNLOAD_TIMEOUT_S} s")
         if res.returncode == 0:
-            res = _run(install + [package], check=False, capture=True, env=env)
+            res = _apt(install + [package], env)
         if res.returncode == 0:
             return True, ""
+        if _APT_LOCKED_RX.search(f"{res.stderr}{res.stdout}"):
+            return False, "another program is still installing packages"
         detail = " ".join((res.stderr or res.stdout or "").split())
         return False, f"rc={res.returncode}: {detail[:300]}"
     except Exception as exc:  # e.g. no apt-get / dpkg-query on this OS
@@ -893,12 +985,12 @@ WantedBy=multi-user.target
     SYSTEMD_UNIT_PATH.write_text(unit)
     logger.info(f"[SYSTEMD] ✓ Wrote {SYSTEMD_UNIT_PATH}")
 
-    _run(["systemctl", "daemon-reload"], check=True)
-    _run(["systemctl", "enable", SYSTEMD_UNIT_NAME], check=True)
+    _run(["systemctl", "daemon-reload"], check=True, capture=True)
+    _run(["systemctl", "enable", SYSTEMD_UNIT_NAME], check=True, capture=True)
     # Use restart (not start) so a re-install on a live host
     # actually picks up the new unit. start would no-op if already
     # active.
-    _run(["systemctl", "restart", SYSTEMD_UNIT_NAME], check=True)
+    _run(["systemctl", "restart", SYSTEMD_UNIT_NAME], check=True, capture=True)
     logger.info(f"[SYSTEMD] ✓ {SYSTEMD_UNIT_NAME} restarted")
 
 
@@ -1589,53 +1681,175 @@ def _verify_running(timeout_s: int = 60) -> bool:
         except Exception:
             pass
         time.sleep(2)
-    logger.error(
-        f"[VERIFY] Server did not respond on {url} within {timeout_s}s."
-    )
-    # v0.5.11: dump diagnostics RIGHT HERE so operators see the cause
-    # in the install log without a second ssh round-trip. The likely
-    # culprits on a v0.4.x → v0.5.x migration:
-    #   - legacy ostg-server.service still bound to :5050
-    #   - bundled Python import failure (Flask app couldn't construct)
-    #   - port 5050 held by something else (rare)
-    logger.error("[VERIFY] Diagnostic dump follows ──")
-    try:
-        # 30 lines of recent journal output from the unit.
-        _run(
-            ["journalctl", "-u", SYSTEMD_UNIT_NAME,
-             "-n", "30", "--no-pager"],
-            check=False,
-        )
-    except Exception as e:
-        logger.error(f"[VERIFY] journalctl failed: {e}")
-    # Who's holding port 5050? Often the missing puzzle piece.
-    try:
-        _run(
-            ["ss", "-tlnp", "sport", "=", ":5050"],
-            check=False,
-        )
-    except Exception:
-        # ss may not be available on every distro; fall back to lsof.
-        try:
-            _run(["lsof", "-i", ":5050"], check=False)
-        except Exception:
-            pass
-    # Legacy v0.4.x service was named ostg-server.service. If it
-    # exists and is still active, it's almost certainly the blocker.
-    try:
-        _run(
-            ["systemctl", "is-active", "ostg-server.service"],
-            check=False,
-        )
-    except Exception:
-        pass
-    logger.error("[VERIFY] ── end diagnostic dump")
-    logger.error(
-        f"[VERIFY] If 'ostg-server.service' is active above, run: "
-        f"sudo systemctl disable --now ostg-server.service && "
-        f"sudo systemctl restart {SYSTEMD_UNIT_NAME}"
-    )
     return False
+
+
+def _journal(since: float) -> list:
+    """What the server has written since then, the last lines of it."""
+    try:
+        out = _run(["journalctl", "-u", SYSTEMD_UNIT_NAME, "-n", "60", "-o", "cat",
+                    "--no-pager", "--since", f"@{int(since)}"],
+                   check=False, capture=True, timeout=30).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line.rstrip() for line in out.splitlines() if line.strip()]
+
+
+# How Python names an error: "OSError: [Errno 98] Address already in use".
+_PYTHON_ERROR_RX = re.compile(r"^(?:[\w.]+\.)?\w*(?:Error|Exception|Failure)\b(?:: .*)?$")
+
+
+def _why_not_running(since: float) -> str:
+    """The server was started at ``since`` and does not answer: a reason for
+    the user. The server's own log goes into ours."""
+    logger.error(f"[VERIFY] The netgen server does not answer on port {SERVER_PORT}.")
+    lines = _journal(since)
+    if lines:
+        logger.info("[VERIFY] The last lines of its log:")
+        for line in lines[-30:]:
+            logger.info(f"  | {line}")
+    more = "(All of its log, on the server: journalctl -u netgen-server)"
+    in_the_way = _port_problem()
+    if in_the_way:
+        return in_the_way
+    errors = [line for line in lines if _PYTHON_ERROR_RX.match(line)]
+    if errors:
+        return f"The new netgen server stops while it starts: {errors[-1][:300]}. {more}"
+    try:
+        state = _run(["systemctl", "is-active", SYSTEMD_UNIT_NAME],
+                     check=False, capture=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        state = ""
+    if state == "active":
+        return (f"The new netgen server was started, but it does not answer on port "
+                f"{SERVER_PORT}. {more}")
+    last = f" Its last words: {lines[-1][:200]}." if lines else ""
+    return f"The new netgen server stops while it starts.{last} {more}"
+
+
+# ─────────────────────────────────────────────────── back to the version before
+
+
+class Before:
+    """The server that runs while its successor is installed: the folder
+    <install_root>.bak, if its program is the one that runs right now."""
+
+    def __init__(self, install_root: Path):
+        self.root, self.folder = install_root, install_root.with_name(install_root.name + ".bak")
+        self.unit, self.version = _read(SYSTEMD_UNIT_PATH), ""
+        self.runs = False
+        self.identity, self.marks = None, {}
+        try:
+            pid = _run(["systemctl", "show", SYSTEMD_UNIT_NAME, "-p", "MainPID", "--value"],
+                       check=False, capture=True, timeout=30).stdout.strip()
+            if pid.isdigit() and int(pid) and self.folder.is_dir():
+                program = _program_of(int(pid))
+                # Not one of the system's Python: that one stays where it is.
+                if program and self.folder.resolve() in program.parents:
+                    health = _ask_server("/api/health")
+                    self.runs = health is not None
+                    self.version = str((health or {}).get("running_version")
+                                       or (health or {}).get("netgen_version") or "")
+                    self.identity = _identity(self.folder)
+                    # What _keep_data() writes into the folders with older
+                    # data: true only as long as the new version is there.
+                    self.marks = {path / mark: _bytes(path / mark)
+                                  for path in self._asides() for mark in (TAKEN_OVER, MISSING)}
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.info(f"[BACK] Could not look at the version before: {exc}")
+
+    @property
+    def name(self) -> str:
+        return f"The version before (v{self.version})" if self.version else "The version before"
+
+    def _asides(self) -> list:
+        return sorted(self.root.parent.glob(f"{self.root.name}.data-*"))
+
+    def _where(self) -> Path:
+        """Its folder now. _keep_data() gives it another name when its data
+        could not be read."""
+        for path in (self.folder, *self._asides()):
+            if self.identity and _identity(path) == self.identity:
+                return path
+        raise OSError(f"{self.folder} is not there any more")
+
+    def put_back(self, restarted: bool) -> str:
+        """Its folder and its service file get their places again. Returns
+        what became of it, as a sentence for the user."""
+        if not self.runs:
+            return ""
+        failed = self.root.with_name(self.root.name + ".failed")
+        logger.info(f"[BACK] {self.name} was running: putting it back")
+        try:
+            folder = self._where()
+            if restarted:
+                _run(["systemctl", "stop", SYSTEMD_UNIT_NAME], check=False, timeout=120)
+            if failed.is_symlink():
+                failed.unlink()
+            elif failed.exists():
+                shutil.rmtree(failed)
+            self.root.rename(failed)
+            try:
+                folder.rename(self.root)
+            except OSError:
+                failed.rename(self.root)
+                raise
+            # Its data went into the new folder, but it is the server again.
+            for mark in (TAKEN_OVER, MISSING):
+                (self.root / mark).unlink(missing_ok=True)
+            for path, was in self.marks.items():
+                if was is None:
+                    path.unlink(missing_ok=True)
+                elif _bytes(path) != was:
+                    path.write_bytes(was)
+            # Not when it is the same: on a full disk that would empty it.
+            if self.unit and self.unit != _read(SYSTEMD_UNIT_PATH):
+                SYSTEMD_UNIT_PATH.write_text(self.unit + "\n")
+            _run(["systemctl", "daemon-reload"], check=False, timeout=60)
+            if restarted:
+                _run(["systemctl", "restart", SYSTEMD_UNIT_NAME], check=False, timeout=120)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.error(f"[BACK] {self.name} could not be put back: {_in_words(exc)}")
+            return f"{self.name} could not be put back completely: {_in_words(exc).rstrip('.')}."
+        logger.info(f"[BACK] The new version is in {failed}. What was changed on the server "
+                    f"during the installation is there, too.")
+        if restarted and not _verify_running():
+            return f"{self.name} was put back, but it does not start either."
+        logger.info(f"[BACK] ✓ {self.name} runs")
+        return f"{self.name} is back and runs, with its devices and settings."
+
+
+def _forget_failed(install_root: Path) -> None:
+    """The new version runs: what is left of one that did not start is of no
+    use any more."""
+    failed = install_root.with_name(install_root.name + ".failed")
+    if failed.is_dir() and not failed.is_symlink():
+        shutil.rmtree(failed, ignore_errors=True)
+        logger.info(f"[BACK] Removed {failed}, a version that did not start here")
+
+
+def _identity(path: Path) -> Optional[Tuple[int, int]]:
+    """The same for a folder that gets a new name."""
+    try:
+        st = path.stat()
+        return st.st_dev, st.st_ino
+    except OSError:
+        return None
+
+
+def _bytes(path: Path) -> Optional[bytes]:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _program_of(pid: int) -> Optional[Path]:
+    """The file that a process runs. It follows a folder that gets a new name."""
+    try:
+        return Path(os.readlink(f"/proc/{pid}/exe"))
+    except OSError:
+        return None
 
 
 # ─────────────────────────────────────────────────── DPDK
@@ -1783,7 +1997,9 @@ def _install_dpdk(install_root: Path) -> Tuple[str, str]:
     logger.info(f"If the connection drops, it goes on. {LOG_PATH} shows how it ended.")
     logger.info("=" * 60)
     _take_newer_dpdk_files(install_root)
-    state, reason = _run_dpdk_script(install_root, ["--auto"], DPDK_TIME_LIMIT_S)
+    # --with-rdma: with an NVIDIA card DPDK needs the RDMA files, and somebody
+    # who ticked DPDK should not have to know that.
+    state, reason = _run_dpdk_script(install_root, ["--auto", "--with-rdma"], DPDK_TIME_LIMIT_S)
     if state == "ok" and not _server_sees_dpdk():
         # Not needed as a rule: the server looks for DPDK at every question.
         logger.info("[DPDK] The running server doesn't see DPDK yet: restarting it")
@@ -1836,7 +2052,9 @@ def _help_text() -> str:
 def _log_results(results: dict) -> None:
     """The last lines of the output, one per part, for the client."""
     reason = " ".join(results["reason"].split())
-    logger.info(f"NETGEN-RESULT server={results['server']}")
+    why = " ".join(results["why"].split())
+    logger.info(f"NETGEN-RESULT server={results['server']}"
+                + (f"  reason={why}" if results["server"] != "ok" and why else ""))
     logger.info(f"NETGEN-RESULT dpdk={results['dpdk']}  reason={reason}")
 
 
@@ -1846,18 +2064,26 @@ def main() -> int:
         print(_help_text())
         return 0
     _setup_logging()
-    results = {"server": "failed", "dpdk": "skipped", "reason": ""}
+    results = {"server": "failed", "why": "", "dpdk": "skipped", "reason": ""}
     # So that a stop still gives the results and ends a running DPDK build.
     old_handler = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     # Started by hand over SSH, a dropped connection is no reason to stop halfway.
     old_hangup = signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
         return _main(argv, results)
+    except InstallStopped as exc:
+        results["why"] = exc.reason
+        raise
+    except SystemExit:
+        results["why"] = "The installation was stopped."
+        raise
     except KeyboardInterrupt:
         logger.error("Stopped.")
+        results["why"] = "The installation was stopped."
         return 130
     except Exception as exc:
         logger.exception(f"The installation stopped: {exc}")
+        results["why"] = _in_words(exc)
         return 1
     finally:
         signal.signal(signal.SIGTERM, old_handler)
@@ -1889,21 +2115,40 @@ def _main(argv: list[str], results: dict) -> int:
 
     if with_dpdk:
         results["reason"] = "The netgen server was not installed, so DPDK was not tried."
-    _keep_data(install_root)
-    _preflight(install_root, force=force)
-    _setup_lldpd()  # v0.5.82: install + enable lldpd for neighbor discovery
-    _setup_arping()  # v0.5.310: iputils-arping for ARP monitor arp-warm (ARP-H3)
-    _setup_frr_image(install_root)
-    _drop_unusable_sender(install_root)
-    _write_systemd_unit(install_root)
-    _create_path_symlinks(install_root)
-    _create_ostg_compat_symlink(install_root)
-    _create_netgen_compat_symlink(install_root)
-
-    if not _verify_running():
-        return 1
+    before = Before(install_root)
+    started = 0.0       # when the new server was started
+    try:
+        _keep_data(install_root)
+        _preflight(install_root, force=force)
+        _setup_lldpd()  # v0.5.82: install + enable lldpd for neighbor discovery
+        _setup_arping()  # v0.5.310: iputils-arping for ARP monitor arp-warm (ARP-H3)
+        _setup_frr_image(install_root)
+        _drop_unusable_sender(install_root)
+        started = time.time()
+        _write_systemd_unit(install_root)
+        _create_path_symlinks(install_root)
+        _create_ostg_compat_symlink(install_root)
+        _create_netgen_compat_symlink(install_root)
+        if not _verify_running():
+            _stop(1, _why_not_running(started))
+    except BaseException as exc:
+        # A server that worked must not stay down because of its successor.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)   # main() undoes that
+        back = before.put_back(restarted=bool(started))
+        if not back:
+            raise
+        if isinstance(exc, InstallStopped):
+            reason, code = exc.reason, exc.code
+        elif isinstance(exc, Exception):
+            logger.exception(f"The installation stopped: {exc}")
+            reason, code = _in_words(exc), 1
+        else:
+            reason, code = "The installation was stopped.", getattr(exc, "code", 130)
+        end = "" if reason.endswith((".", ")", "!")) else "."
+        raise InstallStopped(code, f"{reason}{end} {back}") from None
 
     results["server"] = "ok"
+    _forget_failed(install_root)
     logger.info("=" * 60)
     logger.info("netgen-server installation complete.")
     logger.info("=" * 60)

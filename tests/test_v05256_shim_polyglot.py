@@ -104,7 +104,7 @@ def test_preflight_refuses_non_canonical_install_root():
     # The refusal is gated behind --force so the warning can be
     # overridden for legitimate non-default installs.
     assert "if not force:" in body
-    assert "sys.exit(" in body
+    assert "_stop(8, " in body
 
 
 def test_install_root_default_still_opt_netgen_server():

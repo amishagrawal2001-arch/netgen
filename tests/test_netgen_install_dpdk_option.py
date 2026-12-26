@@ -105,10 +105,11 @@ def test_with_dpdk(install):
     install.dpdk(f'echo "args=$*"; {OK}')
     assert install("--with-dpdk") == 0
     assert install.results == ["server=ok", "dpdk=ok  reason="]
-    assert "[INFO] args=--auto" in install.lines
+    # RDMA too, when a card needs it: who ticks DPDK should not have to know.
+    assert "[INFO] args=--auto --with-rdma" in install.lines
     # The server first: the user can work with it while DPDK is built.
     assert (install.lines.index("[INFO] netgen-server installation complete.")
-            < install.lines.index("[INFO] args=--auto"))
+            < install.lines.index("[INFO] args=--auto --with-rdma"))
 
 
 @pytest.mark.parametrize("state, rc", [("failed", 1), ("no-internet", 3)])
@@ -132,14 +133,16 @@ def test_no_dpdk_when_the_server_does_not_come_up(install):
     install.mp.setattr(install.mod, "_verify_running", lambda: False)
     assert install("--with-dpdk") == 1
     assert install.results == [
-        "server=failed", "dpdk=skipped  reason=The netgen server was not installed, so DPDK was not tried."]
+        "server=failed  reason=The new netgen server stops while it starts. "
+        "(All of its log, on the server: journalctl -u netgen-server)",
+        "dpdk=skipped  reason=The netgen server was not installed, so DPDK was not tried."]
     assert not any("RAN" in l for l in install.lines)
 
 
 def test_a_failed_check_still_gives_the_results(install):
-    install.mp.setattr(install.mod, "_preflight", lambda *a, **k: sys.exit(4))
+    install.mp.setattr(install.mod, "_preflight", lambda *a, **k: install.mod._stop(4, "No\nroom."))
     assert install() == 4
-    assert install.results == ["server=failed", "dpdk=skipped  reason="]
+    assert install.results == ["server=failed  reason=No room.", "dpdk=skipped  reason="]
 
 
 def test_an_unexpected_error_still_gives_the_results(install):
@@ -147,7 +150,8 @@ def test_an_unexpected_error_still_gives_the_results(install):
         raise subprocess.CalledProcessError(1, ["systemctl", "enable"])
     install.mp.setattr(install.mod, "_write_systemd_unit", broken)
     assert install("--with-dpdk") == 1
-    assert install.results[0] == "server=failed"
+    assert install.results[0] == ("server=failed  reason=This command ended with code 1: "
+                                  "systemctl enable")
     assert any("The installation stopped" in l for l in install.lines)
 
 

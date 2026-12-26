@@ -212,6 +212,60 @@ print('OK')
 # ─────────────────────────────────────── issue 9: the truth about DPDK
 
 
+def test_a_server_that_can_not_have_netgen_is_told_before_anything_is_copied():
+    _run(_FLOW + r"""
+server[0] = replace(EMPTY, os_id='debian 12', os_name='Debian GNU/Linux 12', systemd=True,
+                    port='other', port_owner='77 nginx', space={'/opt': 90 << 10})
+dlg = open_fresh(); settle(dlg)
+fill(dlg); dlg.ssh_btn.click()
+assert spin(lambda: boxes, 5)
+(kind, title, text), = boxes
+assert (kind, title) == ('warning', 'Install not started') and workers == []
+for part in ('runs Debian GNU/Linux 12. netgen needs Ubuntu 22.04 or 24.04.',
+             'nginx, process 77', 'Not enough disk space in /opt'):
+    assert part in text and part in dlg.log_view.toPlainText(), (part, text)
+assert dlg.ssh_btn.isEnabled()
+print('OK')
+""")
+
+
+def test_what_a_new_server_still_needs_is_said_at_the_end():
+    _run(_FLOW + r"""
+def end(**state):
+    server[0] = replace(EMPTY, kernel='6.8.0-1-kvm', **state)
+    dlg = open_fresh(); settle(dlg)
+    dlg.dpdk_cb.setChecked(False)
+    click_install(dlg).install_btn.click()
+    workers.pop().end(True, il.Results())
+    log = dlg.log_view.toPlainText()
+    dlg.close()
+    (kind, title, text), = boxes
+    boxes.clear()
+    assert text.startswith('Server installed.')
+    return kind, text, log
+kind, text, log = end()
+assert kind == 'information' and 'Docker' not in text
+kind, text, log = end(docker='missing', vrf=False)
+for part in ('sudo apt install docker.io', 'sudo apt install linux-modules-extra-6.8.0-1-kvm'):
+    assert part in text and part in log
+assert kind == 'warning'
+print('OK')
+""")
+
+
+def test_the_reason_of_the_installer_is_the_message():
+    _run(_FLOW + r"""
+dlg = open_fresh(); settle(dlg)
+click_install(dlg).install_btn.click()
+w = workers.pop()
+w.log_chunk.emit('[ERROR] something else\n[client] installer exit rc=9\n')
+w.end(False, il.Results(server_failed=True, server_reason='x'), 'netgen was not installed on lab-1.\n\nPort 5050 is used.')
+(kind, title, text), = boxes
+assert (kind, title) == ('critical', 'Install failed') and 'Port 5050 is used.' in text, text
+print('OK')
+""")
+
+
 def test_the_message_at_the_end():
     _run(_FLOW + r"""
 def end(ok=True, dpdk=None, wanted=True, resume=False, only=False):

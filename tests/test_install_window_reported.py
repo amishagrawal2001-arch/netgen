@@ -19,7 +19,7 @@ class Server(w.Server):
     # Everything the client looks at is inside the test's directory.
     def here(self, text):
         text = super().here(text)
-        for place in ('/etc/', '/usr/', '/sys/', '/lib/systemd', '/proc/'):
+        for place in ('/etc/', '/usr/', '/sys/', '/lib/systemd', '/proc/', '/run/systemd'):
             text = re.sub(r'(?<![\w*])' + place, str(self.root) + place, text)
         return text
 
@@ -37,6 +37,7 @@ def server(script, internet=True):
     data = package('#!/bin/sh\n' + script)
     root = Path(tempfile.mkdtemp())
     srv = Server(root, data)
+    (root / 'run/systemd/system').mkdir(parents=True)
     srv.put('df', '#!/bin/sh\necho x; echo "/dev/x 9 1 90000000 1% /"\n')
     srv.put('id', '#!/bin/sh\necho 0\n')
     for name in ('head', 'cut', 'sort', 'touch', 'kill', 'true'):

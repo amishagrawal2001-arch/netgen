@@ -343,7 +343,8 @@ def prepare_script(need_sudo: bool) -> str:
         'echo "ng-free $(space "$d" 0)"\n'
         # An unpack that failed earlier may still fill /opt. The install
         # removes it before it unpacks again, so that space counts as free.
-        "old=$(du -sk /opt/netgen-server.new 2>/dev/null | awk '{print $1}')\n"
+        "old=$(du -sk /opt/netgen-server.new /opt/netgen-server.failed 2>/dev/null "
+        "| awk '{n += $1} END {print n + 0}')\n"
         '[ -d /opt ] && o=/opt || o=/\n'
         'echo "ng-opt $(space "$o" "${old:-0}")"\n'
     )
