@@ -211,7 +211,7 @@ for d in /opt /tmp; do
   # What a failed attempt left is removed before the next one.
   case $d in
     /opt) set -- /opt/netgen-server.failed /opt/netgen-server.new /opt/netgen-server.deleting ;;
-    *) set -- /tmp/netgen_install* ;;
+    *) set -- /tmp/netgen-install.* ;;
   esac
   old=$(lim 6 $as du -skx "$@" 2>/dev/null | awk '{n += $1} END {print n + 0}')
   say space "$d $(df -Pk "$t" 2>/dev/null | awk -v old="${old:-0}" \

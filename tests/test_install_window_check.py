@@ -481,10 +481,15 @@ echo head; echo "/dev/sda1 90000000 1 $n 1% /\"""")
     assert "in /tmp" in reason and "netgen needs 260 MB, 100 MB is free" in reason
     # A failed try leaves 700 MB. The next one removes them first.
     host.tool("du", """case "$*" in *netgen-server.failed*) echo "900000 x"; echo "1 y" ;;
-*netgen_install*) echo "250000 x" ;; esac""")
+*/tmp/netgen-install.*) echo "250000 x" ;; esac""")
     df(1_000_000, 102_400)
     s = host.ask()
     assert s.space == {"/opt": 1_900_001, "/tmp": 352_400} and _blockers(s) == []
+
+
+def test_the_folder_in_tmp_is_the_one_that_the_install_makes():
+    from utils import server_release as sr
+    assert sr.REMOTE_DIR_TEMPLATE.rstrip("X") + "*" in sp.probe_command()
 
 
 def test_dpdk_needs_space_too():

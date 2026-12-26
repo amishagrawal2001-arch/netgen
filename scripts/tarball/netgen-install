@@ -2100,8 +2100,7 @@ def _main(argv: list[str], results: dict) -> int:
         results["dpdk"], results["reason"] = "failed", "The DPDK installation was not started."
     _require_root()
     if "--no-dpdk" in argv and (dpdk_only or with_dpdk):
-        logger.error("--no-dpdk can't be used together with --with-dpdk or --dpdk-only.")
-        return 1
+        _stop(1, "--no-dpdk can't be used together with --with-dpdk or --dpdk-only.")
 
     force = "--force-install-unsupported" in argv or "--force" in argv
     install_root = _resolve_install_root(argv)
