@@ -8,7 +8,9 @@ scapy>=2.5.0
 # GUI framework
 # Note: PyQt5 platform plugin fix for macOS is automatically handled in run_tgen_client.py
 # If GUI issues persist, ensure QT_PLUGIN_PATH points to PyQt5/Qt5/plugins directory
-PyQt5>=5.15.0
+# Not 5.15.12 (22 Dec 2026): with it PyInstaller does not find Qt's plugins
+# on macOS, and no .dmg can be built. The client is tested with 5.15.11.
+PyQt5>=5.15.0,!=5.15.12
 
 # HTTP client and utilities
 requests>=2.31.0
