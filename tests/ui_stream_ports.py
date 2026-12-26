@@ -30,6 +30,7 @@ STREAMS, ONLINE, ARGS = {}, [True, True], {}
 def write_session():
     json.dump({"servers": [{"tg_id": n, "address": s.url, "online": ONLINE[n],
                             "interfaces": cards(n)} for n, s in enumerate(SERVERS)],
+               "selected_servers": [s.url for s in SERVERS],
                "streams": STREAMS, "devices": {}}, open(TMP + "/session.json", "w"))
 write_session()
 '''

@@ -2,7 +2,7 @@
 import pytest
 
 pytest.importorskip("PyQt5")
-from tests.ui_streams import run  # noqa: E402
+from tests.ui_streams import UNTICKED, run  # noqa: E402
 
 SERVER = """
 A, B, C = PORTS
@@ -54,7 +54,7 @@ DASH = "—"
 
 
 def client(code, before=""):
-    return run(LOOK + code, SERVER + before)
+    return run(LOOK + code, UNTICKED + SERVER + before)
 
 
 def test_a_run_between_two_looks_counts():

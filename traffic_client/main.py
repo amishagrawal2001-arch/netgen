@@ -600,6 +600,10 @@ class TrafficGeneratorClient(
             self.server_health_timer.timeout.connect(_poll_server_health_safe)
             self.server_health_timer.setSingleShot(False)
             self.server_health_timer.start(30000)  # every 30s
+            self.offline_check_timer = QTimer()
+            self.offline_check_timer.timeout.connect(
+                lambda: self.poll_server_health(only_offline=True))
+            self.offline_check_timer.start(5000)
             # The first one soon: tokens are not saved, so a server can need
             # its login again.
             QTimer.singleShot(3000, _poll_server_health_safe)
@@ -1445,7 +1449,8 @@ class TrafficGeneratorClient(
         self.make_server_online_action.setEnabled(False)
         # Tooltip explains why the action is disabled until a failed server is selected
         self.make_server_online_action.setToolTip(
-            "Select an offline Tgen chassis in the server pane to enable this action."
+            "Connect again to the ticked servers that are offline. It can be "
+            "used while a server is offline."
         )
         self.make_server_online_action.triggered.connect(self.make_failed_servers_online)
         server_menu.addAction(self.make_server_online_action)
@@ -1453,10 +1458,8 @@ class TrafficGeneratorClient(
         # v0.3.10: inverse of "Make Selected Servers Online". Operator
         # asked for a way to manually mark a server offline — useful
         # when they want to quickly silence the polling/stats for a
-        # specific TG while keeping others active. Not persistent:
-        # the next health probe will flip it back if it's actually
-        # reachable. Operator can re-mark or simply remove the
-        # chassis if they want it permanently silent.
+        # specific TG while keeping others active. It stays so until
+        # "Make Selected Servers Online" or the next start of the client.
         self.mark_server_offline_action = QAction(
             "Mark Selected Servers Offline", self,
         )
@@ -1468,9 +1471,9 @@ class TrafficGeneratorClient(
         # way: click → "select a TG first" or click → confirm).
         self.mark_server_offline_action.setEnabled(True)
         self.mark_server_offline_action.setToolTip(
-            "Mark selected online TGen chassis as offline. Next health "
-            "probe will flip them back if they're actually reachable. "
-            "Use this to quickly silence a TG without removing it."
+            "Stop asking the ticked servers and hide their streams, without "
+            "removing them. They stay offline until 'Make Selected Servers "
+            "Online' or the next start of the client."
         )
         self.mark_server_offline_action.triggered.connect(
             self.mark_selected_servers_offline
@@ -1990,22 +1993,10 @@ class TrafficGeneratorClient(
         of the v0.5.401 R-slice pattern (menu_actions.py) and v0.5.374
         E1 (DHCP restart async).
         """
-        from PyQt5.QtWidgets import QMessageBox
-
-        server_url = None
-        try:
-            if hasattr(self, "get_server_url"):
-                server_url = self.get_server_url(silent=True)
-        except Exception:
-            server_url = None
-        if not server_url:
-            server_url = getattr(self, "server_url", None)
-        if not server_url:
-            QMessageBox.warning(
-                self, "No server",
-                "Select a server (in the Servers panel) before clearing devices."
-            )
+        server = self._one_selected_server("Clear All Devices")
+        if server is None:
             return
+        server_url = server["address"]
 
         # Peek at count so the confirmation names a number.
         def ask(data, err):

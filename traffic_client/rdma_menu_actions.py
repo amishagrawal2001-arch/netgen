@@ -101,23 +101,9 @@ class TrafficGenClientRDMAMenuActions:
         Single-server only (same shape as Make DPDK Ready) — pops a
         warning if multiple TGs are selected.
         """
-        servers = self._get_selected_servers()
-        if not servers:
-            QMessageBox.information(
-                self, "Setup RDMA",
-                "Select a server (TG) in the server tree first, then "
-                "open the dialog.",
-            )
+        server = self._one_selected_server("Setup RDMA")
+        if not server:
             return
-        if len(servers) > 1:
-            QMessageBox.information(
-                self, "Setup RDMA",
-                "Multiple servers selected. Setup RDMA operates on one "
-                "server at a time — please select a single TG in the "
-                "server tree and try again.",
-            )
-            return
-        server = servers[0]
         server_url, _label = self._server_url_label(server)
         if not server_url:
             QMessageBox.warning(
@@ -256,8 +242,8 @@ class TrafficGenClientRDMAMenuActions:
         if not servers:
             QMessageBox.warning(
                 self, "RDMA Devices",
-                "Select one or more servers (TGs) in the server tree "
-                "first, then open RDMA Devices.",
+                "Click a server in the list on the left first, or tick the "
+                "Select box of several.",
             )
             return
 
@@ -273,8 +259,8 @@ class TrafficGenClientRDMAMenuActions:
         if not servers:
             QMessageBox.warning(
                 self, "RDMA Jobs",
-                "Select one or more servers (TGs) in the server tree "
-                "first, then open RDMA Jobs.",
+                "Click a server in the list on the left first, or tick the "
+                "Select box of several.",
             )
             return
 

@@ -210,6 +210,8 @@ class TrafficGenClientServerSection():
         self.server_tree = _ServerTree()
         self.server_tree.setColumnCount(3)
         self.server_tree.setHeaderLabels(["TG ID/Interface", "Address", "Select"])
+        self.server_tree.headerItem().setToolTip(
+            2, "Tick a server to see its streams, and its ports in the statistics.")
 
         # Set header resize modes
         header = self.server_tree.header()
@@ -1738,6 +1740,12 @@ class TrafficGenClientServerSection():
         # Trigger table refresh with correct filtered data
         self.main_window.devices_tab.update_device_table(self.main_window.all_devices)
 
+    @staticmethod
+    def _tree_key(item):
+        """(address of the server, name of the port or "")."""
+        server = item.parent()
+        return (server.text(1), item.text(0).strip()) if server else (item.text(1), "")
+
     def update_server_tree(self):
         """Update the server tree with servers and their ports."""
         # Prevent recursive refreshes - if we're already updating, skip
@@ -1801,6 +1809,7 @@ class TrafficGenClientServerSection():
                     _sel_key = ("interface", _p.text(1), _cur.text(0).strip())
         except Exception:
             _sel_key = None
+        selected = {self._tree_key(item) for item in self.server_tree.selectedItems()}
 
         # Block signals during tree update to prevent cascading selection change events
         # This is safer than disconnect/connect and automatically restores signals
@@ -2175,6 +2184,14 @@ class TrafficGenClientServerSection():
                     self.server_tree.setFocus()
             except Exception:
                 pass
+        if selected:
+            # Several ports can be selected, and the row of the keyboard need
+            # not be one of them.
+            for top in map(self.server_tree.topLevelItem,
+                           range(self.server_tree.topLevelItemCount())):
+                for item in (top, *map(top.child, range(top.childCount()))):
+                    if item.isSelected() != (self._tree_key(item) in selected):
+                        item.setSelected(not item.isSelected())
 
         # v0.5.388 (D5): auto-select first checked TG ONLY on
         # first population (or when should_preserve is False AND
@@ -2231,7 +2248,9 @@ class TrafficGenClientServerSection():
     def update_server_status_icon(self, server, is_online):
         """Update the TG status icon on reachability change. Delegates to
         the 3-state renderer so a known health verdict (green vs amber) is
-        preserved when the server is online."""
+        preserved when the server is online. What the user marked offline stays
+        so, also when it answers."""
+        is_online = is_online and not server.get("kept_offline")
         server["is_online"] = is_online
         server["online"] = is_online
         self._update_server_led(server)
@@ -2262,7 +2281,9 @@ class TrafficGenClientServerSection():
         online = bool(server.get("online", server.get("is_online", False)))
         if not online:
             icon_path = "icons/red_dot.png"
-            tip = ("Login needed: Server > Add TGEN Chassis, enter the token"
+            tip = ("Marked offline. Server > Make Selected Servers Online ends this"
+                   if server.get("kept_offline") else
+                   "Login needed: Server > Add TGEN Chassis, enter the token"
                    if server.get("needs_login") else "Offline")
             if getattr(self, "make_server_online_action", None):
                 self.make_server_online_action.setEnabled(True)
@@ -2300,6 +2321,7 @@ class TrafficGenClientServerSection():
                     f"[SERVER TREE] iface cascade failed for "
                     f"{server_address}: {exc}"
                 )
+        self._show_streams_of_servers()
 
     def _paint_port_item(self, port_item, status):
         """The dot and tip of a port in the tree, for the link state from
@@ -2391,11 +2413,13 @@ class TrafficGenClientServerSection():
     # network blips without flicker.
     HEALTH_OFFLINE_AFTER_N_FAILURES = 2
 
-    def poll_server_health(self):
+    def poll_server_health(self, only_offline=False):
         """Periodic TGen service-health probe (fired by a timer in main.py).
 
-        For each ONLINE server, fetch /api/admin/health in a background
-        thread.
+        For each server, fetch /api/admin/health in a background thread.
+        ``only_offline``: only from those that did not answer, which is more
+        often, to see soon that they are back. A server that the user marked
+        offline is not asked.
 
           * 200 + degraded=false → LED green (healthy)
           * 200 + degraded=true → LED amber (degraded subsystem)
@@ -2463,10 +2487,15 @@ class TrafficGenClientServerSection():
                             # as failure so the LED eventually flips.
                             self.result.emit(srv, None, False)
 
-            jobs = [(s, s.get("address")) for s in servers if s.get("address")]
-            if not jobs:
+            jobs = [(s, s.get("address")) for s in servers
+                    if s.get("address") and not s.get("kept_offline")
+                    and not (only_offline and s.get("online"))]
+            last = getattr(self, "_offline_check", None)
+            if not jobs or only_offline and last is not None and last.isRunning():
                 return
             worker = _ServerHealthWorker(jobs, conn_mgr)
+            if only_offline:
+                self._offline_check = worker
             try:
                 from utils.qthread_keepalive import keep
                 keep(worker)
@@ -2485,6 +2514,8 @@ class TrafficGenClientServerSection():
         increment `health_fail_count`; flip offline at threshold.
         """
         try:
+            if server.get("kept_offline"):
+                return      # marked offline after the question
             asked_before = server.get("needs_login")
             server["needs_login"] = not ok and (health or {}).get("status") == 401
             if server["needs_login"] and not asked_before and hasattr(self, "statusBar"):
@@ -2554,6 +2585,7 @@ class TrafficGenClientServerSection():
         the result via a signal back to the UI thread.
         """
         server_address = server["address"]
+        server.pop("kept_offline", None)
         logger.info(f"Manually retrying connection to {server_address}...")
 
         from PyQt5.QtCore import QThread, pyqtSignal
@@ -3104,6 +3136,7 @@ class TrafficGenClientServerSection():
             self.fetch_and_update_statistics()
         QTimer.singleShot(100, delayed_statistics_update)  # Small delay to prevent UI blocking
         self._refresh_one_server_tabs()
+        self._apply_stream_table_filter()
     def mark_server_offline(self, server, reason="unknown"):
         """Mark a server as offline and update UI/status tracking."""
         server["online"] = False

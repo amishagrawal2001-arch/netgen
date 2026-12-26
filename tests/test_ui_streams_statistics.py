@@ -2,7 +2,13 @@
 import pytest
 
 pytest.importorskip("PyQt5")
-from tests.ui_streams import LIVE, run  # noqa: E402
+from tests import ui_streams  # noqa: E402
+from tests.ui_streams import LIVE  # noqa: E402
+
+
+def run(code, more=""):
+    """The tests tick the servers whose statistics they want."""
+    return ui_streams.run(code, ui_streams.UNTICKED + more)
 
 
 def test_clear_stats_counts_the_streams_from_zero():
@@ -160,7 +166,7 @@ say(cleared=shows("0", "0.00%"))
 
 def test_a_stream_of_another_client_does_not_blink():
     """One of the two polls brought its row, the other took it away."""
-    out = run("""
+    out = ui_streams.run("""
 SERVERS[1].answers["/api/streams/stats"] = live("b1", "other")
 S = w.stream_statistics_table
 def ids():
@@ -180,7 +186,7 @@ say(gone=ids(), left=[s["stream_id"] for l in w.streams.values() for s in l])
 
 def test_a_removed_stream_does_not_come_back():
     """The server lists a stream for 5 minutes after its end."""
-    out = run("""
+    out = ui_streams.run("""
 import traffic_client.statistics_section as section
 late = [0]
 class Clock:

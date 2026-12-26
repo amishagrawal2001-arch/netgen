@@ -1787,7 +1787,11 @@ class TrafficGenClientStreamLogic:
             # then walk self.streams to find which port_keys hold any of them.
             valid_ports = set()
             displayed_sids = set()
-            hidden_sids = set()  # in the table, but hidden by the filter
+            hidden_sids = set()  # in the table, but hidden: the filter, or the server is not selected
+            # Those of a server that went away are hidden too, and were wanted.
+            lost = {f"TG {server.get('tg_id')}" for server in self.selected_servers
+                    if not server.get("online", True) and not server.get("kept_offline")
+                    } if not self._stream_filter_input.text().strip() else ()
             try:
                 for r in range(self.stream_table.rowCount()):
                     name_item = self.stream_table.item(r, 2)
@@ -1795,6 +1799,7 @@ class TrafficGenClientStreamLogic:
                         sid = name_item.data(Qt.UserRole)
                         if sid:
                             (hidden_sids if self.stream_table.isRowHidden(r)
+                             and self._tg_of_row(r) not in lost
                              else displayed_sids).add(sid)
                 if displayed_sids:
                     for port_key, stream_list in self.streams.items():
@@ -1805,8 +1810,7 @@ class TrafficGenClientStreamLogic:
                 logger.error(f"[START-ALL] Error reading stream table: {e}, falling back to stream keys")
                 valid_ports = set(self.streams.keys())
             if hidden_sids and not displayed_sids:
-                QMessageBox.information(
-                    self, "Start All", "The filter hides all streams of the table.")
+                QMessageBox.information(self, "Start All", self._why_no_stream_is_shown())
                 return
             selected_ports = self._selected_port_names()
             if not valid_ports and selected_ports:

@@ -625,8 +625,14 @@ class TrafficGenClientMenuAction():
     def remove_selected_server(self):
         """Remove the currently selected server(s) from the tree."""
         selected_items = self.server_tree.selectedItems()
+        if not selected_items:      # then those with a ticked Select box
+            ticked = {server["address"] for server in self.selected_servers}
+            rows = map(self.server_tree.topLevelItem,
+                       range(self.server_tree.topLevelItemCount()))
+            selected_items = [row for row in rows if row.text(1) in ticked]
         if not selected_items:
-            QMessageBox.warning(self, "No Selection", "Please select a server to remove.")
+            QMessageBox.warning(self, "No Selection",
+                                "Click the server to remove in the list on the left.")
             return
 
         # v0.5.387 (audit devices-tab C4): confirmation prompt.
@@ -643,9 +649,8 @@ class TrafficGenClientMenuAction():
         if not _top_level:
             QMessageBox.warning(
                 self, "Select a Server (Not a Port)",
-                "You selected one or more PORTS. To remove a "
-                "chassis, select the top-level TG row (the one "
-                "whose parent is the tree root)."
+                "A port is selected. Click the server itself, the "
+                "row with TG and its number, to remove it."
             )
             return
         _addrs = [it.text(1) for it in _top_level if it.text(1)]
@@ -1006,10 +1011,10 @@ class TrafficGenClientMenuAction():
         the server side so the file represents intent."""
         from PyQt5.QtWidgets import QFileDialog
         from traffic_client.dpdk_menu_actions import _DpdkApiWorker
-        server_url = self.get_server_url(silent=True)
-        if not server_url:
-            QMessageBox.warning(self, "No Server", "Select a server first.")
+        server = self._one_selected_server("Export Devices")
+        if server is None:
             return
+        server_url = server["address"]
         path, _ = QFileDialog.getSaveFileName(
             self, "Export Devices", "devices.json", "JSON files (*.json)"
         )
@@ -1065,10 +1070,10 @@ class TrafficGenClientMenuAction():
         """
         from PyQt5.QtWidgets import QFileDialog
         import json as _json
-        server_url = self.get_server_url(silent=True)
-        if not server_url:
-            QMessageBox.warning(self, "No Server", "Select a server first.")
+        server = self._one_selected_server("Import Devices")
+        if server is None:
             return
+        server_url = server["address"]
         path, _ = QFileDialog.getOpenFileName(
             self, "Import Devices", "", "JSON files (*.json)"
         )
@@ -2474,7 +2479,7 @@ class TrafficGenClientMenuAction():
             if ok:
                 was_online = srv.get("online")
                 srv["interfaces"] = ifaces
-                srv["online"] = True
+                srv["online"] = not srv.get("kept_offline")
                 if hasattr(self, "update_server_tree"):
                     QTimer.singleShot(0, self.update_server_tree)
                 if not was_online and hasattr(self, "update_stream_table"):
@@ -3084,18 +3089,16 @@ class TrafficGenClientMenuAction():
         `update_server_status_icon(server, False)` which triggers
         the v0.3.9 iface-children cascade.
 
-        Not persistent: the next health probe will flip the server
-        back online if it's actually reachable. That's by design —
-        the action is "mark", not "block reconnects". Operators
-        who want a permanently-silent TG can remove it from the
-        chassis list via File → Remove Server.
+        ``kept_offline`` keeps it so: the next poll, 2 seconds later, made
+        the dot green again. It ends with "Make Selected Servers Online", a
+        new login, or the next start of the client.
         """
         from PyQt5.QtWidgets import QMessageBox
-        selected_servers = getattr(self, "selected_servers", []) or []
+        selected_servers = self._ticked_or_highlighted()
         if not selected_servers:
             QMessageBox.information(
                 self, "No Servers Selected",
-                "Tick one or more TG chassis in the server pane, then "
+                "Tick the Select box of one or more servers on the left, then "
                 "try again.",
             )
             return
@@ -3112,18 +3115,16 @@ class TrafficGenClientMenuAction():
                 "'Make Selected Servers Online' to reconnect.",
             )
             return
-        names = ", ".join(s.get("address", "?") for s in online_selected)
+        names = "\n".join(f"TG {s.get('tg_id', '?')}  {s.get('address', '?')}"
+                          for s in online_selected)
         confirm = QMessageBox.question(
             self,
             "Mark TGs offline",
-            f"Mark <b>{len(online_selected)}</b> TG chassis as "
-            f"offline?\n\n  {names}\n\n"
-            "This:\n"
-            "  • Stops the GUI from showing live data for these TGs\n"
-            "  • Greys out their iface child dots (server-offline cascade)\n"
-            "  • Does NOT block automatic reconnect — the next health "
-            "probe will flip them back if they're reachable\n\n"
-            "Continue?",
+            f"Mark as offline?\n\n{names}\n\n"
+            "The client stops asking them, and hides their streams. What runs "
+            "there goes on: stop it first if it should end.\n\n"
+            "They stay offline until you choose Server > Make Selected Servers "
+            "Online, or start the client again.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -3133,6 +3134,7 @@ class TrafficGenClientMenuAction():
             self.failed_servers = []
         for server in online_selected:
             try:
+                server["kept_offline"] = True
                 server["online"] = False
                 if hasattr(self, "update_server_status_icon"):
                     self.update_server_status_icon(server, False)
@@ -3162,16 +3164,18 @@ class TrafficGenClientMenuAction():
         except Exception:
             pass
 
+    def _ticked_or_highlighted(self):
+        """The servers for the two entries below: they can take several, so
+        the ticked ones come first."""
+        return (getattr(self, "selected_servers", None) or []) or self._get_selected_servers()
+
     def make_failed_servers_online(self):
         """Retry connection to offline servers manually via menu - only for selected servers."""
-        # Get selected servers from checkboxes
-        selected_servers = getattr(self, "selected_servers", [])
-        selected_tg_ids = self.get_selected_tg_ids()
-        logger.info(f"[MAKE SERVER ONLINE] Selected TG IDs: {selected_tg_ids}")
-        logger.info(f"[MAKE SERVER ONLINE] Selected servers count: {len(selected_servers)}")
-        
+        selected_servers = self._ticked_or_highlighted()
         if not selected_servers:
-            QMessageBox.information(self, "No Servers Selected", "Please select servers using the checkboxes to retry connections.")
+            QMessageBox.information(self, "No Servers Selected",
+                                    "Tick the Select box of the servers to connect again, "
+                                    "then try again.")
             return
         
         selected_failed_servers = [s for s in selected_servers if not s.get("online")]
@@ -3180,6 +3184,8 @@ class TrafficGenClientMenuAction():
             QMessageBox.information(self, "No Selected Servers Failed", "None of the selected servers are currently offline.")
             return
         
+        for server in selected_failed_servers:
+            server.pop("kept_offline", None)
         logger.info(f"Attempting reconnection to {len(selected_failed_servers)} selected failed server(s): " +
               ", ".join([s.get('address', 'Unknown') for s in selected_failed_servers]))
         
@@ -3205,8 +3211,8 @@ class TrafficGenClientMenuAction():
                 url = self._server.get("address")
                 try:
                     if self._conn_mgr is not None:
-                        r = self._conn_mgr.get(
-                            f"{url}/api/interfaces", timeout=2
+                        r = self._conn_mgr.quick_get(
+                            f"{url}/api/interfaces", timeout=4
                         )
                     else:
                         r = requests.get(

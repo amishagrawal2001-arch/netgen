@@ -2,7 +2,7 @@
 import pytest
 
 pytest.importorskip("PyQt5")
-from tests.ui_streams import run  # noqa: E402
+from tests.ui_streams import UNTICKED, run  # noqa: E402
 
 RESET = """
 def slow(request):
@@ -54,7 +54,7 @@ def tick(i, on):
 say(rows=[t.topLevelItem(i).text(1) for i in range(t.topLevelItemCount())],
     first=tick(0, True), url=w.server_url, none=tick(0, False),
     second=tick(1, True), urls=[s.url for s in SERVERS])
-""", """
+""", UNTICKED + """
 SERVERS.append(Server()); SERVERS[2].answers = dict(SERVERS[1].answers)
 write_session()
 """)
@@ -94,3 +94,17 @@ w.update_server_tree(); pump(.3); say(again=view())
         assert seen["scrolls"] == 0 and all(seen["whole"]) and seen["address"]
         assert seen["keeps"] == seen["url"]
         assert seen["shown"] == seen["url"].split("//")[1]
+
+
+def test_several_selected_ports_stay_selected_when_the_tree_is_drawn_again():
+    """Only the one that was clicked last came back."""
+    out = run("""
+t = w.server_tree
+def chosen():
+    return sorted([i.parent().text(1) == SERVERS[1].url, i.text(0)] for i in t.selectedItems())
+t.clearSelection(); t.setCurrentItem(t.topLevelItem(1).child(2))
+pick((0, 0), (1, 0), (1, 1)); before = chosen()
+w.update_server_tree(); pump(.3); say(before=before, after=chosen())
+""")
+    assert out["before"] == out["after"] == [
+        [False, "ens1f0np0"], [True, "ens1f0np0"], [True, "ens2f0np0"]]

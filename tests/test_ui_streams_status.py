@@ -68,19 +68,19 @@ w.poll_server_health(); pump(.4); w.poll_server_health()
 say(gone=wait(lambda: not srv["online"]), gray=wait(lambda: "offline" in dot("b1")))
 pump(4.5)            # two polls, which bring nothing about this server
 w._do_update_stream_table()
-say(rows=sids(), dots=[dot(s) for s in ("a1", "b1", "b3")], red=ports(1),
+say(rows=sids(False), shown=sids(), dots=[dot(s) for s in ("a1", "b1", "b3")], red=ports(1),
     status=model("b1")["status"])
 away(SERVERS[1], False)
 w.poll_server_health()
 say(back=wait(lambda: dot("b1") == "Running"), up=wait(
     lambda: set(ports(1).values()) == {"Up"}))
-wait(lambda: dot("b3") == "Stopped"); say(after=[dot("a1"), dot("b3")])
+wait(lambda: dot("b3") == "Stopped"); say(after=[dot("a1"), dot("b3")], again=sids())
 """, LIVE)
     assert out["gone"] and out["gray"]
-    assert out["rows"] == ["a1", "a2", "b1", "b2", "b3"]
+    assert out["rows"] == ["a1", "a2", "b1", "b2", "b3"] and out["shown"] == ["a1", "a2"]
     assert out["dots"] == ["Stopped", "Server offline", "Server offline"]
     assert "Up" not in out["red"].values() and out["status"] == "running"
-    assert out["back"] and out["up"]
+    assert out["back"] and out["up"] and out["again"] == out["rows"]
     assert out["after"] == ["Stopped", "Stopped"]
 
 
@@ -93,7 +93,7 @@ class Dialog(QObject):
         return 1
 add.AddTGenDialog = Dialog
 pump(3.5)            # the check after the start is over
-w.server_health_timer.stop()
+w.server_health_timer.stop(); w.offline_check_timer.stop()
 w.add_server_interface()
 """
 
