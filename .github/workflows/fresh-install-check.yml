@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  PACKAGE_RUN: '51947735357'
+  PACKAGE_RUN: '51959904062'
   GH_TOKEN: ${{ github.token }}
 jobs:
   fresh:
@@ -42,6 +42,33 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: 'fresh-${{ matrix.os }}', path: out, retention-days: 7}
+  no_lists:
+    name: New server where apt-get update never ran
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: gh run download "$PACKAGE_RUN" -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
+      - run: bash .github/fresh_install/prepare.sh docker
+      - name: LLDP and arping are here, so the installer asks for no lists
+        run: |
+          sudo apt-get -qq update; sudo apt-get -qq install -y lldpd iputils-arping >/dev/null
+          # The usual sources of a new server, instead of the mirror list of this machine.
+          printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' | sudo tee /etc/apt/sources.list.d/ubuntu.sources
+          sudo rm -rf /var/lib/apt/lists/*
+          python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out expect="Server installed"
+          ls -A /var/lib/apt/lists; test -z "$(ls /var/lib/apt/lists | grep Packages)"
+      - run: python .github/fresh_install/console.py rdma
+      - name: The same for DPDK
+        run: |
+          sudo rm -rf /var/lib/apt/lists/*
+          python .github/fresh_install/console.py dpdk
+      - run: bash .github/fresh_install/state.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: no-lists, path: out, retention-days: 7}
   trouble:
     name: What goes wrong is said
     runs-on: ubuntu-24.04
@@ -97,6 +124,11 @@ jobs:
           test ! -e /opt/netgen-server.failed
       - run: sudo journalctl -u netgen-server -o cat | tail -30
         if: failure()
+      - run: mkdir shots; for i in 1 2 3 4 5 6 7 8 9; do [ -d o$i ] && cp o$i/window.png shots/$i.png && cp o$i/end.png shots/$i-end.png; done; true
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: trouble, path: shots, retention-days: 7}
   offline:
     name: New server without internet
     runs-on: ubuntu-22.04
@@ -113,3 +145,12 @@ jobs:
           sudo iptables -I OUTPUT ! -o lo -m owner --uid-owner 0 -j REJECT; sudo iptables -I OUTPUT ! -o lo -m owner --uid-owner _apt -j REJECT
           python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out dpdk minutes=20 expect="Server installed||internet"
           bash .github/fresh_install/state.sh; sudo docker images | cat
+          python .github/fresh_install/console.py rdma refused="can't reach the internet"
+          python .github/fresh_install/console.py dpdk refused="can't reach the internet"
+      - name: Then it gets internet, and DPDK is installed from the console
+        run: |
+          sudo iptables -D OUTPUT 1; sudo iptables -D OUTPUT 1; ls /var/lib/apt/lists | head -3
+          python .github/fresh_install/console.py dpdk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: offline, path: out, retention-days: 7}
