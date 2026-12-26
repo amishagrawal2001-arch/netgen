@@ -244,8 +244,7 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "_SET_UP_WAIT", 0, raising=False)
     monkeypatch.setattr(srv, "_ensure_dpdk_rebind_unit_installed",
                         lambda: True)
-    monkeypatch.setattr(srv, "_local_ollama_version", lambda: "",
-                        raising=False)
+    monkeypatch.setattr(srv, "_local_ollama", lambda: {}, raising=False)
     # The pretend upgrades never end, so nothing waits for them.
     watch_upgrade = getattr(srv, "_watch_upgrade", None)
     monkeypatch.setattr(srv, "_watch_upgrade", lambda: None, raising=False)
@@ -256,6 +255,9 @@ def server(monkeypatch, tmp_path):
             continue
         saved = dict(getattr(srv, kind))
         monkeypatch.setattr(srv, kind, {k: None for k in saved})
+    monkeypatch.setattr(srv, "_ADMIN_INSTALL_TOOL_STATES", {
+        kind: dict.fromkeys(state) for kind, state in
+        getattr(srv, "_ADMIN_INSTALL_TOOL_STATES", {}).items()}, raising=False)
 
     return SimpleNamespace(srv=srv, host=host, streams=streams, state=state,
                            script=str(script), watch_upgrade=watch_upgrade,

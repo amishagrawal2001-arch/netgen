@@ -51,11 +51,16 @@ def get(server, path):
     return server.app.test_client().get(f"/api/admin/install_checks/{path}")
 
 
-def test_the_server_answers_for_both(server):
+def test_the_server_answers_for_each_kind(server):
     assert get(server, "rdma").get_json() == dict(READY, kind="rdma")
     assert get(server, "dpdk?rebuild=1").get_json()["can_start"] is True
-    assert server.asked == [("rdma", False), ("dpdk", True)]
-    assert get(server, "ollama").status_code == 404
+    # "Reinstall RDMA" asks for more than "Install".
+    assert get(server, "rdma?rebuild=1").status_code == 200
+    assert get(server, "docker").status_code == 200
+    assert get(server, "ollama?rebuild=1").status_code == 200
+    assert server.asked == [("rdma", False), ("dpdk", True), ("rdma", True),
+                            ("docker", False), ("ollama", False)]
+    assert get(server, "vim").status_code == 404
 
 
 def test_the_same_question_is_not_worked_out_twice(server, monkeypatch):

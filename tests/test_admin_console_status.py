@@ -283,8 +283,35 @@ def test_the_table_has_what_netgen_needs_most(server, tools, monkeypatch):
     assert (row["installed"], row["known"], row["note"]) == (False, True, "")
 
 
+def test_all_that_is_missing_can_be_installed(server, tools, monkeypatch):
+    """"Basic tools: 1 missing: Ollama", and no button for it."""
+    def install(**ollama):
+        monkeypatch.setattr(server.srv, "_local_ollama", lambda: ollama)
+        return {n: row["install"] for n, row in table(server).items()
+                if row["install"]}
+    assert install() == {"ethtool": "package", "DPDK": "dpdk",
+                         "Ollama": "ollama"}
+    # It runs, but without a model it can't answer.
+    assert install(version="0.40", models=0)["Ollama"] == "ollama"
+    assert "no language model" in table(server)["Ollama"]["note"]
+    assert "Ollama" not in install(version="0.40", models=2)
+    # Only Docker can make the image.
+    monkeypatch.setattr(admin_status, "_docker_client", DockerEngine)
+    monkeypatch.setattr(DockerEngine, "images_there", {})
+    assert install()["FRR image"] == "image"
+    del tools["have"]["docker"], tools["have"]["ib_send_bw"]
+
+    def no_docker():
+        raise ConnectionError("Docker is not here")
+    monkeypatch.setattr(admin_status, "_docker_client", no_docker)
+    kinds = install()
+    assert (kinds["Docker"], kinds["RDMA tools"]) == ("docker", "rdma")
+    assert "FRR image" not in kinds
+    assert table(server)["FRR image"]["note"] == "It needs Docker first."
+
+
 def test_the_table_says_how_to_get_what_it_can_not_install(server, tools):
-    for name in ("Docker", "FRR image", "DPDK", "RDMA tools", "Ollama"):
+    for name in ("Docker", "DPDK", "RDMA tools", "Ollama"):
         r = server.client.post("/api/admin/deps/install", json={"name": name})
         assert r.status_code == 400
         assert "manifest" not in r.get_json()["error"]

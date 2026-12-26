@@ -4,8 +4,43 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+### Added
+
+- **Everything that "Basic tools" lists as missing can be installed there.**
+  New in the admin console: Docker, the image for BGP, OSPF, IS-IS and DHCP,
+  and Ollama with a language model for the AI assistant. DPDK and the RDMA
+  tools have a button there too. Each install checks the server first, shows
+  its log and says at the end what went wrong. New:
+  `POST /api/admin/install_tool/docker` and `/ollama`, and `docker` and
+  `ollama` for `GET /api/admin/install_checks/<kind>`.
+- **"Reinstall RDMA tools"** when they are there: the same versions once
+  more, which brings back damaged or deleted files. Nothing is replaced by
+  another version or removed, and a working opensm is left alone.
+- **The network cards have a Link column**: up with its speed, or down with
+  the reason, such as "no cable" or "turned off".
+
+### Changed
+
+- **The LLDP neighbours are a table** (card, device and port on the other
+  end, address, for how long). The raw output is still there below it.
+- **RDMA is "Ready" when it is installed.** A port without a cable is no
+  problem of the installation any more: the card names it and says why.
+- **The stream table shows the streams of the selected servers only**, those
+  with a tick under "Select" that are online. It says how many it hides, and
+  Start All leaves those alone.
+
 ### Fixed
 
+- "More" in the table of network cards opens above the table. It made the
+  row grow and moved everything below it.
+- **A server that goes offline turns red within about a second** and its
+  streams leave the table. It stayed green for up to 24 seconds. A server
+  that was marked offline stays offline.
+- **Menu entries for one server take the one highlighted on the left**, else
+  the ticked one. With several servers "Clear All Devices" cleared the first
+  one of the list, and eleven entries ignored the choice.
+- **Packet capture**: one that can't start says why, one without packets says
+  so and asks for no file name, and the last second of packets is in the file.
 - **The admin console called the protocol engine "Unstable" while no
   protocol ran.** Restarts of the services below Docker, which Kubernetes on
   the same server can cause, are a warning only while a device is running.

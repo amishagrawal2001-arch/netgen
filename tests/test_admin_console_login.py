@@ -636,6 +636,7 @@ ADMIN_ONLY = {
     "/api/system/reboot", "/api/system/restart_service",
     "/api/dpdk/bind", "/api/dpdk/unbind", "/api/dpdk/hugepages",
     "/api/dpdk/iommu", "/api/admin/install_dpdk", "/api/admin/install_rdma",
+    "/api/admin/install_tool/<kind>",
     "/api/admin/upgrade_wheel", "/api/device/database/restore",
     "/api/device/database/cleanup", "/api/debug/populate_mapping",
 }

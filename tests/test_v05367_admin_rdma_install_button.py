@@ -52,12 +52,40 @@ def _src():
 # --- HTML: button exists on the RDMA card ---
 
 
-def test_rdma_card_has_install_button_hidden_by_default():
-    """The button starts hidden, so a healthy host never shows it, not even
-    while the page loads."""
+_BUTTON = ("const b = t.$('#btn-install-rdma'); "
+           "return [b.hidden, b.textContent, b.className];")
+
+
+def test_the_button_is_hidden_until_the_state_is_known():
     assert '<button type="button" id="btn-install-rdma" data-change hidden>' \
         in page()
-    assert run_page("return t.$('#btn-install-rdma').hidden") is True
+
+
+def test_what_works_can_be_installed_again():
+    """A user missed it: with everything there the card had no button."""
+    assert run_page(_BUTTON) == [False, "Reinstall RDMA tools", "secondary"]
+    # Not where the server itself can't use RDMA.
+    assert run_page(_BUTTON, health_answer=health(
+        rdma={"usable": False}))[0] is True
+
+
+def test_reinstall_asks_and_sends_what_it_says():
+    out = run_page("""
+        await t.click('#btn-install-rdma'); const q = t.question();
+        const ok = t.text('#ask-ok'); await t.click('#ask-ok');
+        return {q, ok, sent: t.posts('/api/admin/install_rdma')[0].body,
+                checked: t.calls.filter(c => c.path.includes('install_checks')).map(c => c.path)};
+    """, extra={
+        "GET /api/admin/install_checks/rdma?rebuild=1": {"json": {
+            "can_start": True, "checks": [], "summary": "Fine."}},
+        "POST /api/admin/install_rdma": {"json": {"started": True}},
+        _RDMA_LOG: {"json": {"running": True, "log": "one"}}})
+    assert (out["ok"], out["sent"]) == ("Reinstall", {"reinstall": True})
+    assert "Reinstall RDMA tools on this server?" in out["q"]
+    for text in ("again, in the version that is here", "RDMA tests that run now",
+                 "opensm", "OFED"):
+        assert text in out["q"], out["q"]
+    assert len(out["checked"]) == 1 and "rebuild=1" in out["checked"][0]
 
 
 # --- JS: reveal / hide logic follows RDMA health ---
@@ -118,9 +146,9 @@ def test_click_handler_reruns_loadHealth_on_completion():
         t.routes['GET /api/admin/health'].json.rdma.perftest_installed = true;
         t.routes['GET /api/admin/install_rdma/log'] = {json: {running: false, return_code: 0, log: 'x'}};
         await t.advance(2000);
-        return [t.$('#btn-install-rdma').hidden, t.text('#p-rdma')];
+        return [t.text('#btn-install-rdma'), t.text('#p-rdma')];
     """, {"json": {"running": True, "log": "one"}})
-    assert out == [True, "Ready"]
+    assert out == ["Reinstall RDMA tools", "Ready"]
 
 
 def test_click_handler_confirms_before_install():
