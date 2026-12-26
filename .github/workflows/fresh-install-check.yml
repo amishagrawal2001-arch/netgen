@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  PACKAGE_RUN: '51960602511'
+  PACKAGE_RUN: '51961568268'
   GH_TOKEN: ${{ github.token }}
 jobs:
   fresh:
@@ -60,7 +60,8 @@ jobs:
           sudo rm -rf /var/lib/apt/lists/*
           python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out expect="Server installed"
           ls -A /var/lib/apt/lists; test -z "$(ls /var/lib/apt/lists | grep Packages)"
-      - run: python .github/fresh_install/console.py rdma
+      - run: python -u .github/fresh_install/console.py rdma
+        timeout-minutes: 12
       - name: The same for DPDK
         run: |
           sudo rm -rf /var/lib/apt/lists/*

@@ -13,7 +13,11 @@ if any(r["text"].rstrip(".").endswith(":") or ": ." in r["text"] for r in c["che
 if "refused" in OPT:
     said = json.dumps(c); ok = not c["can_start"] and OPT["refused"] in said; print("refused as it should" if ok else "::error::not refused"); sys.exit(not ok)
 if not c["can_start"]: sys.exit("::error::the console refuses to install " + KIND)
-code, a = ask(f"/api/admin/install_{KIND}", True); print("start", code, {k: a[k] for k in a if k in ("error", "status", "log_path")})
+for turn in range(40):      # the server may still install something by itself: ask again, as a person would
+    code, a = ask(f"/api/admin/install_{KIND}", True); print("start", code, {k: a[k] for k in a if k in ("error", "status", "log_path")}, flush=True)
+    if code != 409: break
+    time.sleep(8)
+if code != 200: sys.exit("::error::the install was not started")
 T = time.time(); time.sleep(3)
 while time.time() - T < 2400:
     _, l = ask(f"/api/admin/install_{KIND}/log")
