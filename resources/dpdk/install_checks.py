@@ -700,7 +700,8 @@ def _package_sites():
     if not found:
         # A new server has no package lists yet, and indextargets then prints
         # nothing. This only prints what an update would get: 'address' name 0
-        _, out = run(["apt-get", "update", "--print-uris"], 30)
+        _, out = run(["apt-get", "update", "-o", "APT::Sandbox::User=root",
+                      "--print-uris"], 30)
         found = {site_of(address) for address in re.findall(
             r"^'([^']+)'", out or "", re.M)} - {""}
     return found
