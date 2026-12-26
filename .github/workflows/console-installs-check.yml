@@ -1,0 +1,97 @@
+# A trial on machines that are new for every run. Not part of a release.
+name: console-installs-check
+on:
+  push:
+    branches: ['claude/console-installs-check']
+permissions:
+  contents: read
+  actions: read
+env:
+  PACKAGE_RUN: '52027192936'
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  bare:
+    name: New server without Docker, ubuntu-24.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: gh run download "$PACKAGE_RUN" -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
+      - run: bash .github/fresh_install/prepare.sh nodocker
+      - name: Install netgen
+        run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out expect="Server installed"
+      - run: python .github/fresh_install/installs.py table
+      - name: Docker
+        run: |
+          python -u .github/fresh_install/installs.py docker
+          sudo docker version --format '{{.Server.Version}}'; systemctl is-enabled docker
+      - name: The image for the protocols, no restart of netgen between
+        run: python -u .github/fresh_install/installs.py image; sudo docker images | cat
+      - name: Ollama
+        run: |
+          python -u .github/fresh_install/installs.py ollama
+          systemctl is-enabled ollama; cat /etc/systemd/system/ollama.service; ss -ltnp | grep 11434; du -sh /usr/local/lib/ollama; ls /var/tmp
+          curl -s http://127.0.0.1:11434/api/generate -d '{"model": "llama3.2", "prompt": "Answer with one word: the capital of France?", "stream": false, "options": {"num_predict": 8}}' | cut -c1-200
+      - name: Only its language model is missing
+        run: |
+          sudo ollama rm llama3.2; python .github/fresh_install/installs.py table | grep Ollama
+          python -u .github/fresh_install/installs.py ollama
+      - name: RDMA tools, then once more after files were lost
+        run: |
+          python -u .github/fresh_install/installs.py rdma
+          dpkg -l | grep -E "rdma-core|perftest|ibverbs|infiniband" | awk '{print $2, $3}' >before
+          sudo rm /usr/bin/ib_send_bw /etc/rdma/modules/rdma.conf; ls /usr/include/infiniband/verbs.h
+          python -u .github/fresh_install/installs.py rdma reinstall
+          ls -l /usr/bin/ib_send_bw /etc/rdma/modules/rdma.conf
+          dpkg -l | grep -E "rdma-core|perftest|ibverbs|infiniband" | awk '{print $2, $3}' | diff before - && echo "the same versions"
+      - name: Without internet it says so before
+        run: |
+          sudo iptables -I OUTPUT ! -o lo -m owner --uid-owner 0 -j REJECT; sudo iptables -I OUTPUT ! -o lo -m owner --uid-owner _apt -j REJECT; sleep 3
+          python .github/fresh_install/installs.py rdma reinstall refused="internet"
+          sudo systemctl disable --now ollama; sudo rm /usr/local/bin/ollama; python .github/fresh_install/installs.py ollama refused="github.com"
+          sudo iptables -D OUTPUT 1; sudo iptables -D OUTPUT 1
+      - run: sudo tail -n 50 /tmp/netgen_install_*.log; sudo journalctl -u netgen-server -o cat | grep -iE "error|traceback" | head -20 || true
+        if: failure()
+      - run: bash .github/fresh_install/state.sh
+        if: always()
+  others:
+    name: A server with Docker's own containerd, ubuntu-22.04
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: gh run download "$PACKAGE_RUN" -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
+      - run: |
+          bash .github/fresh_install/prepare.sh docker
+          dpkg -l | grep -iE "docker|containerd|moby" | awk '{print $2, $3}'
+          sudo apt-get -qq update; sudo apt-get -qq purge -y docker-ce docker-ce-cli moby-engine moby-cli docker-buildx-plugin docker-compose-plugin 2>&1 | tail -3 || true
+          sudo apt-get -qq install -y containerd.io 2>&1 | tail -2; hash -r; ! command -v docker; dpkg -l containerd.io | tail -1
+      - name: Install netgen
+        run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out expect="Server installed"
+      - name: Docker would take away the containerd that is here
+        run: |
+          python .github/fresh_install/installs.py docker refused="containerd.io"
+          # The script itself refuses too.
+          sudo bash /opt/netgen/resources/dpdk/install_tool.sh docker && exit 1; dpkg -l containerd.io | tail -1
+      - name: As the check says, from Docker's own source
+        run: |
+          sudo apt-get -qq install -y docker-ce docker-ce-cli >/dev/null; python .github/fresh_install/installs.py table
+          python -u .github/fresh_install/installs.py image
+      - name: Ollama, and its model can't be had
+        run: |
+          echo "127.0.0.1 registry.ollama.ai" | sudo tee -a /etc/hosts; sleep 3; python .github/fresh_install/installs.py ollama refused="registry.ollama.ai"
+          sudo bash /opt/netgen/resources/dpdk/install_tool.sh ollama --auto | tail -12; sudo sed -i '/registry.ollama.ai/d' /etc/hosts
+          python .github/fresh_install/installs.py table | grep Ollama
+          python -u .github/fresh_install/installs.py ollama
+      - name: RDMA tools and once more
+        run: |
+          python -u .github/fresh_install/installs.py rdma; sudo rm /usr/bin/ib_send_bw
+          python -u .github/fresh_install/installs.py rdma reinstall; ls -l /usr/bin/ib_send_bw
+      - run: sudo tail -n 50 /tmp/netgen_install_*.log; sudo journalctl -u netgen-server -o cat | grep -iE "error|traceback" | head -20 || true
+        if: failure()
+      - run: bash .github/fresh_install/state.sh
+        if: always()
