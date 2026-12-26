@@ -2,6 +2,95 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [0.5.428] - 2026-12-26
+
+Install the server from the client, protocols that do what their buttons
+say, exact stream statistics, and a reviewed client. Client and server
+belong together: upgrade both.
+
+### Added
+
+- **Install the server from the client.** Help → Install / Upgrade
+  Server… takes the server package from this release: the server
+  downloads it, or this computer downloads it and copies it over when the
+  server has no internet access. The package is only installed when its
+  SHA-256 matches the one GitHub publishes. The window first shows what is
+  on the server and what would change, and an install goes on when the
+  window is closed.
+- **The server package** (`netgen-server-<version>-linux-x86_64.tar.gz`)
+  is part of the release again. It brings the FRR image along, so BGP,
+  OSPF, IS-IS and DHCP also work on a server without internet access.
+  DPDK can be installed with it or later, and needs internet access.
+- **L2 emulation on several ports at once**, and the devices on them
+  (LACP, LLDP, VRRP, IGMP, PIM, BFD) are found by listening. New:
+  `GET /api/l2/peers`, `netgen-cli l2 peers`.
+- **Add Device and Add Stream on one or several ports**, chosen in the
+  window. No port has to be selected in the tree first. Edit can move a
+  device or a stream to another port.
+
+### Changed
+
+- **An upgrade keeps the devices**, streams, settings and captures of the
+  server. Up to 0.5.427 the full package replaced the folder they are in.
+- **Admin console**: one status line, what is wrong and who changed what.
+  The card that the server is reached through can not be bound to DPDK,
+  turned off or given other addresses by accident.
+- **Loss %** of a running stream is exact with the Scapy receiver: the
+  numbers in the packets are compared. Where it is an estimate, it has a
+  "≤" or shows a range. Latency uses the times of Linux at the port.
+- The client fits a 1280x720 screen, starts all tables on one line, and
+  does not freeze while a server is slow or away.
+- Routes that a peer sends over eBGP are accepted and installed in the
+  VRF of the device. A large table costs memory for each device.
+- BGP Apply no longer starts OSPF or IS-IS. A neighbor that was stopped
+  stays stopped after an Apply.
+- A device that is moved to another VLAN, card or address leaves nothing
+  behind. Its BGP session restarts once.
+- A new System ID or NET on a running IS-IS device takes effect: the
+  adjacency forms again.
+
+### Fixed
+
+- **BGP, OSPF, IS-IS**: Stop, Start, Delete and Apply act on the server
+  and only on what was selected, and the client says what failed. OSPF
+  Stop and Start always failed before. Route pools survive a Stop and
+  Start of the device.
+- **VXLAN with BGP EVPN** works with every AS and VLAN, with several
+  peers, and with peers behind a router. With AS 65000, the default, no
+  EVPN route was announced.
+- **Streams**: each address, port, VLAN or label of an "Increment" is sent
+  equally often. Streams with a duration send exactly rate × duration.
+  Scapy stays when it is chosen. A PCAP stream sends the frames of its
+  file and nothing else. MPLS streams are counted. Several streams at once
+  no longer show loss that did not happen.
+- **DPDK**: the asked rate, right UDP checksums, long frames and the card
+  of the chosen port. Unbind gives the card back. The windows say what is
+  missing and why a program ended.
+- **RDMA**: results add up all workers, a failed test says why, and test
+  addresses go away again.
+- **AI tab**: test suites and the test generator work.
+- Actions go to the server that the device or stream belongs to.
+- License: five bugs in the online sign-in.
+
+### Upgrade notes
+
+- Servers with DPDK have to build tx_worker and rx_worker again: Install
+  DPDK in the client does it. The client and the admin console say so.
+- Use the server package, not only the wheel: a wheel does not bring the
+  new FRR image.
+- An Apply for IS-IS without a `route_pools` key keeps the attached pools.
+  Scripts that detach pools have to send empty lists.
+
+### Known limits
+
+- Not tested with real DPDK or RDMA cards, and not with a real switch as
+  the VXLAN or L2 peer.
+- The DPDK receiver does not measure latency.
+- One server process sends and counts about 20,000 packets/s with several
+  Scapy streams. DPDK is there for more.
+- An emulated LACP or BFD session does not fully come up.
+- The admin console and the API have no login unless a token is set.
+
 ## [0.5.427] - 2026-12-13
 
 ### Added — Sign in with your Tyllink account
