@@ -431,7 +431,10 @@ def test_a_new_server_without_package_lists(server):
     """The install gets them first, so nothing is said to be missing."""
     (server.root / "var/lib/apt/lists/archive_Packages").unlink()
     server.offers.clear()
-    assert ic.check("rdma")["can_start"]
+    answer = ic.check("rdma")
+    text = rows(answer)["packages"]["text"]
+    assert answer["can_start"] and "the install gets them first" in text
+    assert "can be downloaded" not in text      # nobody knows that yet
 
 
 def test_only_extras_are_missing(server):

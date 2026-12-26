@@ -559,8 +559,10 @@ def look_at(names, options, broken):
     """Can the packages be had? broken: {source: what is wrong}.
 
     Returns {"ok": [...], "bytes", "not": {package: why}, "sources": the
-    broken ones that packages would come from}."""
-    result = {"ok": [], "bytes": 0, "not": {}, "sources": set()}
+    broken ones that packages would come from, "no_lists": True when it is
+    not known yet}."""
+    result = {"ok": [], "bytes": 0, "not": {}, "sources": set(),
+              "no_lists": False}
     names = list(names)
     if not names:
         return result
@@ -573,6 +575,7 @@ def look_at(names, options, broken):
         elif name not in known:
             # A fresh server. The install gets the lists first.
             result["ok"].append(name)
+            result["no_lists"] = True
     if not known:
         return result
     all_at_once = plan(known, options)
@@ -783,7 +786,9 @@ def _check_packages(checks, id, name, needed, extras, options, broken, ready,
     else:
         text = (f"{_count(len(result['ok']), 'package')} to install"
                 + (f" ({_mb(result['bytes'])})" if result["bytes"] else "")
-                + f", all can be downloaded.{first}")
+                + (". This server has no package lists yet, the install gets "
+                   "them first." if result["no_lists"] else
+                   ", all can be downloaded.") + first)
         if lost_extras:
             text = (f"{_count(len(result['ok']), 'package')} to install. "
                     f"Not available: {_sentence(lost_extras)}. "
