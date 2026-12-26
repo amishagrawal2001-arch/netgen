@@ -39,7 +39,6 @@ class Server:
         self.answers = {"archive.ubuntu.com:80", "dpdk.org:443",
                         "github.com:443"}
         self.no_modules = set()
-        self.lists = True           # False: apt-get update never ran
         self.calls = []
         self.file("/etc/os-release", 'PRETTY_NAME="Ubuntu 24.04.4 LTS"\n'
                                      'ID=ubuntu\nID_LIKE=debian\n')
@@ -110,8 +109,10 @@ class Server:
                 for w in words[1:])
         assert name == "apt-get", cmd
         if words[0] == "indextargets":
+            # Only what is in the lists: nothing when update never ran.
+            here = list((self.root / "var/lib/apt/lists").glob("*Packages*"))
             return 0, "\n".join(f"{s}/dists/Packages" for s in self.sources
-                                if self.lists)
+                                if here)
         if words[0] == "update" and "--print-uris" in cmd:
             return 0, "".join(f"'{s}/dists/Packages.xz' x_Packages 0 \n"
                               for s in self.sources)
@@ -357,12 +358,12 @@ def test_no_internet(server):
 
 
 @pytest.mark.parametrize("kind", ["rdma", "dpdk"])
-def test_a_new_server_without_package_lists(server, kind):
-    server.lists = False
+def test_the_internet_of_a_server_without_package_lists(server, kind):
+    (server.root / "var/lib/apt/lists/archive_Packages").unlink()
     answer = ic.check(kind)
     assert answer["can_start"], answer
-    assert "Reachable" in rows(answer)["internet"]["text"]
-    assert "can be downloaded" in rows(answer)["packages"]["text"]
+    assert rows(answer)["internet"]["state"] == "ok"
+    assert "All package servers answer" in rows(answer)["internet"]["text"]
     server.answers = set()
     row = rows(ic.check(kind))["internet"]
     assert row["state"] == "stop" and "archive.ubuntu.com" in row["text"]
