@@ -134,7 +134,8 @@ def test_docker_down_is_a_fault_and_hides_guesses():
               "frr_image": {"present": False, "created": None},
               "containers": {"running": 0, "stopped": 0},
               "containerd": {"active": True, "restarts": 12, "since": None,
-                             "restarting": True}}
+                             "restarting": True, "affects_devices": True,
+                             "note": "Docker may not answer."}}
     out = run_page("""
         return [t.text('#p-engine'), t.text('#engine-rows'), t.text('#containers-count')];
     """, health_answer=health(engine=engine))
@@ -142,8 +143,30 @@ def test_docker_down_is_a_fault_and_hides_guesses():
     assert "no socket" in out[1]
     assert "Protocol imagenot known" in out[1]
     assert "Device containersnot known" in out[1]
-    assert "Keeps restarting: 12 times" in out[1]
+    assert "Running, restarted 12 timesDocker may not answer." in out[1]
     assert out[2] == "not known, Docker does not answer"
+
+
+@pytest.mark.parametrize("running,affects,pill,amber", [
+    (0, False, ("pill ok", "Ready"), 0),
+    (2, True, ("pill warn", "Interruptions"), 1),
+    (2, False, ("pill ok", "Working"), 0),
+])
+def test_restarts_below_docker_warn_only_when_a_device_can_notice(
+        running, affects, pill, amber):
+    """ "Unstable", in amber, on a server where no protocol ran."""
+    out = run_page("""
+        return [t.$('#p-engine').className, t.text('#p-engine'),
+                t.all('#engine-rows .t-warn').length, t.text('#engine-rows')];
+    """, health_answer=health(engine={
+        "containers": {"running": running, "stopped": 0},
+        "containerd": {"active": True, "restarts": 262, "restarting": True,
+                       "since": "2026-12-26T18:54:31Z", "note": "What <b>it</b> means.",
+                       "affects_devices": affects}}))
+    assert (out[0], out[1]) == pill and out[2] == amber
+    assert "restarted 262 times, last start 26 Dec 18:54 UTC" in out[3]
+    assert "What <b>it</b> means." in out[3]
+    assert "Unstable" not in out[3] and "Keeps" not in out[3]
 
 
 def test_build_is_shown_with_the_version():

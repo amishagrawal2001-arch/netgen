@@ -426,6 +426,83 @@ def test_a_service_that_restarts_by_itself_is_a_warning(
     assert abs(time.time() - active - since) < 5
     assert bool(texts(health, "engine")) is restarting
     assert health["summary"]["level"] == ("warn" if restarting else "ok")
+    assert service["affects_devices"] is restarting
+    assert bool(service["note"]) is restarting
+
+
+def _restarts(server, *names):
+    """These services came back by themselves two minutes ago."""
+    for name in names:
+        server.services[name] = [
+            "loaded", "active", 262, int((server.uptime - 120) * 1e6),
+            int((server.uptime - 125) * 1e6)]
+
+
+def _device_containers(monkeypatch, *states):
+    monkeypatch.setattr(DockerEngine, "containers", lambda self, all=True: [
+        {"Names": [f"/ostg-frr-device{n}"], "State": state}
+        for n, state in enumerate(states)])
+
+
+@pytest.mark.parametrize("name", ["containerd", "docker"])
+@pytest.mark.parametrize("states", [(), ("exited",)])
+def test_restarts_are_no_warning_while_no_device_runs(
+        ready, monkeypatch, name, states):
+    """The console said "Unstable" on a server where no protocol ran:
+    Kubernetes there made containerd restart all day."""
+    _restarts(ready, name)
+    _device_containers(monkeypatch, *states)
+    health = get(ready)
+    assert health["engine"]["containers"]["running"] == 0
+    assert health["problems"] == []
+    assert health["summary"]["text"] == "Ready. No problems found."
+    service = health["engine"][
+        {"docker": "docker_service"}.get(name, name)]
+    # Nothing is hidden: the number is still there, with what it means.
+    assert (service["restarts"], service["affects_devices"]) == (262, False)
+    assert "nothing is affected" in service["note"]
+
+
+def test_restarts_with_a_device_say_what_can_happen(ready, monkeypatch):
+    """Running containers are not stopped by a restart of containerd, so
+    their sessions are not lost. A stop of Docker can end them."""
+    _restarts(ready, "containerd", "docker")
+    _device_containers(monkeypatch, "running")
+    low, docker = texts(get(ready), "engine")
+    assert low.startswith("containerd, which Docker needs, restarted by "
+                          "itself 262 times")
+    assert "Devices keep running" in low and "lose" not in low
+    assert docker.startswith("Docker restarted by itself 262 times")
+    assert "lose their sessions" in docker
+
+
+@pytest.mark.parametrize("state,named", [("active", True),
+                                         ("inactive", False)])
+def test_kubernetes_is_named_only_where_it_runs(
+        ready, monkeypatch, state, named):
+    ready.services["kubelet"] = ["loaded", state, 0, 1, 1]
+    _device_containers(monkeypatch)
+    assert get(ready)["engine"]["containerd"]["note"] == ""     # no restarts
+    _restarts(ready, "containerd", "docker")
+    engine = get(ready)["engine"]
+    assert ("Kubernetes" in engine["containerd"]["note"]) is named
+    assert "Kubernetes" not in engine["docker_service"]["note"]
+    assert "kubelet" not in engine
+
+
+@pytest.mark.parametrize("docker_ok,late", [(False, None), (True, 45)])
+def test_restarts_are_named_while_docker_does_not_answer(docker_ok, late):
+    """Then nobody knows whether a device runs, and they may be the reason."""
+    service = {"active": True, "restarts": 3, "since": "", "restarting": True}
+    given = {"docker_ok": docker_ok, "containerd": service,
+             "containers": {"running": 0 if docker_ok else None},
+             "docker_service": None}
+    engine = admin_status.with_restart_notes(given, late)
+    assert engine["containerd"]["affects_devices"] is True
+    assert "may not answer" in engine["containerd"]["note"]
+    assert engine["docker_service"] is None
+    assert given["containerd"] == {"active": True, "restarts": 3, "since": "",
+                                   "restarting": True}      # kept as it was
 
 
 def test_an_unknown_service_is_not_called_stopped(ready):

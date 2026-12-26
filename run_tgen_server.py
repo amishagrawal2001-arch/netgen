@@ -25440,7 +25440,7 @@ def api_admin_health():
     checks, late = _ADMIN_CHECKS.run({
         "engine": (admin_status.engine_state, _ENGINE_LIMIT),
         "services": (lambda: admin_status.service_states(
-            ("containerd", "docker")), 2),
+            ("containerd", "docker", "kubelet")), 2),
         "service": (_netgen_service, 2),
         "jobs": (_jobs_now, 2.5),
         "dpdk": (_dpdk_libraries, 2),
@@ -25853,12 +25853,12 @@ def api_admin_health():
     # The same things in words, for the page. `issues` stays as released
     # clients know it.
     services = checks["services"] or {}
-    out["engine"] = {
+    out["engine"] = admin_status.with_restart_notes({
         **(checks["engine"] or admin_status.no_engine(
             "Docker did not answer in time.")),
         "containerd": services.get("containerd"),
         "docker_service": services.get("docker"),
-    }
+    }, late.get("engine"), bool((services.get("kubelet") or {}).get("active")))
     out["dpdk"]["vendor_copy"] = vendor_copy
     from utils.dpdk_tx_worker import old_programs
     out["dpdk"]["old_programs"] = old_programs() if out["dpdk"].get("installed") else []
@@ -28752,8 +28752,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (!s) return 'not known';
       const since = s.since ? `, last start ${when(s.since)}` : '';
       if (s.active === false) return tone('bad', 'Not running') + escapeHtml(since);
-      if (s.restarting) return tone('warn', `Keeps restarting: ${plural(s.restarts, 'time')}${since}`);
-      return `Running${s.restarts ? escapeHtml(`, restarted ${plural(s.restarts, 'time')}${since}`) : ''}`;
+      const text = `Running${s.restarts ? `, restarted ${plural(s.restarts, 'time')}${since}` : ''}`;
+      return tone(s.affects_devices ? 'warn' : '', text) + (s.note ? `<br><span class="small">${escapeHtml(s.note)}</span>` : '');
     }
     function renderEngine(d) {
       const e = d.engine;
@@ -28762,9 +28762,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         setHtml($('engine-rows'), rowHtml('Docker', 'This server version does not report it.') + rowHtml('Device containers', containerSummaryHtml(null)));
         return;
       }
-      const image = e.frr_image || {}, shaky = (e.containerd || {}).restarting || (e.docker_service || {}).restarting;
-      // Without the image devices still start: the first one makes it.
-      setPill($('p-engine'), e.docker_ok === false ? 'bad' : image.present === false || shaky ? 'warn' : 'ok', e.docker_ok === false ? 'Not working' : image.present === false ? 'Image missing' : shaky ? 'Unstable' : 'Working');
+      const image = e.frr_image || {}, disturbed = (e.containerd || {}).affects_devices || (e.docker_service || {}).affects_devices;
+      // Without the image devices still start: the first one makes it. While none runs, the engine is ready, not at work.
+      setPill($('p-engine'), e.docker_ok === false ? 'bad' : image.present === false || disturbed ? 'warn' : 'ok',
+        e.docker_ok === false ? 'Not working' : image.present === false ? 'Image missing' : disturbed ? 'Interruptions' : (e.containers || {}).running === 0 ? 'Ready' : 'Working');
       const docker = e.docker_ok === false
         ? tone('bad', 'Not answering') + (e.docker_error ? `<br><span class="small">${escapeHtml(e.docker_error)}</span>` : '')
         : `Answers${e.docker_version ? escapeHtml(`, version ${e.docker_version}`) : ''}`;
