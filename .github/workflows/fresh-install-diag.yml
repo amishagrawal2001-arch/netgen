@@ -1,45 +1,32 @@
-# A trial on machines that are new for every run. Not part of a release.
 name: fresh-install-diag
 on:
   push:
     branches: ['claude/fresh-install-diag']
-permissions:
-  contents: read
-  actions: read
-env:
-  PACKAGE_RUN: '51961568268'
-  GH_TOKEN: ${{ github.token }}
+permissions: {contents: read}
 jobs:
-  no_lists:
-    name: New server where apt-get update never ran
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
+  published:
+    name: Published release on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
-      - run: gh run download "$PACKAGE_RUN" -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
       - run: bash .github/fresh_install/prepare.sh docker
-      - name: LLDP and arping are here, so the installer asks for no lists
+      - run: git diff --stat v0.5.429 -- . ':!.github' || git fetch --depth 1 origin tag v0.5.429 && git diff --stat v0.5.429 -- . ':!.github'
+      - name: Install, automatic from GitHub
         run: |
-          sudo apt-get -qq update; sudo apt-get -qq install -y lldpd iputils-arping >/dev/null
-          # The usual sources of a new server, instead of the mirror list of this machine.
-          printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' | sudo tee /etc/apt/sources.list.d/ubuntu.sources
-          sudo rm -rf /var/lib/apt/lists/*
-          python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out expect="Server installed"
-      - name: RDMA from the console, without package lists and without the tools
-        timeout-minutes: 12
+          python .github/fresh_install/drive.py auto "$HOME/key" out expect="Server installed"
+          bash .github/fresh_install/state.sh
+          curl -s http://localhost:5050/api/health | grep '"running_version":"0.5.429"'
+      - name: The same again, as an upgrade over itself
         run: |
-          # The server installs the RDMA tools by itself when it finds a card. Let it end, then take them away again.
-          for i in $(seq 40); do curl -s http://localhost:5050/api/admin/health | python3 -c "import json,sys; b=(json.load(sys.stdin).get('jobs') or {}).get('busy') or {}; print('busy:', b.get('kind')); sys.exit(bool(b.get('kind')))" && [ $i -gt 5 ] && break; sleep 3; done
-          sudo apt-get -qq purge -y ibverbs-utils perftest rdmacm-utils opensm mstflint infiniband-diags >/dev/null || true
-          sudo rm -rf /var/lib/apt/lists/*; ls /var/lib/apt/lists | grep Packages || echo "no lists"
-          python -u .github/fresh_install/console.py rdma; command -v ib_write_bw ibv_devinfo
-      - name: The same for DPDK
-        run: |
-          sudo rm -rf /var/lib/apt/lists/*; ls /var/lib/apt/lists | grep Packages || echo "no lists"
-          python -u .github/fresh_install/console.py dpdk
-      - run: bash .github/fresh_install/state.sh
+          python .github/fresh_install/drive.py auto "$HOME/key" out2 | tail -30
+          curl -s http://localhost:5050/api/health | grep '"running_version":"0.5.429"'
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: no-lists, path: out, retention-days: 7}
+        with: {name: 'published-${{ matrix.os }}', path: out, retention-days: 7}
