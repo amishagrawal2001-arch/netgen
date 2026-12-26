@@ -402,6 +402,24 @@ def install_error(data: Optional[Dict[str, Any]], err: Any = "") -> str:
     return answer_error(data, err)
 
 
+def install_checks(data: Optional[Dict[str, Any]],
+                   err: Any = "") -> Optional[Dict[str, Any]]:
+    """The answer of /api/admin/install_checks, or None when there is none:
+    a server up to 0.5.428 has no such check, its installer finds out."""
+    if err or not isinstance(data, dict) \
+            or not isinstance(data.get("checks"), list):
+        return None
+    return data
+
+
+def install_reason(log: Any, kind: str = "DPDK") -> str:
+    """Why the install ended as it did, from the last line of its log
+    ("DPDK-RESULT failed reason=..."), or ""."""
+    found = re.findall(rf"^{kind}-RESULT \S+ reason=(.*)$",
+                       _COLOURS.sub("", str(log or "")), re.MULTILINE)
+    return found[-1].strip() if found else ""
+
+
 def install_runs_already(data: Optional[Dict[str, Any]]) -> bool:
     """Was a new install refused because this same install is running? The
     answer names its log then; for another install it names no "log_path"."""

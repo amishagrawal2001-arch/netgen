@@ -495,7 +495,8 @@ def test_it_listens_while_somebody_asks_and_then_ends(finder):
     assert until(lambda: finder.table.peers())
     assert finder.state()["eth1"]["listening"]
     assert until(lambda: finder._thread is None)
-    assert finder.made["eth1"][0].closed
+    # The thread closes it right after it has said that it ends.
+    assert until(lambda: finder.made["eth1"][0].closed)
     assert finder.state() == {} and finder.table.peers() == []
     finder.watch(["eth1"], hold_s=0.3)      # a new question starts it again
     assert until(lambda: finder.table.peers())

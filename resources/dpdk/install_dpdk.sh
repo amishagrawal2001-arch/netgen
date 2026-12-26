@@ -16,6 +16,9 @@
 #   DPDK-RESULT ok|failed|no-internet|skipped reason=<one sentence>
 # The sentence is shown on its own, and after "DPDK: not ready, because ".
 # "ok" can have a reason too: a card of this server that DPDK can't use yet.
+#
+# With an NVIDIA/Mellanox card DPDK needs the RDMA files first. --with-rdma sets
+# RDMA up when they are missing (install_rdma.sh).
 # Exit code: 0 DPDK is ready to use, 3 no internet, 4 only the packages were
 # installed (--skip-build), 75 ready after a reboot (only when run by hand),
 # anything else: DPDK is not ready.
@@ -100,6 +103,7 @@ _netgen_dpdk_on_exit() {
     local rc=$?
     trap - EXIT ERR INT TERM
     set +eE
+    if [[ -n "${SOURCES_DIR:-}" ]]; then rm -rf "$SOURCES_DIR"; fi
     [[ $INSTALLING -eq 1 ]] || exit "$rc"
     if [[ $rc -eq 0 || $rc -eq 75 ]]; then
         RESULT_STATE="ok"
@@ -139,6 +143,7 @@ AUTO_MODE="${AUTO_MODE:-0}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 REBUILD=0
 WORKERS_ONLY=0
+WITH_RDMA=0
 MULTIARCH="$(uname -m)-linux-gnu"
 # pkg-config folder of the DPDK in use; empty while there is none.
 DPDK_PC=""
@@ -339,18 +344,46 @@ mlx5_build_files_present() {
     [[ -f /usr/include/infiniband/mlx5dv.h ]]
 }
 
+RDMA_FIRST="Press 'Install RDMA tools' in the admin console, or 'Setup RDMA' in the client"
+
+set_up_rdma_first() {
+    local out reason
+    log_info "Setting up RDMA first..."
+    out="$(mktemp)"
+    # fd 9 is the lock of this script: a service that a package starts must not
+    # keep it.
+    bash "$SCRIPT_DIR/install_rdma.sh" --auto </dev/null 2>&1 9>&- | tee "$out" || true
+    reason="$(sed -n 's/^RDMA-RESULT [a-z]* reason=//p' "$out" | tail -1)"
+    rm -f "$out"
+    if mlx5_build_files_present; then
+        log_success "RDMA is set up. Going on with DPDK."
+        return 0
+    fi
+    fail failed "DPDK needs the RDMA files (libibverbs-dev) for the NVIDIA/Mellanox card of this server, and they could not be installed. ${reason:-The reason is in the log.}"
+    return 1
+}
+
 # Building takes 10-40 minutes. Without the RDMA files the result can't drive an
-# NVIDIA/Mellanox card, and all of it has to be done again after 'Setup RDMA'.
-# So say it before the build. A person who wants it for other cards can go on.
+# NVIDIA/Mellanox card, and all of it has to be done again after RDMA was set up.
+# So do that first, or say it before the build. A person who wants DPDK for other
+# cards can go on.
 check_rdma_before_build() {
     if [[ -n "$DPDK_PC" || "$SKIP_BUILD" == "1" ]]; then return 0; fi
     if ! mellanox_card_present || mlx5_build_files_present; then return 0; fi
     log_info "This server has an NVIDIA/Mellanox card. DPDK can only use it when it is built after RDMA was set up."
+    if [[ "$AUTO_MODE" != "1" && "$WITH_RDMA" != "1" ]] \
+            && [[ $(prompt_yes_no "Set up RDMA now?" y) == "y" ]]; then
+        WITH_RDMA=1
+    fi
+    if [[ "$WITH_RDMA" == "1" ]]; then
+        set_up_rdma_first
+        return
+    fi
     if [[ "$AUTO_MODE" != "1" ]] \
             && [[ $(prompt_yes_no "Build DPDK now, only for the other cards of this server?" n) == "y" ]]; then
         return 0
     fi
-    fail failed "RDMA has to be set up first, or DPDK can't use the NVIDIA/Mellanox card of this server. Run 'Setup RDMA' in the client, then install DPDK."
+    fail failed "RDMA has to be set up first, or DPDK can't use the NVIDIA/Mellanox card of this server. $RDMA_FIRST, then install DPDK."
     if vfio_card_present; then
         log_info "To build DPDK only for the other cards, run this without --auto: sudo bash $SCRIPT_DIR/install_dpdk.sh"
     fi
@@ -602,11 +635,12 @@ APT_UPDATED=0
 apt_refresh() {
     if [[ $APT_UPDATED -eq 1 ]]; then return 0; fi
     APT_UPDATED=1
+    find_package_sources
     log_info "Updating package lists..."
     local MAX_RETRIES=2 RETRY_COUNT=0 APT_UPDATE_SUCCESS=0
     # The exit code of apt decides, not its text: that changes between versions.
     while [[ $RETRY_COUNT -lt $MAX_RETRIES ]]; do
-        if apt_run "apt-get update -o APT::Sandbox::User=root --option Acquire::http::Timeout=30 --option Acquire::ftp::Timeout=30"; then
+        if apt_run "apt-get update -o APT::Sandbox::User=root --option Acquire::http::Timeout=30 --option Acquire::ftp::Timeout=30 $APT_SOURCES"; then
             APT_UPDATE_SUCCESS=1
             break
         fi
@@ -976,6 +1010,28 @@ check_dpdk_dependencies() {
 #  * --no-remove: apt stops rather than take a package away.
 apt_common="DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Sandbox::User=root --option Acquire::http::Timeout=30 --option Acquire::ftp::Timeout=30"
 deps_install_cmd="$apt_common --fix-missing --no-remove"
+
+# NVIDIA's package source also has meson and ninja-build. It can point to another
+# version than the one that is installed here, and then all its files give 404.
+# install_checks.py knows where NVIDIA keeps the version that fits.
+APT_SOURCES=""
+SOURCES_DIR=""
+find_package_sources() {
+    local line
+    if [[ -n "$SOURCES_DIR" ]]; then return 0; fi
+    SOURCES_DIR="$(mktemp -d)"
+    while IFS= read -r line; do
+        case "$line" in
+            "SAY "*)     log_info "${line#SAY }" ;;
+            "OPTIONS "*) APT_SOURCES="${line#OPTIONS }" ;;
+        esac
+    done < <(python3 "$SCRIPT_DIR/install_checks.py" sources "$SOURCES_DIR" 2>/dev/null || true)
+    if [[ -n "$APT_SOURCES" ]]; then
+        apt_common="$apt_common $APT_SOURCES"
+        deps_install_cmd="$deps_install_cmd $APT_SOURCES"
+    fi
+    return 0
+}
 
 # DPDK 23.11 apt dependency catalog (what each package is for), for
 # deps_required and deps_optional below:
@@ -2015,7 +2071,7 @@ step_verification() {
         return 1
     fi
     if mellanox_card_present && ! dpdk_has_mlx5 "$DPDK_PC"; then
-        OK_NOTE="DPDK can't use the NVIDIA/Mellanox card of this server yet. Set up RDMA first (install_rdma.sh, or 'Setup RDMA' in the client), then install DPDK again."
+        OK_NOTE="DPDK can't use the NVIDIA/Mellanox card of this server yet. $RDMA_FIRST, then install DPDK again."
         if mlx5_build_files_present; then
             OK_NOTE="DPDK can't use the NVIDIA/Mellanox card of this server: it was built without the driver for it. The output of the build shows why."
         fi
@@ -2132,6 +2188,7 @@ usage() {
     echo "  --auto              Ask nothing. Network cards, boot settings and other"
     echo "                      software of the server are left alone"
     echo "  --rebuild           Build DPDK again even if one is already installed"
+    echo "  --with-rdma         Set up RDMA first when an NVIDIA/Mellanox card needs it"
     echo "  --workers-only      Only build netgen's tx_worker and rx_worker again"
     echo "  --skip-build        Only install the packages that DPDK needs (exit code 4)"
     echo "  --dpdk-dir DIR      Specify DPDK source directory"
@@ -2144,6 +2201,7 @@ main() {
         case "$1" in
             --auto)         AUTO_MODE=1 ;;
             --rebuild)      REBUILD=1 ;;
+            --with-rdma)    WITH_RDMA=1 ;;
             --workers-only) WORKERS_ONLY=1; AUTO_MODE=1 ;;
             --skip-build)   SKIP_BUILD=1 ;;
             --dpdk-dir)

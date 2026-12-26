@@ -1888,8 +1888,44 @@ def _install_started(kind, proc, log_path, unit, exit_code_path, force=False):
         "started_at": datetime.now().isoformat(),
         "finished_at": None, "return_code": None,
     })
+    _INSTALL_CHECKS.clear()
     _install_state_save()
     _admin_audit(f"install_{kind}", rc="ok", force=force)
+
+
+# What the last check found: {(kind, rebuild): (time, answer)}.
+_INSTALL_CHECKS = {}
+_INSTALL_CHECKS_LOCK = threading.Lock()
+
+
+@app.route("/api/admin/install_checks/<kind>", methods=["GET"])
+@require_role("viewer")
+def api_admin_install_checks(kind):
+    """Can DPDK or the RDMA tools be installed here? Internet, packages, disk
+    space, memory, cards. Takes some seconds and changes nothing.
+
+    ?rebuild=1: DPDK shall be built again. ?fresh=1: not the answer of the
+    last half minute.
+    """
+    if kind not in ("dpdk", "rdma"):
+        return jsonify({"error": "There is a check for dpdk and for rdma."}), 404
+    rebuild = kind == "dpdk" and request.args.get("rebuild") == "1"
+    keep = 2 if request.args.get("fresh") == "1" else 30
+    asked = time.monotonic()
+    with _INSTALL_CHECKS_LOCK:      # one at a time
+        at, answer = _INSTALL_CHECKS.get((kind, rebuild), (None, None))
+        # Somebody who waited here takes the answer that came meanwhile.
+        if at is None or at < asked - keep:
+            try:
+                from resources.dpdk import install_checks
+                answer = install_checks.check(
+                    kind, rebuild=rebuild, no_dpdk_drivers=_NO_PMD_DRIVERS)
+            except Exception as exc:
+                logging.exception("[INSTALL CHECKS] failed")
+                return jsonify({
+                    "error": f"The check did not work: {exc}"}), 500
+            _INSTALL_CHECKS[(kind, rebuild)] = (time.monotonic(), answer)
+    return jsonify(answer)
 
 
 def _stop_install(kind):
@@ -1981,7 +2017,13 @@ def _package_install_turn(name="RDMA tools", wait=1800, poll=5):
 
 def _last_install():
     """The install or upgrade that ended last, or None."""
-    done = []
+    return max(_ended_installs().values(), key=lambda d: d["ended"],
+               default=None)
+
+
+def _ended_installs():
+    """{kind: how the last one of this kind ended}."""
+    done = {}
     for kind, state in _job_states().items():
         if kind == "package" or not state.get("started_at"):
             continue
@@ -1991,25 +2033,40 @@ def _last_install():
             continue
         ended = state.get("finished_at") or _log_end_time(
             state.get("log_path")) or state["started_at"]
-        done.append((ended, kind, code, state))
-    if not done:
-        return None
-    ended, kind, code, state = max(done, key=lambda d: d[0])
-    return {
-        "kind": kind,
-        "started": _with_timezone(state["started_at"]),
-        "ended": _with_timezone(ended),
-        "ok": None if code is None else code in _JOB_OK_CODES[kind],
-        "text": _job_text(kind, code, state),
-        "log_path": state.get("log_path"),
-    }
+        reason = _install_reason(kind, state)
+        done[kind] = {
+            "kind": kind,
+            "started": _with_timezone(state["started_at"]),
+            "ended": _with_timezone(ended),
+            "ok": None if code is None else code in _JOB_OK_CODES[kind],
+            "text": _job_text(kind, code, state, reason),
+            "reason": reason,
+            "log_path": state.get("log_path"),
+        }
+    return done
+
+
+def _install_reason(kind, state):
+    """What the installer said in its last line, or "". It ends with
+    "DPDK-RESULT failed reason=...", or RDMA-RESULT."""
+    if kind not in ("dpdk", "rdma"):
+        return ""
+    try:
+        with open(state.get("log_path"), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 16384))
+            text = f.read().decode("utf-8", errors="replace")
+    except (OSError, TypeError):
+        return ""
+    found = re.findall(rf"^{kind.upper()}-RESULT \S+ reason=(.*)$", text, re.M)
+    return found[-1].strip() if found else ""
 
 
 # install_dpdk.sh ends with 75 when it worked but needs a reboot.
 _JOB_OK_CODES = {"dpdk": (0, 75), "rdma": (0,), "upgrade": (0,)}
 
 
-def _job_text(kind, code, state):
+def _job_text(kind, code, state, reason=""):
     name = _JOB_NAMES[kind]
     name = name[0].upper() + name[1:]
     if kind == "upgrade":
@@ -2021,7 +2078,9 @@ def _job_text(kind, code, state):
     if code == 75 and kind == "dpdk":
         return f"{name} finished. A reboot is needed."
     if code in _JOB_OK_CODES[kind]:
-        return f"{name} finished."
+        return f"{name} finished. {reason}".strip()
+    if reason:
+        return f"{name} failed: {reason}"
     step = None
     if kind == "dpdk":
         try:
@@ -25064,6 +25123,7 @@ def _jobs_now():
         **{kind: _job_result(kind)[0] for kind in ("dpdk", "rdma", "upgrade")},
         "busy": _busy(),
         "last_install": _last_install(),
+        "last_installs": _ended_installs(),
     }
 
 
@@ -25553,6 +25613,7 @@ def api_admin_health():
     out["upgrade_running"] = bool(jobs.get("upgrade"))
     out["busy"] = jobs.get("busy") or {"kind": "", "text": "", "since": ""}
     out["last_install"] = jobs.get("last_install")
+    out["last_installs"] = jobs.get("last_installs") or {}
 
     # /run/netgen-reboot-required, from the DPDK install or the IOMMU button.
     _reasons = admin_status.reboot_reasons()
@@ -26472,7 +26533,8 @@ def api_admin_install_dpdk():
         # Same pattern as v0.5.23's upgrade_wheel fix, but here we
         # use --wait (server stays alive during install, no need
         # for detached state tracking).
-        cmd = ["bash", script, "--auto"]
+        # An NVIDIA card needs the RDMA files before DPDK is built.
+        cmd = ["bash", script, "--auto", "--with-rdma"]
         unit_name = None
         exit_code_path = _exit_code_path("dpdk")
         if exit_code_path:
@@ -27793,6 +27855,17 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     dialog p, dialog li { margin: 0 0 8px; overflow-wrap: anywhere; }
     dialog ul { margin: 0 0 8px; padding-left: 20px; }
     dialog .actions { justify-content: flex-end; margin-top: 14px; }
+    #ask > .actions { position: sticky; bottom: -18px; margin: 14px -20px -18px; padding: 10px 20px 18px; background: var(--card); }
+    #ask-checks { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px 10px; margin: 10px 0; }
+    #ask-checks .card-head { margin: 0 0 4px; } #ask-checks h3 { margin: 0; font-size: 13px; }
+    .checks { list-style: none; margin: 0; padding: 0; }
+    .checks li { padding: 3px 0 3px 24px; margin: 0; position: relative; font-size: 13px; overflow-wrap: anywhere; }
+    .checks li::before { position: absolute; left: 2px; font-weight: 700; content: "\2713"; color: var(--ok); }
+    .checks li.is-note::before { content: "i"; color: var(--accent); left: 6px; }
+    .checks li.is-warn::before { content: "!"; color: var(--warn); left: 5px; }
+    .checks li.is-stop::before { content: "\2715"; color: var(--bad); }
+    .checks li.is-stop b { color: var(--bad); }
+    #ask-check-sum { margin: 6px 0 0; font-weight: 600; font-size: 13px; }
     .ip-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid #e5e7eb; }
     .ip-row .cidr { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 13px; }
     #signin { max-width: 460px; }
@@ -27894,11 +27967,13 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       <div class="row"><span class="label">Memory set aside (hugepages)</span><span class="value" id="p-hugepages">…</span></div>
       <div class="row"><span class="label">IOMMU</span><span class="value" id="p-iommu">…</span></div>
       <div class="row"><span class="label">Card driver for DPDK (vfio)</span><span class="value" id="p-vfio">…</span></div>
+      <p class="t-bad" id="dpdk-last" role="status" hidden></p>
       <div class="actions">
         <button type="button" id="btn-install-dpdk" data-change>Install DPDK</button>
         <button type="button" id="btn-load-modules" class="secondary" data-change hidden>Load the card driver</button>
         <button type="button" id="btn-config-iommu" class="secondary" data-change hidden>Turn on IOMMU (needs a reboot later)</button>
       </div>
+      <p class="note" id="dpdk-first" hidden>Checks the server first and shows what is missing. Nothing is installed before you confirm.</p>
       <h3 id="hp-title">Memory for DPDK</h3>
       <form class="actions" id="hp-form" style="margin-top: 0;">
         <label for="hp-pages">Pages of 2 MB</label>
@@ -27914,9 +27989,11 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       <div class="row"><span class="label">Cards working</span><span class="value" id="p-rdma-ports">…</span></div>
       <div class="row"><span class="label">Test tools</span><span class="value" id="p-rdma-perftest">…</span></div>
       <div class="row"><span class="label">Kernel modules</span><span class="value" id="p-rdma-mods">…</span></div>
+      <p class="t-bad" id="rdma-last" role="status" hidden></p>
       <div class="actions">
         <button type="button" id="btn-install-rdma" data-change hidden>Install RDMA tools</button>
       </div>
+      <p class="note" id="rdma-first" hidden>Checks the server first and shows what is missing. Nothing is installed before you confirm.</p>
     </section>
 
     <section class="card" id="card-server" tabindex="-1">
@@ -27964,7 +28041,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
       <p class="note" id="last-install" hidden></p>
-      <p id="install-status" role="status">No install is running.</p>
+      <p id="install-status" role="status"></p>
       <div id="phase-wrap" hidden>
         <div class="card-head" style="margin: 0;">
           <span><b id="phase-step"></b> <span id="phase-name" class="small"></span></span>
@@ -28097,6 +28174,11 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 
   <dialog id="ask" aria-labelledby="ask-title">
     <h2 id="ask-title"></h2>
+    <div id="ask-checks" hidden>
+      <div class="card-head"><h3>Is this server ready for it?</h3><button type="button" class="link" id="ask-recheck">Check again</button></div>
+      <ul class="checks" id="ask-check-list"></ul>
+      <p id="ask-check-sum" role="status"></p>
+    </div>
     <div id="ask-body"></div>
     <div id="ask-type" hidden>
       <label for="ask-input" style="display: block; margin: 4px 0;">Type <b id="ask-word"></b> to confirm</label>
@@ -28303,10 +28385,12 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     $('btn-sign-out').addEventListener('click', () => showSignIn(false));
 
     // ---------- questions ----------
-    let askDone = null, askWait = 0;
+    let askDone = null, askChecks = null, askWait = 0;
     // Resolves true or false. `type` asks for a word that has to be typed first. `wait` is for a
     // question that takes the place of another one: a second click must not answer it unread.
-    function ask({ title, lines = [], ok = 'OK', danger = false, type = '', wait = false }) {
+    // checks: { kind, rebuild } asks the server whether this install can work. The button
+    // to start stays off until the answer is there, and while something is in the way.
+    function ask({ title, lines = [], ok = 'OK', danger = false, type = '', wait = false, checks = null }) {
       const d = $('ask');
       if (!d.showModal) {   // very old browser
         const text = [title, ...lines].join('\n\n');
@@ -28322,16 +28406,55 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       $('ask-input').value = '';
       setText($('ask-ok'), ok);
       $('ask-ok').className = danger ? 'danger solid' : '';
-      const allow = () => { $('ask-ok').disabled = wait || (!!type && $('ask-input').value.trim() !== type); };
+      let ready = !checks;
+      const allow = () => { $('ask-ok').disabled = wait || !ready || (!!type && $('ask-input').value.trim() !== type); };
       allow();
+      $('ask-checks').hidden = !checks;
+      const mine = askChecks = {};      // an answer for an earlier question is thrown away
+      const look = async (fresh) => {
+        ready = false;
+        allow();
+        const found = await loadChecks(checks, fresh, () => mine === askChecks);
+        if (mine !== askChecks) return;
+        ready = found;
+        allow();
+        if (found && document.activeElement === $('ask-cancel')) $('ask-ok').focus();
+      };
+      $('ask-recheck').onclick = () => look(true);
       $('ask-input').oninput = allow;
       clearTimeout(askWait);
       if (wait) askWait = setTimeout(() => { wait = false; allow(); }, 600);
       return new Promise((resolve) => {
-        askDone = (yes) => { askDone = null; if (d.open) d.close(); resolve(yes); };
+        askDone = (yes) => { askDone = null; askChecks = null; if (d.open) d.close(); resolve(yes); };
         d.showModal();
-        (type ? $('ask-input') : danger ? $('ask-cancel') : $('ask-ok')).focus();
+        (type ? $('ask-input') : danger || checks ? $('ask-cancel') : $('ask-ok')).focus();
+        if (checks) look(false);
       });
+    }
+    // Shows what the server needs before an install. True: it can start.
+    async function loadChecks({ kind, rebuild }, fresh, wanted) {
+      const list = $('ask-check-list'), sum = $('ask-check-sum');
+      const say = (text, cls = '') => { setText(sum, text); sum.className = cls; };
+      $('ask-recheck').disabled = true;
+      list.innerHTML = '';
+      say('Checking internet, packages, disk space, memory and cards. This takes a few seconds…');
+      try {
+        const query = [rebuild && 'rebuild=1', fresh && 'fresh=1'].filter(Boolean).join('&');
+        const r = await api(`/api/admin/install_checks/${kind}${query ? `?${query}` : ''}`, { limit: 120 });
+        const d = await readJson(r);
+        if (!r.ok || !Array.isArray(d.checks)) throw new Error(reason(d, r.status));
+        if (!wanted()) return false;
+        list.innerHTML = d.checks.map(c => `<li class="is-${escapeHtml(c.state)}"><b>${escapeHtml(c.name)}:</b> ${escapeHtml(c.text)}${c.fix ? `<br><span class="small">${escapeHtml(c.fix)}</span>` : ''}</li>`).join('');
+        say(d.summary, d.can_start ? 't-ok' : 't-bad');
+        return !!d.can_start;
+      } catch (e) {
+        if (!wanted()) return false;
+        // The installer checks by itself too, so this must not be the end.
+        say(`The check did not work. ${problem(e)} You can start anyway: the install stops by itself when something is missing.`, 't-warn');
+        return !(e instanceof SignInNeeded);
+      } finally {
+        if (wanted()) $('ask-recheck').disabled = false;
+      }
     }
     $('ask-ok').addEventListener('click', (ev) => { if (askDone && !(ev.detail > 1)) askDone(true); });
     $('ask-cancel').addEventListener('click', () => { if (askDone) askDone(false); });
@@ -28710,6 +28833,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       $('btn-load-modules').hidden = vfio || need === false;
       setText($('btn-install-dpdk'), s.button);
       $('btn-install-dpdk').className = s.button === 'Rebuild DPDK' ? 'secondary' : '';
+      $('dpdk-first').hidden = s.button === 'Rebuild DPDK';
     }
     // Memory pages have 2 MB or 1 GB. total and free count only the standard size of the server,
     // which can be either. giantStandard: it is 1 GB.
@@ -28749,6 +28873,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         !usable ? 'Not used here' : !tools ? 'Test tools not installed' : missing.length ? 'Not finished' : idle ? 'No active port' : 'Ready');
       setText($('btn-install-rdma'), tools ? 'Repair RDMA tools' : 'Install RDMA tools');
       $('btn-install-rdma').hidden = tools && (!usable || (names.length > 0 && !missing.length));
+      $('rdma-first').hidden = $('btn-install-rdma').hidden;
     }
 
     function versionText(d) {
@@ -28766,14 +28891,28 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       setText($('p-svc-pid'), `${s.mem_mb != null ? sizeMb(s.mem_mb) : 'not known'}${s.pid ? ` (process ${s.pid})` : ''}`);
     }
 
+    // How the last install of this kind ended, or null.
+    function lastOf(d, kind) {
+      const all = (d || {}).last_installs, last = (d || {}).last_install || {};
+      return all ? all[kind] || null : last.kind === kind ? last : null;
+    }
+    const lastText = (l) => l.text || `${(INSTALLS[l.kind] || { title: l.kind }).title} ${l.ok === true ? 'finished' : l.ok === false ? 'failed' : 'ended, but its result is not known'}.`;
+    const lastPill = (l) => l.ok === false ? pillHtml('bad', 'Failed') : l.ok ? pillHtml('ok', 'Finished') : pillHtml('', 'Ended');
+    // The line above the log is about the log that is shown.
     function renderLastInstall(d) {
-      const l = d.last_install, el = $('last-install');
-      el.hidden = !l || !l.kind;
+      const kind = shownLog || ((d.last_install || {}).kind in INSTALLS ? d.last_install.kind : 'dpdk');
+      const l = lastOf(d, kind), el = $('last-install');
+      if (!shownLog && l) markTab(kind);
+      el.hidden = !!follows[kind];
       if (el.hidden) return;
-      const title = (INSTALLS[l.kind] || { title: l.kind }).title;
-      const text = l.text || `${title} ${l.ok === true ? 'finished' : l.ok === false ? 'failed' : 'ended, but its result is not known'}.`;
-      setHtml(el, `${l.ok === false ? pillHtml('bad', 'Failed') : 'Last:'} ${escapeHtml(text)} ${escapeHtml(when(l.ended || l.started))}.
-        ${INSTALLS[l.kind] ? `<button type="button" class="link" data-show-log="${escapeHtml(l.kind)}">Show its log</button>` : ''}${l.log_path ? ` <span class="small mono">${escapeHtml(l.log_path)}</span>` : ''}`);
+      setHtml(el, !l ? (kind === 'upgrade' ? 'No upgrade was started on this page yet.' : `No ${INSTALLS[kind].title} has run here yet.`)
+        : `${lastPill(l)} ${escapeHtml(l.reason || lastText(l))} <span class="small">${escapeHtml(when(l.ended || l.started))}${l.log_path ? `, <span class="mono">${escapeHtml(l.log_path)}</span>` : ''}</span>
+          ${shownLog ? '' : `<button type="button" class="link" data-show-log="${escapeHtml(kind)}">Show its log</button>`}`);
+      for (const k of ['dpdk', 'rdma']) {
+        const bad = lastOf(d, k), box = $(`${k}-last`);
+        box.hidden = !bad || bad.ok !== false || !!follows[k];
+        if (!box.hidden) setHtml(box, `${escapeHtml(lastText(bad))} <span class="small">${escapeHtml(when(bad.ended || bad.started))}</span> <button type="button" class="link" data-show-log="${k}">Show its log</button>`);
+      }
     }
 
     function renderHardware(d) {
@@ -29593,14 +29732,18 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       logText[kind] = text;
       if (shownLog === kind) writeLog($('log'), text);
     }
-    function showLog(kind) {
-      const changed = shownLog !== kind;
-      shownLog = kind;
+    function markTab(kind) {
       for (const b of document.querySelectorAll('.log-tab')) {
         const on = b.dataset.source === kind;
         b.setAttribute('aria-pressed', String(on));
         b.className = `log-tab${on ? '' : ' secondary'}`;
       }
+    }
+    function showLog(kind) {
+      const changed = shownLog !== kind;
+      shownLog = kind;
+      markTab(kind);
+      if (health) renderLastInstall(health);
       if (!changed) return;
       const pre = $('log');
       pre.textContent = '';
@@ -29608,7 +29751,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       writeLog(pre, logText[kind]);
       pre.scrollTop = pre.scrollHeight;
       $('phase-wrap').hidden = !(follows[kind] && follows[kind].phase);
-      setText($('install-status'), note[kind] || (follows[kind] ? `${INSTALLS[kind].title} is running.` : 'No install is running.'));
+      setText($('install-status'), note[kind] || (follows[kind] ? `${INSTALLS[kind].title} is running.` : ''));
     }
     const note = {};   // last status line of each install
     function setNote(kind, text) {
@@ -29621,6 +29764,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (follows[kind] || !INSTALLS[kind]) return;
       const f = follows[kind] = { offset: 0, busy: false, failedSince: 0, endedAt: 0, phase: null };
       showLog(kind);
+      if (health) renderLastInstall(health);
       setNote(kind, `${INSTALLS[kind].title} is running.`);
       f.timer = setInterval(() => pollInstall(kind), 2000);
       if (health) renderTop(health);
@@ -29690,8 +29834,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     }
     function installResult(kind, d) {
       const t = INSTALLS[kind].title, took = d.elapsed_sec ? ` after ${duration(d.elapsed_sec)}` : '', rc = d.return_code;
-      // The last line of the DPDK installer has a reason: why it failed, or which card cannot use DPDK yet.
-      const why = kind === 'dpdk' ? ((logText.dpdk.match(/^DPDK-RESULT .*$/gm) || []).pop() || '').replace(/^.*? reason=/, '').trim() : '';
+      // The last line of the installer has a reason: why it failed, or what is still missing.
+      const mark = { dpdk: /^DPDK-RESULT .*$/gm, rdma: /^RDMA-RESULT .*$/gm }[kind];
+      const why = mark ? ((logText[kind].match(mark) || []).pop() || '').replace(/^.*? reason=/, '').trim() : '';
       if (d.reboot_required || rc === 75) return [`${t} finished${took}. The server needs a reboot before DPDK works.`, false];
       if (d.success === true || rc === 0) return [`${t} finished${took}.${why && ' ' + why}`, false];
       if (rc == null) return [`${t} has ended, but the server did not keep the result. Read the end of the log.`, true];
@@ -29725,8 +29870,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         if (!r.ok) throw new Error(reason(d, r.status));
         if (d.running) { follow(kind); return; }
         if (d.log) keepLog(kind, joinLog(logText[kind], noColour(d.log)));
-        const last = (health || {}).last_install || {};
-        setNote(kind, logText[kind] ? `Log of the last ${INSTALLS[kind].title}.` : `No log of a ${INSTALLS[kind].title} here.${last.kind === kind && last.log_path ? ` Look in ${last.log_path} on the server.` : ''}`);
+        // The line above says how it ended.
+        const last = lastOf(health, kind);
+        setNote(kind, logText[kind] || !last ? '' : `The log is no longer on this page.${last.log_path ? ` Look in ${last.log_path} on the server.` : ''}`);
       } catch (e) {
         setNote(kind, `Could not read this log. ${problem(e)}`);
       }
@@ -29739,7 +29885,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 
     // Starts an install and follows its log. `what` is the POST address.
     async function startInstall(kind, what, title, lines, ok, body = {}) {
-      if (!await ask({ title, lines, ok })) return;
+      if (!await ask({ title, lines, ok, checks: { kind, rebuild: !!body.rebuild } })) return;
       setNote(kind, 'Starting…');
       const res = await change(what, body, {
         busyOk: 'Stop it and start again', ended: (why) => setNote(kind, `Not started. ${why}`),
@@ -29773,7 +29919,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         ['Installs rdma-core, perftest, ibverbs-utils, infiniband-diags and their libraries.',
          'Loads the RDMA kernel modules now and at every start.',
          'Installs the InfiniBand manager (opensm) but does not turn it on. One that is there already stays as it is.'],
-        'Do not go on if the card maker\'s own network package (NVIDIA DOCA or OFED) is installed here: the two can break each other.',
+        'Network software of the card maker that is here (NVIDIA DOCA or OFED) stays as it is: nothing is replaced or removed.',
       ], 'Install')));
 
     // ---------- upgrade ----------

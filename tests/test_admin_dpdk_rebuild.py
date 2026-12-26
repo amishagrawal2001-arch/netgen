@@ -20,10 +20,10 @@ _SCRIPT = (Path(__file__).resolve().parents[1]
 
 @pytest.mark.parametrize("systemd_run", [None, "/usr/bin/systemd-run"])
 @pytest.mark.parametrize("body, options", [
-    (None, ["--auto"]),
-    ({"rebuild": False}, ["--auto"]),
-    ({"rebuild": "false"}, ["--auto"]),
-    ({"rebuild": True}, ["--auto", "--rebuild"]),
+    (None, ["--auto", "--with-rdma"]),
+    ({"rebuild": False}, ["--auto", "--with-rdma"]),
+    ({"rebuild": "false"}, ["--auto", "--with-rdma"]),
+    ({"rebuild": True}, ["--auto", "--with-rdma", "--rebuild"]),
 ])
 def test_rebuild_is_passed_to_the_script(
         monkeypatch, tmp_path, systemd_run, body, options):

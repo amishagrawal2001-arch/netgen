@@ -58,7 +58,9 @@ A["/api/dpdk/status"] = late({"dpdk_installed": True})
 
 def test_setup_rdma():
     out = client("""
-close_early("/api/admin/install_rdma", lambda window: window.install_btn.click())
+def install(window):
+    wait(lambda: window.install_btn.isEnabled()); window.install_btn.click()
+close_early("/api/admin/install_rdma", install)
 w.show_setup_rdma_dialog()
 """, """
 A["/api/admin/install_rdma"] = late({"started": True, "pid": 1})
@@ -67,9 +69,27 @@ A["/api/admin/install_rdma"] = late({"started": True, "pid": 1})
     assert out["closing"] < .5      # there is nothing to wait for
 
 
+@pytest.mark.parametrize("path, open_it", [
+    ("/api/admin/install_checks/rdma", "w.show_setup_rdma_dialog()"),
+    ("/api/admin/install_checks/dpdk", "w.show_dpdk_make_ready_dialog()"),
+])
+def test_closed_while_the_server_is_checked(path, open_it):
+    out = client(f"""
+close_early({path!r}, lambda window: None)
+{open_it}
+""", f"""
+A[{path!r}] = late({{"checks": [], "can_start": True}})
+A["/api/dpdk/status"] = {{"dpdk_installed": False}}
+A["/api/dpdk/interfaces"] = {{"interfaces": []}}
+""")
+    assert out["alive"] and out["boxes"] == [] and out["closing"] < .5
+
+
 def test_setup_rdma_tells_a_refusal_also_when_it_is_closed():
     out = client("""
-close_early("/api/admin/install_rdma", lambda window: window.install_btn.click())
+def install(window):
+    wait(lambda: window.install_btn.isEnabled()); window.install_btn.click()
+close_early("/api/admin/install_rdma", install)
 w.show_setup_rdma_dialog()
 """, """
 A["/api/admin/install_rdma"] = late((403, {"error": "this needs the role admin"}))

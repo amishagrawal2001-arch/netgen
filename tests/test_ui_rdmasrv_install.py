@@ -166,5 +166,5 @@ def test_an_opensm_that_the_install_brings_is_turned_off(tmp_path):
 
 def test_numactl_comes_with_the_tools():
     script = (ROOT / "resources/dpdk/install_rdma.sh").read_text()
-    core = re.search(r'core_apt_cmd="(.*?)"', script, re.S).group(1)
-    assert "numactl" in core.split()
+    extra = re.search(r'^extra_packages="(.*?)"', script, re.M).group(1)
+    assert "numactl" in extra.split()
