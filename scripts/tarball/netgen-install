@@ -1697,6 +1697,12 @@ def _journal(since: float) -> list:
 
 # How Python names an error: "OSError: [Errno 98] Address already in use".
 _PYTHON_ERROR_RX = re.compile(r"^(?:[\w.]+\.)?\w*(?:Error|Exception|Failure)\b(?:: .*)?$")
+# How the server's start script (ostg/server.py) does it.
+_START_ERROR_RX = re.compile(r"^\[ostg-server\] (Failed to .+)$")
+# What systemd writes about the service, between the lines of the server. It
+# calls it by its description on Ubuntu 22.04.
+_SYSTEMD_RX = re.compile(rf"^(?:{re.escape(SYSTEMD_UNIT_NAME)}: |(?:Start|Stopp?)(?:ed|ing) "
+                         rf"(?:{re.escape(SYSTEMD_UNIT_NAME)}|Netgen Traffic Generator Server)\b)")
 
 
 def _why_not_running(since: float) -> str:
@@ -1712,9 +1718,12 @@ def _why_not_running(since: float) -> str:
     in_the_way = _port_problem()
     if in_the_way:
         return in_the_way
-    errors = [line for line in lines if _PYTHON_ERROR_RX.match(line)]
+    errors = [found.group(found.lastindex or 0) for found in
+              (_PYTHON_ERROR_RX.match(line) or _START_ERROR_RX.match(line) for line in lines)
+              if found]
     if errors:
-        return f"The new netgen server stops while it starts: {errors[-1][:300]}. {more}"
+        return (f"The new netgen server stops while it starts: "
+                f"{errors[-1][:300].rstrip('.')}. {more}")
     try:
         state = _run(["systemctl", "is-active", SYSTEMD_UNIT_NAME],
                      check=False, capture=True, timeout=30).stdout.strip()
@@ -1723,7 +1732,12 @@ def _why_not_running(since: float) -> str:
     if state == "active":
         return (f"The new netgen server was started, but it does not answer on port "
                 f"{SERVER_PORT}. {more}")
-    last = f" Its last words: {lines[-1][:200]}." if lines else ""
+    # systemd's own lines only when there is nothing else, and of these the
+    # one that says most: "Failed at step EXEC spawning ...: No such file".
+    words = ([line for line in lines if not _SYSTEMD_RX.match(line)]
+             or [line for line in lines if "Failed at step" in line]
+             or [line for line in lines if "Failed with result" in line] or lines)
+    last = f" Its last words: {words[-1][:200].rstrip('.')}." if words else ""
     return f"The new netgen server stops while it starts.{last} {more}"
 
 

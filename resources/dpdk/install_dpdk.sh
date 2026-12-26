@@ -495,8 +495,14 @@ apt_sites() {
         uri_site "$proxy"
         return 0
     fi
-    { apt-get indextargets --format '$(URI)' 2>/dev/null || true; } | sort -u \
-        | while IFS= read -r uri; do uri_site "$uri"; done | sort -u
+    uri="$(apt-get indextargets --format '$(URI)' 2>/dev/null || true)"
+    if [[ -z "$uri" ]]; then
+        # A new server has no package lists yet, and indextargets then prints
+        # nothing. This only prints what an update would get.
+        uri="$(apt-get update --print-uris 2>/dev/null \
+            | sed -n "s/^'\([^']*\)'.*/\1/p" || true)"
+    fi
+    sort -u <<<"$uri" | while IFS= read -r uri; do uri_site "$uri"; done | sort -u
 }
 
 source_sites() {

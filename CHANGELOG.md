@@ -32,8 +32,9 @@ and server belong together: upgrade both.
   `NETGEN-RESULT server=failed  reason=...`
 - **Servers that were just made**: the installer waits while the automatic
   updates hold the package lock, and gets the package lists when there are
-  none. LLDP and arping were left out there. The end of an install names
-  what BGP, OSPF, IS-IS and DHCP still need, such as Docker.
+  none. LLDP and arping were left out there. DPDK said "no internet" there
+  although the server had it. The end of an install names what BGP, OSPF,
+  IS-IS and DHCP still need, such as Docker.
 - **The RDMA install said "complete" although its tools were missing.** It
   now ends with an error and names what could not be installed and why. One
   broken package source still doesn't stop the rest.

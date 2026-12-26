@@ -217,13 +217,28 @@ def test_a_server_without_package_lists_gets_them_once(mod, apt):
 # ─────────────────────────────────────────────── a server that does not start
 
 
+SYSTEMD = ["netgen-server.service: Main process exited, code=exited, status=2/INVALIDARGUMENT",
+           "netgen-server.service: Failed with result 'exit-code'.",
+           "netgen-server.service: Scheduled restart job, restart counter is at 1."]
+
+
 @pytest.mark.parametrize("log,state,words", [
     (["Traceback", "ModuleNotFoundError: No module named 'x'", "netgen-server.service: Failed"],
      "activating", "stops while it starts: ModuleNotFoundError: No module named 'x'"),
     (["sqlite3.OperationalError: database disk image is malformed"], "failed",
      "sqlite3.OperationalError: database disk image is malformed"),
     (["listening"], "active", "was started, but it does not answer on port 5050"),
-    (["Bye"], "failed", "Its last words: Bye."),
+    (["Bye"], "failed", "Its last words: Bye. (All"),
+    # What Ubuntu 24.04 and 22.04 have there when a program can't be loaded.
+    (["Started netgen-server.service - Netgen Traffic Generator Server.",
+      "[ostg-server] Failed to import run_tgen_server: No module named 'x'", *SYSTEMD] * 3,
+     "activating", "it starts: Failed to import run_tgen_server: No module named 'x'. (All"),
+    (["Started Netgen Traffic Generator Server.", "Illegal instruction.", *SYSTEMD,
+      "Stopped Netgen Traffic Generator Server.", "Started Netgen Traffic Generator Server."],
+     "activating", "Its last words: Illegal instruction. (All"),
+    (["netgen-server.service: Failed at step EXEC spawning /opt/x: No such file or directory",
+      *SYSTEMD], "failed", "Failed at step EXEC spawning /opt/x: No such file or directory. (All"),
+    (SYSTEMD, "failed", "Its last words: netgen-server.service: Failed with result 'exit-code'. (All"),
     ([], "failed", "stops while it starts. (All of its log"),
 ])
 def test_why_it_does_not_run(mod, monkeypatch, log, state, words):

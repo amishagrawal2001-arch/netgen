@@ -72,19 +72,21 @@ esac
 while [ $# -gt 0 ]; do case "$1" in -k) shift 2;; [0-9]*) shift; break;; *) break;; esac; done
 exec /bin/sh "$@"''',
     "apt-get": '''
-pkgs=""; sim=0; verb=""; no_remove=0
+pkgs=""; sim=0; verb=""; no_remove=0; print=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -o|--option|--format) shift;;
     -s) sim=1;;
     --no-remove) no_remove=1;;
+    --print-uris) print=1;;
     -*) ;;
     install|update|indextargets) verb="$1";;
     *) pkgs="$pkgs $1";;
   esac
   shift
 done
-if [ "$verb" = indextargets ]; then cat "$STATE/uris"; exit 0; fi
+if [ "$verb" = indextargets ]; then [ -e "$STATE/no_lists" ] || cat "$STATE/uris"; exit 0; fi
+if [ "$verb$print" = update1 ]; then sed "s/.*/'&.xz' x_Packages 0 /" "$STATE/uris"; exit 0; fi
 if [ $sim = 0 ] && [ -s "$STATE/lock_count" ]; then
   n=$(cat "$STATE/lock_count")
   if [ "$n" -gt 0 ]; then
@@ -538,6 +540,18 @@ def test_without_internet_it_says_so_at_once(server):
     assert run.last.startswith("DPDK-RESULT no-internet reason=This server has no internet access"), run
     assert not [c for c in run.called("apt-get") if "indextargets" not in c], run
     assert not run.called("git clone") and not run.called("sleep")
+
+
+def test_a_new_server_without_package_lists(server):
+    server.set("no_lists")
+    assert_ready(server, server.run("--auto"))
+
+
+def test_a_new_server_without_package_lists_and_internet(server):
+    server.set("no_lists")
+    server.online()
+    run = server.run("--auto")
+    assert run.rc == 3 and "This server has no internet access" in run.last, run
 
 
 def test_packages_but_no_dpdk_download(server):

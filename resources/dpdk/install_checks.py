@@ -689,11 +689,18 @@ def _check_busy(checks):
 
 
 def _package_sites():
-    _, out = run(["apt-get", "indextargets", "--format", "$(URI)"], 30)
     proxy = _apt_proxy_cached()
     if proxy:
         return {site_of(proxy)} - {""}
-    return {site_of(line) for line in (out or "").splitlines()} - {""}
+    _, out = run(["apt-get", "indextargets", "--format", "$(URI)"], 30)
+    found = {site_of(line) for line in (out or "").splitlines()} - {""}
+    if not found:
+        # A new server has no package lists yet, and indextargets then prints
+        # nothing. This only prints what an update would get: 'address' name 0
+        _, out = run(["apt-get", "update", "--print-uris"], 30)
+        found = {site_of(address) for address in re.findall(
+            r"^'([^']+)'", out or "", re.M)} - {""}
+    return found
 
 
 def _check_internet(checks, sites, good, more, good_more, needed):
@@ -706,7 +713,17 @@ def _check_internet(checks, sites, good, more, good_more, needed):
                    "Reachable." if names else
                    "Not reachable, but everything needed is already here.")
         return
-    if not names and not good_more:
+    if not remote and not more:
+        if sites:
+            checks.add("internet", "Internet", "ok",
+                       "Not needed: the package sources are on this server.")
+        else:
+            checks.add("internet", "Internet", "stop",
+                       "This server has no package sources, so nothing can be "
+                       "installed.",
+                       "Add the package sources of Ubuntu in /etc/apt, then "
+                       "check again.")
+    elif not names and not good_more:
         checks.add(
             "internet", "Internet", "stop",
             "This server can't reach the internet. None of these answers: "

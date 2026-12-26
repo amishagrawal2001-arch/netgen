@@ -39,6 +39,7 @@ class Server:
         self.answers = {"archive.ubuntu.com:80", "dpdk.org:443",
                         "github.com:443"}
         self.no_modules = set()
+        self.lists = True           # False: apt-get update never ran
         self.calls = []
         self.file("/etc/os-release", 'PRETTY_NAME="Ubuntu 24.04.4 LTS"\n'
                                      'ID=ubuntu\nID_LIKE=debian\n')
@@ -109,7 +110,11 @@ class Server:
                 for w in words[1:])
         assert name == "apt-get", cmd
         if words[0] == "indextargets":
-            return 0, "\n".join(f"{s}/dists/Packages" for s in self.sources)
+            return 0, "\n".join(f"{s}/dists/Packages" for s in self.sources
+                                if self.lists)
+        if words[0] == "update" and "--print-uris" in cmd:
+            return 0, "".join(f"'{s}/dists/Packages.xz' x_Packages 0 \n"
+                              for s in self.sources)
         if words[0] == "update":
             return self.update(cmd, sources, env)
         assert words[0] == "install" and "--print-uris" in cmd, cmd
@@ -349,6 +354,35 @@ def test_no_internet(server):
         assert "archive.ubuntu.com" in row["text"] and "proxy" in row["fix"]
     # apt is not asked then: that takes minutes.
     assert not any("update" in c for c in server.calls)
+
+
+@pytest.mark.parametrize("kind", ["rdma", "dpdk"])
+def test_a_new_server_without_package_lists(server, kind):
+    server.lists = False
+    answer = ic.check(kind)
+    assert answer["can_start"], answer
+    assert "Reachable" in rows(answer)["internet"]["text"]
+    assert "can be downloaded" in rows(answer)["packages"]["text"]
+    server.answers = set()
+    row = rows(ic.check(kind))["internet"]
+    assert row["state"] == "stop" and "archive.ubuntu.com" in row["text"]
+
+
+def test_package_sources_on_the_server_need_no_internet(server):
+    server.sources = {"file:/var/repo": ""}
+    server.answers = set()
+    row = rows(ic.check("rdma"))["internet"]
+    assert row["state"] == "ok" and "Not needed" in row["text"]
+    # DPDK itself still has to be downloaded.
+    row = rows(ic.check("dpdk"))["internet"]
+    assert row["state"] == "stop" and "dpdk.org" in row["text"]
+
+
+def test_a_server_without_package_sources(server):
+    server.sources = {}
+    row = rows(ic.check("rdma"))["internet"]
+    assert row["state"] == "stop" and "no package sources" in row["text"]
+    assert "/etc/apt" in row["fix"]
 
 
 def test_no_internet_is_fine_when_all_is_here(server):
