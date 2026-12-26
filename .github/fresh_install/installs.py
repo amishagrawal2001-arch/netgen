@@ -9,7 +9,7 @@ def ask(path, body=None, limit=900):
     except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
 def table():
     rows = ask("/api/admin/deps")[1]["packages"]
-    for r in rows: print(f"   {r['name']:16} {'there  ' if r['installed'] else 'MISSING' if r['known'] else 'unknown'} {r['version']:24} button={r['install'] or '-':8} {r['note']}")
+    for r in rows: print(f"   {r['name']:16} {'there  ' if r['installed'] else 'MISSING' if r.get('known', True) else 'unknown'} {r['version']:24} button={r['install'] or '-':8} {r['note']}")
     return {r["name"]: r for r in rows}
 if KIND == "table": table(); sys.exit()
 if KIND == "image":

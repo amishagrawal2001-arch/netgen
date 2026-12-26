@@ -305,11 +305,14 @@ class Rfc2544Dialog(QDialog):
         self.results_table = QTableWidget()
         self.results_table.setColumnCount(8)
         self.results_table.setHorizontalHeaderLabels([
-            "Frame size (B)", "Max no-drop pps", "Throughput (Gbps)",
-            "% of line rate", "Attempts",
-            "Lat p50 (µs)", "Lat p95 (µs)", "Lat p99 (µs)",
+            "Frame size\n(bytes)", "Max no-drop\n(pps)", "Throughput\n(Gbps)",
+            "% of\nline rate", "Attempts",
+            "Latency\np50 (µs)", "Latency\np95 (µs)", "Latency\np99 (µs)",
         ])
-        self.results_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        head = self.results_table.horizontalHeader()
+        head.setSectionResizeMode(QHeaderView.Stretch)
+        head.setMinimumSectionSize(max(
+            head.sectionSizeHint(c) for c in range(head.count())))
         self.results_table.verticalHeader().setVisible(False)
         self.results_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.results_table.setRowCount(len(RFC2544_FRAME_SIZES))

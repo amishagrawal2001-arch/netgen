@@ -1521,6 +1521,7 @@ class TrafficGeneratorClient(
         menu_bar.addMenu(tools_menu)
         # Stash on self so the AI mixin (added later in __init__) can attach into Tools
         self.tools_menu = tools_menu
+        tools_menu.setToolTipsVisible(True)
 
         # DPDK lives as a submenu under Tools
         dpdk_menu = QMenu("DPDK", self)
