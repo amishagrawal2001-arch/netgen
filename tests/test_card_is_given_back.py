@@ -109,6 +109,34 @@ def test_the_card_has_its_own_mac_and_mtu_again(lab):
     assert host_state._read()["cards"] == {}
 
 
+def test_the_server_gets_its_addresses_on_the_card_back(lab):
+    """The one in the network of the device was taken off for good. And one
+    that a DHCP server gave the card is not ours to set."""
+    network = body(D1)["ipv4"].rsplit(".", 1)[0]
+    mine = [f"{network}.77/24", "203.0.113.5/29", "2001:db8:77::5/64"]
+    card = lab.kernel.links[CARD]
+    card["addresses"] = list(mine)
+    answer = apply(lab, vlan="0")
+    assert said(answer, "own_address_off") == [
+        f"The server itself had {', '.join(mine)} on {CARD} and can't use that while the device is there. "
+        "It comes back when the device leaves the card"]
+    assert mine[0] not in card["addresses"]
+    assert not said(apply(lab, vlan="0"), "own_address_off")        # once is enough
+    card["addresses"] = [a for a in card["addresses"] if a != mine[2]]      # Linux does that for a VRF
+    assert "card_left" not in remove(lab)
+    assert sorted(card["addresses"]) == sorted(mine)
+
+
+def test_an_address_that_can_not_be_set_again_is_named(lab, monkeypatch):
+    lab.kernel.links[CARD]["addresses"] = ["203.0.113.5/29", "203.0.113.6/29"]
+    apply(lab, vlan="0")
+    lab.kernel.links[CARD]["addresses"].remove("203.0.113.6/29")
+    run = lab.kernel.run
+    monkeypatch.setattr("subprocess.run", lambda cmd, *a, **kw: types.SimpleNamespace(
+        returncode=2, stdout="", stderr="No space") if "203.0.113.6/29" in map(str, cmd) else run(cmd, *a, **kw))
+    assert remove(lab)["card_left"] == [f"{CARD} does not have the address 203.0.113.6/29 again: No space"]
+
+
 @pytest.mark.parametrize("to", [{"vlan": "30"}, {"vlan": "0", "interface": "ens3f0"}])
 def test_also_when_the_device_moves_away(lab, to):
     apply(lab, vlan="0")
@@ -151,7 +179,7 @@ def test_a_card_that_does_not_take_its_mac_back_is_named(lab, monkeypatch):
 
 def test_a_server_that_was_restarted_still_knows(lab, tmp_path):
     apply(lab, vlan="0")
-    assert json.loads((tmp_path / "host-state.json").read_text())["cards"] == {CARD: {"mtu": 9000}}
+    assert json.loads((tmp_path / "host-state.json").read_text())["cards"] == {CARD: {"mtu": 9000, "addresses": []}}
 
 
 # ───────── a card that takes only its own MAC address

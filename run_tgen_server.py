@@ -4672,12 +4672,14 @@ def _end_replaced_device(row):
 
 
 def _note_card(card, device_id, stored):
-    """Before the device changes the card. No reason to stop an Apply."""
+    """Before the device changes the card. No reason to stop an Apply. Returns
+    the addresses that the server itself loses with it."""
     try:
-        host_state.note_card(card, _other_devices(device_id),
-                             again=bool(stored and host_state.is_on_card(stored, card)))
+        return host_state.note_card(card, _other_devices(device_id),
+                                    again=bool(stored and host_state.is_on_card(stored, card)))
     except Exception as exc:
-        logging.warning(f"[HOST STATE] the MAC and MTU of {card} were not noted: {exc}")
+        logging.warning(f"[HOST STATE] the MAC, MTU and addresses of {card} were not noted: {exc}")
+        return []
 
 
 def _give_back_card(card, row):
@@ -7796,8 +7798,13 @@ def apply_device():
         # the existing branch above).
         on_the_card = not vlan or vlan == "0"
         if on_the_card:
-            # It gets its own MAC and MTU back when the device goes.
-            _note_card(interface_normalized, device_id, _stored_row)
+            # It gets its own MAC, MTU and addresses back when the device goes.
+            _own = _note_card(interface_normalized, device_id, _stored_row)
+            if _own:
+                apply_warnings.append({
+                    "code": "own_address_off",
+                    "message": f"The server itself had {', '.join(_own)} on {interface_normalized} and can't use "
+                               "that while the device is there. It comes back when the device leaves the card"})
         mac_refused_before = ""
         if mac_address and card_mac.takes_only_its_own(interface_normalized):
             mac_wanted, mac_address = mac_address, host_state.own_mac(interface_normalized) or mac_address
@@ -26338,7 +26345,9 @@ def _select_listen_addr_for(device: Optional[str], ib_port: Optional[int]) -> Op
     """
     import socket
     if device:
-        from utils.rdma_perf import _list_net_ifaces
+        from utils.rdma_perf import _list_net_ifaces, vrf_of_card
+        if vrf_of_card(device):
+            return None     # only reached from there: `reached_at` is better
         for ifname in _list_net_ifaces(device):
             # First non-loopback IPv4 wins.
             try:

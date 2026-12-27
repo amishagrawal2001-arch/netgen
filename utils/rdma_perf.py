@@ -270,6 +270,7 @@ _next_port = _DEFAULT_BASE_PORT
 # ─────────────────────────────────────────────────────────── discovery
 
 _IB_SYSFS_ROOT = "/sys/class/infiniband"
+_NET_SYSFS_ROOT = "/sys/class/net"
 
 
 def _read_sysfs(path: str) -> Optional[str]:
@@ -1095,6 +1096,54 @@ def _is_listening(port: int) -> Optional[bool]:
     return False if known else None
 
 
+def _is_connecting(port: int) -> bool:
+    """Does a connection to this port of another server still have no answer?"""
+    for path in _PROC_TCP:
+        try:
+            with open(path) as f:
+                rows = [line.split() for line in f.readlines()[1:]]
+        except OSError:
+            continue
+        # rem_address "0E6412C6:4A39", st "02" = SYN-SENT
+        if any(len(row) > 3 and row[3] == "02"
+               and int(row[2].rsplit(":", 1)[1], 16) == port for row in rows):
+            return True
+    return False
+
+
+def vrf_of_card(dev: Any) -> str:
+    """The VRF of the network card of this RDMA device: a netgen device
+    without a VLAN on it has put it there. "" when it is in none."""
+    for card in _list_net_ifaces(str(dev or "")):
+        try:
+            master = os.path.basename(os.readlink(os.path.join(_NET_SYSFS_ROOT, card, "master")))
+            kind = subprocess.run(["ip", "-o", "link", "show", "dev", master, "type", "vrf"],
+                                  capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if (kind or "").strip():
+            return master
+    return ""
+
+
+def _within_vrf(cmd: List[str], role: str, opts: Dict[str, Any]) -> List[str]:
+    """A client half whose card is in a VRF reaches its neighbors only from
+    there. The server half waits outside, where the other server gets to."""
+    vrf = vrf_of_card(opts.get("device")) if role == "client" else ""
+    peer = str(opts.get("peer_addr") or "")
+    if not vrf:
+        return cmd
+    try:
+        ipaddress.ip_address(peer)
+        way = subprocess.run(["ip", "-o", "route", "get", peer, "vrf", vrf],
+                             capture_output=True, text=True, timeout=5)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return cmd
+    # Through a router it can be the address of the management card as well.
+    neighbor = way.returncode == 0 and " dev " in way.stdout and " via " not in way.stdout
+    return ["ip", "vrf", "exec", vrf, *cmd] if neighbor else cmd
+
+
 # ─────────────────────────────────────────────────────────── start
 
 # Whole numbers in a request: smallest and largest value that perftest takes.
@@ -1773,11 +1822,19 @@ def _watch(job: PerftestJob, duration: int) -> None:
             _end_with_reason(job, "Timed out: no client connected within "
                                   f"{_minutes(wait)}, so this half was ended.")
             return
+    elif not job.ended.wait(_CONNECT_SECS) and _is_connecting(job.listen_port):
+        # Linux goes on for more than two minutes.
+        _end_with_reason(job, f"No answer from {job.peer_addr}, port {job.listen_port}, within "
+                              f"{_CONNECT_SECS:.0f} seconds. Can this server reach that address? "
+                              "A firewall or a card without a connection is the usual cause.")
+        return
     if not job.ended.wait(max(0.0, longest - (time.monotonic() - began))):
         _end_with_reason(job, f"Timed out: the test did not end within "
                               f"{_minutes(longest)}.")
 
 
+# How long a client half may try to reach the server half.
+_CONNECT_SECS = 10.0
 # How long a start waits for a sign of life.
 _SERVER_UP_SECS = 5.0
 _CLIENT_UP_SECS = 1.0
@@ -1859,6 +1916,7 @@ def start_perftest(role: str, test: str, opts: Dict[str, Any],
     # v0.5.155: CPU + NUMA pinning for parallel-worker BW scaling: the
     # worker's CPU, its RAM and its HCA on the same NUMA node.
     cmd, warning = _bound_to_cpu(cmd, opts)
+    cmd = _within_vrf(cmd, role, opts)
 
     job_id = str(uuid.uuid4())
 

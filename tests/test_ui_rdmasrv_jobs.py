@@ -426,3 +426,26 @@ def test_who_uses_a_card(perftest):
     rdma_perf.stop_perftest(half["job_id"])
     assert rdma_perf.running_jobs() == []
     assert wait(lambda: not rdma_perf.is_running(half["job_id"]))
+
+
+# ─────────────────────────────────── a server half that nobody reaches
+
+
+def test_no_answer_ends_the_client_half_soon(perftest, monkeypatch, tmp_path):
+    """Linux tries for two minutes, and the window said "Running" meanwhile."""
+    perftest.breaks("mlx5_0", "Couldn't connect", only_client=True, after=30)
+    table = tmp_path / "tcp"
+    table.write_text("  sl  local_address rem_address   st\n"
+                     f"   0: 0A0200C0:C350 140200C0:{19000:04X} 02 00000000:00000000\n")
+    monkeypatch.setattr(rdma_perf, "_PROC_TCP", (str(table),))
+    monkeypatch.setattr(rdma_perf, "_CONNECT_SECS", 0.3)
+    said = rdma_perf.start_perftest("client", "send_bw", {
+        **GO, "peer_addr": "192.0.2.20", "listen_port": 19000}, client_secs=0)
+    job = ended(said["job_id"])
+    assert job["error"].startswith("No answer from 192.0.2.20, port 19000, within 0 seconds.")
+
+
+def test_a_client_half_that_is_connected_goes_on(perftest, monkeypatch):
+    monkeypatch.setattr(rdma_perf, "_CONNECT_SECS", 0.1)
+    _half, other = pair()
+    assert not ended(other["job_id"])["error"]

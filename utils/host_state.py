@@ -1,7 +1,8 @@
 """What netgen changes on the server itself while devices run, and gives back.
 
 * A device without a VLAN uses the network card as it is, and gives it its own
-  MAC address and MTU. Both stayed on the card when the device was removed.
+  MAC address and MTU. Both stayed on the card when the device was removed. An
+  address of the server in the network of the device was taken off for good.
 * FRR switches on IPv6 forwarding for the whole server. With it Linux no longer
   listens to router advertisements, and the server can lose its IPv6 default
   route. It stayed on after the last device.
@@ -75,20 +76,34 @@ def _without_vlan(card: str, rows: Iterable[Dict[str, Any]]) -> bool:
 
 # ───────── the card
 
-def note_card(card: str, others: Iterable[Dict[str, Any]], again: bool = False) -> None:
+def _addresses(card: str) -> List[str]:
+    """Those that somebody gave the card: not from DHCP or a router."""
+    found = []
+    for line in (_ip("-o", "addr", "show", "dev", card).stdout or "").splitlines():
+        words = line.split()
+        if "global" in words and not {"dynamic", "temporary", "mngtmpaddr"} & set(words):
+            found += [words[n + 1] for n, word in enumerate(words[:-1]) if word in ("inet", "inet6")]
+    return found
+
+
+def note_card(card: str, others: Iterable[Dict[str, Any]], again: bool = False) -> List[str]:
     """Before a device without a VLAN changes the card. `others`: the devices
-    of the server without this one; `again`: this one is on the card already."""
+    of the server without this one; `again`: this one is on the card already.
+    Returns the addresses that the server itself has there until then."""
     shown = link(card)
     if not shown:
-        return
+        return []
     with _lock:
         kept = _read()
         cards = kept.setdefault("cards", {})
         if card in cards and (
                 again or shown.get("address") != own_mac(card, shown) or _without_vlan(card, others)):
-            return      # what it has now is a device's
-        cards[card] = {"mtu": shown.get("mtu")}
+            return []   # what it has now is a device's
+        anchors = (kept.get("anchors") or {}).get(card, [])
+        cards[card] = {"mtu": shown.get("mtu"),
+                       "addresses": [a for a in _addresses(card) if a not in anchors]}
         _write(kept)
+        return cards[card]["addresses"]
 
 
 def _link_local(mac: str) -> str:
@@ -129,6 +144,15 @@ def give_back_card(card: str, others: Iterable[Dict[str, Any]], mtu: Any = None)
                     problems.append(f"{card} keeps the MTU {now}: {(done.stderr or '').strip()}")
                 else:
                     logger.info(f"[HOST STATE] {card} has the MTU {wanted} again")
+            there = _addresses(card)
+            for address in noted.get("addresses") or []:
+                if address in there:
+                    continue
+                done = _ip("addr", "add", address, "dev", card)
+                if done.returncode:
+                    problems.append(f"{card} does not have the address {address} again: {(done.stderr or '').strip()}")
+                else:
+                    logger.info(f"[HOST STATE] {card} has the address {address} again")
         del kept["cards"][card]
         _write(kept)
     return problems
