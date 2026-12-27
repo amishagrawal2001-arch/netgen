@@ -771,6 +771,13 @@ def _isis_loopback_lines(isis_config: Dict[str, Any], device_data: Any) -> List[
     return ["interface lo", *lines, "exit"] if lines else []
 
 
+def isis_network_line(isis_config: Dict[str, Any]) -> str:
+    """Point-to-point, as always, unless "broadcast" was chosen: a router whose
+    interface is a LAN ignores the hellos of a point-to-point one."""
+    return (" no isis network point-to-point" if isis_config.get("network_type") == "broadcast"
+            else " isis network point-to-point")
+
+
 def _isis_interface_timer_lines(
     isis_config: Dict[str, Any],
     *,
@@ -1225,7 +1232,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
             'hello_interval': hello_interval,
             'hello_multiplier': hello_multiplier,
             'metric': metric,
-            **{k: isis_config[k] for k in ("ipv4_enabled", "ipv6_enabled") if k in isis_config},
+            **{k: isis_config[k] for k in ("ipv4_enabled", "ipv6_enabled", "network_type") if k in isis_config},
         }
         # The client takes the row's config over, so a list that is
         # missing here would be missing in its next Apply.
@@ -1294,7 +1301,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         # Add IPv4 or IPv6 ISIS routing based on configured addresses
         vtysh_commands.extend(isis_family_lines(isis_config, device_data, enable_ipv4, enable_ipv6))
 
-        vtysh_commands.append(f" isis network point-to-point")
+        vtysh_commands.append(isis_network_line(isis_config))
         # v0.5.417 (audit stream-FF1): emit the per-interface timer
         # and metric lines the operator picked in the UI. Pre-fix
         # `hello_interval` / `hello_multiplier` / `metric` were saved
@@ -1561,7 +1568,7 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
             vtysh_commands.append(f"interface {iface}")
             # Add IPv4 or IPv6 based on configured addresses
             vtysh_commands.extend(isis_family_lines(isis_config, device_data, enable_ipv4, enable_ipv6))
-            vtysh_commands.append(" isis network point-to-point")
+            vtysh_commands.append(isis_network_line(isis_config))
             # v0.5.417 (audit stream-FF1): per-interface timer +
             # metric lines that used to be silently dropped.
             vtysh_commands.extend(_isis_interface_timer_lines(isis_config))

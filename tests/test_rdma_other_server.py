@@ -5,11 +5,14 @@ server could have no address for it, or a wrong one (127.0.1.1 on a cloned
 server): "Couldn't connect to tgen-b". The server now says at which address
 the client reached it.
 """
+import os
+import tempfile
 import types
 
 import pytest
 
-from widgets.rdma_run import Half, RdmaRunWindow
+os.environ.setdefault("NETGEN_DB_PATH", os.path.join(tempfile.mkdtemp(), "n.db"))
+from widgets.rdma_run import Half, RdmaRunWindow  # noqa: E402
 
 
 @pytest.mark.parametrize("url,said,peer", [

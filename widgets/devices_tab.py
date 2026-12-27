@@ -8513,7 +8513,7 @@ class DevicesTab(QWidget):
                 # The dialog knows neither route pools nor these: it answers
                 # its defaults.
                 isis_config = {**stored_isis, **isis_config,
-                               **{k: stored_isis[k] for k in ("level", "metric", "hello_multiplier")
+                               **{k: stored_isis[k] for k in ("level", "metric", "hello_multiplier", "network_type")
                                   if k in stored_isis}}
             # One label, and no old copy of the config: left here, the next
             # Apply would send IS-IS again and the server would not remove it.

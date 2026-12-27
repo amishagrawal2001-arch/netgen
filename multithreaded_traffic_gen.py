@@ -322,6 +322,8 @@ class StreamTracker:
                     item["runtime_engine"] = s["runtime_engine"]
                 if s.get("runtime_fallback_reason"):
                     item["runtime_fallback_reason"] = s["runtime_fallback_reason"]
+                if s.get("worker_rate") is not None:    # what tx_worker sends now
+                    item["tx_rate"] = s["worker_rate"]
                 if s["interface"] in perf_stats:
                     item.update({
                         "ibperf_rate": perf_stats[s["interface"]]["rate"],

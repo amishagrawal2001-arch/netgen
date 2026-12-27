@@ -776,6 +776,7 @@ def run_stream(
             tracker.worker_dropped(interface, stream_id, int(m.group(3)),
                                    int(m.group(4) or 0))
             if line.startswith("STAT "):
+                _keep(tracker, interface, stream_id, "worker_rate", progress.pace(tx_abs, time.monotonic()))
                 trouble = progress.read(tx_abs, line)
                 if trouble != told:
                     told = trouble
@@ -1017,10 +1018,14 @@ _FIELD_NAMES = {"src_mac": "source MAC address", "dst_mac": "destination MAC add
 
 def _tell(tracker, interface: str, stream_id: str, text: Optional[str]) -> None:
     """Keep with the stream why it doesn't send; the statistics show it."""
+    _keep(tracker, interface, stream_id, "last_error", text)
+
+
+def _keep(tracker, interface: str, stream_id: str, field: str, value) -> None:
     try:
-        tracker.set_stream_field(interface, stream_id, "last_error", text)
+        tracker.set_stream_field(interface, stream_id, field, value)
     except Exception as e:
-        LOG.debug("[dpdk] reason for stream_id=%s not kept: %s", stream_id, e)
+        LOG.debug("[dpdk] %s of stream_id=%s not kept: %s", field, stream_id, e)
 
 
 class _Progress:
@@ -1030,10 +1035,20 @@ class _Progress:
 
     STUCK = 3           # so many lines without a new packet
     LOOKS = 5           # the rate is that of so many lines
+    PACE = 3            # the rate to show is that of so many seconds
 
     def __init__(self, interface: str, rate: int, shared: set):
         self.interface, self.rate, self.shared = interface, rate, shared
         self.counts = []
+        self.seen = []
+
+    def pace(self, sent: int, now: float) -> Optional[float]:
+        """Packets per second, None after the first line. Whoever asks from
+        time to time how many were sent, finds the count of one second more or
+        less, and at 100 % of the link a rate of 60 or 140 %."""
+        self.seen = [*self.seen[-self.PACE:], (now, sent)]
+        (began, before) = self.seen[0]
+        return max(sent - before, 0) / (now - began) if now - began > 0.5 else None
 
     def read(self, sent: int, line: str) -> Optional[str]:
         """The text for the user, or None. Newer programs add "due=" (so many

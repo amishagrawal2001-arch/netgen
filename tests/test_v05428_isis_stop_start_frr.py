@@ -1096,6 +1096,23 @@ def test_start_without_config_uses_stored_config(rig):
     assert rig.frr.isis_state() == configured
 
 
+def test_the_network_type_is_the_chosen_one(rig):
+    """It was always point-to-point: no adjacency with a router on a LAN."""
+    def types():
+        return [line for line in rig.frr.interfaces["interface ngt0"]["isis"]["leaves"] if "network" in line]
+    rig.add_device()
+    rig.configure()
+    point_to_point = types()
+    assert point_to_point
+    rig.configure(network_type="broadcast")
+    assert not types() and rig.row()["isis_config"]["network_type"] == "broadcast"
+    assert rig.toggle("stop").status_code == 200
+    assert rig.toggle("start", {}).status_code == 200
+    assert not types()
+    rig.configure(network_type="point-to-point")
+    assert types() == point_to_point
+
+
 @pytest.mark.parametrize("deleted", [False, True], ids=["delete-failed", "deleted"])
 def test_start_with_the_removal_marker_is_refused(rig, deleted):
     """Start IS-IS sends rows that are pending removal, too. It brought

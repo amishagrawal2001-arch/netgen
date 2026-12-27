@@ -96,6 +96,16 @@ class AddIsisDialog(QDialog):
             self.level_combo.setCurrentText(level_default)
         layout.addRow("Level:", self.level_combo)
 
+        # The neighbor's interface must be of the same type.
+        self.network_type_combo = QComboBox()
+        self.network_type_combo.addItem("Point-to-point", "point-to-point")
+        self.network_type_combo.addItem("Broadcast (LAN)", "broadcast")
+        self.network_type_combo.setCurrentIndex(max(0, self.network_type_combo.findData(
+            self.isis_config.get("network_type"))))
+        self.network_type_combo.setToolTip(
+            "As on the router's interface: with different types there is no adjacency.")
+        layout.addRow("Network Type:", self.network_type_combo)
+
         # Additional IS-IS options
         options_group = QGroupBox("Additional Options")
         options_layout = QFormLayout(options_group)
@@ -147,6 +157,7 @@ class AddIsisDialog(QDialog):
             "area_id": area_id,
             "system_id": system_id,
             "level": self.level_combo.currentText(),
+            "network_type": self.network_type_combo.currentData(),
             "hello_interval": self.hello_interval_input.text().strip(),
             "hello_multiplier": self.hello_multiplier_input.text().strip(),
             "metric": self.metric_input.text().strip(),

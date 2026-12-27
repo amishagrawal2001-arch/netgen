@@ -2997,7 +2997,9 @@ def stream_stats():
                 # don't false-positive when legitimate test
                 # configurations have low expected RX (e.g.
                 # one-way blast).
-                if tx_rate < 100 or rx_iface in ("", None):
+                # A stream without an RX port has its own port there: a card does
+                # not get back what it sends.
+                if tx_rate < 100 or rx_iface in ("", None, s.get("interface")):
                     continue
                 # The DPDK receiver has not counted yet, or a program has a
                 # problem of its own, which the user is told instead.
@@ -3471,13 +3473,13 @@ def _save_stream_counts():
         rx_count, _engine = _received(
             stream.get("rx_count", 0), _rx_registry().latest_for(stream_id),
             died=_rx_registry().has_died(stream_id))
-        # Update counts - rates will be calculated by database based on time delta
+        # The database works out the rates that nobody has told, from the counts.
         try:
             stream_db.update_stream_statistics(
                 stream_id=stream_id,
                 tx_count=stream.get("tx_count", 0),
                 rx_count=rx_count,
-                tx_rate=None,  # Let database calculate rate based on time delta
+                tx_rate=stream.get("tx_rate"),
                 rx_rate=None
             )
         except Exception as db_error:
@@ -6057,10 +6059,10 @@ def device_isis_start():
                         "configure terminal",
                         f"interface {iface}",
                     ]
-                    from utils.isis import isis_families, isis_family_lines
+                    from utils.isis import isis_families, isis_family_lines, isis_network_line
                     here_lines += isis_family_lines(isis_config, device, *isis_families(isis_config, device))
                     here_lines.extend([
-                        " isis network point-to-point",
+                        isis_network_line(isis_config),
                         "exit",
                         "end",
                         "write",

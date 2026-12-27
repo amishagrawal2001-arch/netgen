@@ -18,6 +18,7 @@ from widgets.empty_state_overlay import EmptyStateOverlay
 # Capture before the rebuild, restore after.
 from utils.table_sort_state import capture_sort_state, restore_sort_state
 from traffic_client.stream_logic import find_port_key
+from utils.stream_ports import rx_of, why_no_loss
 
 logger = logging.getLogger(__name__)
 
@@ -3161,6 +3162,16 @@ class TrafficGenClientStatisticsSection():
 
         # print(f"✅ Traffic statistics updated: {len(statistics)} interfaces, {max_streams} max streams.")
 
+    def _why_not_counted(self, stream_id):
+        """Why nothing is counted for a stream without a loss, for the user.
+        "" when this client doesn't have the stream: then the server's word."""
+        for port, streams in (getattr(self, "streams", None) or {}).items():
+            for one in streams:
+                if stream_id and one.get("stream_id") == stream_id:
+                    return why_no_loss(port, rx_of(one, port), one) or (
+                        "Not counted: Loss (Flow Tracking) is off for this stream.")
+        return ""
+
     def update_stream_statistics_table(self, stream_stats_list):
         """Update the stream statistics table with detailed per-stream information."""
         # Clear Stats counts from these values. By stream, because one of the
@@ -3434,6 +3445,7 @@ class TrafficGenClientStatisticsSection():
                 "loss_tip": loss_tip,
                 "status": status,
                 "flow_tracking": flow_tracking,
+                "not_counted": "" if flow_tracking or raw_rx else self._why_not_counted(stream_id),
                 "dpdk_enable": bool(stream.get("dpdk_enable", False)),
                 "dpdk_tx_cores": int(stream.get("dpdk_tx_cores") or 1),
                 "stream_id": stream_id,
@@ -3577,8 +3589,11 @@ class TrafficGenClientStatisticsSection():
 
             # RX Count
             rx_count = stream["rx_count"]
+            not_counted = stream["not_counted"]
             if rx_count is None:
                 rx_display = "N/A"
+            elif not_counted:
+                rx_display = "—"        # a 0 would look like a loss
             else:
                 rx_display = format_number(rx_count)
             # v0.5.115: prefix ⚠ when the server's switch-cap
@@ -3588,7 +3603,7 @@ class TrafficGenClientStatisticsSection():
             # the srv06 saga). Cell stays in the same column so
             # row layout is unaffected; the indicator is purely
             # informational.
-            wdw = stream.get("wire_delivery_warning")
+            wdw = None if not_counted else stream.get("wire_delivery_warning")
             if wdw and isinstance(wdw, dict):
                 rx_display = f"⚠ {rx_display}"
             # v0.5.374: numeric-aware item; sort by rx_count when
@@ -3599,6 +3614,9 @@ class TrafficGenClientStatisticsSection():
                 rx_display,
                 rx_count if isinstance(rx_count, (int, float)) else None,
             )
+            if not_counted:
+                rx_item.setForeground(QColor("#9ca3af"))
+                rx_item.setToolTip(not_counted)
             if stream["flow_tracking"] and isinstance(rx_count, int) and stream["tx_count"] > 0 and rx_count == 0:
                 rx_item.setForeground(QColor("#ef4444"))  # Red for 100% loss
             if wdw and isinstance(wdw, dict):
@@ -3646,7 +3664,7 @@ class TrafficGenClientStatisticsSection():
             # RX Rate — same monospace as TX but regular weight + darker
             # neutral, matching the Receive Frame Rate row in Interface Stats.
             # v0.5.415 (audit stats-DD2): same None-vs-0.0 fix as TX.
-            rx_rate = stream.get("rx_rate")
+            rx_rate = None if not_counted else stream.get("rx_rate")
             if rx_rate is None:
                 rx_rate_display = "—"
             elif rx_rate == 0.0:
@@ -3696,8 +3714,11 @@ class TrafficGenClientStatisticsSection():
 
             # RX Bit Rate — neutral, matches RX Rate styling.
             # v0.5.374: numeric-aware; sort by raw bps.
-            rx_bps_item = _make_numeric_item(_format_bps(rx_bps_val), rx_bps_val)
-            rx_bps_item.setForeground(QColor("#111827"))
+            rx_bps_item = _make_numeric_item("—" if not_counted else _format_bps(rx_bps_val), rx_bps_val)
+            rx_bps_item.setForeground(QColor("#9ca3af" if not_counted else "#111827"))
+            if not_counted:
+                rx_rate_item.setToolTip(not_counted)
+                rx_bps_item.setToolTip(not_counted)
             self.stream_statistics_table.setItem(row, 8, rx_bps_item)
 
             # Latency (μs) — sourced from /api/latency/stats per-interface,

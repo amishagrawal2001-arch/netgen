@@ -618,6 +618,7 @@ def test_unticking_isis_in_edit_device_still_drops_it(env, monkeypatch):
 FULL = {"area_id": "49.0001.1922.5500.0012.00", "system_id": "1922.5500.0012",
         "interface": "ngt1", "ipv4_enabled": True, "ipv6_enabled": False,
         "level": "Level-1", "metric": "77", "hello_interval": "7", "hello_multiplier": "5",
+        "network_type": "broadcast",
         "route_pools": {"IPv4": ["p1"], "IPv6": []}}
 
 

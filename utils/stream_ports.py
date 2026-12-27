@@ -78,7 +78,8 @@ def why_no_loss(tx, rx, stream=None):
     return {"not measured": "Loss is not measured: the stream has no RX port. "
                             "Choose one in Edit.",
             "other server": "Loss is not measured: the RX port is on another server, "
-                            "and a server counts only on its own ports."}.get(loss_of(tx, rx), "")
+                            "and a server counts only on its own ports. The statistics "
+                            "of that port show what arrives."}.get(loss_of(tx, rx), "")
 
 
 def _wants_loss(stream):
