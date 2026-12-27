@@ -30,7 +30,7 @@ from utils.helpers import is_interface_up
 from utils.rocev2 import address_in_gid, generate_rocev2_packet, rocev2_values
 from utils.uec import generate_uec_rocev2_packet, uec_payload
 from utils.generic import (
-    _apply_frame_size, build_generic_packet, get_packet_config, next_frame_size)
+    _apply_frame_size, build_generic_packet, get_packet_config, mean_frame_size, next_frame_size)
 from utils.rdma_perf import start_ibperf_server
 from utils.rdma_perf import perf_stats
 from utils import pcap
@@ -1559,6 +1559,11 @@ def calculate_interval(rate_type, stream_data, default_size=64):
                     continue
             return default
 
+        def _rated_size():
+            if (ps.get("frame_type") or stream_data.get("frame_type")) in ("Random", "IMIX"):
+                return mean_frame_size(stream_data)
+            return pick_int(stream_data.get("frame_size"), ps.get("frame_size"), default=default_size)
+
         rt = (rate_type or "").strip()
         if rt == "Bit Rate":
             rt = "Bit Rate (Mbps)"
@@ -1584,7 +1589,7 @@ def calculate_interval(rate_type, stream_data, default_size=64):
                 tx_rate.get("bps") if rt == "Bit Rate (bps)" else tx_rate.get("mbps"),
                 default=0
             )
-            frame_size = pick_int(stream_data.get("frame_size"), ps.get("frame_size"), default=default_size)
+            frame_size = _rated_size()
             bytes_per_packet = max(frame_size + 20, 1)
             bit_rate_bps = br * 1_000_000 if rt == "Bit Rate (Mbps)" else br
             pps = int(bit_rate_bps / (bytes_per_packet * 8))
@@ -1619,11 +1624,7 @@ def calculate_interval(rate_type, stream_data, default_size=64):
                         _speed_mbps = _v
             except Exception:
                 pass
-            _frame_size = pick_int(
-                stream_data.get("frame_size"),
-                ps.get("frame_size"),
-                default=default_size,
-            )
+            _frame_size = _rated_size()
             if _speed_mbps <= 0:
                 # The window says the same beside the rate.
                 _speed_mbps = 1000

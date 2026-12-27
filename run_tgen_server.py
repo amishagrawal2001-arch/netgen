@@ -28,6 +28,7 @@ from multithreaded_traffic_gen import (
     _build_rx_selector_for_stream, generate_packets, on_stream_stopped,
     start_rx_counter, stream_tracker)
 from utils.device_manager import DeviceManager
+from utils.generic import mean_frame_size
 from utils.helpers import increment_ip, increment_ipv6, increment_mac, is_interface_up
 from utils.device_database import DeviceDatabase
 from utils.stream_database import StreamDatabase
@@ -2762,10 +2763,7 @@ def stream_stats():
             if not isinstance(stream_data, dict):
                 stream_data = {}
             protocol_selection = stream_data.get("protocol_selection", {}) or {}
-            frame_size = (protocol_selection.get("frame_size") or 
-                         stream_data.get("frame_size") or 
-                         stream.get("frame_size") or 
-                         64)
+            frame_size = mean_frame_size({"frame_size": stream.get("frame_size"), **stream_data})
             # The count of an RDMA stream is messages of this size.
             is_rdma = should_use_rdma(stream_data)
             rdma = stream_data.get("rdma") or {}
@@ -3614,13 +3612,7 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
 
     # Extract frame_size from stream_data for tracking
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
-    frame_size = (protocol_selection.get("frame_size") or 
-                 stream_data.get("frame_size") or 
-                 64)
-    try:
-        frame_size = int(frame_size)
-    except (ValueError, TypeError):
-        frame_size = 64
+    frame_size = mean_frame_size(stream_data)
     
     stream_tracker.add_stream({
         "interface": interface,
