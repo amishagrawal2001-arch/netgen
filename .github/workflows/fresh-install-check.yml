@@ -9,48 +9,39 @@ permissions:
 env:
   GH_TOKEN: ${{ github.token }}
 jobs:
-  nvidia:
-    name: NVIDIA card, ${{ matrix.what }}, ${{ matrix.os }}, lock ${{ matrix.lock }}
+  tools:
+    name: Small tools, ${{ matrix.what }}, ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {what: '0.5.430', run: '52080663237', os: ubuntu-24.04, lock: held}
-          - {what: '0.5.430', run: '52080663237', os: ubuntu-24.04, lock: free}
-          - {what: fixed, run: '52089321831', os: ubuntu-24.04, lock: held}
-          - {what: fixed, run: '52089321831', os: ubuntu-22.04, lock: held}
-          - {what: fixed, run: '52089321831', os: ubuntu-24.04, lock: free}
-          - {what: fixed, run: '52089321831', os: ubuntu-22.04, lock: free}
+          - {what: '0.5.430', run: '52080663237', os: ubuntu-26.04}
+          - {what: fixed, run: '52090294272', os: ubuntu-26.04}
+          - {what: fixed, run: '52090294272', os: ubuntu-24.04}
+          - {what: fixed, run: '52090294272', os: ubuntu-22.04}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
       - run: gh run download "${{ matrix.run }}" -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
       - run: bash .github/fresh_install/prepare.sh nodocker
-      - name: This server seems to have an NVIDIA card
+      - run: sudo apt-get purge -y dnsmasq dnsmasq-base lldpd ethtool 2>&1 | tail -2; getent passwd dnsmasq _lldpd || echo "no users of these packages"
+      - run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out minutes=15 expect="Server installed" > drive.txt || echo "drive $?"; tail -12 drive.txt
+      - name: The buttons
         run: |
-          mkdir -p /tmp/pci/0000:99:00.0; for d in /sys/bus/pci/devices/*; do [ -e "$d" ] && ln -s "$(readlink -f "$d")" /tmp/pci/; done
-          echo 0x15b3 > /tmp/pci/0000:99:00.0/vendor; echo 0x020000 > /tmp/pci/0000:99:00.0/class; echo 0x101d > /tmp/pci/0000:99:00.0/device
-          sudo mount --bind /tmp/pci /sys/bus/pci/devices; ls /sys/bus/pci/devices; dpkg -l | grep -E "ibverbs|perftest|rdma" || echo "no RDMA package yet"
-      - name: Install with DPDK
+          python .github/fresh_install/console.py onlywait || true
+          sudo apt-get purge -y lldpd ethtool 2>&1 | tail -1; sudo userdel _lldpd 2>/dev/null || true
+          rc=0; if [ "${{ matrix.what }}" = fixed ]; then python .github/fresh_install/tools.py dnsmasq lldpd ethtool || rc=1; else python .github/fresh_install/tools.py fails:dnsmasq fails:lldpd ethtool; fi
+          dpkg -l | grep -E "dnsmasq|lldpd|ethtool" | awk '{print "DPKG  ", $1, $2, $3}'; getent passwd dnsmasq _lldpd | sed 's/^/USER   /'; sudo dpkg --audit | sed 's/^/AUDIT  /'
+          echo "NAMES  $(systemctl is-active dnsmasq 2>&1) $(systemctl is-active lldpd 2>&1) port 53: $(sudo ss -lntup | grep ':53 ' | grep -o 'users:.*' | sort -u | tr '\n' ' ')"; exit $rc
+      - name: A server that 0.5.430 left half way, with the new version
+        if: matrix.what == '0.5.430'
         run: |
-          if [ "${{ matrix.lock }}" = held ]; then sudo python3 -u .github/fresh_install/hold_apt.py install_rdma.sh 45 > held.txt & fi
-          python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out dpdk minutes=45 expect="Server installed" > drive.txt || echo "drive: $?"
-          cat held.txt 2>/dev/null || true; grep -E "RDMA-RESULT|DPDK-RESULT|NETGEN-RESULT|RDMA is set up|not all of the RDMA|Waiting for it to finish|one by one|could not be installed|Could not get lock" drive.txt | sed 's/^/SAID /' | cut -c1-420
-          sed -n '/What the user saw/,$p' drive.txt
-      - name: What is there
-        run: |
-          for p in ibverbs-utils perftest rdma-core libibverbs-dev librdmacm-dev rdmacm-utils infiniband-diags opensm mstflint; do echo "HAVE $p $(dpkg-query -W -f '${Status}' $p 2>/dev/null || echo missing)"; done
-          sudo sed 's/^/AUTO /' /var/log/netgen-auto-install.log; sudo journalctl -u netgen-server -o short-iso | grep AUTO-INSTALL | sed 's/^/AUTO /' | cut -c1-250
-      - name: Docker, while another program has the lock
-        if: matrix.what == 'fixed'
-        run: |
-          sudo python3 -u .github/fresh_install/hold_apt.py now 25 & sleep 2
-          sudo bash /opt/netgen-server/share/netgen/resources/dpdk/install_tool.sh docker --auto 2>&1 | grep -E "Waiting|RESULT|\[" | sed 's/^/DOCKER /' | tail -14
-          docker version --format '{{.Server.Version}}' || sudo docker version --format '{{.Server.Version}}'
-      - run: bash .github/fresh_install/state.sh
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: {name: 'nvidia-${{ strategy.job-index }}', path: drive.txt, retention-days: 7}
+          gh run download 52090294272 -n server-tarball-linux-x86_64 -D "$HOME/new"
+          python .github/fresh_install/drive.py "$(ls $HOME/new/*.tar.gz)" "$HOME/key" out2 minutes=15 > drive2.txt || echo "drive $?"; tail -8 drive2.txt
+          python .github/fresh_install/console.py onlywait || true
+          rc=0; python .github/fresh_install/tools.py dnsmasq lldpd || rc=1
+          dpkg -l | grep -E "dnsmasq|lldpd" | awk '{print "DPKG  ", $1, $2, $3}'; sudo dpkg --audit | sed 's/^/AUDIT  /'
+          echo "NAMES  $(systemctl is-active dnsmasq 2>&1) $(systemctl is-active lldpd 2>&1)"; getent hosts archive.ubuntu.com | head -1; exit $rc

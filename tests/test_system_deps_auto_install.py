@@ -203,6 +203,31 @@ def test_the_other_one_installed_it(monkeypatch):
     assert len(calls) == len(naps) == 1 and sd.last_problem == ""
 
 
+def test_packages_are_set_up_with_all_rights(monkeypatch):
+    """The service has only some rights of root. Fetching needs no more."""
+    sd, calls = _fresh_module(), []
+    monkeypatch.setattr(sd.systemd_scope, "outside_of_the_service",
+                        lambda _what, limit, env: ["systemd-run", str(limit),
+                                                   env["LC_ALL"], "--"])
+    _start(sd, _apt_that_is_locked(0, calls), lambda: len(calls) >= 3, monkeypatch)
+    assert [c[0] for c in calls] == ["apt-get", "apt-get", "systemd-run"]
+    assert calls[-1][:5] == ["systemd-run", "3600", "C", "--", "apt-get"]
+
+
+def test_the_command_that_gives_all_rights(monkeypatch):
+    from utils import systemd_scope as sc
+    monkeypatch.setattr(sc.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(sc.os.path, "isdir", lambda p: p == "/run/systemd/system")
+    monkeypatch.setattr(sc, "_systemd_run_resolved", True)
+    monkeypatch.setattr(sc, "_systemd_run_path", "/usr/bin/systemd-run")
+    assert sc.outside_of_the_service("x y", 60, {"A": "1"}) == [
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--description=x y", "--property=RuntimeMaxSec=60", "--setenv=A=1",
+        "--"]
+    monkeypatch.setattr(sc.os, "geteuid", lambda: 1000)
+    assert sc.outside_of_the_service("x y") == []
+
+
 def test_it_does_not_wait_for_ever(monkeypatch):
     sd, calls = _fresh_module(), []
     now = [0.0]
