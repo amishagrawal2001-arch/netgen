@@ -19,6 +19,7 @@ class StartNotes:
         self._window = window
         # [(address of the server, name of the stream, text), ...]
         self._dpdk, self._scapy, self._left_out, self._receivers = [], [], [], []
+        self._uncounted = []
         self._old = []      # addresses of servers whose DPDK programs are old
 
     def take(self, started, server_url):
@@ -34,6 +35,8 @@ class StartNotes:
             if e.get("tx_cores_auto_picked") and e.get("actual_tx_cores"):
                 logger.info(f"[DPDK] Line-Rate auto-picked tx_cores={e['actual_tx_cores']} for "
                             f"'{name}' (set TX Cores explicitly in the editor to override)")
+            if e.get("loss_not_measured"):
+                self._uncounted.append((server_url, name, e["loss_not_measured"]))
             # A stream without DPDK is slow enough for Scapy to count.
             if e.get("actual_engine", "dpdk") != "dpdk":
                 continue
@@ -52,7 +55,8 @@ class StartNotes:
                                for notes in (self._left_out, self._receivers))
         for what, notes in (("sent by Scapy instead of DPDK", self._scapy),
                             ("not sent, no DPDK there", nothing),
-                            ("counted by Scapy instead of DPDK", receivers)):
+                            ("counted by Scapy instead of DPDK", receivers),
+                            ("not counted by the server of its RX port", self._uncounted)):
             for url, name, why in notes:
                 logger.info(f"[START] '{name}' on {url}: {what}. {why}")
         if self._scapy:
@@ -79,6 +83,11 @@ class StartNotes:
                       "can miss packets.\n\nIf netgen doesn't know which card the RX port "
                       "is, bind it with Setup DPDK, or give it back to Linux. If the "
                       "program rx_worker is missing, install DPDK again.")
+
+        if self._uncounted:
+            self._say(QMessageBox.information, "Loss not measured",
+                      "These streams are sent, but the server of their RX port does not count "
+                      f"them:\n\n{_lines(self._uncounted)}")
 
         # Once for each server: the user may not be the one who can change it.
         told = self._window.__dict__.setdefault("_told_of_old_programs", set())

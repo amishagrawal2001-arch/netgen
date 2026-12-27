@@ -18,7 +18,8 @@ from widgets.empty_state_overlay import EmptyStateOverlay
 # Capture before the rebuild, restore after.
 from utils.table_sort_state import capture_sort_state, restore_sort_state
 from traffic_client.stream_logic import find_port_key
-from utils.stream_ports import rx_of, why_no_loss
+from utils.far_rx import elsewhere
+from utils.stream_ports import counted_elsewhere, on_other_server, rx_of, split_port, why_no_loss
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +146,7 @@ class StreamLoss:
     """
     ON_WAY = 0.6        # seconds: the half second and a little more
     WORKER = 1.2        # seconds: that old can the count of a DPDK worker be
+    FAR = 1.5           # seconds: and that of a receiver on another server
     BATCH = 0.2         # seconds: and that of another sender, two batches
     OLD_BATCH = 1.0     # seconds: a server that numbers no packets sends such ones
     COPY = 2.1          # seconds: and the server's copy of the sender's count
@@ -231,7 +233,8 @@ class StreamLoss:
     @classmethod
     def on_way(cls, stream, rate):
         """So many packets can be on their way when the receiver is read."""
-        age = cls.WORKER if stream.get("rx_engine") == "dpdk" else 0
+        age = (cls.WORKER if stream.get("rx_engine") == "dpdk" else 0) + (
+            cls.FAR if elsewhere(stream.get("rx_interface")) else 0)
         return rate * (cls.ON_WAY + age) + 1
 
     @classmethod
@@ -627,6 +630,9 @@ def why_no_latency(stream):
     if stream.get("rx_engine") == "dpdk":
         return ("The DPDK receiver takes the packets, and it does not measure latency.\n"
                 "Choose Scapy as the receiver of this stream to see it.")
+    if elsewhere(stream.get("rx_interface")):
+        return ("The packets arrive on another server. Its clock can't be compared, so the\n"
+                "latency is known only for a stream that one server sends and receives.")
     return None
 
 
@@ -1751,11 +1757,22 @@ class TrafficGenClientStatisticsSection():
         # same dead endpoint.
         self._record_stats_failure(server)
     
+    def _rx_port(self, prefix, stream):
+        """The port that receives a stream, "TG 0 - ens1f0". The sending server
+        doesn't know a number for another server, but the stream here does."""
+        port = stream.get("rx_interface") or stream.get("rx_port") or ""
+        if elsewhere(port):
+            return next((rx for key, streams in (getattr(self, "streams", None) or {}).items()
+                         for one in streams if one.get("stream_id") == stream.get("stream_id")
+                         for rx in [rx_of(one, key)] if on_other_server(key, rx)), "")
+        port = port.split(":")[-1].strip()
+        return f"{prefix}{port}" if port else ""
+
     def _count_run(self, prefix, stream, final=False):
         """Add what a stream has sent and received since the last look to the
         counts of its ports. ``final``: the server said that these are the last
         counts of the run. Returns (whether it is a new run, whether it runs,
-        the port that receives)."""
+        the port that receives, "TG 0 - ens1f0")."""
         ports = self.__dict__.setdefault("_port_counts", {})
         runs = self.__dict__.setdefault("_stream_runs", {})
         key = prefix + str(stream.get("stream_id"))
@@ -1792,13 +1809,12 @@ class TrafficGenClientStatisticsSection():
             size = int(stream.get("frame_size", 64))
         except (ValueError, TypeError):
             size = 64
-        rx_port = stream.get("rx_interface") or stream.get("rx_port") or ""
-        rx_port = rx_port.split(":")[-1].strip()
+        rx_port = self._rx_port(prefix, stream)
         for port, count, size_count, more in (
-                (stream.get("interface"), "tx", "sent_bytes", counted[0] - old[0]),
+                (f"{prefix}{stream.get('interface')}", "tx", "sent_bytes", counted[0] - old[0]),
                 (rx_port, "rx", "received_bytes", counted[1] - old[1])):
             if more or running or new_run:
-                counts = ports.setdefault(f"{prefix}{port}", dict.fromkeys(
+                counts = ports.setdefault(port, dict.fromkeys(
                     ("tx", "rx", "sent_bytes", "received_bytes"), 0))
                 counts[count] += more
                 counts[size_count] += more * size
@@ -1838,8 +1854,7 @@ class TrafficGenClientStatisticsSection():
             listed.add(prefix + str(stream.get("stream_id")))
             new_run, running, rx_port = self._count_run(prefix, stream)
             if rx_port and (running or new_run):    # or it ended since the last look
-                link_ports(statistics, f"{prefix}{stream.get('interface')}",
-                           f"{prefix}{rx_port}")
+                link_ports(statistics, f"{prefix}{stream.get('interface')}", rx_port)
         if answered:
             for key, run in runs.items():
                 if key.startswith(prefix):
@@ -1860,7 +1875,8 @@ class TrafficGenClientStatisticsSection():
         baselines = self.__dict__.setdefault("_iface_baselines", {})
         look = self._stats_look
         ports = [iface for iface in statistics if iface.startswith(prefix)]
-        in_use = {iface for iface in ports if statistics[iface]["peer_ifaces"]}
+        all_in_use = {iface for iface in statistics if statistics[iface]["peer_ifaces"]}
+        in_use = all_in_use.intersection(ports)
         were_in_use = self.__dict__.setdefault("_busy_ports", {}).get(prefix, set())
         if answered:
             self._busy_ports[prefix] = in_use
@@ -1873,7 +1889,7 @@ class TrafficGenClientStatisticsSection():
                 # Nothing ran on these ports: count from the last look.
                 if start:
                     baselines.setdefault(iface, {}).update(start)
-                for port in group - in_use | {iface}:
+                for port in group - all_in_use | {iface}:
                     pairs.pop(port, None)
             # What was counted stays, so the ports of before still belong to it.
             kept = pairs.get(iface, {})
@@ -1970,7 +1986,6 @@ class TrafficGenClientStatisticsSection():
             # Process stream statistics for merged_statistics
             for stream in stream_stats:
                 tx_port = stream.get("interface")
-                rx_port_raw = stream.get("rx_interface") or stream.get("rx_port")
                 stream_name = stream.get("stream_name", "Unnamed")
                 tx = stream.get("tx_count", 0)
                 rx = stream.get("rx_count", 0)
@@ -1978,8 +1993,7 @@ class TrafficGenClientStatisticsSection():
                 flow_tracking = stream.get("flow_tracking_enabled", False)
 
                 tx_iface = f"TG {tg_id} - {tx_port}"
-                rx_port_clean = rx_port_raw.split(":")[-1].strip() if rx_port_raw else None
-                rx_iface = f"TG {tg_id} - {rx_port_clean}" if rx_port_clean else None
+                rx_iface = self._rx_port(f"TG {tg_id} - ", stream) or None
 
                 # The server reports per-stream tx_rate / rx_rate already in
                 # frames-per-second (delta-based, computed from successive
@@ -2065,13 +2079,15 @@ class TrafficGenClientStatisticsSection():
                     stream_entry["stream_id"] = stream_id
                     stream_entry["flow_tracking_enabled"] = flow_tracking
 
-            answered = data.get("streams_answered", False)
-            self._keep_port_counts(
-                f"TG {tg_id} - ", stream_stats, merged_statistics, answered)
+            self._keep_port_counts(f"TG {tg_id} - ", stream_stats, merged_statistics,
+                                   data.get("streams_answered", False))
+
+        # After all of them: a stream can use the ports of two servers.
+        for data in self._pending_stats_data.values():
             # Without its ports this look says nothing about which are in use.
             self._count_loss_from_stream_start(
-                f"TG {tg_id} - ", merged_statistics,
-                answered and bool(data.get("interfaces")))
+                f"TG {(data.get('server') or {}).get('tg_id')} - ", merged_statistics,
+                bool(data.get("streams_answered") and data.get("interfaces")))
 
         self._all_statistics = merged_statistics
         # Step 3: Filter by selected TGs (from checkboxes) AND currently selected TG in tree
@@ -3162,13 +3178,19 @@ class TrafficGenClientStatisticsSection():
 
         # print(f"✅ Traffic statistics updated: {len(statistics)} interfaces, {max_streams} max streams.")
 
-    def _why_not_counted(self, stream_id):
+    def _why_not_counted(self, stream_id, told=None):
         """Why nothing is counted for a stream without a loss, for the user.
-        "" when this client doesn't have the stream: then the server's word."""
+        ``told``: what the server says about it. "" when this client doesn't
+        have the stream: then the server's word."""
+        if told:
+            return f"Loss is not measured: {told}."
         for port, streams in (getattr(self, "streams", None) or {}).items():
             for one in streams:
                 if stream_id and one.get("stream_id") == stream_id:
                     return why_no_loss(port, rx_of(one, port), one) or (
+                        f"Loss is not measured: TG {split_port(port)[0]} runs an older netgen that "
+                        "can't have another server count. Upgrade it."
+                        if counted_elsewhere(one, port) else
                         "Not counted: Loss (Flow Tracking) is off for this stream.")
         return ""
 
@@ -3445,7 +3467,8 @@ class TrafficGenClientStatisticsSection():
                 "loss_tip": loss_tip,
                 "status": status,
                 "flow_tracking": flow_tracking,
-                "not_counted": "" if flow_tracking or raw_rx else self._why_not_counted(stream_id),
+                "not_counted": "" if flow_tracking or raw_rx else self._why_not_counted(
+                    stream_id, stream.get("loss_not_measured")),
                 "dpdk_enable": bool(stream.get("dpdk_enable", False)),
                 "dpdk_tx_cores": int(stream.get("dpdk_tx_cores") or 1),
                 "stream_id": stream_id,

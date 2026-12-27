@@ -12,7 +12,7 @@ from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QTableWidgetItem
 from utils.qicon_loader import r_icon
 from traffic_client.start_notes import StartNotes
-from utils.stream_ports import for_server, split_port
+from utils.stream_ports import counted_elsewhere, for_server, split_port
 
 
 def _normalize_interface(text: str) -> str:
@@ -245,7 +245,14 @@ class TrafficGenClientStreamLogic:
         _streams_in_flight() set in start_stream / stop_stream and by
         button.setDisabled() on the Start/Stop-ALL toggle.
         """
-        url = f"{server_url}/api/traffic/{action}"
+        resp = self._post_async(f"{server_url}/api/traffic/{action}", payload, timeout)
+        # 409: some streams were refused, others have been restarted.
+        if action in ("stop", "restart") and (resp.ok or resp.status_code == 409):
+            self.count_ended_runs(server_url, resp)
+        return resp
+
+    def _post_async(self, url, payload, timeout):
+        """See _post_traffic_async()"""
         loop = QEventLoop()
         worker = _TrafficPostWorker(url, payload, timeout)
         worker.finished.connect(loop.quit)
@@ -265,9 +272,6 @@ class TrafficGenClientStreamLogic:
             self._keepalive_worker(worker)
         if err is not None:
             raise err
-        # 409: some streams were refused, others have been restarted.
-        if action in ("stop", "restart") and (resp.ok or resp.status_code == 409):
-            self.count_ended_runs(server_url, resp)
         return resp
 
     def _get_async(self, url, timeout=5):
@@ -429,10 +433,40 @@ class TrafficGenClientStreamLogic:
             logger.debug(f"[START] {server_url} does not say how DPDK is: {why}")
         return lacks_dpdk(get_cached_dpdk_status(server_url, ttl_s=120))
 
-    def _for_server(self, stream, port):
+    def _receiver_there(self, port):
+        """How the server that sends has this port of another one count: with
+        a ticket for it. Or why it can't."""
+        tg, name = split_port(port)
+        server = next((one for one in self.server_interfaces or ()
+                       if str(one.get("tg_id")) == tg and one.get("address")), None)
+        if server is None:
+            return {"not_counted": f"TG {tg} is not in the list of servers"}
+        url = server["address"].rstrip("/")
+        try:
+            answer = self._post_async(f"{url}/api/receive/ticket", {}, timeout=5)
+        except requests.RequestException as why:
+            logger.warning(f"[START] no ticket from {url}: {why}")
+            return {"not_counted": f"TG {tg} does not answer"}
+        try:
+            said = answer.json()
+            return {"url": url, "ticket": said["ticket"], "at": said.get("at"),
+                    "interface": name, "name": f"TG {tg}"}
+        except (ValueError, KeyError, TypeError):
+            logger.warning(f"[START] no ticket from {url}: HTTP {answer.status_code}")
+            return {"not_counted": f"TG {tg} runs an older netgen that can't count for another "
+                                   "server. Upgrade it" if answer.status_code in (404, 405) else
+                                   f"TG {tg} refuses it (HTTP {answer.status_code})"}
+
+    def _for_server(self, stream, port, receivers=None):
         """The stream as the server gets it: with the path of its PCAP file
-        there. The stream itself keeps the user's file, for the next start."""
-        path, sent = self._pcap_there(stream), for_server(stream, port)
+        there. The stream itself keeps the user's file, for the next start.
+        ``receivers``: {port of another server: how it counts}, for all
+        streams of one request."""
+        there, receivers = counted_elsewhere(stream, port), {} if receivers is None else receivers
+        if there and there not in receivers:
+            receivers[there] = self._receiver_there(there)
+        path = self._pcap_there(stream)
+        sent = for_server(stream, port, receivers.get(there))
         return dict(sent, pcap_stream=dict(_pcap_of(stream), pcap_file_path=path)) if path else sent
 
     def _count_from_zero(self, started):
@@ -951,7 +985,8 @@ class TrafficGenClientStreamLogic:
             if server_url in cancelled_servers:
                 continue
             try:
-                payload = {"streams": {p: [self._for_server(s, p) for (s, _) in items]
+                receivers = {}
+                payload = {"streams": {p: [self._for_server(s, p, receivers) for (s, _) in items]
                                        for p, items in per_port.items()}}
                 # Debug: Log what streams are being sent
                 for port_label, stream_list in payload.get("streams", {}).items():
@@ -2051,7 +2086,8 @@ class TrafficGenClientStreamLogic:
             # --- Send to servers & update UI ---
             for server_url, per_port in server_payload_map.items():
                 try:
-                    payload = {"streams": {p: [self._for_server(s, p) for (s, _) in items]
+                    receivers = {}
+                    payload = {"streams": {p: [self._for_server(s, p, receivers) for (s, _) in items]
                                            for p, items in per_port.items()}}
                     # v0.5.413 (audit stream-diag): trace the send
                     # + response boundary so a successful start
@@ -2658,10 +2694,12 @@ class TrafficGenClientStreamLogic:
                             if not s.get("interface"):
                                 s["interface"] = interface_name
                         
+                        receivers = {}
                         resp = self._post_traffic_async(
                             server_addr, "restart",
                             {"port": port_label,
-                             "streams": [self._for_server(s, port_label) for s in running_streams]},
+                             "streams": [self._for_server(s, port_label, receivers)
+                                         for s in running_streams]},
                             # To connect, and for the answer: the server first
                             # ends them all, which may take as long as Stop,
                             # and then starts one after another.

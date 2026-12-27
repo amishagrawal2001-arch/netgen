@@ -6906,8 +6906,6 @@ class AddStreamDialog(QDialog):
             return why_no_loss("", "", {"pcap_stream": {"pcap_enabled": True}})
         if len(ports) != 1:
             return ""
-        if loss_of(ports[0], rx) == "other server":
-            return "A server counts only on its own ports."
         to_it = is_of_ports(self._collect_mac_pd(), "destination", [rx], self._mac_of)
         return (f"Sent to the MAC of {split_port(rx)[1]}. Through a router, type the router's MAC."
                 if to_it and self._mac_of(rx) else "")

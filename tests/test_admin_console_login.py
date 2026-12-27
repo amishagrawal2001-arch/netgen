@@ -577,7 +577,9 @@ def changing_routes():
 def test_every_changing_route_has_a_role():
     routes = list(changing_routes())
     assert len(routes) > 120
-    without = sorted(path for path, role in routes if not role)
+    # Another server calls these. It has no login here, but a ticket.
+    by_ticket = {"/api/receive/by-ticket/start", "/api/receive/by-ticket/stop"}
+    without = sorted({path for path, role in routes if not role} - by_ticket)
     assert not without, f"add @require_role(...) to: {without}"
 
 

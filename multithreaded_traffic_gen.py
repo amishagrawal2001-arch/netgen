@@ -293,13 +293,16 @@ class StreamTracker:
                     return s.get("tx_count", 0)
             return 0
 
-    def get_stream_stats(self):
+    def get_stream_stats(self, only=None):
+        """Of all streams, or of the one with this id."""
         numbers = {}
         with self.lock:
             seen = {}
             out = []
             for s in self.active_streams:
                 sid = s.get("stream_id")
+                if only is not None and sid != only:
+                    continue
                 if sid in seen:
                     # Sent on two ports, with the same numbers.
                     numbers.pop(sid, None)
@@ -1481,6 +1484,9 @@ def on_stream_stopped(interface, stream_id, reason="manual"):
             _stop_evt.set()
         except Exception as _e:
             logging.debug(f"[STREAM-STOP] stop_event.set() raised: {_e}")
+    _far = getattr(stream.get("numbers"), "is_far", False)     # another server counts
+    if _far:
+        stream["numbers"].sent_all.set()
 
     if flow_tracking_enabled and rx_interface != interface:
         # v0.5.380 (audit stream-gen T5): coordinate RX drain via
@@ -1505,7 +1511,7 @@ def on_stream_stopped(interface, stream_id, reason="manual"):
                 f"RX drain wait (event) for stream '{stream_name}' "
                 f"on {rx_interface}"
             )
-            _got = _drained_evt.wait(timeout=5.0)
+            _got = _drained_evt.wait(timeout=10.0 if _far else 5.0)
             if _got:
                 logging.info(
                     f"RX drain complete for stream '{stream_name}' "
@@ -1538,8 +1544,7 @@ def calculate_interval(rate_type, stream_data, default_size=64):
     Robustly resolves rate from stream_rate_control, top-level, protocol_selection, or tx_rate.
     Accepts 'Packets Per Second (PPS)', 'Bit Rate', 'Bit Rate (bps)', 'Bit Rate (Mbps)', 'Load (%)', 'Line Rate'.
     
-    Note: For Random/IMIX frame types, rate calculations use the fixed frame_size value.
-    Actual bit rates may vary due to variable frame sizes.
+    A rate in bits of frames of several sizes (Random, IMIX) goes by their average.
     """
     try:
         rate_control = stream_data.get("stream_rate_control", {}) or {}
@@ -2226,7 +2231,7 @@ def generate_packets(stream_data, interface, stop_event):
 
     # ---- RX sniffer (if enabled) ----
     # This is the ONLY place where RX sniffer should be started (with proper selector)
-    if flow_tracking_enabled:
+    if flow_tracking_enabled and not getattr(_row.get("numbers"), "is_far", False):
         if is_interface_up(rx_interface):
             # Build a tolerant selector; enable DPDK hints only if TX
             # backend WILL actually be DPDK. v0.5.122: not when only the

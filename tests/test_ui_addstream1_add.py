@@ -89,9 +89,9 @@ left(); say(got=dialog(w.open_add_stream_dialog, pairs)[0], state=state())
     assert rows[0][0] == rows[1][0] == "measured" and rows[0][1:] == rows[1][:0:-1]
 
 
-def test_loss_is_measured_on_a_port_of_the_sending_server_only():
+def test_loss_is_measured_on_a_port_of_another_server_too():
     """The port of another server was looked for on the sending one: nothing
-    arrived there, so all was lost. And that port was missing from the list."""
+    arrived there, so all was lost. Now that server counts."""
     out = run("""
 left("TG 0 - ens1f0np0")
 def look(d):
@@ -104,7 +104,7 @@ def look(d):
 items, seen, _ = dialog(w.open_add_stream_dialog, look)[0]
 w.start_stream(); pump(.2)
 (_, _, body), = asked("start"); (sent,), = body["streams"].values()
-say(items=items, seen=seen, state=state(), flow=[T.cellWidget(0, 15).currentText(), T.cellWidget(0, 15).isEnabled(), T.cellWidget(0, 15).toolTip()],
+say(items=items, seen=seen, state=state(), there=sent.get("rx_elsewhere"), flow=[T.cellWidget(0, 15).currentText(), T.cellWidget(0, 15).isEnabled(), T.cellWidget(0, 15).toolTip()],
     sent=[sent["rx_port"], sent["flow_tracking_enabled"], sent["protocol_selection"].get("flow_tracking_enabled"), sent["name"]])
 """)
     assert out["items"][0] == SAME and "TG 0 - ens1f0np0" not in out["items"]
@@ -113,10 +113,12 @@ say(items=items, seen=seen, state=state(), flow=[T.cellWidget(0, 15).currentText
     assert near[1:3] == [True, True] and near[4] == A(2)
     assert same[1:3] == [False, False] and "Choose an RX port" in same[3]
     assert same[4] != A(0), "the MAC of the sender"
-    assert far[1:3] == [False, False] and far[4] == B(0)
-    assert far[3] == "A server counts only on its own ports."
-    assert out["state"]["TG 0 - ens1f0np0"] == [["Stream_1", "TG 1 - ens1f0np0", False, A(0), B(0)]]
-    assert out["flow"][:2] == ["No", False] and "another server" in out["flow"][2]
+    assert far[1:3] == [True, True] and far[4] == B(0)
+    assert far[3].startswith("Sent to the MAC of ens1f0np0.")
+    assert out["state"]["TG 0 - ens1f0np0"] == [["Stream_1", "TG 1 - ens1f0np0", True, A(0), B(0)]]
+    assert out["flow"] == ["Yes", True, ""]
+    assert out["there"]["not_counted"].startswith("TG 1 runs an older netgen"), "it gives no ticket"
+    # What a sender that is older too makes of it
     assert out["sent"][:2] == [SAME, False] and not out["sent"][2] and out["sent"][3] == "Stream_1"
 
 

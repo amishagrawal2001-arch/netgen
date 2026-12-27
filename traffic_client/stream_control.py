@@ -1100,7 +1100,7 @@ class TrafficGenClientStreamControl:
             onto = dialog.chosen()
 
         import copy
-        made, without_rx, far_rx = [], [], []
+        made, without_rx = [], []
         for port in onto:
             taken = names_on(self.streams, port)
             for src in self.copied_streams:
@@ -1117,8 +1117,6 @@ class TrafficGenClientStreamControl:
                 made.append((port, stream))
                 if rx != its_rx:
                     without_rx.append(f"{stream['name']} on {port}")
-                elif loss_of(port, rx) == "other server" != loss_of(tx, rx):
-                    far_rx.append(f"{stream['name']} on {port}")
                 logger.info(f"[PASTE] '{stream['name']}' -> {port}")
 
         # Clean up legacy single-copy to avoid stale state
@@ -1130,9 +1128,6 @@ class TrafficGenClientStreamControl:
         if without_rx:
             text += (f"\n\n{_some(without_rx)}: the RX port can not be used there. It is now "
                      f"'{SAME}', and the loss is not measured. Choose another one in Edit.")
-        if far_rx:
-            text += (f"\n\n{_some(far_rx)}: the RX port is on another server now, so the loss "
-                     "is not measured.")
         QMessageBox.information(self, "Paste Complete", text)
 
     # ---------- what Add, Paste and Edit share ----------

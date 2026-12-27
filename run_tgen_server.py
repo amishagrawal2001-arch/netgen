@@ -25,7 +25,7 @@ from collections import Counter, defaultdict
 import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
 from multithreaded_traffic_gen import (
-    _build_rx_selector_for_stream, generate_packets, on_stream_stopped,
+    StreamTracker, _build_rx_selector_for_stream, generate_packets, on_stream_stopped,
     start_rx_counter, stream_tracker)
 from utils.device_manager import DeviceManager
 from utils.generic import mean_frame_size
@@ -519,7 +519,8 @@ def _bgp_router_clause(asn, device_id=None):
 #
 # Set the token on the server side via systemd EnvironmentFile or a
 # launch-script export. The client picks it up the same way.
-_AUTH_EXEMPT_PREFIXES = ("/admin", "/api/health")
+# (The routes of far_rx.PATH take a ticket instead: see _with_ticket().)
+_AUTH_EXEMPT_PREFIXES = ("/admin", "/api/health", "/api/receive/by-ticket/")
 
 # v0.5.370 (audit health-version-drift-lie): snapshot the on-disk
 # package version at process-start time. importlib.metadata reads
@@ -869,12 +870,23 @@ def _notes_of(row):
     not the one that was asked for, and why its programs don't work."""
     from utils.dpdk_rx_manager import registry as _rx_registry
     notes = {key: row[key] for key in
-             ("runtime_engine", "runtime_fallback_reason", "rdma_result")
+             ("runtime_engine", "runtime_fallback_reason", "rdma_result", "loss_not_measured")
              if row.get(key)}
     troubles = [row.get("last_error"), _rx_registry().trouble_for(row["stream_id"])]
+    far = _far_of(row)
+    if far and far.trouble:
+        troubles.append(f"Its loss is not known: {far.trouble}.")
+    if far and far.last.get("trouble"):
+        troubles.append(f"The receiver on {far.name}: {far.last['trouble']}")
     if any(troubles):
         notes["last_error"] = "\n".join(filter(None, troubles))
     return notes
+
+
+def _far_of(row):
+    """What counts a stream that another server receives, or None"""
+    numbers = (row or {}).get("numbers")
+    return numbers if getattr(numbers, "is_far", False) else None
 
 
 # The same for streams that have ended: {stream id: notes}
@@ -894,7 +906,9 @@ def _keep_last_counts(row):
     rx_count, rx_engine = _received(
         row.get("rx_count", 0), counted, died=not (counted or {}).get("final"))
     numbers = row.get("numbers")
-    left_out = missed_in(counted) if rx_engine == "dpdk" else \
+    if _far_of(row):
+        rx_engine = numbers.engine
+    left_out = missed_in(counted) if counted and rx_engine == "dpdk" else \
         numbers.not_seen() if numbers else 0
     stream_db.set_last_counts(
         row["stream_id"], row.get("tx_count", 0), rx_count, rx_engine,
@@ -1270,7 +1284,7 @@ def _streams_on_card(names, pci=None):
     """
     names = {str(n).strip() for n in names if n}
     ids, known, leftover = set(), set(), []
-    for row in stream_tracker.get_stream_stats() or []:
+    for row in (stream_tracker.get_stream_stats() or []) + far_receivers.tracker.get_stream_stats():
         known.add(row.get("stream_id"))
         cards = {str(row.get(k) or "").split(" - ")[-1].split(":")[-1].strip()
                  for k in ("interface", "rx_interface")}
@@ -1638,6 +1652,7 @@ def _engine_or_refusal(stream_data, interface, stream_name):
         why = _why_not_built(stream_data, interface)
     if not why:
         return engine, None
+    _far_receivers.pop(stream_data.get("stream_id"), None)
     logging.warning(f"Stream '{stream_name}' not started on {interface}: {why}")
     return None, {"stream_id": stream_data.get("stream_id"),
                   "stream_name": stream_name, "interface": interface, "error": why}
@@ -1667,7 +1682,8 @@ def _running_work():
     try:
         tests = _rdma_tests()
         out["streams"] = len(tests.keys() | {
-            row.get("stream_id") for row in stream_tracker.get_stream_stats() or []})
+            row.get("stream_id") for row in stream_tracker.get_stream_stats() or []}
+            | far_receivers.ids())
         if tests:
             out["rdma_tests"] = sorted(set(tests.values()))
     except Exception as exc:
@@ -2256,9 +2272,11 @@ except Exception:
 
 
 def _maybe_start_dpdk_rx_for_stream(
-    *, stream_id: str, rx_interface: str, stream_data: dict,
+    *, stream_id: str, rx_interface: str, stream_data: dict, sent_by: Optional[str] = None,
 ) -> dict:
-    """Best-effort rx_worker spawn for a stream whose rx_engine is
+    """``sent_by``: the engine of another server that sends this stream.
+
+    Best-effort rx_worker spawn for a stream whose rx_engine is
     "dpdk". Failure is non-fatal — TX proceeds, Scapy RX fallback
     kicks in, stats won't show DPDK accuracy but everything else
     works.
@@ -2334,7 +2352,8 @@ def _maybe_start_dpdk_rx_for_stream(
     stream_data = {**stream_data, "protocol_data": {
         name: part for name, part in fields.items() if isinstance(part, dict)
     } if isinstance(fields, dict) else {}}
-    engine, _ = resolve_engine(stream_data, stream_data.get("interface"))
+    far = sent_by is not None
+    engine = sent_by if far else resolve_engine(stream_data, stream_data.get("interface"))[0]
     by_dpdk = engine == "dpdk"
     wanted = _build_rx_selector_for_stream(
         stream_data, force_udp=by_dpdk, dpdk_hint=by_dpdk)
@@ -2392,7 +2411,7 @@ def _maybe_start_dpdk_rx_for_stream(
         near, others = _cores_for_pci(pci_bdf)
         if near or others:
             free = len({*near, *others} - taken) - 1
-            if by_dpdk:
+            if by_dpdk and not far:
                 try:
                     free -= 1 + resolve_actual_tx_cores(
                         stream_data, stream_data.get("interface"))[0]
@@ -2470,7 +2489,7 @@ def _maybe_start_dpdk_rx_for_stream(
             _reg = _rx_registry()
             _handle = _reg._handles.get(stream_id)
             if _handle is not None:
-                _sends_from = card_of_dpdk(stream_data.get("interface"))
+                _sends_from = None if far else card_of_dpdk(stream_data.get("interface"))
                 _handle.wait_until_ready(
                     link_within=1.0 if by_dpdk and _sends_from else 5.0)
             if _handle is not None and _handle.misses_long_frames():
@@ -2572,6 +2591,8 @@ def _why_dpdk_cannot_count(stream_data: dict) -> Optional[str]:
 def _receiver_in_answer(result: dict, outcome: Optional[dict]) -> None:
     """Which receiver counts a stream, for the answer to Start and Restart."""
     outcome = outcome or {}
+    if outcome.get("not_counted"):
+        result["loss_not_measured"] = outcome["not_counted"]
     result["rx_engine_requested"] = "dpdk" if outcome.get("requested") else "scapy"
     result["rx_engine_actual"] = outcome.get("actual") or "scapy"
     if outcome.get("reason"):
@@ -2974,6 +2995,8 @@ def stream_stats():
         for s in active_streams:
             row = stream_tracker.find_stream_by_id(s["interface"], s["stream_id"])
             s.update(_notes_of(row) if row else _end_notes.get(s["stream_id"], {}))
+            if _far_of(row):
+                s["rx_engine"] = _far_of(row).engine
 
         # v0.5.114: switch-cap detector. When the stream's
         # TX is firing but the RX iface's kernel counter is
@@ -3181,7 +3204,7 @@ def api_streams_orphans():
         from utils.dpdk_orphans import find_orphans, find_orphans_for_bdf
         known = {s.get("stream_id")
                  for s in stream_tracker.get_stream_stats()
-                 if s.get("stream_id")}
+                 if s.get("stream_id")} | far_receivers.ids()
         bdf_filter = request.args.get("bdf")
         if bdf_filter:
             orphans = find_orphans_for_bdf(bdf_filter, known)
@@ -3295,7 +3318,8 @@ def api_streams_orphans_reap():
 @require_role("operator")
 def restart_stream():
     data = request.json
-    logging.info(f"[RESTART REQUEST] Payload received: {data}")
+    from utils.far_rx import without_tickets
+    logging.info(f"[RESTART REQUEST] Payload received: {without_tickets(data)}")
 
     port = data.get("port")
     streams = data.get("streams", [])
@@ -3345,8 +3369,8 @@ def restart_stream():
         stream_id = stream_data["stream_id"]
         # 🚀 Restart using updated data
         rx_interface = stream_data["rx_interface"]
-        receiver = _maybe_start_dpdk_rx_for_stream(     # the one it had has ended with it
-            stream_id=stream_id, rx_interface=rx_interface, stream_data=stream_data)
+        receiver = _start_receiver(     # the one it had has ended with it
+            stream_data, rx_interface, engines[stream_id])
         result = launch_single_stream(stream_data, interface)
         _receiver_in_answer(result, receiver)
         if result.get("status") == "started":
@@ -3455,6 +3479,9 @@ def launch_single_stream(stream_data, interface):
             _launch_key,
         )
     finally:
+        far = _far_receivers.pop(stream_id, None)
+        if far is not None:
+            far.give_up()
         with _launch_reservations_lock:
             _launch_reservations.discard(_launch_key)
 
@@ -3496,6 +3523,30 @@ def _save_stream_counts():
         logging.debug(f"[STREAM POLL] Error checking stopped streams: {check_error}")
 
 
+# {stream id: FarReceiver}, from the request until the stream is launched
+_far_receivers = {}
+
+
+def _start_receiver(stream_data, rx_interface, engine):
+    """What counts a stream, before it is sent: its outcome for the answer."""
+    from utils.far_rx import NotCounted
+    stream_id = stream_data["stream_id"]
+    far = _far_receivers.get(stream_id)
+    if stream_data.get("loss_not_measured"):
+        return {"not_counted": stream_data["loss_not_measured"]}
+    if far is None:
+        return _maybe_start_dpdk_rx_for_stream(
+            stream_id=stream_id, rx_interface=rx_interface, stream_data=stream_data)
+    try:
+        return far.start(stream_data, engine["actual_engine"])
+    except NotCounted as exc:
+        # It is sent all the same, as one whose loss is not measured.
+        logging.warning(f"[FAR RX] nobody counts {stream_id}: {exc}")
+        _far_receivers.pop(stream_id, None)
+        stream_data.update(loss_not_measured=str(exc), flow_tracking_enabled=False)
+        return {"not_counted": str(exc)}
+
+
 def _rx_interface_of(stream_data, interface):
     # Normalize rx_port - handle "Same as TX Port" and various formats
     rx_port = stream_data.get("rx_port") or interface
@@ -3505,6 +3556,139 @@ def _rx_interface_of(stream_data, interface):
     return rx_port.split("Port:")[-1].strip() or rx_port.strip()
 
 
+def _count_for_other_server(stream_id, interface, stream, sent_by, tracker, stop):
+    """Count a stream that another server sends to a port of this one. See
+    far_rx.Receivers."""
+    from utils.far_rx import NotCounted
+    by_dpdk = sent_by == "dpdk"
+    stream = {**stream, "interface": interface, "rx_interface": interface, "flow_tracking_enabled": True}
+    stream.pop("rx_pci_bdf", None)      # of a card of the sender
+    outcome = _maybe_start_dpdk_rx_for_stream(
+        stream_id=stream_id, rx_interface=interface, stream_data=stream, sent_by=sent_by)
+    if is_interface_up(interface):
+        start_rx_counter(interface, stream.get("name") or stream_id, stream_id, tracker, stop,
+                         selector=_build_rx_selector_for_stream(
+                             stream, force_udp=by_dpdk, dpdk_hint=by_dpdk))
+    elif outcome.get("actual") != "dpdk":
+        raise NotCounted(outcome.get("reason") or (
+            f"{interface} is down there" if interface in psutil.net_if_stats() else
+            f"Linux has no port {interface} there"))
+    return outcome
+
+
+def _counts_for_other_server(row, tracker):
+    """What the sending server gets to know of such a stream."""
+    from utils.dpdk_rx_manager import registry as _rx_registry
+    from utils.dpdk_rx_worker import missed_in
+    stream_id, ended = row["stream_id"], "last" in row
+    registry = _rx_registry()
+    seen = next(iter(tracker.get_stream_stats(only=stream_id)), {})
+    counted = row.get("last") if ended else registry.latest_for(stream_id)
+    died = not (counted or {}).get("final") if ended else registry.has_died(stream_id)
+    count, engine = _received(seen.get("rx_count", 0), counted, died)
+    said = {"rx_count": count, "rx_engine": engine, "trouble": registry.trouble_for(stream_id)}
+    if engine == "dpdk":
+        return {**said, "rx_left_out": missed_in(counted)}
+    if ended or not registry.counts_for(stream_id):
+        said.update({key: seen.get(key) for key in ("seq_expected", "seq_missing", "rx_left_out")})
+    return said
+
+
+def _end_count_for_other_server(row):
+    return _maybe_stop_dpdk_rx_for_stream(stream_id=row["stream_id"])
+
+
+def _new_far_receivers():
+    from utils.far_rx import Receivers
+    return Receivers(StreamTracker(), _count_for_other_server, _end_count_for_other_server,
+                     _counts_for_other_server)
+
+
+far_receivers = _new_far_receivers()
+
+
+@app.route("/api/receive/ticket", methods=["POST"])
+@require_role("operator")
+def api_receive_ticket():
+    """For a client whose stream comes from another server: with the ticket
+    that one can have it counted here, and nothing else. The other server may
+    know this one by another name than the client, so "at" is the address
+    that the client has reached."""
+    _caller, own = _this_connection()
+    port = request.environ.get("SERVER_PORT")
+    at = f"[{own}]:{port}" if ":" in (own or "") else f"{own}:{port}"
+    return jsonify({"ticket": far_receivers.ticket(), "at": at if own and port else None})
+
+
+def _with_ticket(fn):
+    """Instead of a login. The caller is another server, which has none here."""
+    from functools import wraps
+
+    @wraps(fn)
+    def _wrapped():
+        from utils.far_rx import TICKET, NotCounted
+        ticket = request.headers.get(TICKET)
+        if not far_receivers.knows(ticket):
+            return jsonify({"code": "UNKNOWN_TICKET",
+                            "error": "netgen was restarted on the receiving server, and it does "
+                                     "not count this stream any more. Start the stream again"}), 403
+        try:
+            said = fn(ticket)
+        except NotCounted as exc:
+            return jsonify({"error": str(exc)}), 409
+        except Exception as exc:
+            logging.exception(f"[FAR RX] {request.path} failed")
+            return jsonify({"error": f"The receiving server had a problem: {exc}"}), 500
+        if said is None:
+            return jsonify({"error": "The receiving server does not count this stream any more. "
+                                     "Start the stream again"}), 404
+        return jsonify(said)
+    return _wrapped
+
+
+@app.route("/api/receive/by-ticket/start", methods=["POST"])
+@_with_ticket
+def api_receive_start(ticket):
+    from utils.far_rx import NotCounted
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    stream, interface = body.get("stream"), body.get("interface")
+    if not (isinstance(stream, dict) and isinstance(interface, str) and interface
+            and isinstance(stream.get("stream_id"), str) and stream["stream_id"]):
+        raise NotCounted("The sending server did not say which stream to count")
+    from utils.dpdk_tx_worker import _iface_to_bdf
+    if interface not in psutil.net_if_stats() and not _iface_to_bdf(interface):
+        raise NotCounted(f"There is no port {interface}")
+    return far_receivers.start(
+        ticket, stream, interface, "dpdk" if body.get("sent_by") == "dpdk" else "scapy")
+
+
+class _QuietCounts(logging.Filter):
+    """The web server writes a line for each request. This one comes once a
+    second for each stream."""
+    def filter(self, record):
+        line = record.getMessage()
+        return "/api/receive/by-ticket/counts" not in line or '" 200 ' not in line
+
+
+logging.getLogger("werkzeug").addFilter(_QuietCounts())
+
+
+@app.route("/api/receive/by-ticket/counts", methods=["GET"])
+@_with_ticket
+def api_receive_counts(ticket):
+    dropped, queues = (request.args.get(name, type=int) for name in ("dropped", "queues"))
+    return far_receivers.counts(ticket, request.args.get("stream_id"),
+                                None if dropped is None else (dropped, queues or 0))
+
+
+@app.route("/api/receive/by-ticket/stop", methods=["POST"])
+@_with_ticket
+def api_receive_stop(ticket):
+    body = request.get_json(silent=True)
+    return far_receivers.stop(ticket, (body if isinstance(body, dict) else {}).get("stream_id"))
+
+
 def _set_receiver(stream_data, interface):
     """Set where a stream is received. A port that receives its own packets
     counts nothing, so loss is not measured there, nor for RDMA or a PCAP file,
@@ -3512,7 +3696,24 @@ def _set_receiver(stream_data, interface):
     the stream cannot start: loss is measured on a port that is not on this
     server."""
     from utils import pcap
+    from utils.far_rx import FarReceiver, NotCounted
     from utils.rdma_stream_engine import should_use_rdma
+    stream_id, there = stream_data.get("stream_id"), stream_data.pop("rx_elsewhere", None)
+    _far_receivers.pop(stream_id, None)
+    stream_data.pop("loss_not_measured", None)
+    if (isinstance(there, dict) and not should_use_rdma(stream_data)
+            and not pcap.settings_of(stream_data)):
+        try:
+            far = FarReceiver(stream_id, there)
+        except NotCounted as exc:       # it is sent all the same
+            stream_data.update(loss_not_measured=str(exc), flow_tracking_enabled=False,
+                               rx_interface=interface)
+            return None
+        _far_receivers[stream_id] = far
+        # Not only the port: this server can have one of the same name.
+        stream_data["rx_port"] = stream_data["rx_interface"] = far.label
+        stream_data["flow_tracking_enabled"] = True
+        return None
     rx_interface = stream_data["rx_interface"] = _rx_interface_of(stream_data, interface)
     stream_data["flow_tracking_enabled"] = (
         bool(stream_data.get("flow_tracking_enabled")) and rx_interface != interface
@@ -3607,7 +3808,7 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
 
     # Don't start RX sniffer here - it will be started in generate_packets() with proper selector
     # This prevents duplicate sniffers and ensures proper packet matching
-    if flow_tracking and not is_interface_up(rx_interface):
+    if flow_tracking and stream_id not in _far_receivers and not is_interface_up(rx_interface):
         logging.warning(f"⚠️ RX interface '{rx_interface}' is DOWN, flow tracking may not work.")
 
     # Extract frame_size from stream_data for tracking
@@ -3625,6 +3826,13 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
         "frame_size": frame_size,  # Store frame_size for statistics
         "card": card_of_dpdk(interface),    # no other stream can use it
     })
+    if stream_data.get("loss_not_measured"):
+        stream_tracker.set_stream_field(
+            interface, stream_id, "loss_not_measured", stream_data["loss_not_measured"])
+    far = _far_receivers.pop(stream_id, None)
+    if far is not None:
+        stream_tracker.attach_numbers(stream_id, far)
+        far.follow(stream_tracker, interface, stop_event)
     # After the row is there: the thread uses it, and a short stream has ended
     # at once. Track the Future so we can wait for thread completion.
     future = executor.submit(generate_packets, stream_data, interface, stop_event)
@@ -3654,7 +3862,8 @@ def start_traffic():
     if not data:
         return jsonify({"error": "Invalid JSON payload"}), 400
 
-    logging.info(f"📥 Incoming traffic start request: {data}")
+    from utils.far_rx import without_tickets
+    logging.info(f"📥 Incoming traffic start request: {without_tickets(data)}")
     streams = data.get("streams", {})
     if not streams:
         return jsonify({"error": "No streams provided"}), 400
@@ -3815,11 +4024,8 @@ def start_traffic():
             # rx_engine="dpdk" + a kernel-bound iface saw zero RX
             # counters with no UI signal that the spawn was even
             # attempted (the srv06 saga repeatedly hit this).
-            _rx_outcome = _maybe_start_dpdk_rx_for_stream(
-                stream_id=stream_id,
-                rx_interface=rx_interface,
-                stream_data=stream_data,
-            )
+            _rx_outcome = _start_receiver(stream_data, rx_interface, engine)
+            flow_tracking = stream_data["flow_tracking_enabled"]
 
             # v0.5.261 (audit latency-8): NLAT timestamp emission is
             # DPDK-only — `resources/dpdk/tx_worker/tx_worker.c`
