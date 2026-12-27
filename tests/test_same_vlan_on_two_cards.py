@@ -144,6 +144,8 @@ def lab(tmp_path, monkeypatch):
                             "    inet", "\n    inet"))
     monkeypatch.setattr("time.sleep", lambda *_a: None)
     monkeypatch.setattr(srv, "device_db", db)
+    monkeypatch.setattr("utils.host_state.FILE", str(tmp_path / "host-state.json"))
+    monkeypatch.setattr("utils.host_state.FORWARDING", str(tmp_path / "forwarding-{}"))
     monkeypatch.setattr(device_database, "DeviceDatabase", type(
         "Database", (type(db),), {"__new__": lambda *_a, **_k: db}))
     monkeypatch.setattr(srv, "_configure_routing_protocols", lambda **_kw: {})

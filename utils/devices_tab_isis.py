@@ -609,7 +609,10 @@ class ISISHandler:
         warnings = answer.get("warnings") if isinstance(answer, dict) else None
         warnings = [dict(w) for w in warnings or [] if isinstance(w, dict) and w.get("message")]
         message = next((w["message"] for w in warnings if w.get("code") == "isis_not_removed"), None)
+        details = answer.get("details") if isinstance(answer, dict) else None
         with self.parent.device_mutate_lock:
+            if isinstance(details, dict) and details.get("mac_address"):
+                device["MAC Address"] = details["mac_address"]      # not the one that was asked for
             for protocol in ("BGP", "OSPF"):
                 for warning in warnings:
                     if (warning.get("code") == f"{protocol.lower()}_not_removed"

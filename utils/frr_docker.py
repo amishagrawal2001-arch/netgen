@@ -14,6 +14,7 @@ import re
 import sys
 from typing import Any, Dict, List, Optional
 
+from utils import host_state
 from utils.docker_outage import docker_reason, try_docker
 from utils.vlan_names import vlan_interface
 
@@ -2100,6 +2101,7 @@ class FRRDockerManager:
                 # raise the canonical error.
                 logger.debug(f"[FRR] images.get check raised non-NotFound: {e}")
 
+            host_state.note_forwarding()    # FRR switches it on for the whole server
             container = self.client.containers.run(
                 self.image_name,
                 name=container_name,
@@ -2883,6 +2885,8 @@ class FRRDockerManager:
             else:
                 logger.info(f"[FRR] Container {container_name} not found")
 
+            if remove:
+                _give_back_forwarding(self.client)
             if _teardown:
                 self._remove_loopback_addresses(device_id)
 
@@ -2949,6 +2953,17 @@ class FRRDockerManager:
             if report is not None:
                 report["error"] = e
             return False
+
+
+def _give_back_forwarding(client: Any) -> None:
+    """IPv6 forwarding of the server is as it was when no container is left
+    in which FRR runs, or can run again."""
+    try:
+        if not any((c.name or "").startswith(_MANAGED_CONTAINER_PREFIXES)
+                   for c in client.containers.list(all=True, ignore_removed=True)):
+            host_state.give_back_forwarding()
+    except Exception as exc:
+        logger.warning(f"[HOST STATE] IPv6 forwarding was not looked at: {exc}")
 
 
 def _is_on_other_vlan(manager: Any, device_id: str, name: str, interface: str) -> bool:
@@ -3155,6 +3170,8 @@ def cleanup_all_containers() -> int:
                     frr_manager._remove_vrf(device_id, None)
                 except Exception:
                     pass
+        if removed:
+            _give_back_forwarding(client)
     except Exception as exc:
         logger.warning(f"[FRR] cleanup_all_containers failed: {exc}")
     return removed

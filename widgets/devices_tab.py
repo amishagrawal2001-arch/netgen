@@ -10901,9 +10901,20 @@ class DevicesTab(QWidget):
         return [f"❌ {d.get('Device Name', 'Unknown')}: {d.pop('_isis_not_removed')}"
                 for d in devices if d.get("_isis_not_removed")]
 
+    def _show_macs_in_use(self, devices):
+        """The server says which MAC address a device really has: some network
+        cards accept no other than their own."""
+        blocked = self.devices_table.blockSignals(True)
+        for row in range(self.devices_table.rowCount()):
+            device, cell = self._device_of_row(row), self.devices_table.item(row, self.COL["MAC Address"])
+            if cell and any(device is one for one in devices) and cell.text() != device.get("MAC Address", ""):
+                cell.setText(device["MAC Address"])
+        self.devices_table.blockSignals(blocked)
+
     def _show_apply_warnings(self, devices):
         """What the server warned of for devices that were applied, e.g. a
         route pool it does not know. It used to go to the log only."""
+        self._show_macs_in_use(devices)
         lines = [f"⚠️ {d.get('Device Name', 'Unknown')}: " + "; ".join(
                      str(w.get("message", w) if isinstance(w, dict) else w) for w in d["_apply_warnings"])
                  for d in devices if d.get("_apply_warnings") and not d.get("_apply_error")]

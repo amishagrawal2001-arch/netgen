@@ -36,7 +36,7 @@ from utils.arp_monitor import ARPStatusMonitor
 from utils.dhcp import _iface_parent, ensure_dhcp_services, stop_dhcp_services
 from utils.dpdk_bind_safety import DPDK_DRIVERS, script_errors
 from utils import container_exec, docker_outage, vxlan as vxlan_utils
-from utils import admin_status
+from utils import admin_status, card_mac, host_state
 from utils import host_packages as _host_packages
 from utils import systemd_scope as _systemd_scope
 from utils import hugepages as _hugepages
@@ -4647,6 +4647,16 @@ def _other_devices(device_id):
     return [row for row in device_db.get_all_devices(limit=None, strict=True) if row.get("device_id") != device_id]
 
 
+def _give_back_card(card, row):
+    """The card has its own MAC and MTU again after this device has left it.
+    Returns what stays and why."""
+    try:
+        return host_state.give_back_card(card, _other_devices(row.get("device_id")), row.get("mtu"))
+    except Exception as exc:
+        logging.warning(f"[HOST STATE] {card} was not given back: {exc}")
+        return [f"{card} keeps the MAC address and MTU of the device: {exc}"]
+
+
 def _addresses_in_use(others, now, tunnels):
     """{address: what needs it}, for one that the device no longer has.
     `tunnels`: its own."""
@@ -4728,6 +4738,14 @@ def _leave_former_place(device_id, row, now, tunnels):
     except Exception as exc:
         logging.error(f"[DEVICE APPLY] Cleaning up the former place of {device_id}", exc_info=True)
         return ran, [str(exc)]
+
+
+def _mac_refused(card, wanted, own):
+    """The warning of a Device Apply on a card that takes only its own MAC address."""
+    logging.warning(f"[DEVICE APPLY] {card} refuses the MAC {wanted}, the device gets {own}")
+    return {"code": "mac_refused",
+            "message": f"The network card {card} does not accept other MAC addresses, so the device uses the "
+                       f"card's own address {own} instead of {wanted.lower()}"}
 
 
 def _and_list(words):
@@ -7692,6 +7710,10 @@ def apply_device():
         if _stored_row:
             container_ran, _left = _leave_former_place(
                 device_id, _stored_row, place_now, vxlan_utils.tunnels_of(vxlan_config))
+            _was_on = host_state.card_of(_stored_row.get("interface"))
+            if host_state.is_on_card(_stored_row, _was_on) and (
+                    place_now.is_vlan or place_now.card != _was_on):
+                _left = [*_left, *_give_back_card(_was_on, _stored_row)]
             if _left:
                 apply_warnings.append({
                     "code": "former_place_left",
@@ -7731,6 +7753,20 @@ def apply_device():
         # get their MAC set here (iface_name_for_commands falls
         # back to the raw parent iface when vlan is 0/omitted, per
         # the existing branch above).
+        on_the_card = not vlan or vlan == "0"
+        if on_the_card:
+            # It gets its own MAC and MTU back when the device goes.
+            _others = _other_devices(device_id)
+            host_state.note_card(interface_normalized, _others, again=bool(
+                _stored_row and host_state.is_on_card(_stored_row, interface_normalized)))
+        mac_refused_before = ""
+        if mac_address and card_mac.takes_only_its_own(interface_normalized):
+            mac_wanted, mac_address = mac_address, host_state.own_mac(interface_normalized) or mac_address
+            if mac_address != mac_wanted.lower():
+                result["mac_address"] = mac_address
+                apply_warnings.append(_mac_refused(interface_normalized, mac_wanted, mac_address))
+        elif mac_address:
+            mac_refused_before = card_mac.last_refusal(interface_normalized, mac_address)
         if mac_address:
             # Basic sanity: xx:xx:xx:xx:xx:xx pattern. Junk MACs
             # would fail `ip link set address` with a cryptic
@@ -7792,6 +7828,14 @@ def apply_device():
                     else:
                         logging.warning(f"[DEVICE APPLY] Failed to set MTU on {iface_name_for_commands}: {mtu_result.stderr}")
                         result["mtu_configured"] = False
+                        card_mtu = host_state.link(interface_normalized).get("mtu")
+                        apply_warnings.append({
+                            "code": "mtu_not_set",
+                            "message": f"The MTU {mtu_value} could not be set: " + (
+                                f"the card {interface_normalized} has the MTU {card_mtu}, and a VLAN on it "
+                                "can't have more" if not on_the_card and str(card_mtu or "").isdigit()
+                                and int(card_mtu) < int(mtu_value)
+                                else (mtu_result.stderr or "").strip() or "see the server log")})
                 else:
                     logging.warning(f"[DEVICE APPLY] Invalid MTU value: {mtu_value}")
                     result["mtu_configured"] = False
@@ -7812,6 +7856,21 @@ def apply_device():
         except Exception as e:
             logging.warning(f"[DEVICE APPLY] Error bringing up interface {iface_name}: {e}")
             result["interface_up"] = False
+
+        # v0.5.432: some cards take only their own MAC address. Linux sets
+        # another one all the same, and then no answer reaches the device.
+        if result.get("mac_configured") and card_mac.refuses(
+                interface_normalized, mac_address, mac_refused_before):
+            own = host_state.own_mac(interface_normalized)
+            given = subprocess.run(["ip", "link", "set", iface_name_for_commands, "address", own],
+                                   capture_output=True, text=True, timeout=5) if own else None
+            if given is not None and given.returncode == 0:
+                apply_warnings.append(_mac_refused(interface_normalized, mac_address, own))
+                mac_address = result["mac_address"] = own
+            else:
+                result["mac_configured"] = False
+                result["mac_reason"] = (f"the card {interface_normalized} refuses {mac_address}, and its own "
+                                        f"address could not be set: {(given.stderr if given else '').strip()}")
 
         # Step 4: Configure IPv4 address
         if ipv4 and ipv4_mask:
@@ -10414,6 +10473,12 @@ def remove_device():
                         f"{device_id}: {_vt_exc}"
                     )
 
+        # v0.5.432: a device without a VLAN gave the card its MAC and MTU.
+        card_left = []
+        _card = host_state.card_of((device_info or {}).get("interface"))
+        if db_removed and _card and host_state.is_on_card(device_info, _card):
+            card_left = _give_back_card(_card, device_info)
+
         # Return status with details
         _emit_event(
             "device_removed",
@@ -10450,6 +10515,8 @@ def remove_device():
         }
         if dhcp_remove_failures:
             _payload["dhcp_stop_failures"] = dhcp_remove_failures
+        if card_left:
+            _payload["card_left"] = card_left
         if vlan_teardown_report is not None:
             # v0.5.304: surface teardown result so operator debugging
             # a "still there" complaint can see whether we deleted
@@ -16037,6 +16104,7 @@ def reset_interface_with_vlans():
         # Step 2: Clean up physical interface IPs and reset MTU (if requested)
         if cleanup_physical:
             try:
+                _give_back_card(base_interface, {})
                 physical_result = subprocess.run(["ip", "addr", "show", base_interface],
                                                capture_output=True, text=True, timeout=10)
                 
