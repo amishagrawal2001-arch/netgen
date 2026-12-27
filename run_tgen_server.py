@@ -13295,6 +13295,7 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
 
     keep_route_maps: for a caller that configures the neighbor's pools next,
     see utils.bgp.bgp_route_map_lines (v0.5.428)."""
+    held = contextlib.ExitStack()
     try:
         from utils.frr_docker import FRRDockerManager
 
@@ -13367,6 +13368,11 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         from utils.bgp import (
             bgp_redistribute_lines, bgp_static_routes_of_others, read_bgp_running_config,
         )
+        # v0.5.432: until the routes are gone, OSPF and IS-IS wait. They add
+        # their routes first and then the prefix-list that names them: in
+        # between those were nobody's, and this deleted them again.
+        from utils.ospf import _ospf_device_lock
+        held.enter_context(_ospf_device_lock(device_id))
         _router_clause = _bgp_router_clause(bgp_asn, device_id)
         _families = [] if is_ipv6_only else ["ipv4"]
         _families += [] if is_ipv4_only else ["ipv6"]
@@ -13568,6 +13574,8 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
     except Exception as e:
         _log_route_pool_failure("BGP ROUTE CLEANUP", device_name, e)
         return False
+    finally:
+        held.close()
 
 
 def configure_isis_route_advertisement(device_id, device_name, area_id, route_pools, all_pools, af_type="IPv4",
@@ -13621,16 +13629,12 @@ def configure_isis_route_advertisement(device_id, device_name, area_id, route_po
         # the OSPF fix — pre-fix `seq 5 permit 0.0.0.0/0 le 32`
         # wildcard + `route-map permit 20` catch-all together
         # made the per-pool filter a no-op.
-        if is_ipv6:
-            vtysh_commands.extend([
-                "no ipv6 prefix-list PL-ISIS6-EXPORT",
-                "no route-map RM-ISIS6-EXPORT",
-            ])
-        else:
-            vtysh_commands.extend([
-                "no ip prefix-list PL-ISIS-EXPORT",
-                "no route-map RM-ISIS-EXPORT",
-            ])
+        # v0.5.432: only the prefix-list. isisd keeps a pointer to the
+        # route-map, also after `no redistribute`: with the route-map
+        # deleted it crashed the second time that routes were announced
+        # (FRR 8.5.2), and came back without them. It is always the same.
+        vtysh_commands.append(
+            "no ipv6 prefix-list PL-ISIS6-EXPORT" if is_ipv6 else "no ip prefix-list PL-ISIS-EXPORT")
         
         # Generate and add static routes for each pool
         for pool_name in route_pools:
@@ -13809,18 +13813,13 @@ def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=No
                 logging.warning(f"[ISIS ROUTE CLEANUP] Failed to generate routes for pool {pool_name}: {e}")
                 continue
 
+        # v0.5.432: not the route-maps, see configure_isis_route_advertisement.
+        list_commands = []
         if not is_ipv6_only:
-            cleanup_commands.extend([
-                "no ip prefix-list PL-ISIS-EXPORT",
-                "no route-map RM-ISIS-EXPORT",
-            ])
-        
+            list_commands.append("no ip prefix-list PL-ISIS-EXPORT")
         if not is_ipv4_only:
-            cleanup_commands.extend([
-                "no ipv6 prefix-list PL-ISIS6-EXPORT",
-                "no route-map RM-ISIS6-EXPORT",
-            ])
-        
+            list_commands.append("no ipv6 prefix-list PL-ISIS6-EXPORT")
+
         # v0.5.211: VRF-scoped ISIS router (parity with the
         # configure path above). Removing redistribute from the
         # default-VRF `router isis CORE` was a no-op — the
@@ -13849,6 +13848,7 @@ def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=No
                 return False
             if wanted and not isis_request_outdated(device_id, request):
                 cleanup_commands.extend(router_commands)
+            cleanup_commands.extend(list_commands)
             # v0.5.428: only the routes IS-IS alone uses. Pre-fix an Apply of
             # IS-IS without route pools removed those of BGP and OSPF.
             try:
