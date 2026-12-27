@@ -8,30 +8,33 @@ permissions:
   actions: read
 env:
   GH_TOKEN: ${{ github.token }}
-  APT: sudo apt-get -o DPkg::Lock::Timeout=300
 jobs:
-  now:
-    name: Small tools, what to press with 0.5.430
-    runs-on: ubuntu-26.04
-    timeout-minutes: 50
+  auto:
+    name: Self install, ${{ matrix.what }}, ${{ matrix.os }}, ${{ matrix.n }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04]
+        n: [1, 2]
+        what: ['0.5.430', fixed]
+        include:
+          - {what: '0.5.430', run: '52080663237'}
+          - {what: fixed, run: '52090294272'}
+          - {what: '0.5.430', run: '52080663237', os: ubuntu-26.04, n: 1}
+          - {what: fixed, run: '52090294272', os: ubuntu-26.04, n: 1}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
-      - run: gh run download 52080663237 -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
+      - run: gh run download "${{ matrix.run }}" -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
       - run: bash .github/fresh_install/prepare.sh nodocker
-      - run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out minutes=15 expect="Server installed" > drive.txt || echo "drive $?"; tail -12 drive.txt
-      - name: dnsmasq fails, then Docker, then the RDMA tools once more
+      - run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out minutes=15 expect="Server installed" > drive.txt || echo "drive $?"; tail -5 drive.txt
+      - name: What the server installs by itself
         run: |
-          python .github/fresh_install/console.py rdma onlywait
-          python .github/fresh_install/tools.py fails:dnsmasq; dpkg -l | grep -E "dnsmasq" | awk '{print "DPKG  ", $1, $2, $3}'
-          curl -s -X POST -H 'Content-Type: application/json' -d '{}' http://localhost:5050/api/admin/install_tool/docker | cut -c1-200 | sed 's/^/TOOL   /'; echo
-          for i in $(seq 60); do sleep 5; curl -s http://localhost:5050/api/admin/install_tool/docker/log > dlog.json; python3 -c "import json;d=json.load(open('dlog.json'));raise SystemExit(d.get('running') is not False)" && break; done
-          python3 -c "import json;d=json.load(open('dlog.json'));print('\n'.join('TOOL   '+l for l in d['log'].splitlines()[-4:]))" | cut -c1-300
-          dpkg -l | grep -E "dnsmasq|docker.io" | awk '{print "DPKG  ", $1, $2, $3}'; sudo dpkg --audit | sed 's/^/AUDIT  /'
-          echo "NAMES  docker $(sudo docker version --format '{{.Server.Version}}' 2>&1) dnsmasq service $(systemctl is-active dnsmasq 2>&1) resolved $(systemctl is-active systemd-resolved)"; getent hosts archive.ubuntu.com | head -1 | sed 's/^/NAMES  /'
-          $APT purge -y ibverbs-utils 2>&1 | tail -1; $APT install -y perftest 2>&1 | tail -1
-          curl -s -X POST -H 'Content-Type: application/json' -d '{"reinstall": true}' http://localhost:5050/api/admin/install_rdma | cut -c1-200 | sed 's/^/TOOL   /'; echo
-          for i in $(seq 60); do sleep 5; curl -s http://localhost:5050/api/admin/install_rdma/log > log.json; python3 -c "import json;d=json.load(open('log.json'));raise SystemExit(d.get('running') is not False)" && break; done
-          python3 -c "import json;d=json.load(open('log.json'));print('\n'.join('TOOL   '+l for l in d['log'].splitlines()[-4:]))" | cut -c1-300
-          for p in ibverbs-utils perftest rdma-core; do echo "DPKG   $p $(dpkg-query -W -f '${Status}' $p 2>/dev/null || echo missing)"; done
+          sleep 45; python .github/fresh_install/console.py rdma onlywait
+          sudo sed 's/^/AUTO   /' /var/log/netgen-auto-install.log
+          sudo tail -n 60 /var/log/apt/term.log | sed 's/^/TERM   /' | cut -c1-220; sudo tail -n 12 /var/log/apt/history.log | sed 's/^/HIST   /' | cut -c1-300
+          sudo dpkg --audit | sed 's/^/AUDIT  /'
+          for p in perftest rdma-core libibverbs-dev; do echo "DPKG   $p $(dpkg-query -W -f '${Status}' $p 2>/dev/null || echo missing)"; done
