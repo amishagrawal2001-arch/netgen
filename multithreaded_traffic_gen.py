@@ -1713,6 +1713,23 @@ _VLAN_SUBIF_LOCK = threading.Lock()
 _VLAN_SUBIF_EXISTING: set = set()
 
 
+_VLAN_CONFIG = "/proc/net/vlan/config"
+
+
+def _vlan_port_of(card: str, vlan_id: int) -> str | None:
+    """The port that Linux has already for this VLAN of a card, by any name.
+    A device has one, and Linux allows no second one."""
+    try:
+        with open(_VLAN_CONFIG) as config:
+            for line in config:
+                name, *more = (part.strip() for part in line.split("|"))
+                if more == [str(int(vlan_id)), card]:
+                    return name
+    except OSError:
+        pass        # no VLAN at all
+    return None
+
+
 def _ensure_vlan_rx_visible(rx_iface: str, vlan_id: int) -> str | None:
     """
     For drivers that drop VLAN-tagged frames unless the VLAN is configured, create
@@ -1727,7 +1744,7 @@ def _ensure_vlan_rx_visible(rx_iface: str, vlan_id: int) -> str | None:
     import subprocess, os
     if vlan_id is None:
         return None
-    sub = f"{rx_iface}.{int(vlan_id)}"
+    sub = _vlan_port_of(rx_iface, vlan_id) or f"{rx_iface}.{int(vlan_id)}"
     try:
         # If it already exists, just bring it up.
         # v0.5.265 (audit F5): remember pre-existing subif on first
@@ -1735,8 +1752,12 @@ def _ensure_vlan_rx_visible(rx_iface: str, vlan_id: int) -> str | None:
         rc = subprocess.run(["ip", "link", "show", sub], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         already_existed = rc.returncode == 0
         if not already_existed:
-            subprocess.run(["ip", "link", "add", "link", rx_iface, "name", sub, "type", "vlan", "id", str(int(vlan_id))],
-                           check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            made = subprocess.run(["ip", "link", "add", "link", rx_iface, "name", sub, "type", "vlan", "id", str(int(vlan_id))],
+                                  check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if made.returncode:
+                logging.warning(f"[RX] no port for VLAN {vlan_id} of {rx_iface}, so the receiver "
+                                f"looks at {rx_iface} itself: {(made.stderr or '').strip()}")
+                return None
         subprocess.run(["ip", "link", "set", sub, "up"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         with _VLAN_SUBIF_LOCK:
             _first_sight = sub not in _VLAN_SUBIF_REFS
