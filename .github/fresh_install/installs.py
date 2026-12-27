@@ -17,6 +17,10 @@ if KIND == "image":
     row = table()["FRR image"]; sys.exit(not (a.get("success") and row["installed"] and not row["install"]))
 again = "reinstall" in OPT
 tool = KIND in ("docker", "ollama"); START = f"/api/admin/install_{'tool/' if tool else ''}{KIND}"
+for _ in range(30):     # as a user: wait, then "Check again"
+    _, c = ask(f"/api/admin/install_checks/{KIND}?fresh=1{'&rebuild=1' if again else ''}")
+    if "package install is running" not in json.dumps(c): break
+    print("netgen still installs a small tool:", c["can_start"], [r["text"] + " " + r["fix"] for r in c["checks"] if r["id"] == "busy"]); time.sleep(3)
 _, c = ask(f"/api/admin/install_checks/{KIND}?fresh=1{'&rebuild=1' if again else ''}"); print("can_start", c["can_start"], "|", c.get("summary"))
 for r in c["checks"]: print("  ", r["state"], r["name"], "|", r["text"], "|", r["fix"])
 if "refused" in OPT:

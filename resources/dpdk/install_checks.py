@@ -1322,15 +1322,20 @@ def check(kind, rebuild=False, no_dpdk_drivers=()):
             check_dpdk(checks, folder, rebuild, no_dpdk_drivers)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
-    stops = [c for c in checks.rows if c["state"] == "stop"]
     return {
-        "kind": kind, "can_start": not stops,
+        "kind": kind, **verdict(checks.rows),
+        "checked_at": started, "took_sec": round(time.time() - started, 1)}
+
+
+def verdict(rows):
+    stops = [c for c in rows if c["state"] == "stop"]
+    return {
+        "can_start": not stops,
         "summary": "Everything needed is there. The install can start."
         if not stops else
         f"The install can't work yet: {_count(len(stops), 'thing')} to fix "
         f"first.",
-        "checks": checks.rows, "checked_at": started,
-        "took_sec": round(time.time() - started, 1)}
+        "checks": rows}
 
 
 # ─── for the installers ──────────────────────────────────────────────────────

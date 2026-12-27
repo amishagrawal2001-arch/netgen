@@ -1931,7 +1931,22 @@ def api_admin_install_checks(kind):
                 return jsonify({
                     "error": f"The check did not work: {exc}"}), 500
             _INSTALL_CHECKS[(kind, rebuild)] = (time.monotonic(), answer)
-    return jsonify(answer)
+    return jsonify(_with_what_runs(kind, answer))
+
+
+def _with_what_runs(kind, answer):
+    """The answer of a check while netgen installs something else. An install
+    waits for the apt-get of others, but one of netgen is refused then. Seen
+    on a new server, where netgen first gets the small tools it misses."""
+    busy = _busy(*(k for k in _JOB_NAMES if k != kind))
+    if not busy["kind"]:
+        return answer
+    from resources.dpdk import install_checks
+    rows = [row for row in answer["checks"] if row["id"] != "busy"]
+    return {**answer, **install_checks.verdict(rows + [{
+        "id": "busy", "name": "Package system", "state": "stop",
+        "text": busy["text"],
+        "fix": "Wait until it has finished, then check again."}])}
 
 
 def _stop_install(kind):
