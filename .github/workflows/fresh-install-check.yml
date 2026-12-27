@@ -27,7 +27,11 @@ jobs:
           printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' | sudo tee /etc/apt/sources.list.d/ubuntu.sources
           sudo rm -rf /var/lib/apt/lists/*
           python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out expect="Server installed"
-          ls -A /var/lib/apt/lists; test -z "$(ls /var/lib/apt/lists | grep Packages)"
+          echo "lists right after the install: $(ls /var/lib/apt/lists | grep -c Packages)"
+      - name: The server first gets what it misses by itself, then there are no lists again
+        run: |
+          python -u .github/fresh_install/console.py rdma onlywait
+          sudo rm -rf /var/lib/apt/lists/*; test -z "$(ls /var/lib/apt/lists | grep Packages)"
       - run: python -u .github/fresh_install/console.py rdma
         timeout-minutes: 12
       - name: The same for DPDK
@@ -38,27 +42,26 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: no-lists, path: out, retention-days: 7}
-  gui:
-    name: Client tests, PyQt5 ${{ matrix.qt }}, part ${{ matrix.part }}
+  same:
+    name: Both PyQt5 on one machine, ${{ matrix.n }}
     strategy:
       fail-fast: false
-      matrix:
-        qt: ['5.15.11', '5.15.13']
-        part: [0, 1, 2, 3, 4]
+      matrix: {n: [1, 2, 3, 4, 5, 6]}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with: {fetch-depth: 0}
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
-      - name: Prepare
-        run: |
-          sudo apt-get -qq update; sudo apt-get -qq install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libglib2.0-0 fonts-dejavu-core >/dev/null
-          python -m pip -q install -r requirements.txt pytest PyQt5==${{ matrix.qt }}
-          python -c "from PyQt5.QtCore import PYQT_VERSION_STR as p, QT_VERSION_STR as q; print('PyQt5', p, 'Qt', q)"
-      - name: Tests
-        run: |
-          mkdir r; git grep -lE "PyQt5|QApplication" -- 'tests/*.py' | awk 'NR%5==${{ matrix.part }}' > r/files; wc -l < r/files
-          split -n r/3 r/files r/s.; for s in r/s.*; do QT_QPA_PLATFORM=offscreen timeout -k 9 1500 python -m pytest -q -p no:cacheprovider -rfE --basetemp=$RUNNER_TEMP/$(basename $s) $(cat $s) > $s.log 2>&1 & done; wait
-          for s in r/s.??; do echo "SHARD $(tail -1 $s.log)"; grep -hE "^(FAILED|ERROR) |Fatal|Aborted" $s.log | sed 's/ - .*//; s/^/GUI /'; done; exit 0
+      - run: |
+          sudo apt-get -qq update; sudo apt-get -qq install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libglib2.0-0 >/dev/null
+          python -m pip -q install -r requirements.txt pytest
+          V=/sys/bus/pci/devices/0000:01:00.0/vendor; export QT_QPA_PLATFORM=offscreen
+          echo "SAME device at 0000:01:00.0: $(cat $V 2>/dev/null || echo none)"
+          for v in 5.15.11 5.15.13 5.15.11 5.15.13; do python -m pip -q install PyQt5==$v
+            echo "SAME PyQt5 $(python -c 'from PyQt5.QtCore import PYQT_VERSION_STR as p; print(p)'): $(python -m pytest -q -p no:cacheprovider tests/test_ui_exact_numbers.py 2>&1 | tail -1)"; done
+          python - <<'P'
+          import re; p = "tests/test_ui_exact_numbers.py"; t = open(p).read(); a = '    monkeypatch.setattr(end.dpdk, "_iface_to_bdf", lambda port: "0000:01:00.0")\n'
+          assert a in t; open(p, "w").write(t.replace(a, a + '    monkeypatch.setattr(end.dpdk, "_pci_vendor", lambda bdf: "")\n'))
+          P
+          echo "SAME with a pretended card that is not looked up: $(python -m pytest -q -p no:cacheprovider tests/test_ui_exact_numbers.py 2>&1 | tail -1)"

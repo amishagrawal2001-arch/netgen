@@ -1,7 +1,7 @@
 """Installs KIND the way the admin console does: its checks, start, log, end.
 usage: console.py dpdk|rdma [refused=text]"""
 import json, sys, time, urllib.error, urllib.request
-KIND, OPT = sys.argv[1], dict(a.split("=", 1) for a in sys.argv[2:])
+KIND, OPT = sys.argv[1], dict(a.partition("=")[::2] for a in sys.argv[2:])
 def ask(path, post=False):
     q = urllib.request.Request("http://localhost:5050" + path, data=b"{}" if post else None, headers={"Content-Type": "application/json"})
     try:
@@ -14,6 +14,7 @@ while True:      # right after its first start the server installs packages by i
     if not busy or others or time.time() - T0 > 300: break
     print(f"[{time.time()-T0:4.0f}s] busy: {busy}", flush=True); time.sleep(4)
 print("can_start", c["can_start"], f"after {time.time()-T0:.0f}s")
+if "onlywait" in OPT: sys.exit(bool(busy))
 for r in c["checks"]: print("  ", r["state"], r["name"], "|", r["text"], "|", r["fix"])
 if any(r["text"].rstrip(".").endswith(":") or ": ." in r["text"] for r in c["checks"]): sys.exit("::error::a message without its list")
 if "refused" in OPT:
