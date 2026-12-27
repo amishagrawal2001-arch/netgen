@@ -9,32 +9,32 @@ permissions:
 env:
   GH_TOKEN: ${{ github.token }}
 jobs:
-  auto:
-    name: Self install, ${{ matrix.what }}, ${{ matrix.os }}, ${{ matrix.n }}
+  repair:
+    name: Self repair, ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04]
-        n: [1, 2]
-        what: ['0.5.430', fixed]
-        include:
-          - {what: '0.5.430', run: '52080663237'}
-          - {what: fixed, run: '52090294272'}
-          - {what: '0.5.430', run: '52080663237', os: ubuntu-26.04, n: 1}
-          - {what: fixed, run: '52090294272', os: ubuntu-26.04, n: 1}
+        os: [ubuntu-22.04, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
-      - run: gh run download "${{ matrix.run }}" -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
+      - run: gh run download 52080663237 -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
       - run: bash .github/fresh_install/prepare.sh nodocker
       - run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out minutes=15 expect="Server installed" > drive.txt || echo "drive $?"; tail -5 drive.txt
-      - name: What the server installs by itself
+      - name: Half installed, then upgraded with the wheel
         run: |
           sleep 45; python .github/fresh_install/console.py rdma onlywait
-          sudo sed 's/^/AUTO   /' /var/log/netgen-auto-install.log
-          sudo tail -n 60 /var/log/apt/term.log | sed 's/^/TERM   /' | cut -c1-220; sudo tail -n 12 /var/log/apt/history.log | sed 's/^/HIST   /' | cut -c1-300
-          sudo dpkg --audit | sed 's/^/AUDIT  /'
-          for p in perftest rdma-core libibverbs-dev; do echo "DPKG   $p $(dpkg-query -W -f '${Status}' $p 2>/dev/null || echo missing)"; done
+          left() { sudo dpkg --audit | grep "^ " | sed "s/^/AUDIT  $1:/"; echo "HIST   $1: $(sudo dpkg --audit | grep -c '^ ') half installed"; curl -s http://localhost:5050/api/admin/deps | python3 -c "import json,sys;p=[p for p in json.load(sys.stdin)['packages'] if p['name']=='RDMA tools'][0];print('TOOL   $1:',{k:p.get(k) for k in ('installed','unfinished','install','note')})"; }
+          left "0.5.430"
+          gh run download 52091758483 -n server-tarball-linux-x86_64 -D "$HOME/new"; mkdir x; tar xzf "$HOME"/new/*.tar.gz -C x; W=$(find x -name "ostg_trafficgen*.whl" | head -1); echo "HIST   $W"
+          sudo wc -l < /var/log/netgen-auto-install.log > before
+          curl -s -F "wheel=@$W" http://localhost:5050/api/admin/upgrade_wheel | cut -c1-200 | sed 's/^/TOOL   /'; echo; sleep 60
+          for i in $(seq 40); do curl -sf http://localhost:5050/api/health >/dev/null && break; sleep 3; done; sleep 40; python .github/fresh_install/console.py rdma onlywait
+          sudo tail -n +$(( $(cat before) + 1 )) /var/log/netgen-auto-install.log | sed 's/^/AUTO   /'; left "after the upgrade"
+          cd /tmp; apt-get download libibverbs1 perftest; sudo dpkg --unpack libibverbs1*.deb perftest*.deb >/dev/null 2>&1; cd -; left "made by hand"
+          sudo wc -l < /var/log/netgen-auto-install.log > before; sudo systemctl restart netgen-server; sleep 50; python .github/fresh_install/console.py rdma onlywait
+          sudo tail -n +$(( $(cat before) + 1 )) /var/log/netgen-auto-install.log | sed 's/^/AUTO   /'; left "after a restart"
+          test "$(sudo dpkg --audit | wc -l)" = 0

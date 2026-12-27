@@ -74,7 +74,7 @@ import time
 from pathlib import Path
 from typing import Optional, Tuple
 
-from utils import systemd_scope
+from utils import host_packages, systemd_scope
 
 
 # Module-level once-per-uptime guard. ``_attempted`` flips True the
@@ -174,6 +174,15 @@ def _perftest_installed() -> bool:
     return shutil.which("ib_send_bw") is not None
 
 
+def _left_half_way() -> bool:
+    """Up to 0.5.430 netgen installed the packages with only some rights of
+    root. On Ubuntu 22.04 that left them half installed: the programs are
+    there, and every later install on the server complains."""
+    return bool(host_packages.unfinished(
+        ["perftest", "rdma-core", "libibverbs-dev", "libibverbs1",
+         "ibverbs-providers", "librdmacm1"]))
+
+
 # What makes the package manager only fetch the packages. apk has no such option.
 _DOWNLOAD_ONLY = {"apt": "--download-only", "dnf": "--downloadonly",
                   "yum": "--downloadonly", "zypper": "--download-only"}
@@ -243,6 +252,21 @@ def _apt_update_first() -> Tuple[bool, str]:
         return False, f"apt-get update raised: {e}"
 
 
+def _why(r: subprocess.CompletedProcess) -> str:
+    """What went wrong, without the warnings that come before it."""
+    lines = [line.strip() for text in (r.stderr, r.stdout)
+             for line in (text or "").splitlines()
+             if line.strip() and not line.startswith(("W: ", "debconf: "))]
+    before = ""
+    for line in lines:
+        if line.startswith("dpkg: error processing "):
+            package = line.split()[4]
+            return f"{package} could not be set up: {before}"[:300].rstrip(": ")
+        before = line
+    errors = [line for line in lines if line.startswith("E: ")]
+    return (" ".join(errors) or " ".join(lines))[:300]
+
+
 def _give_up(msg: str, half: bool = False) -> None:
     global last_problem, half_installed
     last_problem, half_installed = msg, half
@@ -297,8 +321,7 @@ def _install_packages(pm: str) -> None:
             raise _Busy
         if r.returncode != 0:
             _give_up(f"The RDMA tools could not be downloaded: {pm} rc="
-                     f"{r.returncode}: "
-                     f"{(r.stderr or r.stdout or '').strip()[:300]}")
+                     f"{r.returncode}: {_why(r)}")
             return
 
     try:
@@ -332,9 +355,10 @@ def _install_packages(pm: str) -> None:
 
     if _is_locked(r):
         raise _Busy
-    said = (r.stderr or r.stdout or "").strip()
-    half = "dpkg --configure" in said or r.returncode < 0
-    _give_up(f"{pm} install rc={r.returncode}: {said[:300]}"
+    said = f"{r.stderr or ''}{r.stdout or ''}"
+    half = (r.returncode < 0 or "dpkg --configure" in said
+            or "dpkg: error processing " in said)
+    _give_up(f"{pm} install rc={r.returncode}: {_why(r)}"
              + (f" Run on this server: sudo {_REPAIR[pm]}" if half else ""), half)
 
 
@@ -377,9 +401,12 @@ def ensure_rdma_userspace_installed(turn=contextlib.nullcontext) -> None:
 
         # Idempotency — if perftest already on PATH, nothing to do.
         if _perftest_installed():
-            _log(logging.INFO,
-                 "perftest (ib_send_bw) already on PATH — skipping")
-            return
+            if not _left_half_way():
+                _log(logging.INFO,
+                     "perftest (ib_send_bw) already on PATH — skipping")
+                return
+            _log(logging.INFO, "an earlier install of the RDMA tools stopped "
+                               "half way, finishing it")
 
         # Distro detection.
         pm = _detect_package_manager()
@@ -413,7 +440,7 @@ def ensure_rdma_userspace_installed(turn=contextlib.nullcontext) -> None:
             _log(logging.INFO, "another program is installing packages, "
                                "waiting for it")
             time.sleep(15)
-            if _perftest_installed():
+            if _perftest_installed() and not _left_half_way():
                 _log(logging.INFO, "perftest was installed meanwhile")
                 return
     except TimeoutError as e:
