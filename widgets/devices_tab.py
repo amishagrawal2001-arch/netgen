@@ -10121,7 +10121,7 @@ class DevicesTab(QWidget):
                 return False, arp_status or "ARP pending"
             else:
                 logger.debug(f"Failed to get device data: {response.status_code}")
-                return False, "Database error"
+                return False, self._why_no_device_status(response.status_code)
         except requests.exceptions.Timeout as e:
             logger.debug(f"Timeout getting ARP status from database: {e}")
             return False, "Server timeout - may be overloaded"
@@ -10131,6 +10131,13 @@ class DevicesTab(QWidget):
         except Exception as e:
             logger.debug(f"Error getting ARP status from database: {e}")
             return False, f"Database error: {str(e)}"
+
+    @staticmethod
+    def _why_no_device_status(code):
+        """It said "Database error" for a device that was never applied."""
+        if code == 404:
+            return "Not on the server: select it and click Apply"
+        return f"The server did not say the status (HTTP {code})"
 
     def _check_individual_arp_resolution(self, device_info):
         """Check ARP resolution for individual IPs from database instead of direct server check."""
@@ -10250,7 +10257,7 @@ class DevicesTab(QWidget):
                 logger.debug(f"Failed to get device data: {response.status_code}")
                 return {
                     "overall_resolved": False,
-                    "overall_status": "Database error",
+                    "overall_status": self._why_no_device_status(response.status_code),
                     "ipv4_resolved": False,
                     "ipv6_resolved": False,
                     "gateway_resolved": False,

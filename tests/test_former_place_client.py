@@ -336,3 +336,13 @@ def test_bulk_edit_changes_the_gateway_that_bgp_apply_sends(env, gateway):      
     device = BGP.add(env, Gateway="10.77.0.1", **{"IPv4 Gateway": "10.77.0.1"})
     env.tab._apply_plan_to_device(device, {"IPv4 Gateway": gateway})
     assert device["Gateway"] == device["IPv4 Gateway"] == gateway
+
+
+@pytest.mark.parametrize("code, says", [
+    (404, "Not on the server: select it and click Apply"),
+    (500, "The server did not say the status (HTTP 500)")])
+def test_the_status_of_a_device_that_was_not_applied(env, monkeypatch, code, says):      # noqa: F811
+    """"Database error", after a refused Apply."""
+    device = BGP.add(env)
+    monkeypatch.setattr(requests, "get", lambda *_a, **_k: _response(code, {}))
+    assert env.tab._check_arp_resolution_sync(device) == (False, says)
