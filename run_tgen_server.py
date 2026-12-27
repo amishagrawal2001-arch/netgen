@@ -4647,6 +4647,28 @@ def _other_devices(device_id):
     return [row for row in device_db.get_all_devices(limit=None, strict=True) if row.get("device_id") != device_id]
 
 
+def _end_replaced_device(row):
+    """Force Apply: the device that has the place goes, with its containers,
+    routing table, tunnel and addresses. The VLAN stays, the new device gets
+    it. (No goodbye to its DHCP server, which can be out of reach.)"""
+    from utils.dhcp import _stop_dhcp_container
+    from utils.frr_docker import stop_frr_container
+    device_id = row.get("device_id")
+    if not device_id:
+        return
+    vxlan_utils.tear_down_the_tunnels_of(row)
+    for mode in ("client", "server"):
+        _stop_dhcp_container(device_id, mode=mode, remove=True)
+    stop_frr_container(device_id, row.get("device_name"), remove=True)
+    card, vlan = host_state.card_of(row.get("interface")), str(row.get("vlan") or "0").strip()
+    interface = vlan_interface(vlan, card) if vlan not in ("", "0") else card
+    for address, mask in ((row.get("ipv4_address"), row.get("ipv4_mask") or "24"),
+                          (row.get("ipv6_address"), row.get("ipv6_mask") or "64")):
+        if address and interface:
+            subprocess.run(["ip", "addr", "del", f"{str(address).split('/')[0]}/{mask}", "dev", interface],
+                           capture_output=True, text=True, timeout=5)
+
+
 def _give_back_card(card, row):
     """The card has its own MAC and MTU again after this device has left it.
     Returns what stays and why."""
@@ -7169,13 +7191,11 @@ def apply_device():
                     if not _stale_id:
                         continue
                     try:
-                        # Best-effort DB row delete — the container
-                        # /interface cleanup is not attempted here
-                        # (it hangs on unreachable DHCP servers per
-                        # v0.5.241 root cause; we only need the DB
-                        # slot free). If the operator wants full
-                        # cleanup they should still use Remove.
-                        vxlan_utils.tear_down_the_tunnels_of(DeviceDatabase().get_device(_stale_id) or {})
+                        # v0.5.432: with what still runs of it. Only its
+                        # row went, so its FRR went on with the same
+                        # address and router-id as the new device, and
+                        # nothing on the server knew it any more.
+                        _end_replaced_device(DeviceDatabase().get_device(_stale_id) or {})
                         _rem = DeviceDatabase().remove_device(_stale_id)
                         logging.warning(
                             "[DEVICE APPLY] force=true: DB delete for stale "
