@@ -653,11 +653,41 @@ def test_a_source_that_fits_is_used_again(server):
     assert not run.called("git clone") and server.read("opt/dpdk-build/meson.build") == "mine"
 
 
+MLX5 = "drivers/common/mlx5/linux/meson.build"
+MTCR = "lib = cc.find_library('mtcr_ul', required:false)\nif lib.found()\n"
+
+
+@pytest.mark.parametrize("links", [True, False])
+@pytest.mark.parametrize("folder,ours", [("opt/dpdk-build", True), ("srv/dpdk", False)])
+def test_mstflint_can_not_stop_the_build(server, links, folder, ours):
+    """On Ubuntu 26.04 DPDK could no longer be built once RDMA was installed:
+    mstflint's library is C++ there, and DPDK links it when it is there."""
+    server._tool(server.bin / "cc", "cat >/dev/null; " + (
+        "exit 0" if links else "echo \"undefined reference to 'operator delete(void*)'\"; exit 1"))
+    server.write(f"{folder}/meson.build", "project()")
+    (server.root / folder / "lib").mkdir()
+    server.write(f"{folder}/{MLX5}", MTCR)
+    run = server.run("--auto", "--dpdk-dir", str(server.root / folder))
+    assert_ready(server, run)
+    assert not run.called("git clone")
+    text = server.read(f"{folder}/{MLX5}")
+    if links or not ours:
+        assert text == MTCR
+    else:
+        assert text == "lib = dependency('', required: false)\nif lib.found()\n"
+        assert "without mstflint" in run.out
+    assert bool(run.called("cc ")) == ours
+    if ours:
+        assert "-lmtcr_ul" in run.called("cc ")[0]
+
+
 @pytest.mark.parametrize("said,reason", [
     ("gcc: fatal error: Killed signal terminated program cc1\n", "ran out of memory"),
     ("/tmp/cc1.s: Fatal error: can't write 12 bytes: No space left on device\n", "disk of this server is full"),
     ("../drivers/net/x/osdep.h:40:18: error: conflicting types for '__le64'\nninja: build stopped\n",
      "failed: ../drivers/net/x/osdep.h:40:18: error: conflicting types for '__le64'. The output"),
+    ("ld: libx.a(y.o): undefined reference to `operator delete(void*)'\ncollect2: error: ld returned 1 exit status\n",
+     "undefined reference to `operator delete(void*)'. The output"),
     ("something else\n", "Building DPDK failed. The output of the build shows more."),
 ])
 def test_why_dpdk_was_not_built(server, said, reason):

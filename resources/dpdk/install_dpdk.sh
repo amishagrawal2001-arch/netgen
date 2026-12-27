@@ -1175,9 +1175,27 @@ why_not_built() {
     elif grep -c 'No space left on device' "$1" >/dev/null; then
         echo "Building DPDK failed: the disk of this server is full. The build needs about 2 GB."
     else
-        line="$({ grep -E '(^|[ :])(fatal )?error: ' "$1" || true; } | sed -n 1p | cut -c1-200)"
+        line="$({ grep -E '(^|[ :])(fatal )?error: |cannot find -l|undefined reference to ' "$1" || true; } | sed -n 1p | cut -c1-200)"
         echo "Building DPDK failed${line:+: $line}. The output of the build shows more."
     fi
+}
+
+# DPDK's driver for NVIDIA cards links the library of mstflint when it is there,
+# and "Install RDMA" puts it there. Ubuntu 26.04 has it only as an archive of C++
+# parts, which can't be linked into DPDK: the build stopped at 95 %. It is left
+# out then. It serves only DPDK's "host shaper", which netgen doesn't use.
+leave_out_mtcr() {
+    local file="$DPDK_DIR/drivers/common/mlx5/linux/meson.build" out
+    # Somebody else's source is not changed.
+    [[ "$DPDK_DIR" == "$OWN_DPDK_DIR" ]] || return 0
+    grep -c "find_library('mtcr_ul', required:false)" "$file" >/dev/null 2>&1 || return 0
+    out="$(mktemp)" || return 0
+    if ! echo 'int mopen(const char *); int main(void) { return !mopen(""); }' \
+            | cc -x c - -o "$out" -lmtcr_ul >/dev/null 2>&1; then
+        sed -i.netgen "s/cc\.find_library('mtcr_ul', required:false)/dependency('', required: false)/" "$file"
+        log_info "DPDK is built without mstflint's libmtcr_ul: it is not installed or can't be linked here"
+    fi
+    rm -f "$out"
 }
 
 # Step 5: Build DPDK
@@ -1239,6 +1257,7 @@ step_build_dpdk() {
     # failed instead of just ending. Nothing is installed before all is built,
     # so a DPDK that works today stays as it is.
     _netgen_dpdk_set dpdk_built failed
+    leave_out_mtcr
     cd "$DPDK_DIR"
     log_info "Configuring DPDK build (disabling: ${meson_disable})..."
     if ! meson setup build "${meson_opts[@]}"; then
