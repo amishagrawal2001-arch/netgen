@@ -214,7 +214,8 @@ def _mellanox_phy_counters(iface: str) -> dict[str, int] | None:
     measuring DPDK bps where the kernel netdev path is blind.
 
     v0.5.432: AMD Pensando (ionic) has them under other names. Linux's own
-    counters of such a card can stay at 0 all the time.
+    counters of such a card can stay at 0 all the time. The card refreshes
+    these every 5 seconds, said as ``refresh_seconds``.
 
     Cached briefly (~500 ms) so calls from `/api/interfaces` don't
     fork an ethtool per iface per request when the GUI polls every
@@ -242,7 +243,9 @@ def _mellanox_phy_counters(iface: str) -> dict[str, int] | None:
             continue
         k, _, v = line.partition(":")
         k = k.strip()
-        k = _IONIC_PHY_CTRS.get(k, k)
+        if k in _IONIC_PHY_CTRS:
+            k = _IONIC_PHY_CTRS[k]
+            out["refresh_seconds"] = 5
         if k not in (
             "rx_packets_phy", "tx_packets_phy",
             "rx_bytes_phy", "tx_bytes_phy",
@@ -17606,6 +17609,7 @@ def get_interfaces():
             # regardless of who's driving the queues. On srv06
             # tx_packets_phy = 140 BILLION vs kernel tx_packets =
             # 3 million. Use the higher value when both are present.
+            refresh_seconds = 0
             try:
                 phy = _mellanox_phy_counters(name)
                 if phy:
@@ -17617,6 +17621,7 @@ def get_interfaces():
                         rx = phy["rx_packets_phy"]
                     if phy.get("tx_packets_phy") and phy["tx_packets_phy"] > tx:
                         tx = phy["tx_packets_phy"]
+                    refresh_seconds = phy.get("refresh_seconds", 0)
             except Exception:
                 pass
 
@@ -17690,6 +17695,8 @@ def get_interfaces():
                 "sent_bytes": sent_bytes,
                 "received_bytes": received_bytes,
                 "errors": errors,
+                # How old tx and rx can be; 0: read as they are now
+                "counters_refresh_seconds": refresh_seconds,
             })
         
         known = {row["name"] for row in interfaces}

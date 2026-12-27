@@ -273,12 +273,18 @@ stream_is("s1", "Running", 1000, 900, run=5, to=f"{B} on TG 0"); far_boot[B][1] 
 say(mute=far(), why=tip(A))
 stream_is("s1", "Running", 2000, 1900, run=5, to=f"{B} on TG 0"); ports_are(a=2000); far_boot[B][1] += 1000
 say(both=far(), clear=tip(A))
+slow.append(True); say(slow=far(), why_slow=[tip(A), tip(B, 0)])
 """, """
 far_boot = {name: [5000, 7000] for name in PORTS}
 serve(SERVERS[0], {}, far_boot)
+slow = []           # this card's counters are seconds old
+SERVERS[1].answers["/api/interfaces"] = lambda _r: [dict(
+    port(name, tx=tx, rx=rx), counters_refresh_seconds=5 if slow and name == A else 0) for name, (tx, rx) in boot.items()]
 STREAMS["TG 1 - Port: " + A][0].update(stream_id="s1", rx_port=f"TG 0 - {B}")
 write_session()
 """)
     assert out["mute"] == ["1,000", "900", DASH, DASH]
     assert out["why"] == "Not known: the card that sends does not count its packets."
     assert out["both"] == ["2,000", "1,900", "100", "100"] and out["clear"] == ""
+    assert out["slow"] == ["2,000", "1,900", DASH, DASH]
+    assert all("refreshes its counters only every few seconds" in why for why in out["why_slow"])

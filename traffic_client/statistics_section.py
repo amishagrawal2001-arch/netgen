@@ -1954,6 +1954,7 @@ class TrafficGenClientStatisticsSection():
                     # pair-loss number on BOTH halves.
                     "phy_tx": int(interface.get("tx", 0) or 0),
                     "phy_rx": int(interface.get("rx", 0) or 0),
+                    "refresh_seconds": interface.get("counters_refresh_seconds") or 0,
                     "peer_ifaces": set(),
                     "sends_to": set(),
                     # v0.5.139: per-iface cumulative loss aggregation.
@@ -3146,6 +3147,11 @@ class TrafficGenClientStatisticsSection():
             elif any(base.get("look", 0) < midway for base in bases):
                 not_known = ("Not known: the counts of these ports did not "
                              "begin together.\nClear Stats begins them again.")
+            elif any(statistics[name].get("refresh_seconds") for name in group):
+                # Compared with a card that counts live, the number jumped
+                # by what is sent in that time.
+                not_known = ("Not known: a card of the streams refreshes its counters only every few "
+                             "seconds.\nLoss % in Stream Statistics is exact.")
             elif not sent and any(statistics[name].get("sends_to") and statistics[name].get("tx")
                                   for name in group):
                 not_known = "Not known: the card that sends does not count its packets."

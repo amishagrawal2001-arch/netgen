@@ -204,5 +204,6 @@ def test_the_counters_of_an_amd_card():
 """
     with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=answer)):
         assert _mellanox_phy_counters("ens9f0") == {
-            "rx_packets_phy": 700, "tx_packets_phy": 900, "rx_bytes_phy": 70000, "tx_bytes_phy": 90000}
+            "rx_packets_phy": 700, "tx_packets_phy": 900, "rx_bytes_phy": 70000, "tx_bytes_phy": 90000,
+            "refresh_seconds": 5}
     _PHY_CTRS_CACHE.clear()
