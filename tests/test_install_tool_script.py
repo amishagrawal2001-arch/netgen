@@ -91,7 +91,8 @@ esac''',
         "useradd": "", "usermod": "",
         "python3": f'''
 case "$1" in -) exec {sys.executable} "$@";; esac
-case "$*" in *proxy) cat "$STATE/proxy" 2>/dev/null;; esac''',
+case "$*" in *proxy) cat "$STATE/proxy" 2>/dev/null;;
+  *docker-packages) cat "$STATE/docker_packages" 2>/dev/null;; esac''',
     }.items():
         server._tool(server.bin / name, body)
     server._tool(server.state / "tools/docker.io/docker",
@@ -214,6 +215,18 @@ def test_docker_on_a_fresh_server(tool):
     assert len(install) == 1 and "--no-remove" in install[0]
     assert "docker.io ca-certificates" in install[0]
     assert "Docker 28.2.2 answers." in run.out
+
+
+def test_docker_next_to_the_containerd_of_a_cluster(tool):
+    tool.set("docker_packages", "docker-ce docker-ce-cli containerd.io=2.4.3\n")
+    (tool.state / "tools/docker.io").rename(tool.state / "tools/docker-ce")
+    certificates = tool.root / "etc/ssl/certs/ca-certificates.crt"
+    certificates.parent.mkdir(parents=True)
+    certificates.write_text("they are here")
+    run = tool.run("docker")
+    assert run.rc == 0, run
+    assert run.called("apt-get install")[0].endswith(
+        " docker-ce docker-ce-cli containerd.io=2.4.3")
 
 
 def test_docker_that_is_here_is_only_started(tool):

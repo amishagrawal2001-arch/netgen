@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  PACKAGE_RUN: '52027192936'
+  PACKAGE_RUN: '52028795980'
   GH_TOKEN: ${{ github.token }}
 jobs:
   bare:
@@ -72,14 +72,20 @@ jobs:
           sudo apt-get -qq install -y containerd.io 2>&1 | tail -2; hash -r; ! command -v docker; dpkg -l containerd.io | tail -1
       - name: Install netgen
         run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out expect="Server installed"
-      - name: Docker would take away the containerd that is here
+      - name: containerd.io without the source it came from
         run: |
-          python .github/fresh_install/installs.py docker refused="containerd.io"
+          grep -rl download.docker.com /etc/apt/ | xargs -r sudo rm -v; sudo apt-get -qq update; apt-cache policy docker-ce containerd.io docker.io | cat
+          python .github/fresh_install/installs.py docker refused="docs.docker.com"
           # The script itself refuses too.
           sudo bash /opt/netgen/resources/dpdk/install_tool.sh docker && exit 1; dpkg -l containerd.io | tail -1
-      - name: As the check says, from Docker's own source
+      - name: With the source, Docker comes from there and containerd.io stays
         run: |
-          sudo apt-get -qq install -y docker-ce docker-ce-cli >/dev/null; python .github/fresh_install/installs.py table
+          sudo install -m 0755 -d /etc/apt/keyrings; sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu jammy stable" | sudo tee /etc/apt/sources.list.d/docker.list
+          # An older one, which apt would like to upgrade.
+          sudo apt-get -qq update; V=$(apt-cache madison containerd.io | awk '{print $3}' | sed -n 2p); sudo apt-get -qq install -y --allow-downgrades containerd.io=$V >/dev/null; dpkg -l containerd.io | tail -1; sleep 3
+          python -u .github/fresh_install/installs.py docker
+          dpkg -l containerd.io docker-ce ca-certificates | tail -3; test "$(dpkg-query -W -f '${Version}' containerd.io)" = "$V"
           python -u .github/fresh_install/installs.py image
       - name: Ollama, and its model can't be had
         run: |

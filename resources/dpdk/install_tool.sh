@@ -6,8 +6,8 @@
 #
 # docker: the package docker.io of Ubuntu and Debian. netgen runs every device
 #   that uses BGP, OSPF, IS-IS or DHCP in a container. Nothing is replaced or
-#   removed: a server with the containerd of Docker's own package source has to
-#   get Docker from there.
+#   removed: a server that has containerd.io of Docker's own package source gets
+#   docker-ce from there, and that containerd stays in its version.
 #
 # ollama: answers in the AI assistant without a cloud service. Its own install
 #   script also installs NVIDIA drivers, this one leaves the drivers alone. The
@@ -123,7 +123,11 @@ install_docker() {
     if command -v docker >/dev/null 2>&1; then
         log_info "Docker is on this server already."
     else
-        get_packages docker.io ca-certificates
+        local packages certificates=""
+        packages="$(python3 "$SCRIPT_DIR/install_checks.py" docker-packages 2>/dev/null || true)"
+        if [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then certificates="ca-certificates"; fi
+        # shellcheck disable=SC2086  # several names
+        get_packages ${packages:-docker.io} $certificates
     fi
     log_step "Part 2 of 2: Start"
     systemctl enable --now docker.service 2>&1 | tail -3 || \
