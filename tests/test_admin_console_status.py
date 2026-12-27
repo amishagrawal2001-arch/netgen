@@ -237,7 +237,8 @@ def tools(server, monkeypatch):
     host.answer("ldconfig", out=(
         "\tlibpcap.so.0.8 (libc6,x86-64) => "
         "/lib/x86_64-linux-gnu/libpcap.so.0.8\n"))
-    return {"have": have, "installed": installed, "states": states}
+    return {"have": have, "installed": installed, "states": states,
+            "owners": owners}
 
 
 def table(server):
@@ -343,6 +344,16 @@ def test_a_tool_whose_install_failed_is_not_present(server, tools, state):
     # Not the package dnsmasq: that starts a name server.
     assert cmd[-2:] == ["package", "dnsmasq-base"]
     assert table(server)["dnsmasq"]["install"] == ""
+
+
+def test_rdma_tools_that_are_half_installed(server, tools, monkeypatch):
+    tools["owners"]["/usr/bin/ib_send_bw"] = "perftest"
+    assert table(server)["RDMA tools"]["installed"] is True
+    tools["states"]["perftest"] = "iU "
+    row = table(server)["RDMA tools"]
+    assert (row["installed"], row["unfinished"], row["install"]) == (
+        False, True, "rdma")
+    assert "stopped half way" in row["note"]
 
 
 def test_a_package_that_waits_for_another_one_is_installed(server, tools):

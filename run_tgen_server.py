@@ -24950,7 +24950,7 @@ def _local_ollama():
 def _big_deps():
     """Rows for what is not one system package: (name, criticality, purpose,
     installed, version, note, install). "installed" is None when it is not
-    known. install: which install gets it, "" when there is nothing to do."""
+    known and "half" when its install stopped half way. install: which install gets it, "" when there is nothing to do."""
     import shutil
     found, late = _ADMIN_CHECKS.run({
         "engine": (admin_status.engine_state, _ENGINE_LIMIT),
@@ -24964,7 +24964,9 @@ def _big_deps():
     image = engine["frr_image"]
     dpdk = found["dpdk"] or {}
     vendor = dpdk.get("vendor_copy")
-    rdma = bool(shutil.which("ib_send_bw"))
+    perftest = (found["perftest"] or {}).get("perftest") or {}
+    half = bool(perftest.get("unfinished"))
+    rdma = bool(shutil.which("ib_send_bw")) and not half
     docker_here = docker or bool(shutil.which("docker"))
     ollama = found["ollama"] or {}
     ollama_here = bool(ollama or shutil.which("ollama"))
@@ -24992,8 +24994,9 @@ def _big_deps():
          if vendor and not dpdk.get("installed") else "",
          "" if dpdk.get("installed") else "dpdk"),
         ("RDMA tools", "optional", "Tests RDMA cards (bandwidth and delay).",
-         rdma, ((found["perftest"] or {}).get("perftest") or {}).get(
-             "version", "") if rdma else "", "", "" if rdma else "rdma"),
+         "half" if half else rdma,
+         perftest.get("version", "") if rdma else "",
+         perftest["note"] if half else "", "" if rdma else "rdma"),
         ("Ollama", "optional",
          "Answers in the AI assistant without a cloud service.",
          ollama_here, ollama.get("version", ""),
@@ -25033,7 +25036,8 @@ def api_admin_deps():
             "name": name, "binary": None, "purpose": purpose,
             "criticality": criticality, "since_version": "",
             # The desktop client reads "installed" as yes or no.
-            "installed": bool(present), "known": present is not None,
+            "installed": bool(present) and present != "half",
+            "unfinished": present == "half", "known": present is not None,
             "installable": False, "package": "",
             "version": version, "note": note, "install": install,
         }

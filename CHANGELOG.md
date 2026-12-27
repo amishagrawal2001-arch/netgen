@@ -18,6 +18,11 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
   "useradd: failure while writing changes to /etc/shadow". Such small tools are
   installed outside of the service now, as DPDK and Docker are, and the page
   shows the real reason when one fails.
+- **On Ubuntu 22.04 five RDMA packages stayed half installed** after the first
+  start of netgen, for the same reason ("groupadd: failure while writing changes
+  to /etc/gshadow"), unless RDMA or DPDK was installed too. They are set up
+  properly now, and a server that has this from before is repaired at the next
+  start of netgen.
 - A tool whose install stopped half way was shown as "Present". It is "Not
   finished" now, with a button that finishes it.
 - For dnsmasq only the program is installed (`dnsmasq-base`). The full package

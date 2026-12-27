@@ -165,7 +165,7 @@ def _apt_that_is_locked(times, calls):
     return fake_run
 
 
-def _start(sd, run, installed, monkeypatch):
+def _start(sd, run, installed, monkeypatch, half=None):
     naps, turns = [], []
 
     @contextlib.contextmanager
@@ -184,6 +184,7 @@ def _start(sd, run, installed, monkeypatch):
     monkeypatch.setattr(sd, "_file_log", lambda _line: None)
     monkeypatch.setattr(sd, "_detect_package_manager", lambda: "apt")
     monkeypatch.setattr(sd, "_perftest_installed", lambda: installed())
+    monkeypatch.setattr(sd.host_packages, "unfinished", half or (lambda _names: set()))
     monkeypatch.setattr(sd.subprocess, "run", run)
     monkeypatch.setattr(sd.os, "geteuid", lambda: 0)
     sd.ensure_rdma_userspace_installed(turn=turn)
@@ -226,6 +227,44 @@ def test_the_command_that_gives_all_rights(monkeypatch):
         "--"]
     monkeypatch.setattr(sc.os, "geteuid", lambda: 1000)
     assert sc.outside_of_the_service("x y") == []
+
+
+def test_what_an_older_netgen_left_half_way_is_finished(monkeypatch):
+    """Ubuntu 22.04: ib_send_bw was there, five packages were half installed,
+    and netgen left them like that at every start."""
+    sd, calls = _fresh_module(), []
+    _start(sd, _apt_that_is_locked(0, calls), lambda: True, monkeypatch,
+           half=lambda names: {"libibverbs1"} & set(names) if len(calls) < 3 else set())
+    assert [c[1] for c in calls] == ["update", "install", "install"]
+    assert sd.last_problem == ""
+    sd, calls = _fresh_module(), []
+    _start(sd, _apt_that_is_locked(0, calls), lambda: True, monkeypatch)
+    assert calls == []
+
+
+WARNINGS = ("W: chown to _apt:root of directory /var/cache/apt/archives/partial "
+            "failed - SetupAPTPartialDirectory (1: Operation not permitted)\n" * 4)
+
+
+@pytest.mark.parametrize("said, why, half", [
+    (WARNINGS + "E: Unable to locate package perftest\n",
+     "apt install rc=100: E: Unable to locate package perftest", False),
+    (WARNINGS + "useradd: failure while writing changes to /etc/shadow\n"
+     "dpkg: error processing package tss (--configure):\n subprocess failed\n"
+     "E: Sub-process /usr/bin/dpkg returned an error code (1)\n",
+     "apt install rc=100: tss could not be set up: useradd: failure while "
+     "writing changes to /etc/shadow Run on this server: sudo dpkg "
+     "--configure -a", True)])
+def test_the_reason_is_not_lost_behind_warnings(monkeypatch, said, why, half):
+    """The log ended in the middle of the second warning."""
+    sd = _fresh_module()
+
+    def run(cmd, **_kwargs):
+        fails = cmd[1] == "install" and "--download-only" not in cmd
+        return subprocess.CompletedProcess(cmd, 100 if fails else 0, "Reading\n",
+                                           said if fails else "")
+    _start(sd, run, lambda: False, monkeypatch)
+    assert (sd.last_problem, sd.half_installed) == (why, half)
 
 
 def test_it_does_not_wait_for_ever(monkeypatch):
@@ -295,6 +334,7 @@ def test_already_installed_short_circuits_without_apt():
         )
 
     with patch.object(sd, "_perftest_installed", return_value=True), \
+         patch.object(sd, "_left_half_way", return_value=False), \
          patch("subprocess.run", side_effect=fake_run):
         sd.ensure_rdma_userspace_installed()
 

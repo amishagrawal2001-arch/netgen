@@ -35,6 +35,11 @@ def _installed(names):
     return found, unfinished
 
 
+def unfinished(names):
+    """Those of `names` whose install stopped half way."""
+    return _installed(names)[1]
+
+
 def _library_file(needle):
     try:
         listed = subprocess.run(["ldconfig", "-p"], capture_output=True,
