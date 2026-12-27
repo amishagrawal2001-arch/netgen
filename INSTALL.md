@@ -128,11 +128,17 @@ First launch → activate the license (see [above](#license-activation)) → **S
 
 Before you upgrade, look at the login settings: `systemctl cat netgen-server` and the files it names. An empty `NETGEN_AUTH_TOKEN=` used to mean "no login", and `$(openssl ...)` in the systemd file was never a secret token. The server now refuses every call until the line has a real token (see [Auth](#auth-optional)) or is removed.
 
-From the admin console: **Tools → Upgrade Wheel** → drag the new `.whl` in. Server restarts itself when pip is done. From a shell on the server:
+Once netgen is installed, the wheel of the new version (`ostg_trafficgen-<new-version>-py3-none-any.whl` from the release) is all a server needs. There are three ways, and all do the same:
+
+- in the client: **Help → Install / Upgrade Server…**, tab **Upgrade running server**
+- in the admin console: **Upgrade netgen**
+- in a shell on the server:
 
 ```bash
-sudo netgen-upgrade /path/to/ostg_trafficgen-<new-version>-py3-none-any.whl
+sudo /opt/netgen-server/bin/netgen-upgrade /path/to/ostg_trafficgen-<new-version>-py3-none-any.whl
 ```
+
+It takes about a minute. Devices, streams and settings stay; running traffic stops. DPDK's programs are built again when the new version has other sources for them. The server needs internet only when the new version needs other Python packages. If the new version can't be installed or doesn't start, the version before comes back, and the last lines say why. The whole log is `/var/log/netgen-upgrade.log`.
 
 ---
 
