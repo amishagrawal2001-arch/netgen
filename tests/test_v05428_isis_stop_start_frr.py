@@ -2964,6 +2964,8 @@ def test_device_start_names_a_protocol_it_could_not_restore(rig, quiet_host):
 def test_device_start_names_bgp_and_ospf_too(rig, quiet_host, container, bgp, ospf, errors):
     """Both answer False when FRR refuses; it was taken for a success."""
     import docker.errors
+    from utils.ospf import pop_ospf_error
+    pop_ospf_error()        # of an earlier test: the real function does it, not the one below
     rig.add_device(bgp_config=_bgp_config(), ospf_config={"area_id": "0.0.0.0"})
     rig.configure()
     if container == "created":

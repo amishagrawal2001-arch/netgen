@@ -69,3 +69,27 @@ def test_a_port_that_can_not_be_made_is_not_used(linux, caplog):
 def test_without_any_vlan(linux, monkeypatch):
     monkeypatch.setattr(gen, "_VLAN_CONFIG", "/not/there")
     assert gen._ensure_vlan_rx_visible("ens2f0", 100) == "ens2f0.100"
+
+
+def test_a_restart_during_a_stream_leaves_nothing(linux, tmp_path, monkeypatch):
+    """The server ended while it received. Its port counted as the operator's
+    then: it stayed, and no device could have that VLAN on that card."""
+    monkeypatch.setattr(gen, "_NET", str(tmp_path / "net"))
+    for name, alias in (("ens2f0", ""), ("ens2f0.77", ""), ("ens2f0.78", "uplink of the lab")):
+        (tmp_path / "net" / name).mkdir(parents=True)
+        (tmp_path / "net" / name / "ifalias").write_text(alias)
+    assert gen._ensure_vlan_rx_visible("ens2f0", 77) == "ens2f0.77"
+    mark, = [cmd for cmd in linux.asked if " alias " in cmd]
+    assert mark == "set dev ens2f0.77 alias netgen receiver"
+    (tmp_path / "net" / "ens2f0.77" / "ifalias").write_text("netgen receiver\n")
+    linux.ports.add("ens2f0.78")
+
+    gen._VLAN_SUBIF_REFS.clear()                                        # the next server
+    assert gen._ensure_vlan_rx_visible("ens2f0", 77) == "ens2f0.77"     # a stream came before the cleanup
+    assert gen._ensure_vlan_rx_visible("ens2f0", 78) == "ens2f0.78"
+    gen._release_vlan_subif("ens2f0.77")
+    gen._release_vlan_subif("ens2f0.78")
+    assert "ens2f0.77" not in linux.ports and "ens2f0.78" in linux.ports
+    linux.ports.add("ens2f0.77")
+    assert gen.remove_left_receiver_vlans() == ["ens2f0.77"]
+    assert "ens2f0.77" not in linux.ports and "ens2f0.78" in linux.ports

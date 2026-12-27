@@ -25,6 +25,8 @@ from collections import Counter, defaultdict
 import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
 from multithreaded_traffic_gen import (
+    _vlan_port_of,
+    is_receiver_vlan,
     StreamTracker, _build_rx_selector_for_stream, generate_packets, on_stream_stopped,
     start_rx_counter, stream_tracker)
 from utils.device_manager import DeviceManager
@@ -259,6 +261,20 @@ def _mellanox_phy_counters(iface: str) -> dict[str, int] | None:
         return None
     _PHY_CTRS_CACHE[iface] = (now, out)
     return out
+
+
+def _why_no_vlan(card, vlan, error):
+    """Linux has one VLAN of a number on a card, whatever its name is. It only
+    said "VLAN device already exists"."""
+    try:
+        there = _vlan_port_of(card, vlan)
+    except (TypeError, ValueError):
+        there = None
+    if not there:
+        return error
+    if is_receiver_vlan(there):
+        return "a running stream is received on that VLAN. Stop the stream and apply again"
+    return f"the server has it already as {there}. Choose another VLAN, or remove that one on the server"
 
 
 def _strict_true(value):
@@ -1608,7 +1624,7 @@ def _cards_with_dpdk():
                 "name": names[0], "status": "DPDK", "dpdk": True, "pci": pci,
                 "operstate": "unknown", "mtu": 0, "speed": 0,
                 "ip_addresses": [], "mac_address": "", "tx": 0, "rx": 0,
-                "sent_bytes": 0, "received_bytes": 0, "errors": 0,
+                "sent_bytes": 0, "received_bytes": 0, "errors": 0, "counters_refresh_seconds": 0,
             })
     return rows
 
@@ -7910,9 +7926,12 @@ def apply_device():
                 _VLAN_NAME_LOCK.release()
 
         # Never go on with the VLAN of another card: that is another device's.
-        of_another = bool(vlan_error) and _iface_parent(iface_name_for_commands) not in (None, "", interface_normalized)
-        if vlan_error and (of_another or moves and not former_place.is_there(iface_name_for_commands)):
-            reason = f"VLAN {vlan} could not be created on {interface_normalized}: {vlan_error}"
+        # And not without one: "Applied", but every step after it failed.
+        if vlan_error and (
+                former_place.is_there(iface_name_for_commands) is False
+                or _iface_parent(iface_name_for_commands) not in (None, "", interface_normalized)):
+            reason = (f"VLAN {vlan} could not be created on {interface_normalized}: "
+                      f"{_why_no_vlan(interface_normalized, vlan, vlan_error)}")
             if moves:
                 return _stays_where_it_was(reason)
             logging.error(f"[DEVICE APPLY] {device_name} ({device_id}): {reason}")
@@ -17570,7 +17589,8 @@ def get_interfaces():
                 # interface.
                 name.startswith('vrf-') or
                 is_vxlan_bridge or  # Skip VXLAN bridges on host (they come from containers)
-                is_vxlan_interface):  # Skip VXLAN interfaces on host (they come from containers)
+                is_vxlan_interface or  # Skip VXLAN interfaces on host (they come from containers)
+                "." in name and is_receiver_vlan(name)):  # There only while a stream is received
                 continue
                 
             is_up = stats.isup
@@ -33678,6 +33698,15 @@ def main(argv=None):
             logging.info("[STARTUP CLEANUP] Orphan tx_worker sweep complete")
     except Exception as e:
         logging.warning(f"[STARTUP CLEANUP] Orphan tx_worker sweep failed: {e}")
+
+    # VLANs that a stream was received on when the server before this one ended.
+    try:
+        from multithreaded_traffic_gen import remove_left_receiver_vlans
+        _left = remove_left_receiver_vlans()
+        if _left:
+            logging.info(f"[STARTUP CLEANUP] Removed what a receiver left: {', '.join(_left)}")
+    except Exception as e:
+        logging.warning(f"[STARTUP CLEANUP] The VLANs of receivers were not removed: {e}")
 
     # v0.5.247 (audit U orphan-container-reap): sweep DHCP containers
     # whose device_id no longer exists in the DB. Pre-v0.5.241, hung

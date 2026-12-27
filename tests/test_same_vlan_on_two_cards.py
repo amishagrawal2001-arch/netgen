@@ -244,6 +244,35 @@ def test_the_vlan_of_another_card_is_never_taken(lab, monkeypatch):
     assert lab.kernel.links[FIRST] == before and SECOND not in lab.kernel.links
 
 
+@pytest.mark.parametrize("receiver", [True, False])
+def test_a_vlan_that_the_card_has_under_another_name(lab, monkeypatch, tmp_path, receiver):
+    """"Applied with Warnings: Cannot find device vlan30", and nothing worked."""
+    import multithreaded_traffic_gen as gen
+    lab.kernel.run(["ip", "link", "add", "link", "ens2f0", "name", "ens2f0.30", "type", "vlan", "id", "30"])
+    (tmp_path / "config").write_text("VLAN Dev name    | VLAN ID\nens2f0.30       | 30  | ens2f0\n")
+    monkeypatch.setattr(gen, "_VLAN_CONFIG", str(tmp_path / "config"))
+    if receiver:
+        (tmp_path / "ens2f0.30").mkdir()
+        (tmp_path / "ens2f0.30" / "ifalias").write_text("netgen receiver\n")
+    monkeypatch.setattr(gen, "_NET", str(tmp_path))
+    answer = lab.srv.app.test_client().post("/api/device/apply", json=body(D1))
+    assert answer.status_code == 400
+    assert answer.get_json()["error"] == "VLAN 30 could not be created on ens2f0: " + (
+        "a running stream is received on that VLAN. Stop the stream and apply again." if receiver else
+        "the server has it already as ens2f0.30. Choose another VLAN, or remove that one on the server.")
+    assert FIRST not in lab.kernel.links and "ens2f0.30" in lab.kernel.links
+
+
+def test_the_vlan_of_a_receiver_is_not_offered_as_a_port(lab, monkeypatch):
+    """The user could put a device on it, and it goes with the stream."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(lab.srv.psutil, "net_if_stats", lambda: {
+        name: SimpleNamespace(isup=True, mtu=1500, speed=100) for name in ("ens2f0", "ens2f0.30", "ens2f0.40")})
+    monkeypatch.setattr(lab.srv, "is_receiver_vlan", lambda name: name == "ens2f0.30")
+    shown = lab.srv.app.test_client().get("/api/interfaces").get_json()
+    assert {"ens2f0", "ens2f0.40"} <= {one["name"] for one in shown} and "ens2f0.30" not in str(shown)
+
+
 @pytest.mark.parametrize("again", [D1, D2])
 def test_a_second_apply_changes_nothing(lab, again):
     """The one of the second device ended with "VLAN interface vlan30 exists

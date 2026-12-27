@@ -1716,6 +1716,32 @@ _VLAN_SUBIF_EXISTING: set = set()
 
 
 _VLAN_CONFIG = "/proc/net/vlan/config"
+_NET = "/sys/class/net"
+# v0.5.432: the mark on a port that the receiver made. What is above is lost
+# with a restart of the server. The port then counted as the operator's: it
+# stayed for good, and no device could have that VLAN on that card.
+_RECEIVER_ALIAS = "netgen receiver"
+
+
+def is_receiver_vlan(name: str) -> bool:
+    try:
+        with open(f"{_NET}/{name}/ifalias") as alias:
+            return alias.read().strip() == _RECEIVER_ALIAS
+    except OSError:
+        return False
+
+
+def remove_left_receiver_vlans() -> list:
+    """At the start of the server, when nothing is received yet."""
+    import os, subprocess
+    try:
+        left = [name for name in sorted(os.listdir(_NET)) if is_receiver_vlan(name)]
+    except OSError:
+        return []
+    for name in left:
+        subprocess.run(["ip", "link", "delete", name], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    return left
 
 
 def _vlan_port_of(card: str, vlan_id: int) -> str | None:
@@ -1760,6 +1786,8 @@ def _ensure_vlan_rx_visible(rx_iface: str, vlan_id: int) -> str | None:
                 logging.warning(f"[RX] no port for VLAN {vlan_id} of {rx_iface}, so the receiver "
                                 f"looks at {rx_iface} itself: {(made.stderr or '').strip()}")
                 return None
+            subprocess.run(["ip", "link", "set", "dev", sub, "alias", _RECEIVER_ALIAS],
+                           check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["ip", "link", "set", sub, "up"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         with _VLAN_SUBIF_LOCK:
             _first_sight = sub not in _VLAN_SUBIF_REFS
@@ -1771,7 +1799,7 @@ def _ensure_vlan_rx_visible(rx_iface: str, vlan_id: int) -> str | None:
             # WILL see rc=0 from `ip link show` (because we created
             # it on the first ensure), and that must NOT be
             # interpreted as "operator owns it".
-            if already_existed and _first_sight:
+            if already_existed and _first_sight and not is_receiver_vlan(sub):
                 _VLAN_SUBIF_EXISTING.add(sub)
         logging.debug(f"[VLAN-subif] {sub} refcount={new_count} after ensure (first_sight={_first_sight}, pre-existing={already_existed})")
         return sub
