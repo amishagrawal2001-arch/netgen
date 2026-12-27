@@ -1,0 +1,86 @@
+# A trial on machines that are new for every run. Not part of a release.
+name: ubuntu-26-04-check
+on:
+  push:
+    branches: ['claude/ubuntu-26-04-check']
+permissions:
+  contents: read
+  actions: read
+env:
+  PACKAGE_RUN: '52059230602'
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  stock:
+    name: Stock Ubuntu Server 26.04, all of it
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: |
+          gh run download "$PACKAGE_RUN" -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
+          echo "SSH=ssh -i $HOME/key -p 2222 root@localhost" >> "$GITHUB_ENV"
+      - name: The server
+        run: bash .github/fresh_install/vm.sh 26.04
+      - name: Install netgen with DPDK, in the client's window
+        run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out dpdk port=2222 minutes=50 expect="Server installed"
+      - run: python .github/fresh_install/installs.py table; $SSH 'tail -n 25 /var/log/netgen-install-dpdk.log; systemctl is-active netgen-server'
+      - name: Docker and the image for the protocols
+        run: python -u .github/fresh_install/installs.py docker; python -u .github/fresh_install/installs.py image
+      - name: The kernel module for the protocols
+        run: $SSH 'modprobe vrf || { apt-get -qq update; DEBIAN_FRONTEND=noninteractive apt-get -qq install -y linux-modules-extra-$(uname -r) | tail -2; modprobe vrf; }; lsmod | grep vrf'
+      - name: BGP, OSPF and IS-IS between two devices
+        run: python -u .github/fresh_install/works.py protocols 2222
+      - name: Traffic with Scapy
+        run: python -u .github/fresh_install/works.py scapy 2222
+        if: always()
+      - name: RDMA tools, then once more
+        run: python -u .github/fresh_install/installs.py rdma; python -u .github/fresh_install/installs.py rdma reinstall
+        if: always()
+      - name: Traffic with DPDK
+        run: python -u .github/fresh_install/works.py dpdk 2222 igb
+        if: always()
+      - name: After a restart of the server
+        run: |
+          $SSH 'systemctl reboot' || true; sleep 20; for i in $(seq 60); do curl -sf -m 3 http://localhost:5050/api/health && break; sleep 3; done; echo
+          $SSH 'uptime; systemctl is-active netgen-server docker; cat /proc/cmdline; grep -E "HugePages_(Total|Free)" /proc/meminfo; systemctl --failed --no-legend | cat'
+          python .github/fresh_install/installs.py table; python -u .github/fresh_install/works.py protocols 2222; python -u .github/fresh_install/works.py dpdk 2222 igb
+        if: always()
+      - run: $SSH 'tail -n 60 /tmp/netgen_install_*.log /var/log/netgen-install.log; journalctl -u netgen-server -o cat | grep -iE "error|traceback|warn" | sort | uniq -c | sort -rn | head -40'; sudo tail -5 $HOME/vm/console.txt
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: stock, path: out, retention-days: 7}
+  console:
+    name: Installs of the console, ubuntu-26.04
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: gh run download "$PACKAGE_RUN" -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
+      - run: bash .github/fresh_install/prepare.sh nodocker
+      - name: Install netgen
+        run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out expect="Server installed"
+      - run: python .github/fresh_install/installs.py table
+      - name: Docker
+        run: python -u .github/fresh_install/installs.py docker
+      - name: The image for the protocols
+        run: python -u .github/fresh_install/installs.py image
+      - name: Ollama
+        run: |
+          python -u .github/fresh_install/installs.py ollama
+          curl -s http://127.0.0.1:11434/api/generate -d '{"model": "llama3.2", "prompt": "Answer with one word: the capital of France?", "stream": false, "options": {"num_predict": 8}}' | cut -c1-200
+        if: always()
+      - name: RDMA tools, then once more
+        run: python -u .github/fresh_install/installs.py rdma; sudo rm /usr/bin/ib_send_bw; python -u .github/fresh_install/installs.py rdma reinstall; ls -l /usr/bin/ib_send_bw
+        if: always()
+      - name: DPDK, then built once more
+        run: python -u .github/fresh_install/installs.py dpdk | tail -70; python -u .github/fresh_install/installs.py dpdk reinstall | tail -40
+        if: always()
+      - run: sudo tail -n 50 /tmp/netgen_install_*.log; sudo journalctl -u netgen-server -o cat | grep -iE "error|traceback" | head -20 || true
+        if: failure()
+      - run: bash .github/fresh_install/state.sh
+        if: always()
