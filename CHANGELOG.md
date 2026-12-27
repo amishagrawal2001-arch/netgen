@@ -4,6 +4,12 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+## [0.5.430] - 2026-12-27
+
+Ubuntu 26.04, an install button for every missing tool, and wheel upgrades
+that end with a server that runs. Client and server belong together: upgrade
+both.
+
 ### Added
 
 - **netgen can be installed on Ubuntu 26.04**, with DPDK, RDMA, Docker, the
@@ -25,7 +31,6 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
   another version or removed, and a working opensm is left alone.
 - **The network cards have a Link column**: up with its speed, or down with
   the reason, such as "no cable" or "turned off".
-
 - **A wheel upgrade brings the version before back** when the new one can't
   be installed or doesn't start, and says why, in the client, in the admin
   console and as the last line of `netgen-upgrade`:
