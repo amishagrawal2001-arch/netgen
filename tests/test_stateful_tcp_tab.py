@@ -276,7 +276,7 @@ def test_dialog_rejects_invalid_dst_ip(open_dialog, monkeypatch):
     assert warnings, "expected a QMessageBox.warning to be raised"
 
 
-def test_dialog_rejects_server_tls_without_cert_and_key(open_dialog, monkeypatch):
+def test_dialog_rejects_server_tls_with_half_a_certificate(open_dialog, monkeypatch):
     dlg, _ = open_dialog
     warnings: List[Any] = []
     monkeypatch.setattr(
@@ -285,7 +285,8 @@ def test_dialog_rejects_server_tls_without_cert_and_key(open_dialog, monkeypatch
     )
     dlg._role_server.setChecked(True)
     dlg._tls_check.setChecked(True)
-    # Cert + key both blank → reject.
+    # v0.5.432: both blank is fine, the server then makes its own.
+    dlg._tls_cert.setText("/etc/ssl/test/cert.pem")
     dlg._on_accept()
     assert dlg.accepted_payload() is None
     assert warnings

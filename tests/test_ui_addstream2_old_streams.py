@@ -97,6 +97,6 @@ got = [seen()]
 def one(d): d.dpdk_tx_cores_combo.setCurrentText("2"); d.dpdk_tx_cores_combo.setCurrentText("1")
 closed = edit("dpdk", one); say(closed=closed, stored=model("dpdk")["dpdk_tx_cores"], got=got + [seen()])
 """, old(["dpdk"]))
-    assert out["got"] == [["3", ["Automatic", "1", "2", "3", "4", "8", "12", "16"]],
-                          ["1", ["Automatic", "1", "2", "4", "8", "12", "16"]]]
+    assert out["got"] == [["3", ["Automatic", "1", "2", "3", "4", "8", "12", "16", "24", "32"]],
+                          ["1", ["Automatic", "1", "2", "4", "8", "12", "16", "24", "32"]]]
     assert out["closed"] and out["stored"] == 1

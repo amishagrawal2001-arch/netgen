@@ -771,6 +771,11 @@ def _isis_loopback_lines(isis_config: Dict[str, Any], device_data: Any) -> List[
     return ["interface lo", *lines, "exit"] if lines else []
 
 
+# FRR tells its neighbors about a change at most every 30 s: route pools that
+# were announced or withdrawn came that late.
+LSP_AT_ONCE = "lsp-gen-interval 2"
+
+
 def isis_network_line(isis_config: Dict[str, Any]) -> str:
     """Point-to-point, as always, unless "broadcast" was chosen: a router whose
     interface is a LAN ignores the hellos of a point-to-point one."""
@@ -1290,6 +1295,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
             # function via `_vrf_suffix` (FF2 fail-closed).
             f"router isis CORE{_vrf_suffix}",
             f"is-type {frr_level}",
+            LSP_AT_ONCE,
             *_stale_net_lines,
             f"net {area_id}",
             *_isis_no_redistribute_lines(isis_config, device_data),
@@ -1560,6 +1566,7 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
             "configure terminal",
             f"router isis CORE{_vrf_suffix}",
             f"is-type {frr_level}",
+            LSP_AT_ONCE,
             f"net {area_id}",
             *_isis_no_redistribute_lines(isis_config, device_data),
             "exit",

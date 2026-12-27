@@ -193,6 +193,8 @@ class FakeFrr:
         if line == "exit":
             self._node = "config"
             return True, ""
+        if w[0] == "lsp-gen-interval" and len(w) == 2 and w[1].isdigit():
+            return True, ""
         if w[0] == "is-type":
             self.routers[self._cur]["is-type"] = w[1]
             return True, ""

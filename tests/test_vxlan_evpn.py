@@ -696,7 +696,7 @@ def test_a_vlan_that_an_older_version_took_gets_free(host, mac, address, given_b
         vxlan.tear_down_vxlan_interface("d1", TUNNEL, **host.where)
     else:
         make(host, TUNNEL, **host.where)
-        assert f"ip link set svi5000 addr {SVI_MAC}" in ran(host)
+        assert f"ip link set svi5000 addr {vxlan._bridge_mac(5000, 'c', 100)}" in ran(host)
     assert ("ip addr del 10.0.19.136/24 dev vlan100" in ran(host)) is given_back
     said = [line for lines in host.vtysh for line in lines]
     assert ("interface vlan100" in said) is given_back
