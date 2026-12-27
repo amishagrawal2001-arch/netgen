@@ -225,7 +225,7 @@ select("s1"); w.copy_selected_stream(); left("TG 0 - ens1f0np0", "TG 0 - ens1f1n
 w.paste_stream_to_interface(); pump(.2); say(state=state(), boxes=BOXES)
 """, """
 STREAMS["TG 0 - Port: ens1f0np0"] = [stream("s1", "web_1", "TG 1 - Port: ens2f0np0",
-    src=mac(0, "ens1f0np0"), dst=mac(1, "ens2f0np0"))]; write_session()
+    src=mac(0, "ens1f0np0"), dst=mac(1, "ens2f0np0"), flow_tracking_enabled=True)]; write_session()
 """)
     assert out["state"] == {
         "TG 0 - ens1f0np0": [["web_1", "TG 1 - ens2f0np0", True, A(0), B(2)],

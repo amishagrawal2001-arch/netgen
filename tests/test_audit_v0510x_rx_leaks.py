@@ -46,12 +46,12 @@ def test_auto_start_runs_after_duplicate_id_check():
     """The rx_worker spawn must come AFTER the dup-by-stream_id
     check, so a duplicate-skip doesn't leak a registered rx_worker."""
     auto_start_pos = _SERVER_SRC.find(
-        "_maybe_start_dpdk_rx_for_stream(\n                stream_id=stream_id"
+        "_rx_outcome = _start_receiver(stream_data, rx_interface, engine)"
     )
     dup_id_check_pos = _SERVER_SRC.find(
         "existing = stream_tracker.find_stream_by_id(interface_name, stream_id)"
     )
-    assert auto_start_pos > 0, "_maybe_start call not found"
+    assert auto_start_pos > 0, "_start_receiver call not found"
     assert dup_id_check_pos > 0, "dup-by-id check not found"
     assert auto_start_pos > dup_id_check_pos, (
         "rx_worker auto-spawn must come AFTER the duplicate-by-id "
@@ -64,7 +64,7 @@ def test_auto_start_runs_after_duplicate_name_check():
     """Same for the dup-by-name check, which can also short-circuit
     via `continue`."""
     auto_start_pos = _SERVER_SRC.find(
-        "_maybe_start_dpdk_rx_for_stream(\n                stream_id=stream_id"
+        "_rx_outcome = _start_receiver(stream_data, rx_interface, engine)"
     )
     dup_name_check_pos = _SERVER_SRC.find(
         "stream_tracker.find_streams_by_name(\n                interface_name"
@@ -81,7 +81,7 @@ def test_no_receiver_for_an_rdma_stream():
     captures nothing relevant) and could confuse the stats fold.
     Where it is received is decided before that."""
     auto_start_pos = _SERVER_SRC.find(
-        "_maybe_start_dpdk_rx_for_stream(\n                stream_id=stream_id"
+        "_rx_outcome = _start_receiver(stream_data, rx_interface, engine)"
     )
     receiver_pos = _SERVER_SRC.find(
         "_engine_or_refusal(stream_data, interface_name, stream_name)"

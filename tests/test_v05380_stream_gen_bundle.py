@@ -292,7 +292,7 @@ def test_t5_on_stream_stopped_waits_on_event():
     src = _read("multithreaded_traffic_gen.py")
     _idx = src.index("def on_stream_stopped(interface, stream_id")
     body = src[_idx:_idx + 5000]
-    assert "_drained_evt.wait(timeout=5.0)" in body
+    assert "_drained_evt.wait(timeout=_most)" in body
     # Fallback branch preserves the pre-v0.5.380 sleep for rows
     # missing the event (upgrade compat)
     assert "time.sleep(2)" in body
@@ -304,7 +304,7 @@ def test_t5_timeout_bounds_the_wait():
     src = _read("multithreaded_traffic_gen.py")
     _idx = src.index("v0.5.380 (audit stream-gen T5): coordinate RX drain")
     body = src[_idx:_idx + 3000]
-    assert "timeout=5.0" in body
+    assert "_most = 10.0 if _far else 5.0" in body
     # Timeout message so operators see when the wait bailed
     assert "RX drain timeout" in body
 
