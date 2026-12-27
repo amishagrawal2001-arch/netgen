@@ -21,7 +21,8 @@ container image), including the exact answers:
 * with a static default route in the VRF (the gateway of the device),
   ``redistribute static`` starts a timer in ospfd that "no router ospf" leaves
   behind: signal 11, also after "no redistribute static". Only ``no
-  default-information originate`` after ``... originate always`` stops it.
+  default-information originate`` after ``... originate always`` stops it, and
+  the neighbors see that default route unless a route-map denies it.
   ospf6d has no such timer.
 """
 from __future__ import annotations
@@ -85,6 +86,7 @@ class FakeFrr:
         self.running_config_result = None
         self.saved = None
         self.neighbors = {"IPv4": 0, "IPv6": 0}
+        self.denying = set()    # route-maps that permit nothing
         self.timers = set()     # the "router ospf" lines that ospfd would crash with
         self._lock = threading.Lock()
         self.ifaces["lo"] = [
@@ -183,6 +185,8 @@ class FakeFrr:
                 self.route_maps.pop(b[1], None)
             else:
                 self._node, self._cur = "map", b[1]
+                if b[2:3] == ["deny"]:
+                    self.denying.add(b[1])
                 self.route_maps.setdefault(b[1], [])
         elif b[1:2] == ["prefix-list"]:
             if no:
@@ -233,10 +237,10 @@ class FakeFrr:
             elif not have:
                 lines.append(body)
             return ""
-        if v4 and body in ("default-information originate", "default-information originate always"):
+        if v4 and w[no:no + 2] == ["default-information", "originate"]:
             if no:
                 self.timers.discard(self._cur)
-            elif any(self.area("IPv4", name) for name in self.ifaces):
+            elif w[-2:-1] != ["route-map"] or w[-1] not in self.denying:
                 return "% a neighbor was sent a default route"
             return ""
         if v4 and line.startswith("redistribute static"):

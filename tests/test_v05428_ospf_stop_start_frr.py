@@ -264,6 +264,25 @@ def test_stop_and_start_are_repeatable(rig):
     assert rig.frr.refusals() == []
 
 
+def test_stop_tells_the_neighbors_and_ospfd_survives(rig):
+    """v0.5.432: ospfd crashed at a Stop after route pools were advertised. And
+    the neighbors lose the routes at once only while OSPF is on the interface."""
+    add_pools(rig, p4="198.51.100.0/24")
+    assert rig.configure(only("IPv4", **FULL, route_pools={"IPv4": ["p4"]})).status_code == 200
+    join_threads()
+    assert rig.frr.timers == {V4}                # ospfd would crash at "no router ospf"
+    area = next(line for line in rig.frr.ifaces["ngt0"] if line.startswith("ip ospf area "))
+    del rig.frr.sessions[:]
+    assert rig.toggle("stop").status_code == 200
+    sent = rig.frr.sent()
+    order = [sent.index(line) for line in (
+        "route-map NETGEN-NONE deny 10", V4, "default-information originate always route-map NETGEN-NONE",
+        "no default-information originate", f"no {V4}", "no route-map NETGEN-NONE",
+        f"no {area}")]
+    assert order == sorted(order) and rig.frr.timers == set() and rig.frr.refusals() == []
+    assert "NETGEN-NONE" not in rig.frr.running_config()
+
+
 def _status(rig):
     row = rig.row()
     return {k: v for k, v in row.items() if "ospf" in k or k == "status"}
