@@ -22,10 +22,13 @@ Runs with the Python of the server, without any package: 3.8 and newer.
 """
 import concurrent.futures
 import glob
+import http.client
+import itertools
 import json
 import os
 import re
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -255,15 +258,68 @@ def sites_that_answer(sites, seconds=6):
         return set(good)
 
 
+def _connect(address, timeout, source_address=None):
+    """A connection to (host, port), IPv4 and IPv6 in turns, as apt does it.
+
+    Python alone tries every IPv6 address first, each for the whole time: on a
+    server whose IPv6 leads nowhere one file took minutes."""
+    found = socket.getaddrinfo(*address, type=socket.SOCK_STREAM)
+    turns = itertools.chain(*itertools.zip_longest(
+        [f for f in found if f[0] == socket.AF_INET],
+        [f for f in found if f[0] != socket.AF_INET]))
+    until = time.monotonic() + timeout
+    failed = OSError(f"{address[0]} has no address")
+    for kind, how, proto, _, where in filter(None, turns):
+        left = until - time.monotonic()
+        if left <= 0:
+            break
+        s = None
+        try:
+            s = socket.socket(kind, how, proto)
+            s.settimeout(min(3, left))
+            s.connect(where)
+            s.settimeout(timeout)
+            return s
+        except OSError as exc:
+            failed = exc
+            if s:
+                s.close()
+    raise failed
+
+
+def _connecting(kind):
+    """The class of http.client, with connections made by _connect."""
+    def make(host, **settings):
+        connection = kind(host, **settings)
+        connection._create_connection = _connect
+        return connection
+    return make
+
+
+class _Http(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_connecting(http.client.HTTPConnection), req)
+
+
+class _Https(urllib.request.HTTPSHandler):
+    def __init__(self, context):
+        super().__init__(context=context)
+        self.context = context
+
+    def https_open(self, req):
+        return self.do_open(_connecting(http.client.HTTPSConnection), req,
+                            context=self.context)
+
+
 def _open(url, first_byte_only, timeout=8):
     proxy = _apt_proxy_cached()
-    handlers = [urllib.request.ProxyHandler(
-        {"http": proxy, "https": proxy} if proxy else {})]
     # A Python that came with netgen may not know where Ubuntu keeps these.
     bundle = "/etc/ssl/certs/ca-certificates.crt"
-    if os.path.isfile(bundle):
-        handlers.append(urllib.request.HTTPSHandler(
-            context=ssl.create_default_context(cafile=bundle)))
+    handlers = [
+        urllib.request.ProxyHandler(
+            {"http": proxy, "https": proxy} if proxy else {}),
+        _Http(), _Https(ssl.create_default_context(
+            cafile=bundle if os.path.isfile(bundle) else None))]
     headers = {"User-Agent": "netgen-install-check"}
     if first_byte_only:
         headers["Range"] = "bytes=0-0"
@@ -292,12 +348,19 @@ def file_there(url):
         return None
 
 
-def files_there(urls):
+def files_there(urls, seconds=20):
+    """What file_there says about each. A site that keeps everybody waiting
+    does not hold up the user: after some time the rest is "nobody can tell"."""
     urls = list(urls)
     if not urls:
         return {}
+    until = time.monotonic() + seconds
+
+    def ask(url):
+        return file_there(url) if time.monotonic() < until else None
+
     with concurrent.futures.ThreadPoolExecutor(min(16, len(urls))) as pool:
-        return dict(zip(urls, pool.map(file_there, urls)))
+        return dict(zip(urls, pool.map(ask, urls)))
 
 
 # ─── package sources ─────────────────────────────────────────────────────────
@@ -1334,4 +1397,6 @@ def main(args):
 
 
 if __name__ == "__main__":
+    # Stopped from outside: still remove the folder of the check.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     sys.exit(main(sys.argv[1:]) or 0)

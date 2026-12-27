@@ -13,6 +13,8 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
   its log and says at the end what went wrong. New:
   `POST /api/admin/install_tool/docker` and `/ollama`, and `docker` and
   `ollama` for `GET /api/admin/install_checks/<kind>`.
+  On a server that has Docker's own containerd, as Kubernetes servers do,
+  Docker comes from the same source and that containerd stays as it is.
 - **"Reinstall RDMA tools"** when they are there: the same versions once
   more, which brings back damaged or deleted files. Nothing is replaced by
   another version or removed, and a working opensm is left alone.
@@ -41,6 +43,8 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
   one of the list, and eleven entries ignored the choice.
 - **Packet capture**: one that can't start says why, one without packets says
   so and asks for no file name, and the last second of packets is in the file.
+- **The check before an install took minutes** on a server whose IPv6 leads
+  nowhere: it tried every IPv6 address of a site first. It takes seconds now.
 - Texts that were cut off in the RFC 2544, Topology Test, License and AI
   windows. The License window said to restart the client to activate; its
   button does it at once. The entries of the Tools menu show their tips.

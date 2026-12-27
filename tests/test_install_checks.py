@@ -8,11 +8,14 @@ into the folder that the server's package source points to.
 The checks run here against a pretend server: its files are in a temporary
 folder, and apt answers from a table.
 """
+import http.server
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -735,3 +738,90 @@ def test_it_runs_alone_with_the_python_of_the_server():
         capture_output=True, text=True, timeout=30)
     assert done.returncode == 2 and "install_checks.py sources DIR" in \
         done.stdout, done.stderr
+
+
+# ─── asking for a file ───────────────────────────────────────────────────────
+
+@pytest.fixture
+def site(monkeypatch):
+    """A site with one file, on 127.0.0.1, that also has eight addresses that
+    never answer: (its address, those of them that were tried)."""
+    class Site(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200 if self.path == "/there" else 404)
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    tried = []
+
+    class Socket(socket.socket):
+        def connect(self, where):
+            if where[0] != "127.0.0.1":
+                tried.append((where[0], self.gettimeout()))
+                raise TimeoutError("timed out")
+            return super().connect(where)
+
+    dead = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (f"2001:db8::{n}", 80, 0, 0))
+            for n in range(8)]
+    here = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", server.server_address)]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: dead + here)
+    monkeypatch.setattr(socket, "socket", Socket)
+    monkeypatch.setattr(ic, "_apt_proxy", lambda: "")
+    del ic._PROXY[:]
+    yield "http://site.example", tried
+    server.shutdown()
+    server.server_close()
+    del ic._PROXY[:]
+
+
+def test_an_ipv6_that_leads_nowhere_does_not_hold_up_the_check(site):
+    """Python alone waits for each IPv6 address first: with the ten of Ubuntu's
+    site the check before "Reinstall RDMA tools" did not end."""
+    address, tried = site
+    assert ic.files_there([f"{address}/there", f"{address}/gone"]) == {
+        f"{address}/there": True, f"{address}/gone": False}
+    assert tried == []
+
+
+def test_a_server_with_ipv6_only_gets_its_turn(monkeypatch):
+    """The other way round: IPv4 leads nowhere, and is not waited for long."""
+    tried = []
+
+    class Socket:
+        def __init__(self, *_):
+            pass
+
+        def settimeout(self, seconds):
+            self.seconds = seconds
+
+        def connect(self, where):
+            tried.append((where[0], self.seconds))
+            if where[0] != "2001:db8::1":
+                raise TimeoutError("timed out")
+
+        def close(self):
+            pass
+
+    found = [(kind, socket.SOCK_STREAM, 6, "", (host, 80)) for kind, host in (
+        (socket.AF_INET, "192.0.2.1"), (socket.AF_INET, "192.0.2.2"),
+        (socket.AF_INET6, "2001:db8::1"), (socket.AF_INET6, "2001:db8::2"))]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: found)
+    monkeypatch.setattr(socket, "socket", Socket)
+    assert ic._connect(("site.example", 80), 8).seconds == 8
+    assert [host for host, _ in tried] == ["192.0.2.1", "2001:db8::1"]
+    assert tried[0][1] == 3
+    del found[2:]
+    with pytest.raises(TimeoutError):
+        ic._connect(("site.example", 80), 8)
+
+
+def test_a_site_that_keeps_everybody_waiting_ends_the_questions(monkeypatch):
+    asked = []
+    monkeypatch.setattr(ic, "file_there", lambda url: asked.append(url))
+    urls = [f"http://slow.example/{n}" for n in range(50)]
+    assert ic.files_there(urls, seconds=0) == dict.fromkeys(urls)
+    assert asked == []
