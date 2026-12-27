@@ -377,7 +377,8 @@ def parse_probe(text: str, host: str = "", user: str = "root") -> ServerState:
     return s
 
 
-GET_DOCKER = "sudo apt update && sudo apt install docker.io"    # new: no lists yet
+GET_DOCKER = ("Install it in the admin console, under Basic tools. Or on the "
+              "server: sudo apt update && sudo apt install docker.io")   # new: no lists yet
 START_DOCKER = "sudo systemctl enable --now docker"
 
 # What the installer in the package insists on. Checked here as well: before
@@ -587,7 +588,7 @@ def checks(s: ServerState) -> List[Check]:
     elif s.docker == "missing":
         out.append(Check(WARN, "Docker", "not installed. "
                                          "BGP, OSPF, IS-IS and DHCP need it. "
-                                         f"On the server: {GET_DOCKER}"))
+                                         f"{GET_DOCKER}"))
     else:
         out.append(Check(UNKNOWN, "Docker", unknown))
 
@@ -636,7 +637,7 @@ def missing_for_protocols(s: Optional[ServerState]) -> List[str]:
     out = []
     if s is not None and s.docker == "missing":
         out.append("Docker is not installed. BGP, OSPF, IS-IS and DHCP need it. "
-                   f"On the server: {GET_DOCKER}")
+                   f"{GET_DOCKER}")
     elif s is not None and s.docker == "stopped":
         out.append("Docker is not running. BGP, OSPF, IS-IS and DHCP need it. "
                    f"On the server: {START_DOCKER}")
