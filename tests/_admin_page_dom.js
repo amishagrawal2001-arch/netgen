@@ -76,6 +76,10 @@ class Element {
   }
   focus() { doc.activeElement = this; }
   scrollIntoView() {}
+  // Nothing is laid out here: a test gives an element its place in "rect".
+  getBoundingClientRect() { return this.rect || { left: 0, top: 0, right: 50, bottom: 20 }; }
+  get offsetWidth() { const r = this.getBoundingClientRect(); return r.right - r.left; }
+  get offsetHeight() { const r = this.getBoundingClientRect(); return r.bottom - r.top; }
   showModal() { this.open = true; }
   close() { if (this.open) { this.open = false; this.dispatch('close'); } }
 }
@@ -192,6 +196,11 @@ const world = {
   URL: { createObjectURL: () => 'blob:test', revokeObjectURL() {} },
   console: { log() {}, error(...a) { warnings.push(a.join(' ')); }, warn(...a) { warnings.push(a.join(' ')); } },
 };
+// A wide window, unless the test sets innerWidth.
+Object.assign(world, {
+  window: world, innerWidth: 1280, innerHeight: 800, addEventListener() {},
+  matchMedia: (q) => ({ matches: world.innerWidth >= Number(q.match(/min-width: (\d+)px/)[1]) }),
+});
 const ctx = vm.createContext(world);
 const PageTypeError = vm.runInContext('TypeError', ctx);
 // A route is an answer or a list of answers (the last one repeats).

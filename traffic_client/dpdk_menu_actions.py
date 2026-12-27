@@ -480,23 +480,9 @@ class TrafficGenClientDPDKMenuActions():
         orchestrator entry points. Returns (server_dict, url) or
         (None, None) after showing the appropriate dialog.
         """
-        servers = self._get_selected_servers()
-        if not servers:
-            QMessageBox.information(
-                self, action_name,
-                f"Select a server (TG) in the server tree first, "
-                f"then open {action_name}.",
-            )
+        server = self._one_selected_server(action_name)
+        if server is None:
             return None, None
-        if len(servers) > 1:
-            QMessageBox.information(
-                self, action_name,
-                f"Multiple servers selected. {action_name} operates "
-                f"on one server at a time — please select a single "
-                f"TG in the server tree and try again.",
-            )
-            return None, None
-        server = servers[0]
         server_url = (
             server.get("address") if isinstance(server, dict) else server
         )
@@ -513,12 +499,8 @@ class TrafficGenClientDPDKMenuActions():
         in tabs). Replaces the previous two-separate-menu-items UX where
         operators wondered which one to click for what.
         """
-        selected_servers = self._get_selected_servers()
-        if not selected_servers:
-            QMessageBox.warning(
-                self, "No Server Selected",
-                "Please select a server from the server tree."
-            )
+        srv = self._one_selected_server("DPDK Diagnostics")
+        if srv is None:
             return
         try:
             from widgets.dpdk_diagnostics_dialog import DpdkDiagnosticsDialog
@@ -528,8 +510,6 @@ class TrafficGenClientDPDKMenuActions():
                 f"Failed to import the dialog: {e}"
             )
             return
-        # Single server only for clarity. If multi-select, take first.
-        srv = selected_servers[0]
         dlg = DpdkDiagnosticsDialog(
             server_url=srv.get("address"),
             auth_token=srv.get("auth_token"),
@@ -542,7 +522,8 @@ class TrafficGenClientDPDKMenuActions():
         async fetch, dialog opens immediately."""
         selected_servers = servers or self._get_selected_servers()
         if not selected_servers:
-            QMessageBox.warning(self, "No Server Selected", "Please select a server from the server tree.")
+            QMessageBox.warning(self, "No Server Selected",
+                                "Click a server in the list on the left, or tick its Select box.")
             return
 
         # Build the dialog up-front with a "Loading..." placeholder per server.
@@ -1098,16 +1079,9 @@ class TrafficGenClientDPDKMenuActions():
     
     def bind_interface_to_dpdk(self):
         """Bind an interface to DPDK — pre-checks IOMMU before opening the picker."""
-        selected_servers = self._get_selected_servers()
-        if not selected_servers:
-            QMessageBox.warning(self, "No Server Selected", "Please select a server from the server tree.")
+        server = self._one_selected_server("Bind Interface")
+        if server is None:
             return
-
-        if len(selected_servers) > 1:
-            QMessageBox.information(self, "Multiple Servers", "Please select only one server for binding operations.")
-            return
-
-        server = selected_servers[0]
         address = server.get("address", "")
 
         if not server.get("online", True):
@@ -1200,21 +1174,12 @@ class TrafficGenClientDPDKMenuActions():
         kernel driver, on ``server_url``, else on the server that is selected
         in the tree. (The menu sends False.)"""
         if server_url:
-            selected_servers = [
-                s for s in getattr(self, "server_interfaces", [])
-                if s.get("address") == server_url
-            ][:1] or [{"address": server_url}]
+            server = next((s for s in getattr(self, "server_interfaces", [])
+                           if s.get("address") == server_url), {"address": server_url})
         else:
-            selected_servers = self._get_selected_servers()
-        if not selected_servers:
-            QMessageBox.warning(self, "No Server Selected", "Please select a server from the server tree.")
+            server = self._one_selected_server("Unbind Interface")
+        if not server:
             return
-        
-        if len(selected_servers) > 1:
-            QMessageBox.information(self, "Multiple Servers", "Please select only one server for unbinding operations.")
-            return
-        
-        server = selected_servers[0]
         address = server.get("address", "")
         
         # Check if server is online
@@ -1276,7 +1241,8 @@ class TrafficGenClientDPDKMenuActions():
         """Verify DPDK installation on selected server(s) — async."""
         selected_servers = self._get_selected_servers()
         if not selected_servers:
-            QMessageBox.warning(self, "No Server Selected", "Please select a server from the server tree.")
+            QMessageBox.warning(self, "No Server Selected",
+                                "Click a server in the list on the left, or tick its Select box.")
             return
 
         # Pre-fill results with offline servers; the async workers fill in the rest.
@@ -1348,16 +1314,9 @@ class TrafficGenClientDPDKMenuActions():
     
     def configure_hugepages(self):
         """Configure hugepages on selected server(s)."""
-        selected_servers = self._get_selected_servers()
-        if not selected_servers:
-            QMessageBox.warning(self, "No Server Selected", "Please select a server from the server tree.")
+        server = self._one_selected_server("Configure Hugepages")
+        if server is None:
             return
-        
-        if len(selected_servers) > 1:
-            QMessageBox.information(self, "Multiple Servers", "Please select only one server for hugepage configuration.")
-            return
-        
-        server = selected_servers[0]
         address = server.get("address", "")
         
         # Show hugepage configuration dialog
@@ -1369,16 +1328,9 @@ class TrafficGenClientDPDKMenuActions():
     
     def load_vfio_modules(self):
         """Load VFIO kernel modules on selected server(s)."""
-        selected_servers = self._get_selected_servers()
-        if not selected_servers:
-            QMessageBox.warning(self, "No Server Selected", "Please select a server from the server tree.")
+        server = self._one_selected_server("Load VFIO Modules")
+        if server is None:
             return
-        
-        if len(selected_servers) > 1:
-            QMessageBox.information(self, "Multiple Servers", "Please select only one server for loading VFIO modules.")
-            return
-        
-        server = selected_servers[0]
         address = server.get("address", "")
         
         # Check if server is online
@@ -1444,16 +1396,9 @@ class TrafficGenClientDPDKMenuActions():
     
     def configure_iommu(self):
         """Configure IOMMU on selected server(s)."""
-        selected_servers = self._get_selected_servers()
-        if not selected_servers:
-            QMessageBox.warning(self, "No Server Selected", "Please select a server from the server tree.")
+        server = self._one_selected_server("Configure IOMMU")
+        if server is None:
             return
-        
-        if len(selected_servers) > 1:
-            QMessageBox.information(self, "Multiple Servers", "Please select only one server for IOMMU configuration.")
-            return
-        
-        server = selected_servers[0]
         address = server.get("address", "")
         
         # Check if server is online
@@ -1525,34 +1470,38 @@ class TrafficGenClientDPDKMenuActions():
                 self._perform_configure_iommu(address, enable_iommu, cpu_vendor, reboot_after)
     
     def _get_selected_servers(self):
-        """Get currently selected servers from the server tree."""
-        if not hasattr(self, 'server_tree'):
-            return []
-        
-        selected_items = self.server_tree.selectedItems()
-        if not selected_items:
-            return []
-        
-        servers = []
-        for item in selected_items:
-            # Get parent if this is an interface item
-            parent = item.parent()
-            if parent:
-                # This is an interface, get the server from parent
-                server_address = parent.text(1)  # Server address column
-            else:
-                # This is a server item
-                server_address = item.text(1)  # Server address column
-            
-            # Find server in server_interfaces
-            for server in getattr(self, 'server_interfaces', []):
-                if server.get('address') == server_address:
-                    if server not in servers:
-                        servers.append(server)
-                    break
-        
-        return servers
-    
+        """The servers that a menu entry is for: those highlighted on the left,
+        also by one of their ports, else those with a ticked Select box, else
+        the only one there is."""
+        servers = getattr(self, "server_interfaces", None) or []
+        tree = getattr(self, "server_tree", None)
+        rows = [item.parent() or item for item in tree.selectedItems()] if tree else []
+        wanted = dict.fromkeys(row.text(1) for row in rows)
+        chosen = [server for address in wanted for server in servers
+                  if server.get("address") == address]
+        if not chosen:
+            ticked = getattr(self, "selected_servers", None) or []
+            chosen = [server for server in servers if server in ticked]
+        return chosen or (servers[:] if len(servers) == 1 else [])
+
+    def _one_selected_server(self, action):
+        """The server for an entry that works on one, or None after saying
+        what to do."""
+        servers = self._get_selected_servers()
+        if len(servers) == 1:
+            return servers[0]
+        if servers:
+            names = [f"TG {server.get('tg_id')}" for server in servers]
+            text = (f"{action} works on one server, and {', '.join(names[:-1])} and "
+                    f"{names[-1]} are selected.\n\nClick the one that you mean in the "
+                    f"list on the left.")
+        elif getattr(self, "server_interfaces", None):
+            text = f"{action} needs a server. Click one in the list on the left."
+        else:
+            text = "There is no server yet. Add one with Server > Add TGEN Chassis."
+        QMessageBox.information(self, action, text)
+        return None
+
     def _create_interface_selection_dialog(self, interfaces, title, server_address=""):
         """Create a dialog for selecting an interface."""
         from widgets.dpdk_cards import card_facts, host_of

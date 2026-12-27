@@ -566,9 +566,7 @@ def _rdma_problems(rdma):
     if missing:
         yield "warn", ("The RDMA tools are installed, but these kernel "
                        f"modules are not loaded: {', '.join(missing)}.")
-    if rdma.get("hca_count") and not rdma.get("ports_active"):
-        yield "warn", ("No RDMA port is up. Check the cables, and whether "
-                       "the ports are turned on.")
+    # A port without a cable is no problem of the server: the card shows it.
 
 
 def _server_problems(health):

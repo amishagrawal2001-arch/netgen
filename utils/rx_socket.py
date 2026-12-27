@@ -186,8 +186,13 @@ def roomy_socket(opened):
             """Whether a packet has come that the receiver has not read yet"""
             with self._lock:
                 try:
-                    return not self.closed and bool(
-                        select.select([self.fileno()], [], [], 0)[0])
+                    if self.closed:
+                        return False
+                    # Not select(): it refuses a process with 1024 open files.
+                    poll = select.poll()
+                    poll.register(self.fileno(), select.POLLIN)
+                    return any(not event & select.POLLNVAL
+                               for _, event in poll.poll(0))
                 except (OSError, ValueError):
                     return False
 

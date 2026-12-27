@@ -155,22 +155,49 @@ def test_health_issues_list_flags_missing_rdma_modules():
     )
 
 
-def test_health_issues_list_flags_zero_active_ports():
-    body = _health_body()
-    assert re.search(
-        r"0/\{[^}]+\}\s+ports\s+active|0/\d+\s+ports\s+active|ports active",
-        body,
-    ), (
-        "issues list doesn't flag 0/N RDMA ports active"
-    )
+def test_a_port_without_a_cable_is_no_problem_of_the_server():
+    """RDMA was installed and the only port had no cable: the card said "No
+    active port", the server "Ready, but", and the client showed it yellow."""
+    from utils import admin_status
+    rdma = {"perftest_installed": True, "usable": True, "hca_count": 1,
+            "ports_active": 0, "ports_total": 1, "modules_loaded": {"ib_uverbs": True}}
+    assert list(admin_status._rdma_problems(rdma)) == []
+    assert "ports active" not in _health_body()
 
 
 def test_admin_js_renders_rdma_card_from_health_response():
-    out = run_page("return t.text('#card-rdma')", health_answer=health(
-        rdma={"hca_count": 1, "ports_active": 0, "ports_total": 2}))
-    for text in ("1 card, 0 of 2 ports active", "Test toolsInstalled",
-                 "All loaded", "No active port"):
-        assert text in out
+    def shown(**rdma):
+        return run_page("return [t.text('#card-rdma'), t.$('#p-rdma').className, "
+                        "t.text('#btn-install-rdma')]", health_answer=health(rdma=rdma))
+    text, pill, button = shown(hca_count=1, ports_active=0, ports_total=2)
+    for part in ("1 card, 0 of 2 ports active", "Test toolsInstalled", "All loaded", "Ready"):
+        assert part in text
+    assert "ok" in pill and button == "Reinstall RDMA tools"
+    text = shown(hca_count=1, ports_active=0, ports_total=1, ports_down=[
+        {"name": "ens5np0", "why": "no cable"}])[0]
+    assert "1 card, 0 of 1 port active (ens5np0: no cable)" in text
+    text = shown(hca_count=5, ports_active=0, ports_total=5, ports_down=[
+        {"name": f"p{n}", "why": "turned off"} for n in range(5)])[0]
+    assert "(p0: turned off, p1: turned off, p2: turned off, and 2 more)" in text
+
+
+def test_why_an_rdma_port_is_down(monkeypatch):
+    import io
+    import run_tgen_server as srv
+    flags = {"ens5np0": "0x1003", "ens6np0": "0x1002"}
+    said = {"ens5np0": "\tSpeed: Unknown!\n\tLink detected: no (No cable)\n",
+            "ens6np0": "", "ens7np0": "\tLink detected: no\n"}
+    nets = {"mlx5_0": ["ens5np0"], "mlx5_1": ["ens6np0"], "mlx5_2": ["ens7np0"], "ib0": []}
+    monkeypatch.setattr(srv.os, "listdir", lambda path: nets[path.split("/")[4]])
+    monkeypatch.setattr(srv, "open", lambda path, *_: io.StringIO(
+        flags.get(path.split("/")[4], "0x1003")), raising=False)
+    monkeypatch.setattr(srv, "_ETHTOOL_CACHE", {})
+    monkeypatch.setattr(srv.subprocess, "run", lambda cmd, **_: srv.subprocess.CompletedProcess(
+        cmd, 0, said[cmd[1]], ""))
+    assert [srv._rdma_port_down(hca, "1") for hca in nets] == [
+        {"name": "ens5np0", "why": "no cable"}, {"name": "ens6np0", "why": "turned off"},
+        {"name": "ens7np0", "why": "no link"}, {"name": "ib0 port 1", "why": "no link"}]
+    assert srv._ethtool_link_fallback("ens5np0")["carrier"] is False
 
 
 def test_pyproject_version_at_least_0574():

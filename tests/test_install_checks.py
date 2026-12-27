@@ -8,11 +8,14 @@ into the folder that the server's package source points to.
 The checks run here against a pretend server: its files are in a temporary
 folder, and apt answers from a table.
 """
+import http.server
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -36,6 +39,9 @@ class Server:
         self.effects = {}           # package: what apt says it would do
         self.sources = {UBUNTU: ""}     # address: what apt says about it
         self.gone = set()           # addresses that give 404
+        self.only_here = set()      # no source has the installed version
+        self.in_cache = set()       # packages whose file is still here
+        self.again_code = 0
         self.answers = {"archive.ubuntu.com:80", "dpdk.org:443",
                         "github.com:443"}
         self.no_modules = set()
@@ -119,7 +125,21 @@ class Server:
         if words[0] == "update":
             return self.update(cmd, sources, env)
         assert words[0] == "install" and "--print-uris" in cmd, cmd
+        if "--reinstall" in cmd:
+            return self.once_more(words[1:], sources)
         return self.plan(words[1:], sources)
+
+    def once_more(self, names, folder):
+        out = ""
+        for name, version in (n.split("=") for n in names):
+            assert self.installed[name] == version, "never another version"
+            if name in self.only_here:
+                out += (f"Reinstallation of {name} is not possible, it cannot "
+                        f"be downloaded.\n")
+            elif name not in self.in_cache:
+                out += (f"'{self.offers[name]}/{name}_{version}_amd64.deb' "
+                        f"{name}_{version}_amd64.deb 1000 SHA\n")
+        return self.again_code, out
 
     def used_sources(self, cmd):
         """The folder with sources that this apt command reads."""
@@ -333,6 +353,51 @@ def test_the_installer_gets_the_options(server, capsys):
     assert capsys.readouterr().out == ""
 
 
+def test_rdma_tools_can_be_installed_again(server, capsys):
+    """"also reinstall RDMA should also be there"."""
+    names = [*ic.RDMA_NEEDED, *ic.RDMA_FOR_DPDK, *ic.RDMA_EXTRAS]
+    server.installed.update({n: "1:2.0-1" for n in names})
+    server.in_cache = {"perftest"}
+    answer = ic.check("rdma", rebuild=True)
+    assert answer["can_start"]
+    row = rows(answer)["again"]
+    assert row["state"] == "ok" and row["text"].startswith("14 packages can be")
+    assert "again" not in rows(ic.check("rdma"))
+    # NVIDIA's own version is in none of the sources, or its file is gone.
+    server.only_here = {"rdma-core"}
+    server.gone = {f"{UBUNTU}/mstflint_1:2.0-1_amd64.deb"}
+    row = rows(ic.check("rdma", rebuild=True))["again"]
+    assert row["state"] == "note" and "12 packages can be" in row["text"]
+    assert "rdma-core (no package source has this version)" in row["text"]
+    assert "mstflint (archive.ubuntu.com no longer has this file)" in row["text"]
+    capsys.readouterr()
+    ic.main(["packages", str(server.tmp), "--again"])
+    said = capsys.readouterr().out.splitlines()
+    again = next(line for line in said if line.startswith("AGAIN ")).split()[1:]
+    assert len(again) == 12 and "perftest=1:2.0-1" in again
+    assert "KEEP rdma-core no package source has this version" in said
+    ic.main(["packages", str(server.tmp)])
+    assert "AGAIN" not in capsys.readouterr().out
+
+
+def test_nothing_can_be_installed_again(server):
+    server.installed.update({n: "9" for n in ic.RDMA_NEEDED})
+    server.only_here = set(ic.RDMA_NEEDED)
+    answer = ic.check("rdma", rebuild=True)
+    assert rows(answer)["again"]["state"] == "warn"
+    assert "only loads the kernel modules" in rows(answer)["again"]["text"]
+    server.again_code = 100
+    row = rows(ic.check("rdma", rebuild=True))["again"]
+    assert "No package can be installed again" in row["text"]
+
+
+def test_installing_again_needs_the_internet(server):
+    server.installed.update({n: "9" for n in ic.RDMA_NEEDED})
+    server.answers = set()
+    assert ic.check("rdma")["can_start"]
+    assert not ic.check("rdma", rebuild=True)["can_start"]
+
+
 def test_the_installer_gets_the_packages(server, capsys):
     del server.offers["mstflint"]
     server.installed["rdma-core"] = "50"
@@ -404,6 +469,18 @@ def test_a_firewall_that_lets_only_the_packages_through(server):
     assert "/opt/dpdk-build" in row["fix"]
     assert ic.check("rdma")["can_start"]
     server.file("/opt/dpdk-build/meson.build")
+    assert ic.check("dpdk")["can_start"]
+
+
+def test_the_dpdk_source_of_a_failed_install_does_not_count(server):
+    """23.11 can't be compiled on Ubuntu 26.04: it has to be downloaded again."""
+    server.file("/etc/os-release", 'PRETTY_NAME="Ubuntu 26.04.1 LTS"\nVERSION_ID="26.04"\nID=ubuntu\n')
+    server.file("/opt/dpdk-build/meson.build")
+    server.file("/opt/dpdk-build/VERSION", "23.11.0\n")
+    server.answers = {"archive.ubuntu.com:80"}
+    row = rows(ic.check("dpdk"))["internet"]
+    assert row["state"] == "stop" and "/dpdk-23.11.8.tar.xz" in row["fix"]
+    server.file("/opt/dpdk-build/VERSION", "23.11.8\n")
     assert ic.check("dpdk")["can_start"]
 
 
@@ -673,3 +750,90 @@ def test_it_runs_alone_with_the_python_of_the_server():
         capture_output=True, text=True, timeout=30)
     assert done.returncode == 2 and "install_checks.py sources DIR" in \
         done.stdout, done.stderr
+
+
+# ─── asking for a file ───────────────────────────────────────────────────────
+
+@pytest.fixture
+def site(monkeypatch):
+    """A site with one file, on 127.0.0.1, that also has eight addresses that
+    never answer: (its address, those of them that were tried)."""
+    class Site(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200 if self.path == "/there" else 404)
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    tried = []
+
+    class Socket(socket.socket):
+        def connect(self, where):
+            if where[0] != "127.0.0.1":
+                tried.append((where[0], self.gettimeout()))
+                raise TimeoutError("timed out")
+            return super().connect(where)
+
+    dead = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (f"2001:db8::{n}", 80, 0, 0))
+            for n in range(8)]
+    here = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", server.server_address)]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: dead + here)
+    monkeypatch.setattr(socket, "socket", Socket)
+    monkeypatch.setattr(ic, "_apt_proxy", lambda: "")
+    del ic._PROXY[:]
+    yield "http://site.example", tried
+    server.shutdown()
+    server.server_close()
+    del ic._PROXY[:]
+
+
+def test_an_ipv6_that_leads_nowhere_does_not_hold_up_the_check(site):
+    """Python alone waits for each IPv6 address first: with the ten of Ubuntu's
+    site the check before "Reinstall RDMA tools" did not end."""
+    address, tried = site
+    assert ic.files_there([f"{address}/there", f"{address}/gone"]) == {
+        f"{address}/there": True, f"{address}/gone": False}
+    assert tried == []
+
+
+def test_a_server_with_ipv6_only_gets_its_turn(monkeypatch):
+    """The other way round: IPv4 leads nowhere, and is not waited for long."""
+    tried = []
+
+    class Socket:
+        def __init__(self, *_):
+            pass
+
+        def settimeout(self, seconds):
+            self.seconds = seconds
+
+        def connect(self, where):
+            tried.append((where[0], self.seconds))
+            if where[0] != "2001:db8::1":
+                raise TimeoutError("timed out")
+
+        def close(self):
+            pass
+
+    found = [(kind, socket.SOCK_STREAM, 6, "", (host, 80)) for kind, host in (
+        (socket.AF_INET, "192.0.2.1"), (socket.AF_INET, "192.0.2.2"),
+        (socket.AF_INET6, "2001:db8::1"), (socket.AF_INET6, "2001:db8::2"))]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: found)
+    monkeypatch.setattr(socket, "socket", Socket)
+    assert ic._connect(("site.example", 80), 8).seconds == 8
+    assert [host for host, _ in tried] == ["192.0.2.1", "2001:db8::1"]
+    assert tried[0][1] == 3
+    del found[2:]
+    with pytest.raises(TimeoutError):
+        ic._connect(("site.example", 80), 8)
+
+
+def test_a_site_that_keeps_everybody_waiting_ends_the_questions(monkeypatch):
+    asked = []
+    monkeypatch.setattr(ic, "file_there", lambda url: asked.append(url))
+    urls = [f"http://slow.example/{n}" for n in range(50)]
+    assert ic.files_there(urls, seconds=0) == dict.fromkeys(urls)
+    assert asked == []

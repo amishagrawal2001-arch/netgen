@@ -108,17 +108,17 @@ def test_admin_js_renders_link_up_when_carrier_null_speed_present():
     """If Mellanox sysfs left carrier=null but the ethtool fallback gave us
     a speed, the link is up."""
     out = run_page("return linkOf({name: 'e', link: {carrier: null, speed_mbps: 200000}})")
-    assert out == {"state": "up", "speed": 200000}
+    assert out == {"state": "up", "speed": 200000, "why": ""}
 
 
 def test_admin_js_handles_operstate_unknown_branch():
     """Unknown is not down. "Turn on" and "Turn off" both stay usable."""
     out = run_page("""
-        return [t.text('td[data-label="State"]'),
+        return [t.text('td[data-label="Link"]'),
                 t.$('button[data-act="up"]').disabled, t.$('button[data-act="down"]').disabled];
     """, cards=[card(link={"carrier": None, "speed_mbps": None,
                            "operstate": "unknown"})])
-    assert "Link state unknown" in out[0]
+    assert out[0] == "Not known"
     assert out[1:] == [False, False]
 
 

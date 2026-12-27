@@ -29,11 +29,13 @@ STREAMS = {
     "TG 0 - Port: ens1f0np0": [stream("a1", "one"), stream("a2", "two")],
     "TG 1 - Port: ens1f0np0": [stream("b1", "one"), stream("b2", "two")],
     "TG 1 - Port: ens2f0np0": [stream("b3", "three")]}
+TICKED = (0, 1, 2)      # the servers with a ticked Select box
 def write_session(ports_of_1=PORTS):
     json.dump({"servers": [
         {"tg_id": n, "address": s.url, "online": True,
          "interfaces": [port(p) for p in (ports_of_1 if n == 1 else PORTS)]}
         for n, s in enumerate(SERVERS)],
+        "selected_servers": [s.url for n, s in enumerate(SERVERS) if n in TICKED],
         "streams": STREAMS, "devices": {}}, open(TMP + "/session.json", "w"))
 write_session()
 ARGS = {}
@@ -95,8 +97,12 @@ def away(server, on=True):
 """
 
 
+UNTICKED = "TICKED = (); write_session()\n"
+
+
 def run(code, more="", rows=5):
     """run_client() with the session and the helpers from above. ``rows``:
-    how many streams the table shows at the start."""
+    how many streams the table has at the start. ``more`` can begin with
+    UNTICKED: then no server is selected, and it shows none of them."""
     return run_client(HELPERS.replace("== 5", f"== {rows}") + code,
                       before=TWO_SERVERS + more)

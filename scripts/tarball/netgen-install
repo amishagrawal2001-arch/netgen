@@ -131,6 +131,7 @@ FRR_DOCKERFILE_LABEL = "netgen.dockerfile_sha"
 SUPPORTED_DISTROS = {
     ("ubuntu", "22.04"),
     ("ubuntu", "24.04"),
+    ("ubuntu", "26.04"),
 }
 
 
@@ -383,8 +384,9 @@ def _preflight(install_root: Path, *, force: bool) -> None:
         logger.error(
             "Override with --force-install-unsupported (no warranty)."
         )
+        *others, newest = sorted(v for _, v in SUPPORTED_DISTROS)
         _stop(2, f"Unsupported OS: this server runs {distro} {version}. netgen needs "
-                 f"{' or '.join(f'{d.capitalize()} {v}' for d, v in sorted(SUPPORTED_DISTROS))}.")
+                 f"Ubuntu {', '.join(others)} or {newest}.")
 
     # 2. Tarball layout sanity. If the operator extracted incorrectly
     #    or pointed --install-root at the wrong place, fail HERE

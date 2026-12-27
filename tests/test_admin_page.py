@@ -198,7 +198,7 @@ def test_rdma_without_a_card_for_it_is_not_used_here():
 
 def _dpdk(**changes):
     return run_page("""
-        return [t.text('#p-dpdk'), t.all('#iface-table-wrap .pill').map(p => p.textContent)];
+        return [t.text('#p-dpdk'), t.all('#iface-table-wrap td[data-label="State"] .pill').map(p => p.textContent)];
     """, cards=[card(driver="mlx5_core")], health_answer=health(**changes))
 
 
@@ -397,7 +397,7 @@ def test_devices_that_are_no_network_card_get_no_buttons():
 
 
 _NVIDIA = card(driver="mlx5_core")
-_PILLS = "t.all('#iface-table-wrap .pill').map(p => p.textContent)"
+_PILLS = "t.all('#iface-table-wrap td[data-label=\"State\"] .pill').map(p => p.textContent)"
 
 
 def test_cards_follow_a_dpdk_state_that_comes_later():

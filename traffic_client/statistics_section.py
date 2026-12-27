@@ -676,6 +676,21 @@ class StatisticsFetchWorker(QThread):
         """Request the worker to stop gracefully."""
         self._should_stop = True
     
+    def _ask(self, url, timeout):
+        """One more try after a second: a server that is busy for a moment is
+        not offline. The retries of the shared connection take up to 23 s,
+        and all that time a dead server was shown as online."""
+        ask = self.connection_manager.quick_get if self.connection_manager else requests.get
+        for last in (False, True):
+            try:
+                answer = ask(url, timeout=timeout)
+                if last or self._should_stop or answer.status_code < 500:
+                    return answer
+            except requests.RequestException:
+                if last or self._should_stop:
+                    raise
+            _time.sleep(1)
+
     def run(self):
         """Fetch statistics from all servers in background thread."""
         for server in self.servers:
@@ -694,11 +709,7 @@ class StatisticsFetchWorker(QThread):
             # "Read timed out" retry warnings even on a healthy server.
             if self.fetch_type in ("interfaces", "both"):
                 try:
-                    if self.connection_manager:
-                        response = self.connection_manager.get(f"{server_address}/api/interfaces", timeout=4)
-                    else:
-                        response = requests.get(f"{server_address}/api/interfaces", timeout=4)
-
+                    response = self._ask(f"{server_address}/api/interfaces", timeout=4)
                     if response.status_code == 200:
                         interfaces = response.json()
                         self.interfaces_fetched.emit(server, {"interfaces": interfaces, "status_code": 200})
@@ -706,15 +717,13 @@ class StatisticsFetchWorker(QThread):
                         self.fetch_error.emit(server, f"HTTP {response.status_code}")
                 except Exception as e:
                     self.fetch_error.emit(server, str(e))
+                    continue    # it is away, and the next server waits
 
             # Fetch stream stats if needed
             if self.fetch_type in ("streams", "both"):
                 asked_at = _time.monotonic()
                 try:
-                    if self.connection_manager:
-                        response = self.connection_manager.get(f"{server_address}/api/streams/stats", timeout=3)
-                    else:
-                        response = requests.get(f"{server_address}/api/streams/stats", timeout=3)
+                    response = self._ask(f"{server_address}/api/streams/stats", timeout=3)
 
                     if response.status_code == 200:
                         stream_stats = response.json().get("active_streams", [])
@@ -1343,6 +1352,8 @@ class TrafficGenClientStatisticsSection():
         online_servers = [s for s in online_servers
                           if self._should_poll_server(s)]
         if not online_servers:
+            if not any(s.get("online", True) for s in self.server_interfaces):
+                self._refresh_stream_status_in_place()  # nobody is left to say "running"
             return
 
         # v0.5.400 (audit stats-Q4): disconnect the previous
@@ -1612,6 +1623,8 @@ class TrafficGenClientStatisticsSection():
         tg_id = server.get("tg_id")
         server_address = server.get("address")
 
+        if server.get("kept_offline"):
+            return      # marked offline after the question
         server["online"] = True
         if server in self.failed_servers:
             self.failed_servers.remove(server)
@@ -2338,7 +2351,9 @@ class TrafficGenClientStatisticsSection():
         # servers don't stall subsequent 2s poll cycles. `pass` was
         # the pre-fix behavior — errors here are quiet-log-only,
         # but the stall came from re-dialing every 2s regardless.
-        self._record_stats_failure(server)
+        # It is offline whichever poll notices first: with only a pause for
+        # both, it stayed green until the other one came to ask it.
+        self._on_fetch_error(server, error_message)
     
     def _without_removed_streams(self, stream_stats):
         """Without the streams that the user has just removed: an answer may
@@ -2423,6 +2438,7 @@ class TrafficGenClientStatisticsSection():
             logger.debug(f"[STATS B5] index build skipped: {_idx_exc}")
             _stream_id_index = {}
 
+        self._show_streams_of_servers()
         # A server that is away says nothing about its streams.
         offline_tg_ids = {f"TG {s.get('tg_id')}" for s in getattr(self, "server_interfaces", [])
                           if not s.get("online", True)}

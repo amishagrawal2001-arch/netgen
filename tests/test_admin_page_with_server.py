@@ -160,22 +160,21 @@ def _tools(rows):
     """, extra={"GET /api/admin/deps": {"json": {"packages": rows}}})
 
 
-def test_no_install_button_for_what_this_list_can_not_install(server):
-    """The page offered Install for Docker, DPDK and Ollama. The server
-    refuses that."""
+def test_all_that_is_missing_has_a_button(server, monkeypatch):
+    """"1 missing: Ollama", and nothing to press."""
     server.host.answer("dpkg-query")
-    rows = server.client.get("/api/admin/deps", headers=PAGE).get_json()["packages"]
-    fixed = [r["name"] for r in rows if not r["installable"]]
-    assert "FRR image" in fixed and "DPDK" in fixed
-    for name in fixed:
-        assert ask(server, "/api/admin/deps/install", {"name": name})["status"] == 400
+    with monkeypatch.context() as bare:     # none of the programs is there
+        bare.setattr("shutil.which", lambda *a, **k: None)
+        rows = server.client.get("/api/admin/deps", headers=PAGE).get_json()["packages"]
+    kinds = {r["name"]: r["install"] for r in rows if not r["installed"]}
+    assert {n: k for n, k in kinds.items() if k != "package"} == {
+        "FRR image": "", "Docker": "docker", "DPDK": "dpdk",
+        "RDMA tools": "rdma", "Ollama": "ollama"}
     out = _tools(rows)
-    assert not set(out["buttons"]) & set(fixed)
-    assert set(out["buttons"]) == {
-        r["name"] for r in rows if r["installable"] and not r["installed"]}
-    # Docker does not answer here: nobody knows about the image.
+    assert set(out["buttons"]) == set(kinds) - {"FRR image"}
+    # Without Docker nobody can make the image.
     image = next(r for r in out["rows"] if r.startswith("FRR image"))
-    assert "Not known" in image and "Docker does not answer" in image
+    assert "It needs Docker first." in image
     assert "FRR image" not in out["line"]
 
 

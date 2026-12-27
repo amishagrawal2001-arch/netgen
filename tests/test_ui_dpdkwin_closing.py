@@ -93,6 +93,7 @@ LEFT = """
 from tests.ui_streams import TWO_SERVERS
 exec(TWO_SERVERS.split("SERVERS.append")[0])
 w.streams = {"TG 1 - Port: ens1f0np0": [stream("b1", "one", stream_name="one")]}
+w.server_tree.itemWidget(w.server_tree.topLevelItem(1), 2).setChecked(True)
 w.update_stream_table(); w.server_tree.clearSelection(); pump(.3)
 tip = w.all_streams_toggle_btn.toolTip
 def boxes():
