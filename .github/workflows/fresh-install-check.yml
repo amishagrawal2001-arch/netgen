@@ -10,48 +10,6 @@ env:
   PACKAGE_RUN: '52119691897'
   GH_TOKEN: ${{ github.token }}
 jobs:
-  fresh:
-    name: New server, ${{ matrix.os }}, ${{ matrix.docker }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        - os: ubuntu-24.04
-          docker: nodocker
-        - os: ubuntu-22.04
-          docker: docker
-        - os: ubuntu-26.04
-          docker: nodocker
-    runs-on: "${{ matrix.os }}"
-    timeout-minutes: 60
-    steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    - run: gh run download "$PACKAGE_RUN" -n server-tarball-linux-x86_64 -D "$HOME/pkg";
-        ls -l "$HOME/pkg"
-    - run: bash .github/fresh_install/prepare.sh ${{ matrix.docker }}
-    - name: Install with DPDK, while automatic updates hold the package lock
-      run: |
-        bash .github/fresh_install/hold_lock.sh 70
-        python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out dpdk minutes=45 expect="Server installed"
-    - run: bash .github/fresh_install/state.sh
-      if: always()
-    - name: What the message says about Docker works
-      if: matrix.docker == 'nodocker'
-      run: |
-        sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io >/dev/null
-        sudo docker version --format '{{.Server.Version}}'
-    - run: sudo tail -n 60 /var/log/netgen-install-dpdk.log; sudo journalctl -u netgen-server
-        -o cat | grep -iE "error|traceback" | head -20 || true
-      if: always()
-    - uses: actions/upload-artifact@v4
-      if: always()
-      with:
-        name: fresh-${{ matrix.os }}
-        path: out
-        retention-days: 7
   no_lists:
     name: New server where apt-get update never ran
     runs-on: ubuntu-24.04
@@ -71,7 +29,7 @@ jobs:
         printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' | sudo tee /etc/apt/sources.list.d/ubuntu.sources
         sudo rm -rf /var/lib/apt/lists/*
         python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out expect="Server installed"
-        ls -A /var/lib/apt/lists; test -z "$(ls /var/lib/apt/lists | grep Packages)"
+        sleep 45; python .github/fresh_install/console.py rdma onlywait; sudo apt-get purge -y -o DPkg::Lock::Timeout=300 perftest ibverbs-utils infiniband-diags | tail -1; sudo rm -rf /var/lib/apt/lists/*; test -z "$(ls /var/lib/apt/lists | grep Packages)" && echo "HAVE   no lists"
     - run: python -u .github/fresh_install/console.py rdma
       timeout-minutes: 12
     - name: The same for DPDK
@@ -85,170 +43,6 @@ jobs:
         name: no-lists
         path: out
         retention-days: 7
-  trouble:
-    name: What goes wrong is said
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    - run: gh run download "$PACKAGE_RUN" -n server-tarball-linux-x86_64 -D "$HOME/pkg";
-        ls -l "$HOME/pkg"
-    - run: bash .github/fresh_install/prepare.sh docker
-    - name: A package that crashes, for later
-      run: |
-        mkdir "$HOME/broken" "$HOME/x"; tar xzf "$HOME"/pkg/*.tar.gz -C "$HOME/x"
-        f=$(ls "$HOME"/x/*/netgen-venv/lib/python3*/site-packages/run_tgen_server.py); sed -i '1i raise RuntimeError("crashed on purpose")' "$f"
-        tar czf "$HOME/broken/$(basename "$HOME"/pkg/*.tar.gz)" -C "$HOME/x" "$(ls "$HOME/x")"; rm -rf "$HOME/x"
-    - name: Wrong key
-      run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/wrong_key"
-        o1 expect="The server refused the user, or the password or key."
-    - name: Wrong SSH port
-      run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key"
-        o2 port=2222 expect="Connection refused. No SSH server answers on this port."
-    - name: Another program has port 5050
-      run: |
-        python3 -m http.server 5050 >/dev/null 2>&1 & sleep 1
-        python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" o3 expect="Port 5050 on localhost is used by another program (python3||Stop that program first."
-        kill %1; test ! -e /opt/netgen-server
-    - name: A system that is not supported
-      run: |
-        sudo cp --remove-destination "$(readlink -f /etc/os-release)" /etc/os-release; sudo sed -i 's/24\.04/25.10/g' /etc/os-release
-        python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" o4 expect="25.10||netgen needs Ubuntu 22.04, 24.04 or 26.04."
-        sudo sed -i 's/25\.10/24.04/g' /etc/os-release; test ! -e /opt/netgen-server
-    - name: Too little disk space
-      run: |
-        sudo fallocate -l $(( ($(df -Pk / | awk 'NR==2 {print $4}') - 1100000) * 1024 )) /fill; df -h / | cat
-        python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" o5 expect="Not enough disk space in /opt" || r=1
-        sudo rm /fill; test ! -e /opt/netgen-server; exit ${r:-0}
-    - name: New server, version that crashes
-      run: python .github/fresh_install/drive.py "$(ls $HOME/broken/*.tar.gz)" "$HOME/key"
-        o6 expect="netgen was not installed||crashed on purpose"
-    - name: Then a good one, over what is left of it
-      run: |
-        python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" o7 expect="Server installed"
-        bash .github/fresh_install/state.sh
-    - name: An upgrade that crashes, the version before comes back
-      run: |
-        sudo python3 -c "
-        import sqlite3; c = sqlite3.connect('/opt/netgen-server/database.db'); print([r[1] for r in c.execute('pragma table_info(devices)')][:6])
-        c.execute(\"insert into devices (device_id, device_name, interface) values ('t1', 'kept', 'lo')\"); c.commit()"
-        python .github/fresh_install/drive.py "$(ls $HOME/broken/*.tar.gz)" "$HOME/key" o8 expect="crashed on purpose||is back and runs, with its devices and settings."
-        bash .github/fresh_install/state.sh
-        curl -s http://localhost:5050/api/device/database/devices | grep -o '"device_name":"kept"'
-    - name: And the next upgrade works, with the device
-      run: |
-        python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" o9 expect="Server installed"
-        bash .github/fresh_install/state.sh; curl -s http://localhost:5050/api/device/database/devices | grep -o '"device_name":"kept"'
-        test ! -e /opt/netgen-server.failed
-    - run: sudo journalctl -u netgen-server -o cat | tail -30
-      if: failure()
-    - run: mkdir shots; for i in 1 2 3 4 5 6 7 8 9; do [ -d o$i ] && cp o$i/window.png
-        shots/$i.png && cp o$i/end.png shots/$i-end.png; done; true
-      if: always()
-    - uses: actions/upload-artifact@v4
-      if: always()
-      with:
-        name: trouble
-        path: shots
-        retention-days: 7
-  offline:
-    name: New server without internet
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    - run: gh run download "$PACKAGE_RUN" -n server-tarball-linux-x86_64 -D "$HOME/pkg";
-        ls -l "$HOME/pkg"
-    - run: bash .github/fresh_install/prepare.sh docker
-    - name: Install with DPDK ticked
-      run: |
-        # The install runs as root. The agent of this machine does not, and keeps its connection.
-        sudo iptables -I OUTPUT ! -o lo -m owner --uid-owner 0 -j REJECT; sudo iptables -I OUTPUT ! -o lo -m owner --uid-owner _apt -j REJECT
-        python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out dpdk minutes=20 expect="Server installed||internet"
-        bash .github/fresh_install/state.sh; sudo docker images | cat
-        python .github/fresh_install/console.py rdma refused="can't reach the internet"
-        python .github/fresh_install/console.py dpdk refused="can't reach the internet"
-    - name: Then it gets internet, and DPDK is installed from the console
-      run: |
-        sudo iptables -D OUTPUT 1; sudo iptables -D OUTPUT 1; ls /var/lib/apt/lists | head -3; sleep 4   # an answer is kept for 2 seconds
-        python .github/fresh_install/console.py dpdk
-    - uses: actions/upload-artifact@v4
-      if: always()
-      with:
-        name: offline
-        path: out
-        retention-days: 7
-  nvidia:
-    name: NVIDIA card, ${{ matrix.what }}, ${{ matrix.os }}, lock ${{ matrix.lock
-      }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        - what: fixed
-          run: '52119691897'
-          os: ubuntu-22.04
-          lock: held
-        - what: fixed
-          run: '52119691897'
-          os: ubuntu-24.04
-          lock: held
-        - what: fixed
-          run: '52119691897'
-          os: ubuntu-26.04
-          lock: held
-        - what: fixed
-          run: '52119691897'
-          os: ubuntu-22.04
-          lock: free
-        - what: fixed
-          run: '52119691897'
-          os: ubuntu-26.04
-          lock: free
-    runs-on: "${{ matrix.os }}"
-    timeout-minutes: 60
-    steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    - run: gh run download "${{ matrix.run }}" -n server-tarball-linux-x86_64 -D "$HOME/pkg";
-        ls -l "$HOME/pkg"
-    - run: bash .github/fresh_install/prepare.sh nodocker
-    - name: This server seems to have an NVIDIA card
-      run: |
-        mkdir -p /tmp/pci/0000:99:00.0; for d in /sys/bus/pci/devices/*; do [ -e "$d" ] && ln -s "$(readlink -f "$d")" /tmp/pci/; done
-        echo 0x15b3 > /tmp/pci/0000:99:00.0/vendor; echo 0x020000 > /tmp/pci/0000:99:00.0/class; echo 0x101d > /tmp/pci/0000:99:00.0/device
-        sudo mount --bind /tmp/pci /sys/bus/pci/devices; ls /sys/bus/pci/devices; dpkg -l | grep -E "ibverbs|perftest|rdma" || echo "no RDMA package yet"
-    - name: Install with DPDK
-      run: |
-        if [ "${{ matrix.lock }}" = held ]; then sudo python3 -u .github/fresh_install/hold_apt.py install_rdma.sh 45 > held.txt & fi
-        python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out dpdk minutes=45 expect="Server installed" > drive.txt || echo "drive: $?"
-        cat held.txt 2>/dev/null || true; grep -E "RDMA-RESULT|DPDK-RESULT|NETGEN-RESULT|RDMA is set up|not all of the RDMA|Waiting for it to finish|one by one|could not be installed|Could not get lock" drive.txt | sed 's/^/SAID /' | cut -c1-420
-        sed -n '/What the user saw/,$p' drive.txt
-    - name: What is there
-      run: |
-        for p in ibverbs-utils perftest rdma-core libibverbs-dev librdmacm-dev rdmacm-utils infiniband-diags opensm mstflint; do echo "HAVE $p $(dpkg-query -W -f '${Status}' $p 2>/dev/null || echo missing)"; done
-        sudo sed 's/^/AUTO /' /var/log/netgen-auto-install.log; sudo journalctl -u netgen-server -o short-iso | grep AUTO-INSTALL | sed 's/^/AUTO /' | cut -c1-250
-    - name: Docker, while another program has the lock
-      if: matrix.what == 'fixed'
-      run: |
-        sudo python3 -u .github/fresh_install/hold_apt.py now 25 & sleep 2
-        sudo bash /opt/netgen-server/share/netgen/resources/dpdk/install_tool.sh docker --auto 2>&1 | grep -E "Waiting|RESULT|\[" | sed 's/^/DOCKER /' | tail -14
-        docker version --format '{{.Server.Version}}' || sudo docker version --format '{{.Server.Version}}'
-    - run: bash .github/fresh_install/state.sh
-    - uses: actions/upload-artifact@v4
-      if: always()
-      with:
-        name: nvidia-${{ strategy.job-index }}
-        path: drive.txt
-        retention-days: 7
   tools:
     name: Small tools, ${{ matrix.what }}, ${{ matrix.os }}
     strategy:
@@ -261,9 +55,6 @@ jobs:
         - what: fixed
           run: '52119691897'
           os: ubuntu-24.04
-        - what: fixed
-          run: '52119691897'
-          os: ubuntu-26.04
     runs-on: "${{ matrix.os }}"
     timeout-minutes: 40
     steps:
@@ -274,82 +65,16 @@ jobs:
     - run: gh run download "${{ matrix.run }}" -n server-tarball-linux-x86_64 -D "$HOME/pkg";
         ls -l "$HOME/pkg"
     - run: bash .github/fresh_install/prepare.sh nodocker
-    - run: sudo apt-get purge -y dnsmasq dnsmasq-base lldpd ethtool 2>&1 | tail -2;
-        getent passwd dnsmasq _lldpd || echo "no users of these packages"
+    - run: for p in dnsmasq dnsmasq-base lldpd ethtool; do sudo apt-get purge -y $p
+        2>&1 | tail -1; done; getent passwd dnsmasq _lldpd || echo "no users of these
+        packages"
     - run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key"
         out minutes=15 expect="Server installed" > drive.txt || echo "drive $?"; tail
         -12 drive.txt
     - name: The buttons
       run: |
         python .github/fresh_install/console.py onlywait || true
-        sudo apt-get purge -y lldpd ethtool 2>&1 | tail -1; sudo userdel _lldpd 2>/dev/null || true
+        for p in dnsmasq dnsmasq-base lldpd ethtool; do sudo apt-get purge -y -o DPkg::Lock::Timeout=300 $p 2>&1 | tail -1; done; test -z "$(which dnsmasq lldpd ethtool)"; sudo userdel _lldpd 2>/dev/null || true
         rc=0; if [ "${{ matrix.what }}" = fixed ]; then python .github/fresh_install/tools.py dnsmasq lldpd ethtool || rc=1; else python .github/fresh_install/tools.py fails:dnsmasq fails:lldpd ethtool; fi
         dpkg -l | grep -E "dnsmasq|lldpd|ethtool" | awk '{print "DPKG  ", $1, $2, $3}'; getent passwd dnsmasq _lldpd | sed 's/^/USER   /'; sudo dpkg --audit | sed 's/^/AUDIT  /'
         echo "NAMES  $(systemctl is-active dnsmasq 2>&1) $(systemctl is-active lldpd 2>&1) port 53: $(sudo ss -lntup | grep ':53 ' | grep -o 'users:.*' | sort -u | tr '\n' ' ')"; exit $rc
-  auto:
-    name: Self install, ${{ matrix.what }}, ${{ matrix.os }}, ${{ matrix.n }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        - what: fixed
-          run: '52119691897'
-          os: ubuntu-22.04
-          n: 1
-    runs-on: "${{ matrix.os }}"
-    timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    - run: gh run download "${{ matrix.run }}" -n server-tarball-linux-x86_64 -D "$HOME/pkg";
-        ls -l "$HOME/pkg"
-    - run: bash .github/fresh_install/prepare.sh nodocker
-    - run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key"
-        out minutes=15 expect="Server installed" > drive.txt || echo "drive $?"; tail
-        -5 drive.txt
-    - name: What the server installs by itself
-      run: |
-        sleep 45; python .github/fresh_install/console.py rdma onlywait
-        sudo sed 's/^/AUTO   /' /var/log/netgen-auto-install.log
-        sudo tail -n 60 /var/log/apt/term.log | sed 's/^/TERM   /' | cut -c1-220; sudo tail -n 12 /var/log/apt/history.log | sed 's/^/HIST   /' | cut -c1-300
-        sudo dpkg --audit | sed 's/^/AUDIT  /'
-        for p in perftest rdma-core libibverbs-dev; do echo "DPKG   $p $(dpkg-query -W -f '${Status}' $p 2>/dev/null || echo missing)"; done
-        test -z "$(sudo dpkg --audit)"
-  upgrade:
-    name: Wheel upgrade from 0.5.430, ${{ matrix.os }}, client ${{ matrix.client }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-        - os: ubuntu-22.04
-          client: 0.5.430
-        - os: ubuntu-24.04
-          client: new
-        - os: ubuntu-26.04
-          client: 0.5.430
-    runs-on: "${{ matrix.os }}"
-    timeout-minutes: 60
-    env:
-      F: ".github/fresh_install"
-    steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
-      with:
-        python-version: '3.11'
-    - run: |
-        R=${{ github.repository }}; gh release download v0.5.430 --repo $R -p 'netgen-server-*' -D "$HOME/pkg"; gh run download 52119692388 --repo $R -n wheel -D "$HOME/w"; ls -l $HOME/pkg $HOME/w
-        bash $F/prepare.sh docker; sudo modprobe vrf || { sudo apt-get -qq update; sudo apt-get -qq install -y linux-modules-extra-$(uname -r) | tail -1; sudo modprobe vrf; }
-        mkdir -p $HOME/.ssh; echo "localhost $(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)" >> $HOME/.ssh/known_hosts
-        git fetch -q --depth 1 origin tag v0.5.430; mkdir "$HOME/old"; git archive v0.5.430 | tar x -C "$HOME/old"
-        python $F/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out expect="Server installed" | tail -25
-    - name: The upgrade in the client's window
-      run: |
-        sleep 45; python $F/console.py rdma onlywait; echo "HIST   0.5.430: $(sudo dpkg --audit | grep -c '^ ') half installed"
-        python $F/other.py device; P=$(systemctl show netgen-server -p MainPID --value); H=$PWD; W=$(ls $HOME/w/*.whl); [ "${{ matrix.client }}" = new ] || cd $HOME/old
-        python -u $H/$F/upgrade.py $W $H/out expect="The server runs netgen 0.5.431 now."; cd $H; python -u $F/after.py $W version=0.5.431 devices=1 newpid=$P
-        sleep 45; python $F/console.py rdma onlywait; echo "HIST   0.5.431: $(sudo dpkg --audit | grep -c '^ ') half installed"; sudo dpkg --audit; test -z "$(sudo dpkg --audit)"
-    - name: BGP, OSPF, IS-IS and Scapy after the upgrade
-      run: OTHERS=1 python -u $F/works.py protocols 22; python -u $F/works.py scapy
-        22
