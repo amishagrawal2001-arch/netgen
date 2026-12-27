@@ -10781,23 +10781,26 @@ class DevicesTab(QWidget):
                     logger.debug(f"[FORCE APPLY] scan failed: {_scan_exc}")
             if _force_retry_candidates:
                 _peer_lines = []
+                _same = {"duplicate_ipv4_address": "IPv4 address", "duplicate_ipv6_address": "IPv6 address",
+                         "duplicate_loopback_ipv4": "IPv4 loopback", "duplicate_loopback_ipv6": "IPv6 loopback"}
                 for _r, _d, _det in _force_retry_candidates:
                     _peer = _det.get("conflicting_device_name") or _det.get("conflicting_device_id") or "?"
                     _peer_lines.append(
-                        f"  • {_d.get('Device Name') or '?'} — conflicts with stale peer '{_peer}'"
-                    )
+                        f"  • {_d.get('Device Name') or '?'}: " + (
+                            f"'{_peer}' is on the same interface and VLAN. Force Apply removes it, "
+                            "with everything that runs of it."
+                            if _det.get("code") == "duplicate_iface_vlan" else
+                            f"'{_peer}' has the same {_same.get(_det.get('code'), 'address')}. "
+                            "It stays, and both then use it."))
                 _msg = (
-                    f"{len(_force_retry_candidates)} device(s) failed to apply because a "
-                    f"stale peer row still occupies the same (interface, VLAN) tuple:\n\n"
+                    "Not applied, because the server has other devices that this client does not show:\n\n"
                     + "\n".join(_peer_lines) + "\n\n"
-                    "Force Apply will purge the stale peer row(s) from the server DB "
-                    "and re-Apply the failed device(s). Use this when the peer device "
-                    "was already removed from the UI but the DB row survived a failed "
-                    "cleanup (e.g. a Remove that timed out mid-way).\n\n"
-                    "Continue?"
+                    "Someone else may be using them, or an earlier Remove did not finish. "
+                    "To look at them first, answer No and press F5 in the Devices tab.\n\n"
+                    "Apply anyway?"
                 )
                 _reply = QMessageBox.question(
-                    self, "Force Apply — purge stale peers?",
+                    self, "Force Apply?",
                     _msg,
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,

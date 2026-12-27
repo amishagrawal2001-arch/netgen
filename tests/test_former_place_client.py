@@ -309,6 +309,28 @@ def test_force_apply_sends_the_devices_that_were_refused(env, monkeypatch):     
     assert selected(env) == ["dev1", "dev2"] and all(device["_force_apply"] for device in refused)
 
 
+def test_force_apply_says_what_happens_to_the_other_device(env, monkeypatch):    # noqa: F811
+    """It was "a stale peer row", also when a colleague's device ran there. And
+    with the same address nothing was removed, though the question said so."""
+    from PyQt5.QtWidgets import QMessageBox
+    devices = [BGP.add(env, name=f"dev{number}", device_id=f"d-{number}") for number in "12"]
+    env.tab.update_device_table()
+    for device, code in zip(devices, ("duplicate_iface_vlan", "duplicate_loopback_ipv4")):
+        device["_apply_error_details"] = {
+            "force_supported": True, "conflicting_device_name": "theirs", "code": code}
+    env.tab.multi_device_apply_worker = MagicMock(devices_to_apply=list(enumerate(devices)))
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda _p, title, text, _buttons, usual: (
+        asked.append((title, text, usual)), QMessageBox.No)[1])
+    env.tab._on_multi_device_apply_finished([], 0, 2)
+    (title, text, usual), = asked
+    assert title == "Force Apply?" and usual == QMessageBox.No
+    assert "• dev1: 'theirs' is on the same interface and VLAN. Force Apply removes it" in text
+    assert "• dev2: 'theirs' has the same IPv4 loopback. It stays, and both then use it." in text
+    assert "Someone else may be using them" in text and "stale" not in text
+    assert not any(device.get("_force_apply") for device in devices)
+
+
 @pytest.mark.parametrize("gateway", ["10.77.0.254", ""])
 def test_bulk_edit_changes_the_gateway_that_bgp_apply_sends(env, gateway):      # noqa: F811
     device = BGP.add(env, Gateway="10.77.0.1", **{"IPv4 Gateway": "10.77.0.1"})

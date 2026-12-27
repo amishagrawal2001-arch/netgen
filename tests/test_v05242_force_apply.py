@@ -145,7 +145,7 @@ def test_finish_handler_shows_force_apply_dialog():
     idx = UI.find("def _on_multi_device_apply_finished(")
     end = UI.find("\n    def ", idx + 1)
     body = UI[idx:end if end > 0 else idx + 8000]
-    assert '"Force Apply — purge stale peers?"' in body
+    assert '"Force Apply?"' in body
     # Retry re-uses the silent apply entry-point.
     assert "QTimer.singleShot(200, self.apply_selected_device_silent)" in body
 

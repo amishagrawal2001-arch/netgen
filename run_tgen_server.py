@@ -7392,9 +7392,8 @@ def apply_device():
                     f"is already in use by device '{_peer_name}'. "
                     f"To run multiple devices on the same physical interface, "
                     f"give each device a different VLAN tag. "
-                    f"If '{_peer_name}' is stale (removed from the UI but the "
-                    f"DB row survived a failed cleanup), re-Apply with "
-                    f"force=true to purge the stale row and continue."
+                    f"If '{_peer_name}' is not needed any more, apply with "
+                    f"force=true: that removes it and puts this device there."
                 )
                 logging.warning(f"[DEVICE APPLY] Rejected duplicate (iface, vlan): {_msg}")
                 # v0.5.242: extra fields let the client render a
