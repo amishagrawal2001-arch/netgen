@@ -1,0 +1,41 @@
+# An experiment on new machines: which DPDK builds where. Not part of a release.
+name: dpdk-build-check
+on:
+  push:
+    branches: ['claude/dpdk-build-check']
+permissions:
+  contents: read
+jobs:
+  build:
+    name: ${{ matrix.v }} on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-26.04, v: '23.11'}
+          - {os: ubuntu-26.04, v: '23.11.8'}
+          - {os: ubuntu-24.04, v: '23.11.8'}
+          - {os: ubuntu-22.04, v: '23.11.8'}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          sudo apt-get -qq update; sudo apt-get -qq install -y build-essential meson ninja-build pkg-config libnuma-dev libelf-dev libpcap-dev python3-pyelftools libssl-dev libjansson-dev libbsd-dev zlib1g-dev libfdt-dev libarchive-dev libbpf-dev libxdp-dev rdma-core libibverbs-dev librdmacm-dev >/dev/null
+          R=dpdk-stable; [ "${{ matrix.v }}" = 23.11 ] && R=dpdk
+          git clone -q --depth 1 --branch v${{ matrix.v }} https://github.com/DPDK/$R.git "$HOME/d"; cd "$HOME/d"; cat VERSION ABI_VERSION; gcc --version | head -1; meson --version
+          export PATH=/usr/bin:$PATH; unset PKG_CONFIG_PATH LD_LIBRARY_PATH
+          D=$(sed -n 's/^ *\(local \)\{0,1\}meson_disable+\{0,1\}="\(.*\)"$/\2/p' "$GITHUB_WORKSPACE/resources/dpdk/install_dpdk.sh" | tr -d '\n'); echo "disable $D"
+          meson setup build --prefix=/usr/local -Dexamples=all "-Ddisable_drivers=$D" >meson.txt 2>&1 || { tail -30 meson.txt; exit 1; }
+          sed -n '/Drivers Enabled/,/Drivers Disabled/p' meson.txt | head -40
+          ninja -C build -k 0 >ninja.txt 2>&1 && echo BUILT || echo NOT BUILT
+          grep -c warning: ninja.txt; grep -A2 -E "^FAILED" ninja.txt | cut -c1-200 | head -40; grep -E "error:|error " ninja.txt | sort | uniq -c | sort -rn | cut -c1-300 | head -40
+          tail -3 ninja.txt; test -e build/app/dpdk-testpmd
+          sudo ninja -C build install >/dev/null; sudo ldconfig
+      - name: netgen's programs with it
+        run: |
+          export PATH=/usr/bin:$PATH; unset PKG_CONFIG_PATH LD_LIBRARY_PATH; export PKG_CONFIG_PATH=/usr/local/lib/x86_64-linux-gnu/pkgconfig
+          pkg-config --modversion libdpdk
+          for w in tx_worker rx_worker; do rm -rf /tmp/$w; meson setup /tmp/$w resources/dpdk/$w >/dev/null && ninja -C /tmp/$w 2>&1 | grep -E "error|warning|Linking" | head -20; ls -l /tmp/$w/$w; done
+          sudo timeout 20 /tmp/tx_worker/tx_worker -l 0 --no-pci --no-huge --no-shconf -m 64 -- --help 2>&1 | head -15 || true
