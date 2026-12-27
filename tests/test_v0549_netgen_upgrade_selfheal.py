@@ -153,7 +153,7 @@ def test_selfheal_uses_sha256_compare_not_blind_overwrite():
     # Compare-then-skip pattern: there must be an `if
     # existing_sha == bundled_sha: return` short-circuit.
     assert re.search(
-        r"if\s+\w+_sha\s*==\s*\w+_sha:[\s\S]+?return",
+        r"if\s+\w+_sha\s*==\s*\w+_sha:[\s\S]+?continue",
         body,
     ), (
         "Self-heal compares hashes but doesn't short-circuit "

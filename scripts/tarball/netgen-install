@@ -916,13 +916,11 @@ def _build_frr_image(install_root: Path) -> bool:
 # ─────────────────────────────────────────────────── systemd unit
 
 
-def _write_systemd_unit(install_root: Path) -> None:
-    """Write /etc/systemd/system/netgen-server.service.
-
-    Backs up an existing unit (v0.4.x install) to .bak so we don't
-    silently overwrite an operator-edited unit."""
+def _unit_text(install_root: Path) -> str:
+    """What this version writes into the service file. netgen-upgrade compares
+    it with the file that is there."""
     exec_start = install_root / "netgen-venv" / "bin" / "ostg-server"
-    unit = f"""[Unit]
+    return f"""[Unit]
 Description=Netgen Traffic Generator Server
 After=network-online.target docker.service
 Wants=network-online.target
@@ -980,6 +978,14 @@ StandardError=journal
 [Install]
 WantedBy=multi-user.target
 """
+
+
+def _write_systemd_unit(install_root: Path) -> None:
+    """Write /etc/systemd/system/netgen-server.service.
+
+    Backs up an existing unit (v0.4.x install) to .bak so we don't
+    silently overwrite an operator-edited unit."""
+    unit = _unit_text(install_root)
     if SYSTEMD_UNIT_PATH.exists():
         bak = SYSTEMD_UNIT_PATH.with_suffix(".service.bak")
         logger.info(f"[SYSTEMD] Backing up existing unit to {bak}")
@@ -2039,14 +2045,20 @@ def _server_sees_dpdk() -> bool:
     return bool(status.get("dpdk_installed") and status.get("tx_worker_exists"))
 
 
+def _update_dpdk_programs(install_root: Path) -> Tuple[str, str]:
+    """Build netgen's tx_worker and rx_worker from the files of this version.
+    An old one stays when that fails. netgen-upgrade uses this, too."""
+    _take_newer_dpdk_files(install_root)
+    return _run_dpdk_script(install_root, ["--workers-only"], WORKER_TIME_LIMIT_S)
+
+
 def _keep_dpdk(install_root: Path) -> Tuple[str, str]:
     """DPDK was not asked for. One that is already here stays, but netgen's own
     sender must fit this version: an old one doesn't know new options."""
     if not TX_WORKER_BIN.exists():
         return "skipped", ""
     logger.info("[DPDK] This server already has DPDK. Updating netgen's sender for it...")
-    _take_newer_dpdk_files(install_root)
-    state, reason = _run_dpdk_script(install_root, ["--workers-only"], WORKER_TIME_LIMIT_S)
+    state, reason = _update_dpdk_programs(install_root)
     if state == "ok":
         return "skipped", "The DPDK that was already on this server was kept."
     if state == "skipped":  # a sender is here, but no DPDK

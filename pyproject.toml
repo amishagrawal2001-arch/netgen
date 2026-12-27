@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ostg-trafficgen"
-version = "0.5.429"
+version = "0.5.430"
 description = "OSTG Traffic Generator - Advanced Network Traffic Generation with BGP/OSPF Support"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -82,7 +82,9 @@ py-modules = ["multithreaded_traffic_gen", "run_tgen_client", "run_tgen_server",
 # Without this, fixes to the upgrade-driver script (v0.5.45's
 # --force-reinstall → --upgrade) never reach an installed
 # tarball because pip can't touch files outside the venv.
-"resources.tarball" = ["netgen-upgrade", "__init__.py"]
+# The other two for the same reason: netgen-install also adds DPDK later
+# (--dpdk-only), and an old one would do that the old way.
+"resources.tarball" = ["netgen-install", "netgen-upgrade", "netgen-uninstall", "__init__.py"]
 "ostg_docker" = ["**/*"]
 
 [tool.pytest.ini_options]

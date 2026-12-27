@@ -676,6 +676,17 @@ def version_key(version: str) -> tuple:
     return tuple(int(x) for x in re.findall(r"\d+", version)[:4])
 
 
+def is_older(a: str, b: str) -> bool:
+    """a is an older version than b. 0.5.430rc1 comes before 0.5.430. False
+    when one of them is no version."""
+    def key(version):
+        release, rest = re.match(r"([\d.]*)(.*)", version).groups()
+        numbers = version_key(release)
+        return numbers and (numbers + (0,) * 4)[:4] + (not re.match(r"[._-]?(dev|a|b|rc)", rest),)
+    first, second = key(a or ""), key(b or "")
+    return bool(first and second) and first < second
+
+
 def version_in_name(path: str) -> str:
     """The version in a package's or wheel's file name, else ""."""
     m = re.search(r"-(\d+(?:\.\d+)+)(?:-|\.tar\.gz$)", os.path.basename(path or ""))
@@ -728,9 +739,9 @@ def make_plan(s: ServerState, source: Source, dpdk: bool) -> Plan:
             "netgen is already on the server, but its version is unknown."
             if not version_key(old) else
             f"netgen v{old} is already on the server.")
-    elif version_key(old) < version_key(new):
+    elif is_older(old, new):
         plan = Plan(host, UPGRADE, f"Upgrade netgen on {host} from v{old} to {to}", "Upgrade")
-    elif version_key(old) == version_key(new):
+    elif not is_older(new, old):
         plan = Plan(host, REINSTALL, f"netgen {to} is already on {host}", "Reinstall")
     else:
         plan = Plan(host, OLDER, f"{host} has a newer netgen (v{old}) than this package ({to})",

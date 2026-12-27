@@ -4,6 +4,12 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+## [0.5.430] - 2026-12-27
+
+Ubuntu 26.04, an install button for every missing tool, and wheel upgrades
+that end with a server that runs. Client and server belong together: upgrade
+both.
+
 ### Added
 
 - **netgen can be installed on Ubuntu 26.04**, with DPDK, RDMA, Docker, the
@@ -25,9 +31,21 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
   another version or removed, and a working opensm is left alone.
 - **The network cards have a Link column**: up with its speed, or down with
   the reason, such as "no cable" or "turned off".
+- **A wheel upgrade brings the version before back** when the new one can't
+  be installed or doesn't start, and says why, in the client, in the admin
+  console and as the last line of `netgen-upgrade`:
+  `NETGEN-RESULT upgrade=failed  reason=...`. A server whose upgrade was cut
+  off, for example by a power cut, is repaired by the next one.
 
 ### Changed
 
+- **A wheel upgrade updates all that a new install would bring**: the
+  Python packages that the new version needs, `netgen-install` and
+  `netgen-uninstall`, the systemd service (unless somebody changed it) and
+  DPDK's sender and receiver when their sources changed.
+- **The client asks before an upgrade stops traffic** or goes back to an
+  older version. The server is asked with `ask=1` in
+  `POST /api/admin/upgrade_wheel` and answers 409 with `can_force`.
 - **The LLDP neighbours are a table** (card, device and port on the other
   end, address, for how long). The raw output is still there below it.
 - **RDMA is "Ready" when it is installed.** A port without a cable is no
@@ -38,6 +56,13 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ### Fixed
 
+- **A wheel with the same version number was not installed** although the
+  upgrade said "complete". A damaged or half-copied wheel is refused before
+  anything is changed, as are one that needs another Python version and one
+  for which there is no space.
+- The upgrade said "complete" when the service was running, also when that
+  was still the old version or one that ended a moment later. It waits for
+  the new version to answer now.
 - "More" in the table of network cards opens above the table. It made the
   row grow and moved everything below it.
 - **A server that goes offline turns red within about a second** and its
