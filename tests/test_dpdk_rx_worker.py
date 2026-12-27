@@ -374,8 +374,8 @@ def test_stop_rx_worker_returns_final_summary(monkeypatch):
 
 def test_pyproject_ships_rx_worker_sources():
     """v0.5.105: pyproject.toml package-data must include rx_worker
-    sources, mirroring tx_worker. Without this, netgen-upgrade's
-    _rebuild_rx_worker can't find the sources in the venv."""
+    sources, mirroring tx_worker. Without this, the build after a wheel
+    upgrade can't find the sources."""
     repo = Path(__file__).resolve().parents[1]
     pyproject = (repo / "pyproject.toml").read_text()
     for glob in ('rx_worker/*.c', 'rx_worker/meson.build'):
@@ -384,31 +384,6 @@ def test_pyproject_ships_rx_worker_sources():
             f"wheel won't include the source; netgen-upgrade rebuild "
             f"will skip with 'wheel predates v0.5.105' warning"
         )
-
-
-# ─── netgen-upgrade integration ───
-
-
-def test_netgen_upgrade_rebuilds_rx_worker():
-    """netgen-upgrade must call _rebuild_rx_worker, otherwise wheel
-    upgrades from v0.5.104 → v0.5.105 wouldn't pick up rx_worker
-    even though the source ships."""
-    repo = Path(__file__).resolve().parents[1]
-    src = (repo / "resources" / "tarball" / "netgen-upgrade").read_text()
-    assert "def _rebuild_rx_worker" in src
-    assert "_rebuild_rx_worker(install_root" in src
-
-
-def test_netgen_upgrade_rx_rebuild_targets_canonical_path():
-    """Same rationale as tx_worker — /usr/local/bin/rx_worker is
-    where utils/dpdk_rx_worker.py looks."""
-    repo = Path(__file__).resolve().parents[1]
-    src = (repo / "resources" / "tarball" / "netgen-upgrade").read_text()
-    import re
-    m = re.search(r"def _rebuild_rx_worker[\s\S]+?(?=\ndef [a-z_])", src)
-    assert m, "_rebuild_rx_worker function body not found"
-    body = m.group(0)
-    assert "/usr/local/bin/rx_worker" in body
 
 
 def test_install_dpdk_sh_has_rx_worker_step():

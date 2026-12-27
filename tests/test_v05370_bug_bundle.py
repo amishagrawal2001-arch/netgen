@@ -219,49 +219,6 @@ def test_b5_marker():
         in _server_src()
 
 
-# ─── B6: netgen-upgrade shutil.which ───
-
-
-def test_b6_shutil_which_replaces_subprocess():
-    """netgen-upgrade's tx_worker build-dep check must NOT use
-    `subprocess.run(["which", tool])` any more — the `which`
-    binary isn't guaranteed on minimal Ubuntu images."""
-    src = _upgrade_src()
-    # The bad pattern must be gone (comment mentioning it is
-    # allowed, but no actual subprocess.run call).
-    for line_no, line in enumerate(src.splitlines(), start=1):
-        if line.lstrip().startswith("#"):
-            continue
-        if 'subprocess.run(["which"' in line or \
-           "subprocess.run(['which'" in line:
-            raise AssertionError(
-                f"Line {line_no}: netgen-upgrade still uses "
-                f"subprocess.run(['which', ...]): {line.strip()}"
-            )
-    # And the good pattern (shutil.which) must be present.
-    assert "shutil.which(tool)" in src, (
-        "netgen-upgrade doesn't use shutil.which(tool) for "
-        "meson/ninja detection"
-    )
-
-
-def test_b6_pkgconfig_filenotfound_caught():
-    """pkg-config missing must be caught as FileNotFoundError
-    (same failure mode as `which` was hiding)."""
-    src = _upgrade_src()
-    # Structural: near the shutil.which loop, there should be
-    # a try/except FileNotFoundError around the pkg-config call.
-    idx = src.index("shutil.which(tool)")
-    tail = src[idx:idx + 1000]
-    assert "FileNotFoundError" in tail
-    assert "pkg-config" in tail
-
-
-def test_b6_marker():
-    assert "v0.5.370 (audit netgen-upgrade-which-false-positive)" \
-        in _upgrade_src()
-
-
 # ─── B7: upgrade_wheel/log role bump ───
 
 

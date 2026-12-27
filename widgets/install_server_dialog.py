@@ -88,6 +88,22 @@ class _DialogTabWidget(QTabWidget):
 # ---------------------------------------------------------------------------
 
 
+def _can_force(response) -> bool:
+    """The server refuses because something runs, and would go on if told to."""
+    try:
+        return response.json().get("can_force") is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _new_part(before: str, now: str) -> str:
+    """What is new in a log of which the server sends only the last 64 KB."""
+    if now.startswith(before):
+        return now[len(before):]
+    at = now.rfind(before[-200:]) if before else -1
+    return now[at + len(before[-200:]):] if at >= 0 else now
+
+
 class WheelUploadWorker(QThread):
     """POST /api/admin/upgrade_wheel + poll /log until restart completes."""
 
@@ -100,12 +116,18 @@ class WheelUploadWorker(QThread):
     # the operator-facing prompt. Emitted IN ADDITION to finished_ok(False).
     http_endpoint_broken = pyqtSignal(str)
 
-    def __init__(self, server_url: str, wheel_path: str, auth_token: str = ""):
+    def __init__(self, server_url: str, wheel_path: str, auth_token: str = "", agreed=()):
         super().__init__()
         self.server_url = server_url.rstrip("/")
         self.wheel_path = wheel_path
         self.auth_token = (auth_token or "").strip()
+        self.agreed = tuple(agreed)
         self._stop = False
+        # For the window, once this has ended. question: nothing was changed,
+        # the user must agree first, and to what ("older" or "running").
+        self.question = ("", "")
+        self.reason = ""    # why it failed, or what did not work besides
+        self.runs = ""      # the version that runs afterwards
 
     def stop(self) -> None:
         self._stop = True
@@ -128,6 +150,15 @@ class WheelUploadWorker(QThread):
         wheel_name = os.path.basename(self.wheel_path)
         wheel_size = os.path.getsize(self.wheel_path)
 
+        wanted, here = self._parse_wheel_version(wheel_name), self._running_version(requests)
+        if "older" not in self.agreed and server_probe.is_older(wanted or "", here):
+            self.question = ("older", f"This server runs netgen {here}. The wheel has the older "
+                                      f"version {wanted}. Install it anyway?")
+            self.finished_ok.emit(False)
+            return
+        if here:
+            self.log_chunk.emit(f"[client] The server runs netgen {here}\n")
+
         # 1. Upload
         self.status.emit(f"Uploading {wheel_name} ({wheel_size/1024:.0f} KB)...")
         self.log_chunk.emit(f"[client] POST {self.server_url}/api/admin/upgrade_wheel\n")
@@ -137,6 +168,8 @@ class WheelUploadWorker(QThread):
                     f"{self.server_url}/api/admin/upgrade_wheel",
                     auth=self._auth,
                     files={"wheel": (wheel_name, fh, "application/octet-stream")},
+                    # Older servers do not know "ask" and stop the traffic at once.
+                    data={"force": "1"} if "running" in self.agreed else {"ask": "1"},
                     timeout=120,
                 )
         except Exception as e:
@@ -149,8 +182,13 @@ class WheelUploadWorker(QThread):
             return
 
         if r.status_code != 200:
+            self.reason = response_reason(r)
+            if r.status_code == 409 and _can_force(r):
+                self.question = ("running", self.reason)
+                self.finished_ok.emit(False)
+                return
             self.log_chunk.emit(
-                f"[client] [ERROR] server rejected upload: {r.status_code} {response_reason(r)}\n"
+                f"[client] [ERROR] server rejected upload: {r.status_code} {self.reason}\n"
             )
             # Which HTTP failures are SSH-recoverable?
             #   • 404 / 501 → the /api/admin/upgrade_wheel endpoint does
@@ -181,10 +219,12 @@ class WheelUploadWorker(QThread):
         self.log_chunk.emit(f"[client] pip pid={body.get('pid')} log={body.get('log_path')}\n")
 
         # 2. Poll log
-        self.status.emit("pip install running on server...")
-        last_len = 0
-        deadline = time.time() + 600  # 10 min cap for pip alone
-        restart_seen = False
+        self.status.emit("The server installs the new version...")
+        log_text = ""
+        # Fetching packages and building the DPDK programs again can take
+        # a while on a slow server.
+        deadline = time.time() + 1800
+        restart_seen = no_answer = False
         while time.time() < deadline and not self._stop:
             try:
                 lr = requests.get(
@@ -197,15 +237,15 @@ class WheelUploadWorker(QThread):
                     time.sleep(2)
                     continue
                 lb = lr.json()
-                log_text = lb.get("log", "") or ""
-                # Emit just the new tail since last poll
-                if len(log_text) > last_len:
-                    new = log_text[last_len:]
+                no_answer = False
+                new = _new_part(log_text, lb.get("log") or "")
+                log_text = lb.get("log") or log_text
+                if new:
                     self.log_chunk.emit(new)
-                    last_len = len(log_text)
 
                 if not lb.get("running", False):
                     rc = lb.get("return_code")
+                    self.reason = install_log.upgrade_reason(log_text)
                     if rc == 0:
                         if lb.get("restart_scheduled") and not restart_seen:
                             restart_seen = True
@@ -245,9 +285,10 @@ class WheelUploadWorker(QThread):
                         restart_seen = True
                         break
                     else:
-                        self.log_chunk.emit(
-                            f"[client] [ERROR] pip exited rc={rc}; aborting\n"
-                        )
+                        if not self.reason:     # an older netgen-upgrade
+                            self.log_chunk.emit(
+                                f"[client] [ERROR] The upgrade ended with code {rc}\n"
+                            )
                         self.finished_ok.emit(False)
                         return
             except Exception as e:
@@ -255,7 +296,11 @@ class WheelUploadWorker(QThread):
                 # Don't bail; the health probe below will reconfirm.
                 if restart_seen:
                     break
-                self.log_chunk.emit(f"[client] [warn] log poll error: {e} (retrying)\n")
+                if not no_answer:
+                    self.log_chunk.emit("[client] The server does not answer. It does that "
+                                        "while it restarts. Trying again...\n")
+                    self.status.emit("The server restarts...")
+                no_answer = True
             time.sleep(2)
         if self._stop:
             return  # the user, who stopped it, is told by the window
@@ -296,13 +341,16 @@ class WheelUploadWorker(QThread):
                     except Exception:
                         hb = {}
                     server_version = (
-                        hb.get("netgen_version")
+                        # What runs. The next one is what is on the disk.
+                        hb.get("running_version")
+                        or hb.get("netgen_version")
                         or hb.get("version")
                         or hb.get("ostg_version")
                     )
                     last_seen_version = server_version
                     if expected_version and server_version:
                         if server_version == expected_version:
+                            self.runs = server_version
                             self.log_chunk.emit(
                                 f"[client] server healthy at v{server_version} — "
                                 f"upgrade verified\n"
@@ -358,6 +406,14 @@ class WheelUploadWorker(QThread):
             self.log_chunk.emit("[client] [ERROR] server did not return to health within 90s\n")
             self.status.emit("Upgrade finished but server is not responding")
         self.finished_ok.emit(False)
+
+    def _running_version(self, requests) -> str:
+        """What the server runs now; "" when it does not say."""
+        try:
+            body = requests.get(f"{self.server_url}/api/health", timeout=5).json()
+            return str(body.get("running_version") or body.get("netgen_version") or "")
+        except Exception:  # noqa: BLE001
+            return ""
 
     @staticmethod
     def _parse_wheel_version(wheel_filename: str):
@@ -418,6 +474,7 @@ class SshUpgradeWorker(QThread):
         self.wheel_path = wheel_path
         self.server_url = (server_url or f"http://{host}:5050").rstrip("/")
         self._stop = False
+        self.reason = ""    # see WheelUploadWorker
 
     def stop(self) -> None:
         self._stop = True
@@ -510,10 +567,12 @@ class SshUpgradeWorker(QThread):
             # netgen-upgrade itself runs pip in the bundled venv +
             # systemctl restart + /api/health verify, so we don't
             # need any of the cmd-tail steps when it's available.
+            quoted = _shquote(remote_wheel)
             cmd_payload = (
                 f"if [ -x /opt/netgen-server/bin/netgen-upgrade ]; then "
                 f"  echo '[v0.5.0] dispatching via /opt/netgen-server/bin/netgen-upgrade'; "
-                f"  /opt/netgen-server/bin/netgen-upgrade {remote_wheel}; "
+                f"  /opt/netgen-server/bin/netgen-upgrade {quoted}; "
+                f"  rc=$?; rm -f {quoted}; exit $rc; "
                 f"else "
                 f"  echo '[v0.4.x] legacy system-pip upgrade path'; "
                 f"  pip3 install --upgrade --force-reinstall --no-deps "
@@ -545,9 +604,12 @@ class SshUpgradeWorker(QThread):
                 # tradeoff that drove SshInstallWorker to nohup
                 # (15+ min installs surviving client exit) doesn't
                 # apply to a 10-second upgrade.
-                _, stdout, _ = client.exec_command(cmd, get_pty=True, timeout=180)
+                #
+                # Seconds without a word: fetching a package is silent.
+                _, stdout, _ = client.exec_command(cmd, get_pty=True, timeout=900)
                 stdout.channel.set_combine_stderr(True)
                 for line in iter(stdout.readline, ""):
+                    self.reason = install_log.upgrade_reason(line) or self.reason
                     if self._stop:
                         self.log_chunk.emit("[ssh-upgrade] cancelled by user\n")
                         break
@@ -2380,11 +2442,11 @@ class InstallServerDialog(QDialog):
         form.addRow("Wheel file:", wheel_row)
 
         info = QLabel(
-            "Uploads the wheel to /api/admin/upgrade_wheel. Server runs "
-            "<code>pip install --upgrade --force-reinstall --no-deps</code> "
-            "in its own Python, then triggers <code>systemctl restart "
-            "netgen-server</code>. The client waits for /api/health to "
-            "come back. Typical round-trip: 30–60 s."
+            "The server installs the wheel and restarts, which takes about a "
+            "minute. Devices, streams and settings stay; running traffic "
+            "stops. If the new version does not start, the one before comes "
+            "back. The server needs internet only when the new version needs "
+            "other packages, too."
         )
         info.setWordWrap(True)
         info.setStyleSheet("color:#475569; font-size:11px;")
@@ -2882,7 +2944,13 @@ class InstallServerDialog(QDialog):
             "token": token,
         }
 
-        self._worker = WheelUploadWorker(url, wheel, token)
+        self._launch_upgrade()
+
+    def _launch_upgrade(self, agreed=()) -> None:
+        """agreed: the questions that the user has said yes to."""
+        up = self._pending_upgrade
+        self._worker = WheelUploadWorker(up["url"], up["wheel"], up["token"],
+                                         **({"agreed": agreed} if agreed else {}))
         self._worker.log_chunk.connect(self._on_worker_log)
         self._worker.status.connect(self._on_worker_status)
         self._worker.http_endpoint_broken.connect(self._on_http_endpoint_broken)
@@ -2909,8 +2977,15 @@ class InstallServerDialog(QDialog):
             self._used_token = (self._pending_upgrade["url"],
                                 self._pending_upgrade["token"])
             self._set_upgrade_busy(False)
-            self._tell_result("information", "Upgrade complete",
-                              "Server has restarted with the new wheel.")
+            note, runs = (getattr(self._worker, name, "") for name in ("reason", "runs"))
+            self._tell_result("warning" if note else "information", "Upgrade complete",
+                              (f"The server runs netgen {runs} now." if runs else
+                               "Server has restarted with the new wheel.") + (note and f"\n\n{note}"))
+            return
+
+        about, question = getattr(self._worker, "question", ("", ""))
+        if question:
+            self._ask_to_go_on(about, question)
             return
 
         # Failure path. Try SSH fallback if:
@@ -2932,11 +3007,35 @@ class InstallServerDialog(QDialog):
                 f"fall back to a paramiko-based pip install (Install "
                 f"Guide §9a) when this happens.",
             )
+        elif getattr(self._told_worker, "reason", ""):
+            self._tell_result("critical", "Upgrade failed",
+                              f"The wheel upgrade did not complete.\n\n{self._told_worker.reason}")
         else:
             self._show_failure_dialog(
                 "Upgrade failed",
                 "The wheel upgrade did not complete.",
             )
+
+    def _ask_to_go_on(self, about: str, question: str) -> None:
+        """Nothing was changed yet. The server runs traffic, or the wheel is
+        older than what is there."""
+        self._told_worker = asked = self._worker
+        box = QMessageBox(QMessageBox.Warning, "Upgrade", question, QMessageBox.NoButton, self)
+        box.setTextFormat(Qt.PlainText)
+        yes = box.addButton("Install it anyway" if about == "older" else "Upgrade anyway",
+                            QMessageBox.AcceptRole)
+        box.setDefaultButton(box.addButton(QMessageBox.Cancel))
+
+        def answered(_result: int) -> None:
+            if self._worker is not asked:
+                return
+            if box.clickedButton() is yes:
+                self._set_status("Starting upgrade...")
+                self._launch_upgrade((*asked.agreed, about))
+            else:
+                self._set_upgrade_busy(False)
+                self._set_status("Not upgraded. Nothing was changed.")
+        self._open_question(box, answered)
 
     def _try_ssh_fallback(self, manual: bool = False) -> None:
         """Kick off SshUpgradeWorker against the server the upgrade tab
