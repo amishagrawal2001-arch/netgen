@@ -108,7 +108,8 @@ def test_a_fresh_server(host):
     assert _list(s) == {
         "netgen server": (sp.NONE, "not installed"),
         "Docker": (sp.WARN, "not installed. BGP, OSPF, IS-IS and DHCP need it. "
-                            "On the server: sudo apt update && sudo apt install docker.io"),
+                            "Install it in the admin console, under Basic tools. Or on "
+                            "the server: sudo apt update && sudo apt install docker.io"),
         "VRF kernel module": (sp.UNKNOWN, "could not be checked"),
         "DPDK": (sp.NONE, "not installed"),
         "Ollama (AI assistant)": (sp.NONE, "not installed (optional)"),
@@ -506,6 +507,7 @@ def test_what_the_protocols_still_need():
     assert sp.missing_for_protocols(_state(docker="unknown", vrf=None)) == []
     (one,) = sp.missing_for_protocols(_state(docker="missing"))
     assert "Docker is not installed" in one and "sudo apt install docker.io" in one
+    assert "admin console, under Basic tools" in one
     one, two = sp.missing_for_protocols(_state(docker="stopped", vrf=False, kernel="6.8.0-1-x"))
     assert "sudo systemctl enable --now docker" in one
     assert "sudo apt install linux-modules-extra-6.8.0-1-x" in two
