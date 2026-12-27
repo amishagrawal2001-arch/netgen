@@ -32,6 +32,13 @@ jobs:
         run: set -o pipefail; python -u .github/fresh_install/installs.py rdma | tail -12
       - name: then DPDK
         run: set -o pipefail; python -u .github/fresh_install/installs.py dpdk | tail -25; $SSH 'grep -n "mtcr" /var/log/netgen-install-dpdk.log /tmp/netgen_install_dpdk_*.log | head -5; dpkg -l mstflint | tail -1'
+      - name: Can DPDK as it is link the library of mstflint
+        run: |
+          $SSH 'cd /opt/dpdk-build; echo "int mopen(const char *); int main(void) { return !mopen(\"\"); }" | cc -x c - -o /tmp/probe -lmtcr_ul 2>&1 | grep -oE "undefined reference to .*|cannot find.*" | sort | uniq -c | sort -rn | head -6
+            dpkg -L mstflint libmtcr-dev 2>/dev/null | grep -E "mtcr_ul|mtcr\.h"; grep -n -A3 mtcr_ul drivers/common/mlx5/linux/meson.build | head -4
+            cp drivers/common/mlx5/linux/meson.build /tmp/changed; cp drivers/common/mlx5/linux/meson.build.netgen drivers/common/mlx5/linux/meson.build
+            meson setup /tmp/b2 -Denable_drivers=common/mlx5,net/mlx5 -Dtests=false 2>&1 | grep -E "mtcr|mlx5" | head; ninja -C /tmp/b2 > /tmp/b2.log 2>&1 && echo "links: as it is" || { echo "links: NOT as it is"; grep -oE "undefined reference to .*|error: .*" /tmp/b2.log | sort | uniq -c | sort -rn | head -5; }; cp /tmp/changed drivers/common/mlx5/linux/meson.build; rm -r /tmp/b2'
+        if: always()
       - name: Packets
         run: python -u .github/fresh_install/loss.py 10
         if: always()
