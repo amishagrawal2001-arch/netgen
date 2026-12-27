@@ -3969,9 +3969,15 @@ class DevicesTab(QWidget):
     def _safe_update_isis_table(self):
         """Safely update ISIS table (for parallel execution)."""
         return self.isis_handler._safe_update_isis_table()
+    # The server's words for the ARP of a device. Alone, "Failed" looked as if
+    # its Apply had failed.
+    ARP_SAYS = {"Failed": "ARP failed: the gateway or another neighbor does not answer",
+                "Unknown": "ARP is not checked yet"}
+
     def set_status_icon(self, row: int, resolved: bool, status_text: str = None, device_status: str = None):
         """Put a colored dot icon in the 'Status' column based on device status and ARP resolution."""
         col = self.COL["Status"]
+        status_text = self.ARP_SAYS.get(status_text, status_text)
         
         # Create item with icon only, no text
         item = QTableWidgetItem("")  # Empty text, icon only
@@ -10788,6 +10794,10 @@ class DevicesTab(QWidget):
                         _force_retry_candidates.append((_row, _dev_info, _details))
                 except Exception as _scan_exc:
                     logger.debug(f"[FORCE APPLY] scan failed: {_scan_exc}")
+            # v0.5.432: a Yes is for this one Apply. It stayed with the device,
+            # so each later Apply removed whatever was in its place, unasked.
+            for _, _dev_info in worker.devices_to_apply if worker else []:
+                _dev_info.pop("_force_apply", None)
             if _force_retry_candidates:
                 _peer_lines = []
                 _same = {"duplicate_ipv4_address": "IPv4 address", "duplicate_ipv6_address": "IPv6 address",
@@ -11763,7 +11773,7 @@ class DevicesTab(QWidget):
                 status_item.setIcon(self.orange_dot)
                 # Keep current text (might be "Starting..." or "Running")
                 # Only update tooltip
-                status_item.setToolTip(f"ARP failed: {arp_status}")
+                status_item.setToolTip(self.ARP_SAYS.get(arp_status, f"ARP failed: {arp_status}"))
                 
         except Exception as e:
             logger.error(f"Error updating status icon for row {row}: {e}")

@@ -2686,6 +2686,7 @@ class TrafficGenClientMenuAction():
                     # The key can have a number, the name is inside.
                     device_name = device_info.get("Device Name") or device_name
                     device_info["Device Name"] = device_name
+                    device_info.pop("_force_apply", None)       # an older client left it there
                     device_id = device_info.get("device_id", "")
 
                     # Skip devices that were marked as removed

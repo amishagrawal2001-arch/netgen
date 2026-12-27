@@ -358,3 +358,26 @@ def test_the_mac_in_use_is_shown_and_a_missing_one_changes_nothing(env, mac, sho
     env.tab._show_macs_in_use([device])
     assert env.tab.devices_table.item(0, env.tab.COL["MAC Address"]).text() == shown
     assert not env.tab.devices_table.signalsBlocked()
+
+
+@pytest.mark.parametrize("good, bad", [(1, 0), (0, 1)])
+def test_yes_to_force_apply_is_for_one_apply(env, good, bad):       # noqa: F811
+    """It stayed with the device: each later Apply removed what was in its
+    place, without a question."""
+    device = BGP.add(env)
+    device["_force_apply"] = True
+    env.tab.multi_device_apply_worker = MagicMock(devices_to_apply=[(0, device)])
+    env.tab._on_multi_device_apply_finished([], good, bad)
+    assert "_force_apply" not in device
+
+
+@pytest.mark.parametrize("said, shown", [
+    ("Failed", "ARP failed: the gateway or another neighbor does not answer"),
+    ("Unknown", "ARP is not checked yet"),
+    ("ARP pending: Gateway", "ARP pending: Gateway")])
+def test_the_status_says_that_it_is_about_arp(env, said, shown):    # noqa: F811
+    """"Failed" alone looked as if the Apply had failed."""
+    BGP.add(env)
+    env.tab.update_device_table()
+    env.tab.set_status_icon(0, resolved=False, status_text=said, device_status="Running")
+    assert env.tab.devices_table.item(0, env.tab.COL["Status"]).toolTip() == shown
