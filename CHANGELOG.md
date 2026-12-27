@@ -4,6 +4,12 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+## [0.5.431] - 2026-12-27
+
+Fixes for the first install of a server: installs wait for each other, small
+tools can be installed from the admin console, and a failed one is not shown as
+"Present".
+
 ### Fixed
 
 - **RDMA was set up without `ibverbs-utils` on a new server with an NVIDIA
