@@ -21,7 +21,7 @@ from utils.devices_tab_bgp import (
     config_to_send, delete_protocol, delete_rows, failed_apply_line, forget_removed, is_pending_removal,
     list_removed_families, protocol_applied, protocol_config, real_config, remove_protocol_from_devices,
     say_already_marked, say_marked_for_removal, selected_families, show_apply_results, split_apply,
-    store_protocol_config)
+    store_protocol_config, with_route_pools)
 from utils.devices_tab_background import in_background, wait_for_turn
 from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
 from utils.pending_apply import edits, ospf_edited
@@ -1517,18 +1517,12 @@ class OSPFHandler:
                 QMessageBox.warning(self.parent, "No OSPF Devices", "No OSPF devices are configured. Please add OSPF configuration first.")
                 return
         
-        # Get available route pools (can reuse BGP route pools or use OSPF-specific)
-        if not hasattr(self.parent.main_window, 'bgp_route_pools'):
-            self.parent.main_window.bgp_route_pools = []
-        
-        available_pools = self.parent.main_window.bgp_route_pools
-        
-        if not available_pools:
-            QMessageBox.warning(self.parent, "No Route Pools", 
-                              "No route pools have been defined.\n\n"
-                              "Please use 🗂️ 'Manage Route Pools' button (in Devices tab) to create pools first.")
-            return
-        
+        with_route_pools(self.parent, self.parent.ospf_table, self._attach_route_pools)
+
+    def _attach_route_pools(self, available_pools):
+        """The dialog, for the rows that are chosen now."""
+        selected_items = self.parent.ospf_table.selectedItems()
+
         # Collect all selected OSPF devices with their address families
         selected_devices = []
         processed_devices = set()

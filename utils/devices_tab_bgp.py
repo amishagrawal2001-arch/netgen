@@ -14,7 +14,7 @@ import requests
 import logging
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
-from utils.devices_tab_background import in_background, wait_for_turn
+from utils.devices_tab_background import in_background, side_by_side, tell, wait_for_turn
 from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
 from utils.pending_apply import applied as edits_applied, edited, edits
 from utils.qthread_keepalive import keep
@@ -136,6 +136,45 @@ def list_removed_families(device, protocol, config, removed=()):
     if not config[REMOVED_FAMILIES]:
         del config[REMOVED_FAMILIES]
     return config
+
+
+def with_route_pools(tab, table, go_on):
+    """go_on(pools), when the servers of the chosen rows said which route
+    pools they have: a client that was started anew knows none of them, and
+    not those of other clients. A pool that is known here stays as it is here."""
+    if getattr(tab, "_asking_for_pools", False):
+        return
+    devices = [tab._device_of_row(row, table) for row in {item.row() for item in table.selectedItems()}]
+    servers = sorted({tab._get_server_url_from_interface(device.get("Interface", ""), device)
+                      for device in devices if isinstance(device, dict)} - {None, ""})
+
+    def ask(url):
+        from widgets.add_bgp_route_dialog import pools_of_server
+        try:
+            return pools_of_server(url), ""
+        except Exception as exc:
+            return [], request_error_reason(exc)
+
+    def answered(answers, _error):
+        tab._asking_for_pools = False
+        window = tab.main_window
+        window.bgp_route_pools = pools = getattr(window, "bgp_route_pools", None) or []
+        for found, _problem in answers or []:
+            known = {pool.get("name") for pool in pools}
+            pools.extend(pool for pool in found if pool["name"] not in known)
+        problems = "; ".join(dict.fromkeys(problem for _found, problem in answers or [] if problem))
+        if pools:
+            if problems:
+                tell(tab, f"The route pools of the server could not be fetched: {problems}.")
+            return lambda: go_on(pools)
+        return lambda: QMessageBox.warning(
+            tab, "No Route Pools",
+            f"The route pools could not be fetched from the server: {problems}." if problems else
+            "No route pools have been defined.\n\n"
+            "Please use 🗂️ 'Manage Route Pools' button (in Devices tab) to create pools first.")
+
+    tab._asking_for_pools = True
+    in_background(tab, lambda: side_by_side(ask, servers), answered, doing="Fetching the route pools from the server…")
 
 
 def attached_pools(config):
@@ -1582,18 +1621,12 @@ class BGPHandler:
                 QMessageBox.warning(self.parent, "No BGP Neighbors", "No BGP neighbors are configured. Please add BGP neighbors first.")
                 return
         
-        # Get available route pools
-        if not hasattr(self.parent.main_window, 'bgp_route_pools'):
-            self.parent.main_window.bgp_route_pools = []
-        
-        available_pools = self.parent.main_window.bgp_route_pools
-        
-        if not available_pools:
-            QMessageBox.warning(self.parent, "No Route Pools", 
-                              "No route pools have been defined.\n\n"
-                              "Please use 🗂️ 'Manage Route Pools' button (in Devices tab) to create pools first.")
-            return
-        
+        with_route_pools(self.parent, self.parent.bgp_table, self._attach_route_pools)
+
+    def _attach_route_pools(self, available_pools):
+        """The dialog, for the rows that are chosen now."""
+        selected_items = self.parent.bgp_table.selectedItems()
+
         # Collect all selected BGP neighbors
         selected_neighbors = []
         processed_devices = set()

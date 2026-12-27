@@ -17,6 +17,22 @@ from utils.server_errors import request_error_reason, response_reason
 logger = logging.getLogger(__name__)
 
 
+def pools_of_server(url):
+    """The route pools that a server has, as this client keeps them."""
+    response = requests.get(f"{url}/api/bgp/pools", timeout=10)
+    if response.status_code != 200:
+        raise ValueError(response_reason(response))
+    return [{
+        'name': pool.get('name', ''),
+        'subnet': pool.get('subnet', ''),
+        'address_family': pool.get('address_family', 'ipv4'),
+        'count': pool.get('count', 0),
+        'first_host': pool.get('first_host', ''),
+        'last_host': pool.get('last_host', ''),
+        'increment_type': pool.get('increment_type') or 'host'
+    } for pool in response.json().get('pools', [])]
+
+
 class DatabaseSaveWorker(QThread):
     """Worker thread for saving route pools to database."""
     
@@ -659,36 +675,19 @@ class ManageRoutePoolsDialog(QDialog):
     
     def load_pools_from_database(self):
         """Fetch the pools that the server has."""
-        url = f"{self.server_url}/api/bgp/pools"
-
-        def ask():
-            response = requests.get(url, timeout=10)
-            if response.status_code != 200:
-                raise ValueError(response_reason(response))
-            return response.json().get('pools', [])
-
-        def answered(pools_data, error):
+        def answered(pools, error):
             self._asking("")
             if error is not None:
                 self.state_label.setText(
                     f"The route pools could not be fetched: {request_error_reason(error)}. "
                     "Close this window and open it again to try once more.")
                 return
-            # Convert database format to dialog format
-            self.route_pools[:] = [{
-                'name': pool.get('name', ''),
-                'subnet': pool.get('subnet', ''),
-                'address_family': pool.get('address_family', 'ipv4'),
-                'count': pool.get('count', 0),
-                'first_host': pool.get('first_host', ''),
-                'last_host': pool.get('last_host', ''),
-                'increment_type': pool.get('increment_type') or 'host'
-            } for pool in pools_data]
+            self.route_pools[:] = pools
             self.populate_pools_table()
             logger.info(f"Loaded {len(self.route_pools)} pools from database")
 
         self._asking("Fetching the route pools from the server…")
-        in_background(self, ask, answered)
+        in_background(self, lambda: pools_of_server(self.server_url), answered)
     
     def save_both_local_and_database(self):
         """Save route pools both locally and to database."""

@@ -175,7 +175,7 @@ def test_prompt_attach_reads_neighbor_type_from_col_2():
     the ISIS Status icon cell as the AF, producing garbage
     attachments."""
     from utils.devices_tab_isis import ISISHandler
-    src = inspect.getsource(ISISHandler.prompt_attach_route_pools)
+    src = inspect.getsource(ISISHandler._attach_route_pools)
     # The neighbor-type lookup should be against isis_table col 2.
     assert re.search(
         r"isis_table\.item\(row,\s*2\)", src
@@ -201,7 +201,7 @@ def test_prompt_attach_uses_isis_config_key():
     """The methods must write into `isis_config`, not
     `ospf_config` — an easy copy-paste bug given the port."""
     from utils.devices_tab_isis import ISISHandler
-    src = inspect.getsource(ISISHandler.prompt_attach_route_pools)
+    src = inspect.getsource(ISISHandler._attach_route_pools)
     assert "isis_config" in src, (
         "prompt_attach_route_pools no longer references isis_config."
     )
@@ -217,7 +217,7 @@ def test_prompt_attach_preserves_is_is_config_mirror():
     both keys in sync so a subsequent delete/apply doesn't see
     a stale mirror."""
     from utils.devices_tab_isis import ISISHandler
-    src = inspect.getsource(ISISHandler.prompt_attach_route_pools)
+    src = inspect.getsource(ISISHandler._attach_route_pools)
     assert "is_is_config" in src, (
         "prompt_attach_route_pools no longer maintains the "
         "is_is_config legacy mirror — code paths that still "

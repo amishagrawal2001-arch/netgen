@@ -15,7 +15,7 @@ import logging
 import time
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
-from utils.devices_tab_bgp import agrees_to_all, delete_rows, selected_families
+from utils.devices_tab_bgp import agrees_to_all, delete_rows, selected_families, with_route_pools
 from utils.devices_tab_background import wait_for_turn
 from utils.devices_tab_rows import device_cell, device_key, keeps_view
 from utils.qthread_keepalive import keep
@@ -2337,18 +2337,11 @@ class ISISHandler:
                 QMessageBox.warning(self.parent, "No IS-IS Devices", "No IS-IS devices are configured. Please add IS-IS configuration first.")
                 return
 
-        # Reuse the BGP route-pool store (same shared pool table used by
-        # BGP and OSPF; no separate ISIS pool store).
-        if not hasattr(self.parent.main_window, 'bgp_route_pools'):
-            self.parent.main_window.bgp_route_pools = []
+        with_route_pools(self.parent, self.parent.isis_table, self._attach_route_pools)
 
-        available_pools = self.parent.main_window.bgp_route_pools
-
-        if not available_pools:
-            QMessageBox.warning(self.parent, "No Route Pools",
-                              "No route pools have been defined.\n\n"
-                              "Please use \U0001F5C2️ 'Manage Route Pools' button (in Devices tab) to create pools first.")
-            return
+    def _attach_route_pools(self, available_pools):
+        """The dialog, for the rows that are chosen now."""
+        selected_items = self.parent.isis_table.selectedItems()
 
         # Collect all selected IS-IS devices with their address families
         selected_devices = []
