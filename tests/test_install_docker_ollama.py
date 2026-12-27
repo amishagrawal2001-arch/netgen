@@ -44,16 +44,51 @@ def test_a_fresh_server_can_get_docker(host):
     assert "kubernetes" not in rows(answer)
 
 
-def test_docker_never_takes_the_containerd_of_others(host):
-    """With Docker's own package source, docker.io replaces containerd.io."""
-    host.effects["docker.io"] = (
-        "The following packages will be REMOVED:\n  containerd.io\n")
+DOCKER = "https://download.docker.com/linux/ubuntu"
+
+
+@pytest.fixture
+def cluster(host):
+    """A server of a Kubernetes cluster: containerd.io without Docker. It
+    can't be there together with docker.io."""
+    host.installed["containerd.io"] = "2.4.3-1"
+    host.offers.update({"docker-ce": DOCKER, "docker-ce-cli": DOCKER})
     host.has = {"kubelet"}
+    return host
+
+
+def test_docker_comes_from_where_the_containerd_is_from(cluster, capsys):
     answer = ic.check("docker")
     row = rows(answer)["packages"]
-    assert not answer["can_start"] and "remove containerd.io" in row["text"]
-    assert "Docker's own package source" in row["fix"]
+    assert answer["can_start"], answer
+    assert "2 packages to install" in row["text"]
+    assert "Docker's own package source, like containerd.io 2.4.3-1" in \
+        row["text"]
     assert rows(answer)["kubernetes"]["state"] == "warn"
+    # The script holds that version, so apt can't take another one.
+    ic.main(["docker-packages"])
+    assert capsys.readouterr().out == \
+        "docker-ce docker-ce-cli containerd.io=2.4.3-1\n"
+    del cluster.installed["containerd.io"]
+    ic.main(["docker-packages"])
+    assert capsys.readouterr().out == "docker.io\n"
+
+
+def test_the_containerd_that_is_here_is_never_replaced(cluster):
+    cluster.effects["docker-ce"] = (
+        "The following packages will be upgraded:\n  containerd.io\n")
+    answer = ic.check("docker")
+    row = rows(answer)["packages"]
+    assert not answer["can_start"] and "replace containerd.io" in row["text"]
+    assert "newer containerd.io than 2.4.3-1" in row["fix"]
+
+
+def test_a_containerd_without_its_package_source(cluster):
+    del cluster.offers["docker-ce"], cluster.offers["docker-ce-cli"]
+    answer = ic.check("docker")
+    row = rows(answer)["packages"]
+    assert not answer["can_start"] and "no package source" in row["text"]
+    assert "docs.docker.com/engine/install" in row["fix"]
 
 
 def test_docker_without_internet(host):

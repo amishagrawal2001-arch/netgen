@@ -29742,7 +29742,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     const TOOL_INSTALLS = {
       docker: ['Install Docker on this server?', [
         'It takes 1 to 3 minutes and changes these things for everyone on this server:',
-        ['Installs Docker (docker.io) from the package sources of the server.',
+        ['Installs Docker from the package sources of the server: docker.io, or docker-ce where the containerd of Docker itself is here.',
          'Starts it now and at every start of the server. Docker adds its own firewall rules.'],
         'Nothing is replaced or removed. netgen uses it at once and needs no restart.']],
       ollama: ['Install Ollama on this server?', [

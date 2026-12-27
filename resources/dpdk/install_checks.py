@@ -73,6 +73,9 @@ CARD_SOFTWARE = re.compile(
     r"mlnx|mlx|mellanox|mofed|ofed|doca|nvidia|cuda|rdma|ibverbs|ibumad|"
     r"ibmad|ibnetdisc|infiniband|^ucx|dpdk|^librte")
 
+# A new version of these restarts what runs all containers of a server.
+CONTAINERS = ("containerd", "containerd.io", "runc")
+
 DOCA_ADDRESS = re.compile(
     r"(https?://linux\.mellanox\.com/public/repo/doca/)([^/\s\]]+)"
     r"(/[^\s\]]*)?")
@@ -549,7 +552,7 @@ def plan(names, options=()):
              _names_below(out, "The following packages will be DOWNGRADED:")]
     harm += [f"replace {n}" for n in
              _names_below(out, "The following packages will be upgraded:")
-             if CARD_SOFTWARE.search(n)]
+             if CARD_SOFTWARE.search(n) or n in CONTAINERS]
     error = ""
     if code != 0:
         details = _names_and_reasons(out)
@@ -1130,8 +1133,18 @@ def _check_simple_packages(checks, folder, sites, good, name, packages, ready):
     _check_sources(checks, broken, result["sources"], None)
 
 
+def docker_packages():
+    """(packages of Docker for this server, the version of a containerd that
+    has to stay). containerd.io is from Docker's own package source and can't
+    be there together with docker.io of the distribution. Servers of a
+    Kubernetes cluster often have it, without Docker."""
+    theirs = installed(["containerd.io"]).get("containerd.io", "")
+    return (["docker-ce", "docker-ce-cli"] if theirs else ["docker.io"]), theirs
+
+
 def check_docker(checks, folder):
-    needed = [] if shutil.which("docker") else ["docker.io"]
+    names, theirs = docker_packages()
+    needed = [] if shutil.which("docker") else names
     _check_system(checks)
     sites = _package_sites()
     good = sites_that_answer({s for s in sites if s != "local"})
@@ -1140,10 +1153,18 @@ def check_docker(checks, folder):
         _check_simple_packages(checks, folder, sites, good, "Docker", needed,
                                "Docker is already here.")
         row = next(r for r in checks.rows if r["id"] == "packages")
-        if row["state"] == "stop" and "containerd.io" in row["text"]:
-            row["fix"] = ("This server has the containerd of Docker's own "
-                          "package source. Add Docker from there too: "
-                          "docs.docker.com/engine/install")
+        if needed and theirs and row["state"] == "ok":
+            row["text"] += (f" They come from Docker's own package source, "
+                            f"like containerd.io {theirs}, which stays as it "
+                            f"is.")
+        elif needed and theirs and "no package source" in row["text"]:
+            row["fix"] = ("This server has containerd.io from Docker's own "
+                          "package source, but not the source itself. How to "
+                          "add it: docs.docker.com/engine/install")
+        elif needed and theirs and "containerd.io" in row["text"]:
+            row["fix"] = (f"Docker needs a newer containerd.io than {theirs}. "
+                          f"An upgrade restarts it, so netgen leaves that to "
+                          f"you: sudo apt-get install containerd.io")
     if shutil.which("kubelet"):
         checks.add("kubernetes", "Kubernetes", "warn",
                    "This server is part of a Kubernetes cluster. Docker adds "
@@ -1285,6 +1306,9 @@ def main(args):
         return tell_packages(args[1], "--again" in args)
     if args == ["proxy"]:
         return print(_apt_proxy())
+    if args == ["docker-packages"]:
+        names, theirs = docker_packages()
+        return print(*names, *([f"containerd.io={theirs}"] if theirs else []))
     if not args or args[0] not in ("dpdk", "rdma", "docker", "ollama"):
         print(__doc__)
         return 2
