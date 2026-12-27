@@ -43,6 +43,8 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
   one of the list, and eleven entries ignored the choice.
 - **Packet capture**: one that can't start says why, one without packets says
   so and asks for no file name, and the last second of packets is in the file.
+- With more than 1000 open files, as with very many streams, a Scapy receiver
+  did not count the packets that still waited at the end of a stream.
 - **The check before an install took minutes** on a server whose IPv6 leads
   nowhere: it tried every IPv6 address of a site first. It takes seconds now.
 - Texts that were cut off in the RFC 2544, Topology Test, License and AI
