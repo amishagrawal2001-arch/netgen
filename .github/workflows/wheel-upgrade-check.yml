@@ -45,7 +45,7 @@ jobs:
       - name: The same version number, while traffic runs
         run: |
           . $HOME/env; python $F/other.py stream; P=$(pid)
-          $U $(W again) out yes="Stop it and upgrade" ask="stops 1 running stream" expect="The server runs netgen 0.5.430rc1 now." && $A $(W again) version=0.5.430rc1 devices=1 newpid=$P marker=1
+          $U $(W again) out yes="Upgrade anyway" ask="stops 1 running stream" expect="The server runs netgen 0.5.430rc1 now." && $A $(W again) version=0.5.430rc1 devices=1 newpid=$P marker=1
         if: always()
       - name: A version that does not start
         run: |
@@ -72,7 +72,7 @@ jobs:
       - name: Cut off in the middle, then once more by hand
         run: |
           . $HOME/env; sudo /opt/netgen-server/bin/netgen-upgrade $(W needs) > cut.log 2>&1 & 
-          for i in $(seq 600); do grep -q "Successfully installed" cut.log && break; sleep 0.1; done; sudo pkill -9 -f bin/netgen-upgrade; sleep 1; tail -4 cut.log; sudo ls /opt/netgen-server
+          for i in $(seq 600); do grep -q "Successfully installed" cut.log && break; sleep 0.1; done; sudo pkill -9 -f '[p]ython3 .*netgen-upgrade'; sleep 1; tail -4 cut.log; sudo ls /opt/netgen-server
           . $HOME/env; sudo /opt/netgen-server/bin/netgen-upgrade $(W good) && $A $(W good) version=0.5.430rc1 devices=1 marker=0
         if: always()
       - name: The way of the admin console
@@ -83,7 +83,7 @@ jobs:
         run: |
           . $HOME/env; P=$(pid); python -u $F/other.py ssh $(W good) "$HOME/key" && $A $(W good) version=0.5.430rc1 devices=1 marker=0 newpid=$P
         if: always()
-      - run: sudo journalctl -u netgen-server -o cat | grep -iE "error|traceback" | sort | uniq -c | sort -rn | head -20; sudo grep -c . /var/log/netgen-upgrade.log; sudo grep RESULT /var/log/netgen-upgrade.log; sudo docker ps
+      - run: sudo journalctl -u netgen-server -o cat | grep -iE "error|traceback" | sort | uniq -c | sort -rn | head -20; sudo journalctl -u netgen-server -o cat | grep -A12 "contained error markers" | head -40; sudo grep -c . /var/log/netgen-upgrade.log; sudo grep RESULT /var/log/netgen-upgrade.log; sudo docker ps
         if: always()
       - uses: actions/upload-artifact@v4
         if: always()

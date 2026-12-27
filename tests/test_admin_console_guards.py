@@ -1143,8 +1143,19 @@ def test_a_client_that_can_ask_its_user_is_told_what_runs(server):
     server.streams.rows = [{"stream_id": "a"}]
     r = upload(server, form={"ask": "1"})
     assert (r.status_code, r.get_json()["can_force"]) == (409, True)
-    assert packages(server) == []
     assert upload(server, form={"force": "1"}).status_code == 200
+
+
+def test_a_client_that_can_ask_need_not_ask_for_devices(server):
+    """They go on during an upgrade."""
+    server.host.devices = [{}] * 2
+    assert upload(server, form={"ask": "1"}).status_code == 200
+
+
+def test_a_client_that_can_ask_is_told_what_happens_to_both(server):
+    server.host.devices, server.streams.rows = [{}] * 2, [{"stream_id": "a"}]
+    r = upload(server, form={"ask": "1"})
+    assert r.status_code == 409 and "2 running devices" in r.get_json()["error"]
 
 
 def test_upload_from_an_older_client_works_as_before(server):

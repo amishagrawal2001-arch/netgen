@@ -3022,7 +3022,7 @@ class InstallServerDialog(QDialog):
         self._told_worker = asked = self._worker
         box = QMessageBox(QMessageBox.Warning, "Upgrade", question, QMessageBox.NoButton, self)
         box.setTextFormat(Qt.PlainText)
-        yes = box.addButton("Install it anyway" if about == "older" else "Stop it and upgrade",
+        yes = box.addButton("Install it anyway" if about == "older" else "Upgrade anyway",
                             QMessageBox.AcceptRole)
         box.setDefaultButton(box.addButton(QMessageBox.Cancel))
 

@@ -27535,13 +27535,16 @@ def api_admin_upgrade_wheel():
     options = {"force": (request.form.get("force") or
                          request.args.get("force") or "").lower()
                in ("1", "true")}
+    # "ask": this caller shows the refusal and can send force. Devices alone
+    # are no reason to ask its user: they go on during an upgrade.
+    asks = (request.form.get("ask") or "").lower() in ("1", "true")
     refused = _refuse_stop(
-        "upgrade", options, work,
+        "upgrade", options,
+        {**work, "devices": 0} if asks and work["streams"] == 0 else work,
         "shows no new status until the server is back"
         if work["devices"] == 1 else
         "show no new status until the server is back",
-        # "ask": this caller shows the refusal and can send force.
-        every_caller=(request.form.get("ask") or "").lower() in ("1", "true"))
+        every_caller=asks)
     if refused:
         return refused
 

@@ -115,7 +115,7 @@ assert spin(lambda: dlg.up_btn.isEnabled(), 5)
 assert dlg.status_lbl.text() == 'Not upgraded. Nothing was changed.' and boxes == []
 assert state['got'] == ['ask'] and state['running'] == '1.0.0'
 dlg = upgrade(wait=False)
-button(question(dlg), 'Stop it and upgrade').click()
+button(question(dlg), 'Upgrade anyway').click()
 assert spin(lambda: boxes, 20) and boxes[0][1] == 'Upgrade complete', boxes
 assert state['got'] == ['ask', 'ask', 'force']
 # Busy with something else: there is nothing to agree to.
