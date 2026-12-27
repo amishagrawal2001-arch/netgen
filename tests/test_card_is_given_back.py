@@ -27,6 +27,7 @@ class Cards(Kernel):
                     for n, name in enumerate(("ens2f0", "ens3f0"), 1)}
         self.own = {name: one["address"] for name, one in self.set.items()}
         self.refuses, self.log, self.time = set(), [], 0
+        self.log_of = "journalctl"      # the service has no right to run dmesg
 
     def one(self, name):
         below = self.links[name]["below"]
@@ -38,12 +39,17 @@ class Cards(Kernel):
         if card in self.refuses and mac != self.own[card]:
             self.time += 1
             self.log.append(f"[{self.time}.5] ionic 0000:01:00.0 {card}: rx_filter add failed: ADDR {mac}")
+            return True
+        return False
 
     def run(self, cmd, *a, **kw):
         cmd = [str(c) for c in cmd]
         done = types.SimpleNamespace(args=cmd, returncode=0, stdout="", stderr="")
-        if cmd == ["dmesg"]:
-            done.stdout = "\n".join(self.log)
+        if cmd[0] in ("journalctl", "dmesg"):
+            if cmd[0] == self.log_of:
+                done.stdout = "\n".join(self.log)
+            else:
+                done.returncode, done.stderr = 1, "read kernel buffer failed: Operation not permitted"
         elif cmd[:4] == ["ip", "-j", "link", "show"] and cmd[4] == "dev" and cmd[5] in self.links:
             name, one = cmd[5], self.one(cmd[5])
             shown = {"ifname": name, **one}
@@ -61,8 +67,8 @@ class Cards(Kernel):
                 done.returncode, done.stderr = 2, "RTNETLINK answers: Numerical result out of range"
             else:
                 self.one(name)[what] = int(value) if what == "mtu" else value
-                if what == "address":
-                    self._refuse(name, value)
+                if what == "address" and self._refuse(name, value) and not below:
+                    done.returncode, done.stderr = 2, "RTNETLINK answers: Operation not permitted"
         else:
             return super().run(cmd, *a, **kw)
         return done
@@ -150,8 +156,10 @@ def test_a_server_that_was_restarted_still_knows(lab, tmp_path):
 
 # ───────── a card that takes only its own MAC address
 
+@pytest.mark.parametrize("log_of", ["journalctl", "dmesg"])
 @pytest.mark.parametrize("vlan,name", [("0", CARD), ("30", "vlan30")])
-def test_the_device_gets_the_address_of_the_card(lab, vlan, name):
+def test_the_device_gets_the_address_of_the_card(lab, vlan, name, log_of):
+    lab.kernel.log_of = log_of
     lab.kernel.refuses.add(CARD)
     answer = apply(lab, vlan=vlan)
     assert said(answer, "mac_refused") == [
@@ -179,7 +187,7 @@ def test_other_cards_are_not_asked(lab, monkeypatch):
     seen, run = [], lab.kernel.run
     monkeypatch.setattr("subprocess.run", lambda cmd, *a, **kw: seen.append(list(cmd)) or run(cmd, *a, **kw))
     assert "mac_address" not in apply(lab)["details"]
-    assert ["dmesg"] not in seen
+    assert not [cmd for cmd in seen if cmd[0] in ("journalctl", "dmesg")]
 
 
 # ───────── the MTU of a VLAN

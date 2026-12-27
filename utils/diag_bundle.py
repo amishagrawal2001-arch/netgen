@@ -321,6 +321,9 @@ def _capture_journal_and_dmesg() -> list[tuple[str, str]]:
     if v is not None:
         out.append(("journal/netgen-server-last-hour.txt", v))
     v = _run_capture(["dmesg", "-T"], timeout=10, tail_truncate=True)
+    if v is None or "not permitted" in v:       # the service has no right to it
+        v = _run_capture(["journalctl", "-k", "--no-pager", "--output=short"],
+                         timeout=10, tail_truncate=True) or v
     if v is not None:
         # Keep only mlx5/ vfio/ DPDK-relevant lines — full
         # dmesg is too noisy.

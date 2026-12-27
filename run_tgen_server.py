@@ -7897,8 +7897,9 @@ def apply_device():
             result["interface_up"] = False
 
         # v0.5.432: some cards take only their own MAC address. Linux sets
-        # another one all the same, and then no answer reaches the device.
-        if result.get("mac_configured") and card_mac.refuses(
+        # another one all the same, on the card itself also when it says
+        # "not permitted", and then no answer reaches the device.
+        if mac_address and card_mac.refuses(
                 interface_normalized, mac_address, mac_refused_before):
             own = host_state.own_mac(interface_normalized)
             given = subprocess.run(["ip", "link", "set", iface_name_for_commands, "address", own],
@@ -7906,6 +7907,8 @@ def apply_device():
             if given is not None and given.returncode == 0:
                 apply_warnings.append(_mac_refused(interface_normalized, mac_address, own))
                 mac_address = result["mac_address"] = own
+                result["mac_configured"] = True
+                result.pop("mac_reason", None)
             else:
                 result["mac_configured"] = False
                 result["mac_reason"] = (f"the card {interface_normalized} refuses {mac_address}, and its own "

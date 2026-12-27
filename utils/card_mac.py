@@ -31,6 +31,20 @@ def driver_of(card: str) -> str:
         return ""
 
 
+def _kernel_log() -> str:
+    """The end of it. The service has no right to run dmesg, but the journal
+    has the same lines. Each one with its time, so that a new one differs."""
+    for cmd in (["journalctl", "-k", "-q", "-n", "1000", "-o", "short-monotonic", "--no-pager"], ["dmesg"]):
+        try:
+            log = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=5).stdout
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug(f"[CARD MAC] {cmd[0]}: {exc}")
+            continue
+        if log:
+            return log
+    return ""
+
+
 def takes_only_its_own(card: str) -> bool:
     return card in _known
 
@@ -41,12 +55,7 @@ def last_refusal(card: str, mac: str) -> str:
     text = SAYS_SO.get(driver_of(card))
     if not text:
         return ""
-    try:
-        log = subprocess.run(["dmesg"], capture_output=True, text=True, errors="replace", timeout=5).stdout or ""
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.debug(f"[CARD MAC] no kernel log: {exc}")
-        return ""
-    lines = [line for line in log.splitlines()
+    lines = [line for line in _kernel_log().splitlines()
              if text in line and mac.lower() in line.lower() and re.search(rf"\b{re.escape(card)}\b", line)]
     return lines[-1] if lines else ""
 
