@@ -346,3 +346,15 @@ def test_the_status_of_a_device_that_was_not_applied(env, monkeypatch, code, say
     device = BGP.add(env)
     monkeypatch.setattr(requests, "get", lambda *_a, **_k: _response(code, {}))
     assert env.tab._check_arp_resolution_sync(device) == (False, says)
+
+
+@pytest.mark.parametrize("mac, shown", [("02:00:00:00:00:99", "02:00:00:00:00:99"), (None, "02:00:00:00:00:01")])
+def test_the_mac_in_use_is_shown_and_a_missing_one_changes_nothing(env, mac, shown):     # noqa: F811
+    device = BGP.add(env)
+    env.tab.update_device_table(env.tab.main_window.all_devices)
+    cell = env.tab.devices_table.item(0, env.tab.COL["MAC Address"])
+    cell.setText("02:00:00:00:00:01")
+    device["MAC Address"] = mac
+    env.tab._show_macs_in_use([device])
+    assert env.tab.devices_table.item(0, env.tab.COL["MAC Address"]).text() == shown
+    assert not env.tab.devices_table.signalsBlocked()

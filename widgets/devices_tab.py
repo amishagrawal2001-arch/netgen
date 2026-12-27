@@ -10919,8 +10919,9 @@ class DevicesTab(QWidget):
         blocked = self.devices_table.blockSignals(True)
         for row in range(self.devices_table.rowCount()):
             device, cell = self._device_of_row(row), self.devices_table.item(row, self.COL["MAC Address"])
-            if cell and any(device is one for one in devices) and cell.text() != device.get("MAC Address", ""):
-                cell.setText(device["MAC Address"])
+            mac = device.get("MAC Address") if any(device is one for one in devices) else None
+            if cell and mac and cell.text() != mac:
+                cell.setText(mac)
         self.devices_table.blockSignals(blocked)
 
     def _show_apply_warnings(self, devices):
