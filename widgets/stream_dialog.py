@@ -6049,7 +6049,7 @@ class AddStreamDialog(QDialog):
         # TX Cores (multi-queue inside one tx_worker process)
         self.dpdk_tx_cores_combo = QComboBox()
         self.dpdk_tx_cores_combo.addItem("Automatic")
-        for n in (1, 2, 4, 8, 12, 16):
+        for n in (1, 2, 4, 8, 12, 16, 24, 32):
             self.dpdk_tx_cores_combo.addItem(str(n), n)
         tip = ("How many CPU cores send this stream, each with a queue of its own on the card.\n"
                "Automatic: at Line Rate as many as the port needs, up to 16, and 1 at other rates.\n\n"
@@ -6057,7 +6057,8 @@ class AddStreamDialog(QDialog):
                "  • 1 core: 4.5 Mpps (64 bytes) or 49 Gbps (1500 bytes)\n"
                "  • 2 cores: 9.1 Mpps or 100 Gbps\n"
                "  • 4 cores: 18 Mpps or 200 Gbps\n"
-               "  • 8 cores: 36 Mpps or 385 Gbps")
+               "  • 8 cores: 36 Mpps or 385 Gbps\n"
+               "At 400G with 64 bytes: 16 cores 232 Mpps, 24 cores 252, and more cores add nothing.")
         self.dpdk_tx_cores_combo.setToolTip(tip)
         self.dpdk_tx_cores_recommend_btn = QPushButton("Recommend")
         self.dpdk_tx_cores_recommend_btn.setToolTip(

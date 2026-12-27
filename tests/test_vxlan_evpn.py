@@ -651,10 +651,10 @@ def test_the_mac_tells_whose_the_bridge_is(host, monkeypatch):
     """It has it from the start: one that was left without it, when an Apply
     was interrupted, was the server's from then on."""
     make(host, PLAIN, **host.where)
-    assert f"ip link add name br5000 address {vxlan._bridge_mac(5000)} type bridge" in ran(host)
+    assert f"ip link add name br5000 address {vxlan._bridge_mac(5000, 'c')} type bridge" in ran(host)
     monkeypatch.setattr(vxlan.subprocess, "run", lambda *_a, **_k: SimpleNamespace(
         stdout="7: br5000: <UP> mtu 1450\n    link/ether aa:bb:00:13:88:01 brd ff:ff:ff:ff:ff:ff\n"))
-    assert vxlan._mac_of("br5000") == vxlan._bridge_mac(5000) == OURS_MAC
+    assert vxlan._mac_of("br5000") == OURS_MAC and vxlan._bridge_mac(5000, "c").startswith("aa:bb:")
 
 
 @pytest.mark.parametrize("state", ["exited", None])

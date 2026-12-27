@@ -205,3 +205,14 @@ def test_ipv6_forwarding_is_as_it_was_after_the_last_device(lab, tmp_path, befor
     assert [one.read_text() for one in switches] == ["1", "1"]
     remove(lab, D2)
     assert [one.read_text() for one in switches] == [before, before]
+
+
+@pytest.mark.parametrize("driver,config,warned", [
+    ("ionic", {"udp_port": 4789}, True), ("ionic", {"udp_port": 8472}, False), ("mlx5_core", {"udp_port": 4789}, False),
+    ("ionic", {"tunnels": [{"udp_port": 8472}, {"udp_port": 4789}]}, True)])
+def test_a_card_that_keeps_vxlan_for_itself(lab, monkeypatch, driver, config, warned):
+    """The tunnel was up on both sides, and nothing came through."""
+    monkeypatch.setattr(card_mac, "driver_of", lambda card: driver if card == "ens2f0" else "")
+    warning = lab.srv._vxlan_not_received("ens2f0", config)
+    assert bool(warning) == warned
+    assert not warned or "8472" in warning["message"]

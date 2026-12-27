@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 SYS_NET = "/sys/class/net"
 # Drivers that say so in the log only, with the text to look for.
 SAYS_SO = {"ionic": "rx_filter add failed"}
+# Whose cards look into VXLAN on its usual port, and drop it.
+KEEPS_VXLAN = {"ionic"}
 WAIT = 1.0
 _known: Set[str] = set()        # the cards that refused one since the server started
 

@@ -4781,6 +4781,16 @@ def _mac_refused(card, wanted, own):
                        f"card's own address {own} instead of {wanted.lower()}"}
 
 
+def _vxlan_not_received(card, config):
+    """The warning for a tunnel whose packets the card keeps from Linux, or None."""
+    ports = {tunnel.get("udp_port") for tunnel in (config["tunnels"] if "tunnels" in config else [config])}
+    if card_mac.driver_of(host_state.card_of(card)) not in card_mac.KEEPS_VXLAN or 4789 not in ports:
+        return None
+    return {"code": "vxlan_not_received",
+            "message": f"The network card {card} does not hand VXLAN packets on UDP port 4789 to the server, so "
+                       "nothing arrives through the tunnel. Use another UDP port at both ends, 8472 for example"}
+
+
 def _and_list(words):
     """"BGP, OSPF and IS-IS"."""
     words = list(words)
@@ -8411,6 +8421,10 @@ def apply_device():
                 container_error, former_error)
             if _warning:
                 logging.error(f"[DEVICE APPLY] {device_name} ({device_id}): {_warning['message']}")
+                apply_warnings.append(_warning)
+            _warning = vxlan_enabled and _vxlan_not_received(interface_normalized, vxlan_config)
+            if _warning:
+                logging.warning(f"[DEVICE APPLY] {device_name} ({device_id}): {_warning['message']}")
                 apply_warnings.append(_warning)
         else:
             logging.info(f"[DEVICE APPLY] Skipping FRR container provisioning (protocol-less host configuration)")
