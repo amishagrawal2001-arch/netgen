@@ -924,6 +924,25 @@ def test_upgrade_is_judged_by_the_running_version(seen, state):
     assert run_page(f"return upgradeVerdict({json.dumps(seen)}).state") == state
 
 
+def test_upgrade_gives_the_reason_of_the_upgrade():
+    out = run_page(f"""
+        const seen = {{expected: '{_NEW}', before: '{_OLD}', installed: '{_NEW}', running: '{_NEW}'}};
+        return [upgradeVerdict({{...seen, code: 1, running: '{_OLD}', reason: 'No space left.'}}).text,
+                upgradeVerdict({{...seen, code: 0, reason: 'DPDK was not updated.'}}).text,
+                upgradeVerdict({{...seen, code: 0, reason: ''}}).text];
+    """)
+    assert out == ["The upgrade failed. No space left.",
+                   f"Upgraded to {_NEW}. But: DPDK was not updated.", f"Upgraded to {_NEW}."]
+
+
+def test_a_release_candidate_comes_before_its_release():
+    out = run_page("""
+        const c = (a, b) => Math.sign(compareVersions(a, b));
+        return [c('1.2.3rc1', '1.2.3'), c('1.2.3', '1.2.3rc1'), c('1.2.4rc1', '1.2.3'), c('1.2.10', '1.2.9'), c('1.2', '1.2.0')];
+    """)
+    assert out == [-1, 1, 1, 1, 0]
+
+
 def test_upgrade_that_loses_the_connection_is_no_failure():
     """The server restarts at the end. Calling that a failure was wrong."""
     out = run_page("""
