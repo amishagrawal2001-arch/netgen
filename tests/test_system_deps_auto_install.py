@@ -23,6 +23,7 @@ regress quietly.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib
 import logging
 import os
@@ -145,6 +146,73 @@ def test_apt_install_has_timeout():
             f"timeout {kwargs['timeout']}s out of sensible range "
             "(want 30-300s)"
         )
+
+
+# ---------------------------------------------------------------------
+# Another program installs packages at the same moment. Seen on a new server
+# with an NVIDIA card: the installer of netgen went on with RDMA while the
+# server it had just started installed perftest.
+# ---------------------------------------------------------------------
+
+def _apt_that_is_locked(times, calls):
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        if len(calls) <= times:
+            return subprocess.CompletedProcess(
+                cmd, 100, stdout="", stderr="E: Could not get lock "
+                "/var/cache/apt/archives/lock. It is held by process 7 (apt-get)")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    return fake_run
+
+
+def _start(sd, run, installed, monkeypatch):
+    naps, turns = [], []
+
+    @contextlib.contextmanager
+    def turn():
+        turns.append("open")
+        try:
+            yield
+        finally:
+            turns.append("closed")
+
+    def sleep(seconds):
+        assert turns[-1] == "closed"    # others can install meanwhile
+        naps.append(seconds)
+
+    monkeypatch.setattr(sd.time, "sleep", sleep)
+    monkeypatch.setattr(sd, "_file_log", lambda _line: None)
+    monkeypatch.setattr(sd, "_detect_package_manager", lambda: "apt")
+    monkeypatch.setattr(sd, "_perftest_installed", lambda: installed())
+    monkeypatch.setattr(sd.subprocess, "run", run)
+    monkeypatch.setattr(sd.os, "geteuid", lambda: 0)
+    sd.ensure_rdma_userspace_installed(turn=turn)
+    return naps
+
+
+def test_it_waits_for_another_install(monkeypatch):
+    sd, calls = _fresh_module(), []
+    naps = _start(sd, _apt_that_is_locked(2, calls), lambda: len(calls) >= 5, monkeypatch)
+    assert len(naps) == 2 and sd.last_problem == ""
+    assert "--download-only" not in calls[-1] and calls[-1][1] == "install"
+
+
+def test_the_other_one_installed_it(monkeypatch):
+    sd, calls = _fresh_module(), []
+    naps = _start(sd, _apt_that_is_locked(1, calls), lambda: len(calls) >= 1, monkeypatch)
+    assert len(calls) == len(naps) == 1 and sd.last_problem == ""
+
+
+def test_it_does_not_wait_for_ever(monkeypatch):
+    sd, calls = _fresh_module(), []
+    now = [0.0]
+
+    def clock():
+        now[0] += 200
+        return now[0]
+    monkeypatch.setattr(sd.time, "monotonic", clock)
+    naps = _start(sd, _apt_that_is_locked(10 ** 6, calls), lambda: False, monkeypatch)
+    assert 1 <= len(naps) <= 6 and "busy all the time" in sd.last_problem
 
 
 # ---------------------------------------------------------------------

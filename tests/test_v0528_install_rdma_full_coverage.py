@@ -218,7 +218,7 @@ def test_mlx_install_failure_is_non_fatal():
     src = _INSTALL_RDMA.read_text()
     # Legacy v0.5.28 form: `if eval "$mlx5_apt_cmd" ... else warn`.
     _legacy = re.search(
-        r'if\s+eval\s+"\$mlx5_apt_cmd"[\s\S]+?else[\s\S]+?log_warning',
+        r'if\s+(?:eval|apt_run)\s+"\$mlx5_apt_cmd"[\s\S]+?else[\s\S]+?log_warning',
         src,
     )
     # v0.5.369 form: set +e, eval, capture rc, if [[ rc -eq 0 ]] ...

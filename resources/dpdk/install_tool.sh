@@ -87,6 +87,9 @@ fi
 export DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical
 export APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
 
+# apt_run: an apt command that waits when another program installs packages.
+source "$SCRIPT_DIR/apt_wait.sh"
+
 # get_packages NAME...: --no-remove: apt stops rather than take one away.
 APT_LOG=/tmp/netgen_tool_apt.log
 get_packages() {
@@ -94,17 +97,21 @@ get_packages() {
         fail "netgen can install this only on Ubuntu and Debian (apt-get is missing here)."
     fi
     log_info "Updating the package lists..."
-    if ! apt-get update -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 \
-            -o DPkg::Lock::Timeout=600 >"$APT_LOG" 2>&1; then
+    : > "$APT_LOG"
+    if ! APT_QUIET=1 apt_run "apt-get update -o APT::Sandbox::User=root -o Acquire::http::Timeout=30"; then
         log_warning "Not every package source of this server works. Going on with the others."
         { grep -E 'NO_PUBKEY|no longer signed|404 +Not Found|^E: ' "$APT_LOG" || true; } | sort -u | head -5
     fi
     log_info "Installing: $*"
-    if apt-get install -y --no-remove --no-install-recommends \
+    : > "$APT_LOG"
+    if apt_run "apt-get install -y --no-remove --no-install-recommends \
             -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
             -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 \
-            -o DPkg::Lock::Timeout=600 "$@" 2>&1 </dev/null | tee "$APT_LOG"; then
+            -o DPkg::Lock::Timeout=600 $*"; then
         return 0
+    fi
+    if [[ $APT_LOCKED -eq 1 ]]; then
+        fail "Another program kept the package system of this server busy for $((APT_LOCK_WAIT / 60)) minutes. Try again when it has finished."
     fi
     # apt's own words: what it could not find, or would have to remove.
     local why
