@@ -940,6 +940,12 @@ class OSPFHandler:
             QMessageBox.warning(self.parent, "No Selection", "Please select an OSPF configuration to edit.")
             return
 
+        # IPv4 and IPv6 are edited one at a time; it took the first of the
+        # selected rows and did not say so.
+        if len({item.row() for item in selected_items}) > 1:
+            QMessageBox.warning(self.parent, "Multiple Selection", "Please select only one OSPF row to edit.")
+            return
+
         row = selected_items[0].row()
         device_name = self.parent.ospf_table.item(row, 0).text()  # Device column
         protocol_type_item = self.parent.ospf_table.item(row, 3)  # Neighbor Type column (IPv4 or IPv6)
