@@ -59,6 +59,7 @@ DPDK_NEEDED = ("build-essential", "meson", "ninja-build", "pkg-config",
 DPDK_ONLY_TO_BUILD_IT = ("libelf-dev", "python3-pyelftools")
 DPDK_SITES = ("dpdk.org:443", "github.com:443")
 DPDK_SOURCE = "/opt/dpdk-build"
+DPDK_VERSION, DPDK_NEWER = "23.11", "23.11.8"
 
 # Ollama comes from GitHub, its language model from its own site.
 OLLAMA_SITES = ("github.com:443", "release-assets.githubusercontent.com:443",
@@ -847,7 +848,7 @@ def _check_internet(checks, sites, good, more, good_more, needed):
             "The package servers answer, but not the sites that have DPDK: "
             + " or ".join(sorted(s.split(":")[0] for s in more)) + ".",
             "Allow one of the two in your firewall, or unpack "
-            f"https://fast.dpdk.org/rel/dpdk-23.11.tar.xz into {DPDK_SOURCE} "
+            f"https://fast.dpdk.org/rel/dpdk-{dpdk_version()}.tar.xz into {DPDK_SOURCE} "
             "on this server.")
     elif silent:
         checks.add("internet", "Internet", "note",
@@ -1070,13 +1071,28 @@ def check_rdma(checks, folder, again=False):
     _check_busy(checks)
 
 
+def dpdk_version():
+    """The DPDK that install_dpdk.sh gets here: 23.11, and its maintenance
+    version on Ubuntu after 24.04, where 23.11 itself can't be compiled."""
+    release = _read("/etc/os-release")
+    newer = re.search(r'^ID="?ubuntu"?$', release, re.M) and re.search(
+        r'^VERSION_ID="?(\d+)\.', release, re.M)
+    return DPDK_NEWER if newer and int(newer.group(1)) > 24 else DPDK_VERSION
+
+
+def _dpdk_source_here():
+    """One that can be compiled here: a failed install can have left another."""
+    return os.path.isfile(_path(f"{DPDK_SOURCE}/meson.build")) and not (
+        dpdk_version() != DPDK_VERSION
+        and _read(f"{DPDK_SOURCE}/VERSION").strip() == "23.11.0")
+
+
 def check_dpdk(checks, folder, rebuild=False, no_dpdk_drivers=()):
     cards = pci_cards()
     here, _ = ("", False) if rebuild else dpdk_here()
     names = [n for n in DPDK_NEEDED
              if not here or n not in DPDK_ONLY_TO_BUILD_IT]
-    source_here = bool(here) or os.path.isfile(
-        _path(f"{DPDK_SOURCE}/meson.build"))
+    source_here = bool(here) or _dpdk_source_here()
     if not source_here:
         names.append("git")
     needed = missing_of(names)

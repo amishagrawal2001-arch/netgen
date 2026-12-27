@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  PACKAGE_RUN: '52060077563'
+  PACKAGE_RUN: '52063955378'
   GH_TOKEN: ${{ github.token }}
 jobs:
   stock:
@@ -25,7 +25,8 @@ jobs:
         run: bash .github/fresh_install/vm.sh 26.04
       - name: Install netgen with DPDK, in the client's window
         run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out dpdk port=2222 minutes=50 expect="Server installed"
-      - run: python .github/fresh_install/installs.py table; $SSH 'tail -n 25 /var/log/netgen-install-dpdk.log; systemctl is-active netgen-server'
+      - run: |
+          python .github/fresh_install/installs.py table; $SSH 'grep -E "error: |FAILED|git clone" /var/log/netgen-install-dpdk.log | head -20; tail -n 25 /var/log/netgen-install-dpdk.log; systemctl is-active netgen-server'
       - name: Docker and the image for the protocols
         run: python -u .github/fresh_install/installs.py docker; python -u .github/fresh_install/installs.py image
       - name: The kernel module for the protocols
@@ -52,6 +53,25 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: stock, path: out, retention-days: 7}
+  older:
+    name: DPDK as before, ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: gh run download "$PACKAGE_RUN" -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
+      - run: bash .github/fresh_install/prepare.sh docker
+      - name: Install netgen with DPDK, in the client's window
+        run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out dpdk minutes=45 expect="Server installed" | tail -60
+      - run: |
+          python .github/fresh_install/installs.py table; cat /opt/dpdk-build/VERSION; ls -l /usr/local/bin/*_worker; sudo tail -30 /var/log/netgen-install-dpdk.log
+          python .github/fresh_install/installs.py table | grep -E "DPDK +there"
   console:
     name: Installs of the console, ubuntu-26.04
     runs-on: ubuntu-26.04
@@ -78,7 +98,8 @@ jobs:
         run: python -u .github/fresh_install/installs.py rdma; sudo rm /usr/bin/ib_send_bw; python -u .github/fresh_install/installs.py rdma reinstall; ls -l /usr/bin/ib_send_bw
         if: always()
       - name: DPDK, then built once more
-        run: python -u .github/fresh_install/installs.py dpdk | tail -70; python -u .github/fresh_install/installs.py dpdk reinstall | tail -40
+        run: |
+          set -o pipefail; python -u .github/fresh_install/installs.py dpdk | tail -70; python -u .github/fresh_install/installs.py dpdk reinstall | tail -40
         if: always()
       - run: sudo tail -n 50 /tmp/netgen_install_*.log; sudo journalctl -u netgen-server -o cat | grep -iE "error|traceback" | head -20 || true
         if: failure()

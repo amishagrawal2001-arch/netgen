@@ -60,7 +60,7 @@ if WHAT == "protocols":
         try: j = json.loads(vty(d, f"show bgp vrf {vrf(d)} {af} unicast summary json"))
         except ValueError: return []
         return [v.get("state") for v in (j.get(f"{af}Unicast", j).get("peers") or {}).values()]
-    for af in ("ipv4", "ipv6"): check(f"BGP {af} Established", until(lambda: bgp(A, af) == bgp(B, af) == ["Established"], 150), (bgp(A, af), bgp(B, af)))
+    for af in ("ipv4", "ipv6"): check(f"BGP {af} Established", until(lambda: all(set(bgp(d, af)) == {"Established"} for d in (A, B)), 150), (bgp(A, af), bgp(B, af)))
     check("OSPFv2 Full", until(lambda: all("Full" in vty(d, f"show ip ospf vrf {vrf(d)} neighbor") for d in (A, B)))); check("OSPFv3 Full", until(lambda: all("Full" in vty(d, f"show ipv6 ospf6 vrf {vrf(d)} neighbor") for d in (A, B))))
     check("IS-IS Up", until(lambda: all(" Up " in vty(d, f"show isis vrf {vrf(d)} neighbor") for d in (A, B))))
     if FAILED: print(ssh("docker ps -a; docker logs --tail 40 $(docker ps -aq | head -1) 2>&1; journalctl -u netgen-server -o cat | tail -40"))

@@ -233,7 +233,7 @@ def test_git_clone_has_retry_loop():
     # And uses --depth 1 in at least one attempt.
     assert "--depth 1" in src
     # And has a GitHub mirror as fallback.
-    assert "github.com/DPDK/dpdk" in src
+    assert "github.com/DPDK/$DPDK_REPO.git" in src
 
 
 def test_git_binary_auto_installed_if_missing():

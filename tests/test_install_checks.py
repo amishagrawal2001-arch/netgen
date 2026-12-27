@@ -472,6 +472,18 @@ def test_a_firewall_that_lets_only_the_packages_through(server):
     assert ic.check("dpdk")["can_start"]
 
 
+def test_the_dpdk_source_of_a_failed_install_does_not_count(server):
+    """23.11 can't be compiled on Ubuntu 26.04: it has to be downloaded again."""
+    server.file("/etc/os-release", 'PRETTY_NAME="Ubuntu 26.04.1 LTS"\nVERSION_ID="26.04"\nID=ubuntu\n')
+    server.file("/opt/dpdk-build/meson.build")
+    server.file("/opt/dpdk-build/VERSION", "23.11.0\n")
+    server.answers = {"archive.ubuntu.com:80"}
+    row = rows(ic.check("dpdk"))["internet"]
+    assert row["state"] == "stop" and "/dpdk-23.11.8.tar.xz" in row["fix"]
+    server.file("/opt/dpdk-build/VERSION", "23.11.8\n")
+    assert ic.check("dpdk")["can_start"]
+
+
 def test_one_of_the_two_dpdk_sites_is_enough(server):
     server.answers = {"archive.ubuntu.com:80", "github.com:443"}
     assert ic.check("dpdk")["can_start"]

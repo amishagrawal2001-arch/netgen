@@ -150,7 +150,7 @@ while [ $# -gt 0 ]; do case "$1" in -C) dir="$2"; shift;; -j) shift;; install) i
 if [ -f "$dir/prefix" ]; then
   if [ $install = 0 ]; then
     echo "[1/2] Compiling C object lib/eal.o"
-    if [ -e "$STATE/dpdk_build_fails" ]; then echo "gcc: fatal error: Killed signal terminated program cc1"; exit 1; fi
+    if [ -e "$STATE/dpdk_build_fails" ]; then cat "$STATE/dpdk_build_fails"; exit 1; fi
     echo "[2/2] Linking target app/dpdk-testpmd"; exit 0
   fi
   lib="$(cat "$dir/prefix")/lib/x86_64-linux-gnu"
@@ -598,6 +598,74 @@ def test_another_download_site_is_used(server):
     run = server.run("--auto")
     assert_ready(server, run)
     assert "github.com/DPDK/dpdk.git" in run.called("git clone")[-1]
+
+
+UBUNTU_26 = 'PRETTY_NAME="Ubuntu 26.04.1 LTS"\nVERSION_ID="26.04"\nID=ubuntu\nID_LIKE=debian\n'
+
+
+@pytest.mark.parametrize("release,version,repo", [
+    ('ID=ubuntu\nVERSION_ID="22.04"\n', "23.11", "dpdk"),
+    ('ID=ubuntu\nVERSION_ID="24.04"\n', "23.11", "dpdk"),
+    (UBUNTU_26, "23.11.8", "dpdk-stable"),
+    ('ID="ubuntu"\nVERSION_ID=26.10\n', "23.11.8", "dpdk-stable"),
+    ('ID=debian\nVERSION_ID="13"\n', "23.11", "dpdk"),
+    ('ID=ubuntu\n', "23.11", "dpdk"),
+])
+def test_the_dpdk_that_can_be_compiled_there(server, monkeypatch, release, version, repo):
+    """23.11 itself stops in two network drivers on Ubuntu 26.04."""
+    import resources.dpdk.install_checks as checks
+    server.write("etc/os-release", release)
+    server.set("git_fails", f"https://dpdk.org/git/{repo}\n")
+    run = server.run("--auto")
+    assert_ready(server, run)
+    # Of the three ways to get it, the second worked here.
+    first, second = run.called("git clone")
+    assert f"--branch v{version} https://dpdk.org/git/{repo} " in first
+    assert f"--branch v{version} https://github.com/DPDK/{repo}.git " in second
+    monkeypatch.setattr(checks, "ROOT", str(server.root))
+    assert checks.dpdk_version() == version
+
+
+def test_a_source_that_can_not_be_compiled_here_is_replaced(server, monkeypatch):
+    """An install that failed on Ubuntu 26.04 left it. It was used again."""
+    import resources.dpdk.install_checks as checks
+    monkeypatch.setattr(checks, "ROOT", str(server.root))
+    server.write("etc/os-release", UBUNTU_26)
+    server.write("opt/dpdk-build/VERSION", "23.11.0\n")
+    server.write("opt/dpdk-build/meson.build", "old")
+    (server.root / "opt/dpdk-build/lib").mkdir()
+    assert not checks._dpdk_source_here()
+    run = server.run("--auto")
+    assert_ready(server, run)
+    assert len(run.called("git clone")) == 1 and server.read("opt/dpdk-build/meson.build") != "old"
+    # The right one is used as it is.
+    server.write("opt/dpdk-build/VERSION", "23.11.8\n")
+    assert checks._dpdk_source_here()
+    assert len(server.run("--auto", "--rebuild").called("git clone")) == 1
+
+
+def test_a_source_that_fits_is_used_again(server):
+    server.write("opt/dpdk-build/VERSION", "23.11.0\n")
+    server.write("opt/dpdk-build/meson.build", "mine")
+    (server.root / "opt/dpdk-build/lib").mkdir()
+    run = server.run("--auto")
+    assert_ready(server, run)
+    assert not run.called("git clone") and server.read("opt/dpdk-build/meson.build") == "mine"
+
+
+@pytest.mark.parametrize("said,reason", [
+    ("gcc: fatal error: Killed signal terminated program cc1\n", "ran out of memory"),
+    ("/tmp/cc1.s: Fatal error: can't write 12 bytes: No space left on device\n", "disk of this server is full"),
+    ("../drivers/net/x/osdep.h:40:18: error: conflicting types for '__le64'\nninja: build stopped\n",
+     "failed: ../drivers/net/x/osdep.h:40:18: error: conflicting types for '__le64'. The output"),
+    ("something else\n", "Building DPDK failed. The output of the build shows more."),
+])
+def test_why_dpdk_was_not_built(server, said, reason):
+    """It said "too little memory" for every failure."""
+    server.set("dpdk_build_fails", said)
+    run = server.run("--auto")
+    assert run.rc not in (0, 3, 75) and reason in run.last, run
+    assert said.splitlines()[0] in run.out
 
 
 # ── packages ────────────────────────────────────────────────────────

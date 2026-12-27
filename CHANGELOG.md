@@ -6,6 +6,11 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ### Added
 
+- **netgen can be installed on Ubuntu 26.04**, with DPDK, RDMA, Docker, the
+  protocols and Ollama. DPDK there is 23.11.8, the maintenance version of the
+  23.11 that 22.04 and 24.04 get: 23.11 itself can't be compiled on 26.04.
+  Release 0.5.429 and older refuse 26.04. The client says so before it copies
+  anything.
 - **Everything that "Basic tools" lists as missing can be installed there.**
   New in the admin console: Docker, the image for BGP, OSPF, IS-IS and DHCP,
   and Ollama with a language model for the AI assistant. DPDK and the RDMA
@@ -45,6 +50,8 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
   so and asks for no file name, and the last second of packets is in the file.
 - With more than 1000 open files, as with very many streams, a Scapy receiver
   did not count the packets that still waited at the end of a stream.
+- **A failed build of DPDK says why**: the compiler's error, or that memory or
+  disk space ran out. It always said "too little memory".
 - **The check before an install took minutes** on a server whose IPv6 leads
   nowhere: it tried every IPv6 address of a site first. It takes seconds now.
 - Texts that were cut off in the RFC 2544, Topology Test, License and AI
