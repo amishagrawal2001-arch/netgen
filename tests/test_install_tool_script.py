@@ -1,0 +1,256 @@
+"""install_tool.sh: Docker, or Ollama with its language model, on a make-believe
+server. The checks before it, the server and the page are in
+test_install_docker_ollama.py.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import shutil
+import sys
+import tarfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+
+from tests.test_install_dpdk_unattended import (  # noqa: F401  (fixtures)
+    pytestmark, server, stubs,
+)
+
+UNIT = "etc/systemd/system/ollama.service"
+
+
+class Model(BaseHTTPRequestHandler):
+    """Ollama's own answers while it gets a language model."""
+    lines: list = []
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.end_headers()
+        for line in self.lines:
+            self.wfile.write(json.dumps(line).encode() + b"\n")
+
+    def log_message(self, *_):
+        pass
+
+
+@pytest.fixture
+def ollama():
+    web = HTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    size = 2_019_377_376
+    Model.lines = [{"status": "pulling manifest"}, *(
+        {"status": "pulling", "total": size, "completed": size * n // 20}
+        for n in range(21)), {"status": "success"}]
+    yield web.server_address[1]
+    web.shutdown()
+    web.server_close()
+
+
+@pytest.fixture
+def tool(server, ollama):  # noqa: F811
+    server.script = server._copy_script("install_tool.sh")
+    server.script.write_text(server.script.read_text().replace(
+        "127.0.0.1:11434", f"127.0.0.1:{ollama}"))
+    for name in ("seq", "tar", "mv"):
+        (server.bin / name).symlink_to(shutil.which(name, path="/usr/bin:/bin"))
+    for path in ("usr/local/bin", "var/tmp", "etc/systemd/system"):
+        (server.root / path).mkdir(parents=True, exist_ok=True)
+    _archive(server, {"bin/ollama": "#!/bin/sh\n", "lib/ollama/libggml.so": "cpu",
+                      "lib/ollama/cuda_v13/libggml-cuda.so": "gpu"})
+    for name, body in {
+        "curl": '''
+file=""; for a; do [ "$prev" = -o ] && file="$a"; prev="$a"; done
+case "$*" in
+  *api/version*) [ -e "$STATE/runs" ] || exit 7; echo '{"version":"0.40.26"}';;
+  *releases/latest*) [ -e "$STATE/no_github" ] && exit 6
+     printf 'HTTP/2 302\\r\\nlocation: https://github.com/ollama/ollama/releases/tag/v0.40.26\\r\\n';;
+  *sha256sum.txt*) cat "$STATE/sums";;
+  *fsSIL*) printf 'content-length: 0\\r\\nContent-Length: 1763000000\\r\\n';;
+  *) [ -e "$STATE/breaks" ] && { echo "curl: (56) Recv failure" >&2; exit 56; }
+     cp "$STATE/archive" "$file";;
+esac''',
+        "zstd": 'for last; do :; done; cat "$last"',
+        "stat": "echo 881500000",
+        "sha256sum": f'exec {sys.executable} -c "import hashlib,sys; '
+                     f'print(hashlib.sha256(open(sys.argv[1], \'rb\').read())'
+                     f'.hexdigest(), sys.argv[1])" "$1"',
+        "systemctl": f'''
+case "$*" in
+  "cat ollama.service") [ -e "$ROOT/{UNIT}" ]; exit $?;;
+  "enable --now ollama.service") [ -e "$STATE/dies" ] || : > "$STATE/runs";;
+  "enable --now docker.service") [ -e "$STATE/dies" ] || : > "$STATE/docker_runs";;
+esac''',
+        "journalctl": 'echo "Error: something is in the way"',
+        "id": '[ "$1" != ollama ] || exit 1; echo "${FAKE_UID:-0}"',
+        "getent": '[ "$2" = video ]',
+        "useradd": "", "usermod": "",
+        "python3": f'''
+case "$1" in -) exec {sys.executable} "$@";; esac
+case "$*" in *proxy) cat "$STATE/proxy" 2>/dev/null;;
+  *docker-packages) cat "$STATE/docker_packages" 2>/dev/null;; esac''',
+    }.items():
+        server._tool(server.bin / name, body)
+    server._tool(server.state / "tools/docker.io/docker",
+                 '[ -e "$STATE/docker_runs" ] && echo 28.2.2')
+    env = server.env
+    server.env = lambda: {**env(), "PATH":
+                          f"{env()['PATH']}:{server.root}/usr/local/bin"}
+    return server
+
+
+def _archive(server, files, good_sum=True):  # noqa: F811
+    path = server.state / "archive"
+    with tarfile.open(path, "w") as tar:
+        for name, text in files.items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(text), 0o755
+            tar.addfile(info, io.BytesIO(text.encode()))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    server.set("sums", "0000  ./ollama-linux-arm64.tar.zst\n"
+               f"{digest if good_sum else 'f' * 64}  ./ollama-linux-amd64.tar.zst\n")
+
+
+def left_over(tool):
+    return [p.name for p in (tool.root / "var/tmp").iterdir()]
+
+
+def test_ollama_on_a_fresh_server(tool):
+    run = tool.run("ollama", "--auto")
+    assert run.rc == 0 and run.last == "OLLAMA-RESULT ok reason=", run
+    assert os.access(tool.root / "usr/local/bin/ollama", os.X_OK)
+    assert (tool.root / "usr/local/lib/ollama/libggml.so").is_file()
+    # 2.5 GB that a server without such a card can't use.
+    assert not (tool.root / "usr/local/lib/ollama/cuda_v13").exists()
+    unit = tool.read(UNIT)
+    assert "User=ollama" in unit and "/usr/local/bin/ollama serve" in unit
+    assert "0.0.0.0" not in unit and "PROXY" not in unit
+    assert any("/usr/share/ollama ollama" in c for c in run.called("useradd"))
+    assert run.called("usermod") == ["usermod -a -G video ollama"]
+    # The version for the program and for its checksum is the same.
+    assert len([c for c in run.called("curl") if "/download/v0.40.26/" in c]) == 3
+    assert "50% of 1763 MB" in run.out and "50% of 2019 MB" in run.out
+    assert run.out.count("% of 2019 MB") == 11
+    assert not run.called("apt-get") and left_over(tool) == []
+    assert "nvidia" not in "\n".join(run.calls).lower()
+
+
+def test_a_server_with_an_nvidia_gpu_gets_its_files(tool):
+    tool.card("0x10de", kind="0x030200")
+    assert tool.run("ollama").rc == 0
+    assert (tool.root / "usr/local/lib/ollama/cuda_v13").is_dir()
+
+
+def test_the_proxy_of_the_server_is_used(tool):
+    tool.set("proxy", "http://proxy.example:3128/\n")
+    run = tool.run("ollama")
+    assert run.rc == 0, run
+    assert '"HTTPS_PROXY=http://proxy.example:3128/"' in tool.read(UNIT)
+    assert "NO_PROXY=localhost,127.0.0.1" in tool.read(UNIT)
+
+
+def test_the_tools_for_the_download_come_first(tool):
+    (tool.bin / "zstd").rename(tool.state / "zstd")
+    (tool.state / "tools/zstd").mkdir()
+    (tool.state / "zstd").rename(tool.state / "tools/zstd/zstd")
+    run = tool.run("ollama")
+    assert run.rc == 0, run
+    install = run.called("apt-get install")
+    assert len(install) == 1 and install[0].endswith(" zstd")
+    assert "--no-remove" in install[0]
+
+
+def test_only_the_language_model_is_missing(tool):
+    tool._tool(tool.root / "usr/local/bin/ollama", "")
+    tool.set("runs")
+    run = tool.run("ollama")
+    assert run.rc == 0 and run.last == "OLLAMA-RESULT ok reason=", run
+    assert "already" in run.out and not any(
+        "releases" in c for c in run.called("curl"))
+    assert not (tool.root / UNIT).exists()
+
+
+@pytest.mark.parametrize("break_it, why", [
+    (lambda t: t.set("no_github"), "GitHub does not say"),
+    (lambda t: t.set("breaks"), "could not be downloaded from github.com"),
+    (lambda t: t.set("sums"), "The checksum of Ollama could not be"),
+    (lambda t: _archive(t, {"bin/ollama": "x"}, good_sum=False),
+     "is damaged: its checksum is wrong"),
+    (lambda t: _archive(t, {"other": "x"}), "has other files than"),
+    (lambda t: t.set("archive", "no tar") or t.set(
+        "sums", hashlib.sha256(b"no tar").hexdigest()
+        + "  ./ollama-linux-amd64.tar.zst\n"), "could not be unpacked"),
+    (lambda t: t.set("dies"), "does not answer"),
+])
+def test_ollama_says_why_it_failed(tool, break_it, why):
+    break_it(tool)
+    run = tool.run("ollama")
+    assert run.rc == 1 and run.last.startswith("OLLAMA-RESULT failed reason="), run
+    assert why in run.last, run
+    assert left_over(tool) == []
+    if why != "does not answer":
+        assert not (tool.root / "usr/local/bin/ollama").exists()
+
+
+@pytest.mark.parametrize("lines, why", [
+    ([{"error": "pull model manifest: no route"}], "no route"),
+    ([{"status": "pulling", "total": 10, "completed": 5}], "stopped early"),
+])
+def test_ollama_without_its_model_is_half_the_way(tool, lines, why):
+    Model.lines = lines
+    run = tool.run("ollama")
+    assert run.rc == 0 and why in run.out, run
+    assert run.last.startswith("OLLAMA-RESULT ok reason=Ollama runs, but its "
+                               "language model llama3.2 could not"), run
+
+
+def test_docker_on_a_fresh_server(tool):
+    run = tool.run("docker", "--auto")
+    assert run.rc == 0 and run.last == "DOCKER-RESULT ok reason=", run
+    install = run.called("apt-get install")
+    assert len(install) == 1 and "--no-remove" in install[0]
+    assert "docker.io ca-certificates" in install[0]
+    assert "Docker 28.2.2 answers." in run.out
+
+
+def test_docker_next_to_the_containerd_of_a_cluster(tool):
+    tool.set("docker_packages", "docker-ce docker-ce-cli containerd.io=2.4.3\n")
+    (tool.state / "tools/docker.io").rename(tool.state / "tools/docker-ce")
+    certificates = tool.root / "etc/ssl/certs/ca-certificates.crt"
+    certificates.parent.mkdir(parents=True)
+    certificates.write_text("they are here")
+    run = tool.run("docker")
+    assert run.rc == 0, run
+    assert run.called("apt-get install")[0].endswith(
+        " docker-ce docker-ce-cli containerd.io=2.4.3")
+
+
+def test_docker_that_is_here_is_only_started(tool):
+    shutil.copy(tool.state / "tools/docker.io/docker", tool.bin / "docker")
+    run = tool.run("docker")
+    assert run.rc == 0 and not run.called("apt-get"), run
+
+
+@pytest.mark.parametrize("break_it, why", [
+    (lambda t: (t.state / "unavailable/docker.io").write_text(""),
+     "Unable to locate package docker.io"),
+    (lambda t: t.set("dies"), "Docker is installed, but it does not answer"),
+    (lambda t: (t.bin / "apt-get").unlink(), "only on Ubuntu and Debian"),
+])
+def test_docker_says_why_it_failed(tool, break_it, why):
+    break_it(tool)
+    run = tool.run("docker")
+    assert run.rc == 1 and why in run.last, run
+    assert run.last.startswith("DOCKER-RESULT failed reason=")
+
+
+def test_the_script_is_for_root_and_knows_only_two_tools(tool):
+    run = tool.run("docker", env={"FAKE_UID": "1000"})
+    assert run.rc == 1 and "must be run as root" in run.last
+    for words in ((), ("vim",), ("docker", "--force"), ("--help",)):
+        run = tool.run(*words)
+        assert run.rc == 2 and run.last.startswith("Usage:"), run

@@ -31,7 +31,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from tests._admin_page import card, run_page, stream
+from tests._admin_page import card, page, run_page, stream
 
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -66,6 +66,49 @@ def test_refresh_interfaces_restores_open_drawers():
     """, cards=[card(), card("ens2f1", "0000:3b:00.1")], extra={
         "GET /api/admin/iface/ens2f1/details": {"json": {"sections": {}}}})
     assert out == [1, True, False, "ens2f1:details"]
+
+
+def test_the_menu_of_a_card_lies_over_the_table():
+    """"More" grew inside its cell: the column got wider and all others
+    narrower, down to a header that read "Traffi c"."""
+    css = page()
+    wide = css[css.index("@media (min-width: 761px)"):css.index("/* Narrow screens")]
+    assert "table-layout: fixed" in wide
+    assert re.search(r"\.more-menu \{\s+position: fixed", wide)
+    out = run_page("""
+        const menu = (n) => t.$(`details[data-more="ens2f${n}"]`), out = {};
+        const place = (n, rect) => {
+          menu(n).querySelector('summary').rect = rect;
+          menu(n).querySelector('.more-menu').rect = { left: 0, top: 0, right: 150, bottom: 160 };
+        };
+        const at = (n) => { const s = menu(n).querySelector('.more-menu').style; return [s.left, s.top]; };
+        place(0, { left: 1100, top: 300, right: 1140, bottom: 330 });
+        await t.open('details[data-more="ens2f0"]'); out.below = at(0);
+        place(0, { left: 1200, top: 700, right: 1240, bottom: 730 });
+        placeMore(); out.above = at(0);
+        await t.click(menu(1).querySelector('summary')); out.other = [menu(0).open, menu(1).open];
+        await t.open('details[data-more="ens2f1"]');
+        await t.click('button[data-key="ens2f1:flash"]'); out.chosen = [menu(1).open, document.activeElement.dataset.key];
+        await t.open('details[data-more="ens2f0"]'); await t.click('h1'); out.elsewhere = menu(0).open;
+        await t.open('details[data-more="ens2f0"]'); t.$('h1').dispatch('keydown', { key: 'Escape' }); out.escape = menu(0).open;
+        out.kept = [...openMore];
+        return out;
+    """, cards=[card(), card("ens2f1", "0000:3b:00.1")], extra={
+        "POST /api/admin/iface/ens2f1/flash": {"json": {"success": True}}})
+    assert out["below"] == ["1100px", "332px"]
+    assert out["above"] == ["1110px", "538px"]     # inside the window
+    assert out["other"] == [False, False]           # the browser opens the clicked one
+    assert out["chosen"] == [False, "ens2f1:more"]
+    assert out["elsewhere"] is False and out["escape"] is False and out["kept"] == []
+
+
+def test_on_a_narrow_screen_the_menu_is_a_part_of_the_row():
+    out = run_page("""
+        innerWidth = 400;
+        await t.open('details[data-more="ens2f0"]'); await t.click('h1');
+        const m = t.$('details[data-more="ens2f0"]'); return [m.open, m.querySelector('.more-menu').style];
+    """, cards=[card()])
+    assert out == [True, {}]
 
 
 # ─── M7: enriched down/reset confirm ───

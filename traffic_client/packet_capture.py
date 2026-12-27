@@ -44,19 +44,27 @@ class TrafficGenClientPacketCapture():
         capturing = bool(self.capturing_interface)
         self.start_capture_action.setEnabled(not capturing or can_start)
         self.stop_capture_action.setEnabled(capturing)
+        self.stop_capture_action.setText(
+            f"Stop Packet Capture ({self.capturing_interface})" if capturing
+            else "Stop Packet Capture")
         self.save_capture_action.setEnabled(not capturing and bool(self.capture_filepath))
 
     def start_packet_capture(self):
         selected_items = self.server_tree.selectedItems()
         if not selected_items:
-            QMessageBox.warning(self, "No Selection", "Please select a TG port to capture.")
+            QMessageBox.warning(self, "No Port Selected",
+                                "Select the port to capture in the list on the left.")
             return
 
-        selected_item = selected_items[0]
-        parent_item = selected_item.parent()
-        if parent_item is None:
-            QMessageBox.warning(self, "Invalid Selection", "Please select a port under a TG server.")
+        ports = [item for item in selected_items if item.parent() is not None]
+        if len(ports) != 1:
+            QMessageBox.warning(
+                self, "Select One Port",
+                "A capture has one port. Select one port on the left, not "
+                + ("several." if ports else "a server."))
             return
+        selected_item = ports[0]
+        parent_item = selected_item.parent()
 
         # Resolve TG ID. The TG node in the server tree no longer puts
         # text into text(0) — update_server_tree wires a custom itemWidget
@@ -122,7 +130,10 @@ class TrafficGenClientPacketCapture():
                 f"started earlier or by another client. Stop Packet Capture ends "
                 f"it and saves what it has.")
         else:
-            QMessageBox.information(self, "Capture Started", f"Capture started on {port_name}")
+            QMessageBox.information(
+                self, "Capture Started",
+                f"Capture started on {port_name}. Capture → Stop Packet Capture "
+                f"ends it and saves the file.")
 
     def stop_packet_capture(self):
         if not self.capturing_interface:
@@ -153,7 +164,19 @@ class TrafficGenClientPacketCapture():
                 f"example because it was restarted. You can start a new capture."
                 + ("\n\nSave Last Capture tries to fetch what it had until then."
                    if self.capture_filepath else ""))
+        elif result.get("packets") == 0:
+            why = (f" It had ended by itself: {result['ended']}." if result.get("ended") else "")
+            QMessageBox.warning(
+                self, "Nothing Captured",
+                f"The capture on {self.capture_port} has no packets.{why}\n\n"
+                f"Streams that send or receive with DPDK do not pass Linux, so a "
+                f"capture cannot see them.")
         elif self.capture_filepath:
+            if result.get("ended"):
+                QMessageBox.warning(
+                    self, "Capture Ended",
+                    f"The capture on {self.capture_port} had ended by itself: "
+                    f"{result['ended']}. The file has everything until then.")
             self.save_last_capture()
 
     def save_last_capture(self):

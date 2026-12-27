@@ -40,6 +40,7 @@ from utils import admin_status
 from utils import host_packages as _host_packages
 from utils import hugepages as _hugepages
 from utils import own_calls
+from utils import packet_captures
 from utils.other_sites import from_browser as _from_browser
 from utils.other_sites import other_site as _other_site
 from utils.other_sites import strange_name as _strange_name
@@ -1008,7 +1009,6 @@ executor = ThreadPoolExecutor(max_workers=MAX_STREAMS)
 active_streams = {}
 active_streams_lock = Lock()
 STREAMS = {}
-capture_processes = {}
 
 # v0.5.396 (audit streams M2): TOCTOU guard for launch_single_stream.
 # Pre-fix, /api/traffic/start's `stream_tracker.find_stream_by_id`
@@ -1722,9 +1722,13 @@ def _refuse_stop(action, body, work, device_text, every_caller=False):
 _JOB_NAMES = {
     "dpdk": "DPDK install",
     "rdma": "RDMA install",
+    "docker": "Docker install",
+    "ollama": "Ollama install",
     "package": "package install",
     "upgrade": "netgen upgrade",
 }
+# Those with a script in resources/dpdk, a check before it and a log.
+_INSTALL_KINDS = ("dpdk", "rdma", "docker", "ollama")
 
 # systemd-run answers before the unit of an upgrade can be asked about.
 # For this many seconds an unknown unit means "just started".
@@ -1757,6 +1761,7 @@ def _busy_refusal(*kinds, can_force=True):
 def _job_states():
     return {"dpdk": _ADMIN_INSTALL_STATE,
             "rdma": _ADMIN_INSTALL_RDMA_STATE,
+            **_ADMIN_INSTALL_TOOL_STATES,
             "package": _ADMIN_PACKAGE_STATE,
             "upgrade": _ADMIN_UPGRADE_STATE}
 
@@ -1815,7 +1820,7 @@ def _just_started(state):
 
 
 def _install_result(kind):
-    """Like _job_result for a DPDK or RDMA install; notes its end once."""
+    """Like _job_result for an install with a log; notes its end once."""
     state = _job_states()[kind]
     running, code = _job_result(kind)
     if state.get("started_at") and not running and \
@@ -1854,9 +1859,9 @@ def _read_exit_code(path):
 
 
 def _install_state_save():
-    """Keep the last DPDK and RDMA install across a server restart."""
+    """Keep the last install of each kind across a server restart."""
     data = {kind: {k: v for k, v in _job_states()[kind].items()
-                   if k != "process"} for kind in ("dpdk", "rdma")}
+                   if k != "process"} for kind in _INSTALL_KINDS}
     try:
         os.makedirs(os.path.dirname(_ADMIN_INSTALL_STATE_FILE), exist_ok=True)
         tmp = _ADMIN_INSTALL_STATE_FILE + ".tmp"
@@ -1871,7 +1876,7 @@ def _install_state_load():
     try:
         with open(_ADMIN_INSTALL_STATE_FILE) as f:
             data = json.load(f)
-        for kind in ("dpdk", "rdma"):
+        for kind in _INSTALL_KINDS:
             state = _job_states()[kind]
             for key, value in (data.get(kind) or {}).items():
                 if key in state and key != "process":
@@ -1901,15 +1906,16 @@ _INSTALL_CHECKS_LOCK = threading.Lock()
 @app.route("/api/admin/install_checks/<kind>", methods=["GET"])
 @require_role("viewer")
 def api_admin_install_checks(kind):
-    """Can DPDK or the RDMA tools be installed here? Internet, packages, disk
-    space, memory, cards. Takes some seconds and changes nothing.
+    """Can this be installed here? Internet, packages, disk space, memory,
+    cards. Takes some seconds and changes nothing.
 
-    ?rebuild=1: DPDK shall be built again. ?fresh=1: not the answer of the
-    last half minute.
+    ?rebuild=1: DPDK shall be built again, or the RDMA tools installed again.
+    ?fresh=1: not the answer of the last half minute.
     """
-    if kind not in ("dpdk", "rdma"):
-        return jsonify({"error": "There is a check for dpdk and for rdma."}), 404
-    rebuild = kind == "dpdk" and request.args.get("rebuild") == "1"
+    if kind not in _INSTALL_KINDS:
+        return jsonify({"error": f"There is no check for {kind!r}, only for "
+                                 f"{', '.join(_INSTALL_KINDS)}."}), 404
+    rebuild = kind in ("dpdk", "rdma") and request.args.get("rebuild") == "1"
     keep = 2 if request.args.get("fresh") == "1" else 30
     asked = time.monotonic()
     with _INSTALL_CHECKS_LOCK:      # one at a time
@@ -1925,7 +1931,22 @@ def api_admin_install_checks(kind):
                 return jsonify({
                     "error": f"The check did not work: {exc}"}), 500
             _INSTALL_CHECKS[(kind, rebuild)] = (time.monotonic(), answer)
-    return jsonify(answer)
+    return jsonify(_with_what_runs(kind, answer))
+
+
+def _with_what_runs(kind, answer):
+    """The answer of a check while netgen installs something else. An install
+    waits for the apt-get of others, but one of netgen is refused then. Seen
+    on a new server, where netgen first gets the small tools it misses."""
+    busy = _busy(*(k for k in _JOB_NAMES if k != kind))
+    if not busy["kind"]:
+        return answer
+    from resources.dpdk import install_checks
+    rows = [row for row in answer["checks"] if row["id"] != "busy"]
+    return {**answer, **install_checks.verdict(rows + [{
+        "id": "busy", "name": "Package system", "state": "stop",
+        "text": busy["text"],
+        "fix": "Wait until it has finished, then check again."}])}
 
 
 def _stop_install(kind):
@@ -2048,8 +2069,8 @@ def _ended_installs():
 
 def _install_reason(kind, state):
     """What the installer said in its last line, or "". It ends with
-    "DPDK-RESULT failed reason=...", or RDMA-RESULT."""
-    if kind not in ("dpdk", "rdma"):
+    "DPDK-RESULT failed reason=...", or RDMA-RESULT and so on."""
+    if kind not in _INSTALL_KINDS:
         return ""
     try:
         with open(state.get("log_path"), "rb") as f:
@@ -2063,7 +2084,8 @@ def _install_reason(kind, state):
 
 
 # install_dpdk.sh ends with 75 when it worked but needs a reboot.
-_JOB_OK_CODES = {"dpdk": (0, 75), "rdma": (0,), "upgrade": (0,)}
+_JOB_OK_CODES = {"dpdk": (0, 75), "rdma": (0,), "docker": (0,),
+                 "ollama": (0,), "upgrade": (0,)}
 
 
 def _job_text(kind, code, state, reason=""):
@@ -17655,33 +17677,26 @@ def start_capture():
     if _safe_within(capture_dir, filepath) is None:
         return jsonify({"error": "filename escapes captures/ root"}), 400
 
-    if interface in capture_processes:
-        return jsonify({"error": "Capture already running"}), 400
-
-    cmd = ["tcpdump", "-i", interface, "-w", filepath]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    capture_processes[interface] = {"proc": proc, "filepath": filepath}
+    error = packet_captures.start(interface, filepath)
+    if error:
+        return jsonify({"error": error}), 400
     return jsonify({"message": "Capture started", "filepath": filepath})
 
 @app.route("/api/capture/stop", methods=["POST"])
 @require_role("operator")
 def stop_capture():
     # v0.5.365 (audit capture-routes-hardening, S2 companion):
-    # role gate + get_json(silent=True). Interface only used as
-    # a key into `capture_processes` (never reaches the OS
-    # directly here) so the iface regex isn't strictly needed —
-    # but validate anyway for consistency with start.
+    # role gate + get_json(silent=True). The interface is only a
+    # key of the running captures and never reaches the OS here.
     data = request.get_json(silent=True) or {}
     interface = str(data.get("interface") or "").strip()
     if not interface:
         return jsonify({"error": "interface required"}), 400
 
-    entry = capture_processes.pop(interface, None)
-    if not entry:
+    result = packet_captures.stop(interface)
+    if not result:
         return jsonify({"error": "No capture running on interface"}), 400
-
-    entry["proc"].terminate()
-    return jsonify({"message": "Capture stopped", "filepath": entry["filepath"]})
+    return jsonify({"message": "Capture stopped", **result})
 
 
 @app.route("/api/capture/download", methods=["GET"])
@@ -22271,18 +22286,55 @@ def _lldp_normalise_port(port):
     }
 
 
+def _lldp_neighbors(text):
+    """[(port, neighbor)] from `lldpcli -f json show neighbors`.
+
+    Its shape depends on the version of lldpd and on what was found:
+      {"lldp": [{"interface": [{"name": "ens2f0", ...}]}]}
+      {"lldp": {"interface": {"ens2f0": {...}, ...}}}
+      {"lldp": {"interface": {"name": "ens2f0", ...}}}
+      {"lldp": {"interface": [{"ens2f0": {...}}, ...]}}
+    """
+    data = json.loads(text) if text.strip() else {}
+    top = data.get("lldp", data)
+    fields = {"name", "chassis", "port", "via", "rid", "age", "ttl"}
+
+    def entries(ifaces):
+        if isinstance(ifaces, list):
+            for one in ifaces:
+                yield from entries(one)
+        elif isinstance(ifaces, dict) and fields.isdisjoint(ifaces):
+            yield from ((n, e) for n, e in ifaces.items() if isinstance(e, dict))
+        elif isinstance(ifaces, dict):
+            yield ifaces.get("name") or "", ifaces
+
+    found = []
+    for outer in top if isinstance(top, list) else [top]:
+        if not isinstance(outer, dict):
+            continue
+        for name, entry in entries(outer.get("interface", outer)):
+            name = name or entry.get("name") or entry.get("via")
+            if not name:
+                continue
+            chassis = _lldp_normalise_chassis(entry.get("chassis"))
+            port = _lldp_normalise_port(entry.get("port"))
+            found.append((name, {
+                "sys_name": chassis.get("sys_name") or "",
+                "sys_descr": (chassis.get("descr") or "")[:200],
+                "chassis_id": (chassis.get("id") or "")[:80],
+                "port_id": (port.get("id") or "")[:80],
+                "port_descr": (port.get("descr") or "")[:120],
+                "mgmt_ips": chassis.get("mgmt_ips", [])[:4],
+                "via": str(entry.get("via") or ""),
+                "age": str(entry.get("age") or ""),
+            }))
+    return found
+
+
 def _refresh_lldp_cache():
     """Pull `lldpcli -f json show neighbors` and slice per-iface.
 
     Returns the cached dict; no-op if cache is fresh.
-
-    v0.5.86 (operator-bite Jun 10): srv06 talking to a Juniper
-    qfx5130 emitted `json0`-style JSON with iface name as outer
-    DICT KEY, not a list of entries with a "name" field. The
-    v0.5.82 parser only handled the older "array of interfaces
-    with name field" shape, so srv06 admin console silently
-    showed (no LLDP) for every row despite lldpcli on the box
-    showing all neighbors. Rewrite handles both shapes.
     """
     import time as _time
     now = _time.monotonic()
@@ -22308,69 +22360,11 @@ def _refresh_lldp_cache():
                 # don't blank good neighbor data.
                 _LLDP_CACHE["ts"] = now
                 return _LLDP_CACHE["by_iface"]
-            import json as _json
-            data = _json.loads(_r.stdout) if _r.stdout.strip() else {}
-            top = data.get("lldp", data)
-            # Normalise: produce a list of (iface_name, entry_dict).
-            pairs = []
-            # Two outer-wrapper shapes:
-            #   json:  {"lldp": [{"interface": [...]}]}
-            #   json0: {"lldp": {"interface": {...}}}  OR  {"lldp": {"interface": [...]}}
-            outer_items = top if isinstance(top, list) else [top]
-            for outer in outer_items:
-                if not isinstance(outer, dict):
-                    continue
-                ifaces = outer.get("interface", outer)
-                if isinstance(ifaces, dict):
-                    # If keys look like iface names (not "name"/"chassis"/...) treat
-                    # as name→entry mapping. Otherwise it's a single entry dict.
-                    _entry_keys = {"name", "chassis", "port", "via",
-                                   "rid", "age", "ttl"}
-                    if ifaces and all(k not in _entry_keys for k in ifaces.keys()):
-                        for _n, _e in ifaces.items():
-                            if isinstance(_e, dict):
-                                pairs.append((_n, _e))
-                    else:
-                        pairs.append((ifaces.get("name") or "", ifaces))
-                elif isinstance(ifaces, list):
-                    # v0.5.87 hotfix: srv06's lldpd emits a HYBRID
-                    # shape — `"interface": [{"ens10f0": {...}},
-                    # {"ens2f0np0": {...}}]`. Each list element is
-                    # a single-key dict where the KEY is the iface
-                    # name and the VALUE is the entry. The v0.5.86
-                    # parser only handled (entry has "name" field)
-                    # or (dict-keyed-by-name) — this third shape
-                    # leaked through as all-empty rows.
-                    _entry_keys = {"name", "chassis", "port", "via",
-                                   "rid", "age", "ttl"}
-                    for entry in ifaces:
-                        if not isinstance(entry, dict):
-                            continue
-                        # Hybrid: list element is {iface_name: {...}}.
-                        if (len(entry) == 1
-                                and next(iter(entry.keys())) not in _entry_keys
-                                and isinstance(next(iter(entry.values())), dict)):
-                            _n, _e = next(iter(entry.items()))
-                            pairs.append((_n, _e))
-                        else:
-                            pairs.append((entry.get("name") or "", entry))
-            for name, entry in pairs:
-                if not name:
-                    name = entry.get("name") or entry.get("via")
-                if not name:
-                    continue
-                chassis = _lldp_normalise_chassis(entry.get("chassis"))
-                port = _lldp_normalise_port(entry.get("port"))
-                new_by_iface[name] = {
-                    "sys_name": chassis.get("sys_name") or "",
-                    "sys_descr": (chassis.get("descr") or "")[:200],
-                    "chassis_id": (chassis.get("id") or "")[:80],
-                    "port_id": (port.get("id") or "")[:80],
-                    "port_descr": (port.get("descr") or "")[:120],
-                    "mgmt_ips": chassis.get("mgmt_ips", [])[:4],
-                }
+            for name, neighbor in _lldp_neighbors(_r.stdout):
                 new_all.setdefault(name, []).append(
-                    {**new_by_iface[name], "via": str(entry.get("via") or "")})
+                    {k: v for k, v in neighbor.items() if k != "age"})
+                new_by_iface[name] = {k: v for k, v in neighbor.items()
+                                      if k not in ("via", "age")}
             # v0.5.93 (audit H2): success — commit the fresh
             # dict + ts atomically. Until this line the prior
             # good cache is untouched.
@@ -22410,6 +22404,26 @@ _ETHTOOL_CACHE_TTL = 30.0
 _ETHTOOL_LOCK = threading.Lock()
 
 
+def _rdma_port_down(hca, port):
+    """The network name of an RDMA port that is down, and why it is."""
+    try:
+        name = sorted(os.listdir(f"/sys/class/infiniband/{hca}/device/net"))[0]
+    except (OSError, IndexError):
+        return {"name": f"{hca} port {port}", "why": "no link"}
+    return {"name": name, "why": _why_no_link(name) or "no link"}
+
+
+def _why_no_link(iface_name):
+    """"turned off", what the driver says, like "no cable", or ""."""
+    try:
+        with open(f"/sys/class/net/{iface_name}/flags") as f:
+            if not int(f.read(), 16) & 1:
+                return "turned off"
+    except (OSError, ValueError):
+        return ""
+    return _ethtool_link_fallback(iface_name).get("why") or ""
+
+
 def _ethtool_link_fallback(iface_name):
     """Operator-bite (Jun 10 2026): some Mellanox ConnectX-7 ports
     on srv06 (ens6np0, ens7f0/1) returned `carrier: None` from
@@ -22443,7 +22457,9 @@ def _ethtool_link_fallback(iface_name):
                 for line in _r.stdout.splitlines():
                     line = line.strip()
                     if line.startswith("Link detected:"):
-                        out["carrier"] = line.split(":", 1)[1].strip().lower() == "yes"
+                        _yes, _, _why = line.split(":", 1)[1].strip().lower().partition(" ")
+                        out["carrier"] = _yes == "yes"
+                        out["why"] = _why.strip("()")   # "no (No cable)"
                     elif line.startswith("Speed:"):
                         # e.g. "Speed: 200000Mb/s" or "Speed: Unknown!"
                         _v = line.split(":", 1)[1].strip()
@@ -22623,6 +22639,7 @@ def _get_link_info(iface_name):
         "speed_mbps": int|None,
         "duplex": str|None,
         "operstate": str|None  # "up"|"down"|"unknown"|None
+        "why": str             # with carrier False: "turned off", "no cable"
       }
 
     None values mean both sysfs AND ethtool couldn't determine
@@ -22670,6 +22687,8 @@ def _get_link_info(iface_name):
         for k in ("carrier", "speed_mbps", "duplex"):
             if out[k] is None and ethtool.get(k) is not None:
                 out[k] = ethtool[k]
+    if out["carrier"] is False:
+        out["why"] = _why_no_link(iface_name)
 
     return out
 
@@ -22871,20 +22890,27 @@ def admin_remove_containers():
 @app.route("/api/admin/lldp_raw", methods=["GET"])
 @require_role("viewer")
 def admin_lldp_raw():
-    """v0.5.86 diagnostic — returns the raw stdout of
-    `lldpcli -f json show neighbors` so operators (and future
-    parser fixes) can inspect the actual JSON shape lldpd
-    emits on this host. Cap 64 KB to avoid huge dumps.
+    """The neighbors that lldpd knows now, one entry each, and the output
+    that they come from (at most 64 KB). "neighbors" is None when it could
+    not be read.
     """
     try:
         _r = subprocess.run(
             ["lldpcli", "-f", "json", "show", "neighbors"],
             capture_output=True, text=True, timeout=5,
         )
+        neighbors = None
+        if _r.returncode == 0:
+            try:
+                neighbors = [{"port": port, **neighbor} for port, neighbor
+                             in _lldp_neighbors(_r.stdout)]
+            except Exception as exc:
+                logging.warning(f"[LLDP] output not understood: {exc}")
         return jsonify({
             "returncode": _r.returncode,
             "stdout": _r.stdout[:65536],
             "stderr": _r.stderr[:8192],
+            "neighbors": neighbors,
         })
     except FileNotFoundError:
         return jsonify({"error": "lldpcli not installed"}), 404
@@ -24452,6 +24478,10 @@ def _ensure_netgen_upgrade_script_deployed():
     refreshed script. So the first v0.5.49+ deployment still
     sees the noisy --force-reinstall behaviour; subsequent ones
     are clean.
+
+    netgen-install and netgen-uninstall are kept up to date the same
+    way: the first also adds DPDK later (--dpdk-only), and an old one
+    went on doing that the way of the version that was installed first.
     """
     import hashlib
     dst = "/opt/netgen-server/bin/netgen-upgrade"
@@ -24462,79 +24492,84 @@ def _ensure_netgen_upgrade_script_deployed():
             f"missing; not a tarball install — skipping"
         )
         return
-    # Read the wheel-bundled copy via importlib.resources. This
-    # works whether netgen runs from the installed wheel or from
-    # a dev checkout, because either way `resources.tarball` is a
-    # discoverable package.
-    try:
+    folder, start_line_of = os.path.dirname(dst), b""
+    for script in ("netgen-upgrade", "netgen-install", "netgen-uninstall"):
+        dst = os.path.join(folder, script)
+        # Read the wheel-bundled copy via importlib.resources. This
+        # works whether netgen runs from the installed wheel or from
+        # a dev checkout, because either way `resources.tarball` is a
+        # discoverable package.
         try:
-            # py3.9+: importlib.resources.files()
-            from importlib.resources import files as _ir_files
-            bundled_bytes = (
-                _ir_files("resources.tarball")
-                .joinpath("netgen-upgrade")
-                .read_bytes()
-            )
-        except Exception:
-            # Fallback for older python or odd packaging.
-            import pkgutil
-            bundled_bytes = pkgutil.get_data(
-                "resources.tarball", "netgen-upgrade"
-            )
-            if bundled_bytes is None:
-                raise RuntimeError("pkgutil.get_data returned None")
-    except Exception as e:
-        logging.warning(
-            f"[NETGEN-UPGRADE SELFHEAL] couldn't read bundled "
-            f"copy: {e} — skipping self-heal"
-        )
-        return
-    existing_bytes = b""
-    if os.path.isfile(dst):
-        try:
-            with open(dst, "rb") as f:
-                existing_bytes = f.read()
+            try:
+                # py3.9+: importlib.resources.files()
+                from importlib.resources import files as _ir_files
+                bundled_bytes = (
+                    _ir_files("resources.tarball")
+                    .joinpath(script)
+                    .read_bytes()
+                )
+            except Exception:
+                # Fallback for older python or odd packaging.
+                import pkgutil
+                bundled_bytes = pkgutil.get_data(
+                    "resources.tarball", script
+                )
+                if bundled_bytes is None:
+                    raise RuntimeError("pkgutil.get_data returned None")
         except Exception as e:
             logging.warning(
-                f"[NETGEN-UPGRADE SELFHEAL] couldn't read {dst}: "
-                f"{e} — will try to replace"
+                f"[NETGEN-UPGRADE SELFHEAL] couldn't read bundled "
+                f"copy: {e} — skipping self-heal"
             )
-    # v0.5.428: keep the tarball's sh/Python shim (bundled Python) when
-    # the installed copy has it; see _keep_tarball_shim.
-    bundled_bytes = _keep_tarball_shim(bundled_bytes, existing_bytes)
-    bundled_sha = hashlib.sha256(bundled_bytes).hexdigest()
-    existing_sha = hashlib.sha256(existing_bytes).hexdigest()
-    if existing_sha == bundled_sha:
-        logging.debug(
-            f"[NETGEN-UPGRADE SELFHEAL] {dst} already in sync "
-            f"(sha {bundled_sha[:8]})"
-        )
-        return
-    # Out of date — back up and replace.
-    try:
-        if existing_bytes:
-            backup_path = f"{dst}.bak.{existing_sha[:8]}"
-            if not os.path.exists(backup_path):
-                with open(backup_path, "wb") as f:
-                    f.write(existing_bytes)
-                logging.info(
-                    f"[NETGEN-UPGRADE SELFHEAL] backed up old "
-                    f"version to {backup_path}"
+            continue
+        existing_bytes = b""
+        if os.path.isfile(dst):
+            try:
+                with open(dst, "rb") as f:
+                    existing_bytes = f.read()
+            except Exception as e:
+                logging.warning(
+                    f"[NETGEN-UPGRADE SELFHEAL] couldn't read {dst}: "
+                    f"{e} — will try to replace"
                 )
-        # Atomic write: write to temp then rename.
-        tmp = f"{dst}.new"
-        with open(tmp, "wb") as f:
-            f.write(bundled_bytes)
-        os.chmod(tmp, 0o755)
-        os.replace(tmp, dst)
-        logging.info(
-            f"[NETGEN-UPGRADE SELFHEAL] updated {dst} "
-            f"(old sha {existing_sha[:8]} → new sha {bundled_sha[:8]})"
-        )
-    except Exception as e:
-        logging.warning(
-            f"[NETGEN-UPGRADE SELFHEAL] couldn't write {dst}: {e}"
-        )
+        # v0.5.428: keep the tarball's sh/Python shim (bundled Python) when
+        # the installed copy has it; see _keep_tarball_shim.
+        bundled_bytes = _keep_tarball_shim(
+            bundled_bytes, existing_bytes or start_line_of)
+        start_line_of = start_line_of or bundled_bytes
+        bundled_sha = hashlib.sha256(bundled_bytes).hexdigest()
+        existing_sha = hashlib.sha256(existing_bytes).hexdigest()
+        if existing_sha == bundled_sha:
+            logging.debug(
+                f"[NETGEN-UPGRADE SELFHEAL] {dst} already in sync "
+                f"(sha {bundled_sha[:8]})"
+            )
+            continue
+        # Out of date — back up and replace.
+        try:
+            if existing_bytes:
+                backup_path = f"{dst}.bak.{existing_sha[:8]}"
+                if not os.path.exists(backup_path):
+                    with open(backup_path, "wb") as f:
+                        f.write(existing_bytes)
+                    logging.info(
+                        f"[NETGEN-UPGRADE SELFHEAL] backed up old "
+                        f"version to {backup_path}"
+                    )
+            # Atomic write: write to temp then rename.
+            tmp = f"{dst}.new"
+            with open(tmp, "wb") as f:
+                f.write(bundled_bytes)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, dst)
+            logging.info(
+                f"[NETGEN-UPGRADE SELFHEAL] updated {dst} "
+                f"(old sha {existing_sha[:8]} → new sha {bundled_sha[:8]})"
+            )
+        except Exception as e:
+            logging.warning(
+                f"[NETGEN-UPGRADE SELFHEAL] couldn't write {dst}: {e}"
+            )
 
 
 def _ensure_dpdk_bind_script_current():
@@ -24874,40 +24909,40 @@ def _dep_installed(dep):
     return False
 
 
-# What the table can't install itself, and what to do instead.
+# What the table installs in another way, and what to do instead.
 _DEPS_INSTALLED_ELSEWHERE = {
-    "Docker": "Docker can't be installed from here. Install Docker Engine on "
-              "the server (docs.docker.com/engine/install), then restart "
-              "netgen.",
-    "FRR image": "The FRR image is made by itself when the first device "
-                 "starts.",
+    "Docker": "Docker has an install of its own: /api/admin/install_tool/docker.",
     "DPDK": "Use the Install DPDK button on this page.",
     "RDMA tools": "Use the Install RDMA tools button on this page.",
-    "Ollama": "Ollama can't be installed from here. It is only needed for the "
-              "AI assistant without a cloud service (ollama.com/download).",
+    "Ollama": "Ollama has an install of its own: /api/admin/install_tool/ollama.",
 }
 
 
-def _local_ollama_version():
-    """Its version when it runs on this server, else ""."""
+def _local_ollama():
+    """{version, models} when it runs on this server, else {}."""
     from urllib.request import ProxyHandler, build_opener
-    try:
+
+    def ask(what):
         # Never through the proxy of a company network.
         with build_opener(ProxyHandler({})).open(
-                "http://127.0.0.1:11434/api/version", timeout=1) as r:
-            return str(json.load(r).get("version") or "")
+                f"http://127.0.0.1:11434/api/{what}", timeout=1) as r:
+            return json.load(r)
+    try:
+        version = str(ask("version").get("version") or "")
+        return {"version": version, "models": len(ask("tags")["models"] or [])}
     except Exception:
-        return ""
+        return {}
 
 
 def _big_deps():
     """Rows for what is not one system package: (name, criticality, purpose,
-    installed, version, note). "installed" is None when it is not known."""
+    installed, version, note, install). "installed" is None when it is not
+    known. install: which install gets it, "" when there is nothing to do."""
     import shutil
     found, late = _ADMIN_CHECKS.run({
         "engine": (admin_status.engine_state, _ENGINE_LIMIT),
         "dpdk": (_dpdk_libraries, 2),
-        "ollama": (_local_ollama_version, 1.5),
+        "ollama": (_local_ollama, 2.5),
         "perftest": (lambda: _host_packages.where_from(
             [{"name": "perftest", "binary": "ib_send_bw"}]), 2),
     })
@@ -24917,32 +24952,41 @@ def _big_deps():
     dpdk = found["dpdk"] or {}
     vendor = dpdk.get("vendor_copy")
     rdma = bool(shutil.which("ib_send_bw"))
+    docker_here = docker or bool(shutil.which("docker"))
+    ollama = found["ollama"] or {}
+    ollama_here = bool(ollama or shutil.which("ollama"))
+    no_model = bool(ollama) and not ollama["models"]
     return [
         ("Docker", "critical",
          "Runs the devices. Each device that uses BGP, OSPF, IS-IS or DHCP "
          "has its own container.",
-         docker or bool(shutil.which("docker")), engine["docker_version"],
-         "" if docker else "It does not answer." if shutil.which("docker")
-         else ""),
+         docker_here, engine["docker_version"],
+         "It does not answer." if docker_here and not docker else "",
+         "" if docker_here else "docker"),
         # Not critical: a server without it starts devices all the same.
         ("FRR image", "recommended",
          "The program for BGP, OSPF, IS-IS and DHCP. It is made when the "
          "first device starts.",
          image["present"], image["created"][:10],
+         "It needs Docker first." if not docker_here else
          "Not known, because Docker does not answer."
-         if image["present"] is None else ""),
+         if image["present"] is None else "",
+         "image" if docker and image["present"] is False else ""),
         ("DPDK", "optional", "Sends traffic at the full speed of the card.",
          bool(dpdk.get("installed")), dpdk.get("version") or "",
          f"DPDK {vendor['version']} from NVIDIA is in {vendor['path']}, but "
          f"netgen can't use it. It needs its own copy."
-         if vendor and not dpdk.get("installed") else ""),
+         if vendor and not dpdk.get("installed") else "",
+         "" if dpdk.get("installed") else "dpdk"),
         ("RDMA tools", "optional", "Tests RDMA cards (bandwidth and delay).",
          rdma, ((found["perftest"] or {}).get("perftest") or {}).get(
-             "version", "") if rdma else "", ""),
+             "version", "") if rdma else "", "", "" if rdma else "rdma"),
         ("Ollama", "optional",
          "Answers in the AI assistant without a cloud service.",
-         bool(found["ollama"] or shutil.which("ollama")),
-         found["ollama"] or "", ""),
+         ollama_here, ollama.get("version", ""),
+         "It runs, but it has no language model yet, so it can't answer."
+         if no_model else "",
+         "ollama" if no_model or not ollama_here else ""),
     ]
 
 
@@ -24962,6 +25006,7 @@ def api_admin_deps():
             "since_version": dep["since_version"],
             "installed": installed[dep["name"]],
             "installable": True,
+            "install": "" if installed[dep["name"]] else "package",
             **sources.get(dep["name"],
                           {"package": "", "version": "", "note": ""}),
         }
@@ -24974,9 +25019,10 @@ def api_admin_deps():
             # The desktop client reads "installed" as yes or no.
             "installed": bool(present), "known": present is not None,
             "installable": False, "package": "",
-            "version": version, "note": note,
+            "version": version, "note": note, "install": install,
         }
-        for name, criticality, purpose, present, version, note in _big_deps()
+        for name, criticality, purpose, present, version, note, install
+        in _big_deps()
     ]
     return jsonify({"packages": rows})
 
@@ -24999,6 +25045,8 @@ def api_admin_deps_install():
     """
     data = request.get_json(silent=True) or {}
     name = str(data.get("name") or "").strip()
+    if name == "FRR image":
+        return _make_frr_image()
     if name in _DEPS_INSTALLED_ELSEWHERE:
         return jsonify({"error": _DEPS_INSTALLED_ELSEWHERE[name]}), 400
     dep = next((d for d in _NETGEN_HOST_DEPS if d["name"] == name), None)
@@ -25075,6 +25123,47 @@ def api_admin_deps_install():
         _ADMIN_PACKAGE_STATE.update(name=None, started_at=None)
 
 
+class _LinesOfThisThread(logging.Handler):
+    """Keeps what this thread logs, for an answer to the page."""
+
+    def __init__(self):
+        super().__init__(logging.INFO)
+        self.lines, self.thread = [], threading.get_ident()
+
+    def emit(self, record):
+        if record.thread == self.thread:
+            self.lines.append(record.getMessage())
+
+
+def _make_frr_image():
+    """The image for BGP, OSPF, IS-IS and DHCP, before the first device needs
+    it: from the server package, else built, which takes minutes."""
+    import docker
+    from utils import frr_docker
+    name = "FRR image"
+    with _ADMIN_INSTALL_LOCK:
+        busy = _busy_refusal(can_force=False)
+        if busy:
+            return _refused("install_package", [busy], name)
+        _ADMIN_PACKAGE_STATE.update(
+            name=name, started_at=datetime.now().isoformat())
+    said, tag, error = _LinesOfThisThread(), None, ""
+    frr_docker.logger.addHandler(said)
+    try:
+        tag = frr_docker._build_frr_image_now(
+            docker.from_env(), reason="asked for on the admin page")
+    except Exception as exc:
+        error = f"Docker does not answer: {exc}"
+    finally:
+        frr_docker.logger.removeHandler(said)
+        _ADMIN_PACKAGE_STATE.update(name=None, started_at=None)
+    _admin_audit("install_package", name, rc="ok" if tag else "fail")
+    return jsonify({"success": bool(tag), "installed": bool(tag),
+                    "stdout": "\n".join(said.lines)[-4000:],
+                    **({"error": error} if error else {})}), (
+        200 if tag else 500)
+
+
 # ---- The parts of /api/admin/health that can hang ----
 #
 # Every client asks for the health all the time and gives up after 4
@@ -25120,7 +25209,8 @@ def _dpdk_libraries():
 def _jobs_now():
     """What is being installed, and what was installed last."""
     return {
-        **{kind: _job_result(kind)[0] for kind in ("dpdk", "rdma", "upgrade")},
+        **{kind: _job_result(kind)[0]
+           for kind in (*_INSTALL_KINDS, "upgrade")},
         "busy": _busy(),
         "last_install": _last_install(),
         "last_installs": _ended_installs(),
@@ -25325,6 +25415,7 @@ def _rdma_state():
         "hca_count": 0,
         "ports_active": 0,
         "ports_total": 0,
+        "ports_down": [],       # [{"name": "ens5np0", "why": "no cable"}]
         "usable": True,
     }
     import shutil as _sh
@@ -25357,6 +25448,8 @@ def _rdma_state():
                     # State format: "4: ACTIVE" / "1: DOWN"
                     if "ACTIVE" in state.upper():
                         rdma["ports_active"] += 1
+                    else:
+                        rdma["ports_down"].append(_rdma_port_down(hca, port))
                 except Exception:
                     pass
     try:
@@ -25440,7 +25533,7 @@ def api_admin_health():
     checks, late = _ADMIN_CHECKS.run({
         "engine": (admin_status.engine_state, _ENGINE_LIMIT),
         "services": (lambda: admin_status.service_states(
-            ("containerd", "docker")), 2),
+            ("containerd", "docker", "kubelet")), 2),
         "service": (_netgen_service, 2),
         "jobs": (_jobs_now, 2.5),
         "dpdk": (_dpdk_libraries, 2),
@@ -25609,7 +25702,8 @@ def api_admin_health():
     jobs = checks["jobs"] or {}
     out["install_running"] = bool(jobs.get("dpdk"))
     out["install_log_path"] = _ADMIN_INSTALL_STATE.get("log_path")
-    out["rdma_install_running"] = bool(jobs.get("rdma"))
+    for kind in _INSTALL_KINDS[1:]:
+        out[f"{kind}_install_running"] = bool(jobs.get(kind))
     out["upgrade_running"] = bool(jobs.get("upgrade"))
     out["busy"] = jobs.get("busy") or {"kind": "", "text": "", "since": ""}
     out["last_install"] = jobs.get("last_install")
@@ -25798,8 +25892,9 @@ def api_admin_health():
     issues.extend(_disk_issues)
     if out["install_running"]:
         issues.append("install/build in progress")
-    if out.get("rdma_install_running"):
-        issues.append("RDMA install in progress")
+    for kind in _INSTALL_KINDS[1:]:
+        if out.get(f"{kind}_install_running"):
+            issues.append(f"{_JOB_NAMES[kind]} in progress")
     if out.get("upgrade_running"):
         issues.append("wheel upgrade in progress")
     if out.get("reboot_needed"):
@@ -25832,11 +25927,6 @@ def api_admin_health():
                 f"RDMA installed but kernel modules missing: "
                 f"{', '.join(_miss_mods)}"
             )
-        if out["rdma"]["hca_count"] > 0 and out["rdma"]["ports_active"] == 0:
-            issues.append(
-                f"RDMA: 0/{out['rdma']['ports_total']} ports active "
-                f"(check cables / port admin state)"
-            )
 
     if out["dpdk"].get("version_mismatch"):
             # v0.5.69 (audit H1): libdpdk != 23.11 target →
@@ -25853,12 +25943,12 @@ def api_admin_health():
     # The same things in words, for the page. `issues` stays as released
     # clients know it.
     services = checks["services"] or {}
-    out["engine"] = {
+    out["engine"] = admin_status.with_restart_notes({
         **(checks["engine"] or admin_status.no_engine(
             "Docker did not answer in time.")),
         "containerd": services.get("containerd"),
         "docker_service": services.get("docker"),
-    }
+    }, late.get("engine"), bool((services.get("kubelet") or {}).get("active")))
     out["dpdk"]["vendor_copy"] = vendor_copy
     from utils.dpdk_tx_worker import old_programs
     out["dpdk"]["old_programs"] = old_programs() if out["dpdk"].get("installed") else []
@@ -27170,7 +27260,12 @@ _ADMIN_INSTALL_RDMA_STATE = {
 }
 
 
-# Both install states exist from here on; bring back the last results.
+_ADMIN_INSTALL_TOOL_STATES = {
+    kind: dict.fromkeys(_ADMIN_INSTALL_RDMA_STATE)
+    for kind in ("docker", "ollama")}
+
+
+# All install states exist from here on; bring back the last results.
 _install_state_load()
 
 
@@ -27199,6 +27294,8 @@ def api_admin_install_rdma():
         request.args.get("force") == "1"
         or (request.get_json(silent=True) or {}).get("force") is True
     )
+    # The packages that are here are installed once more.
+    reinstall = (request.get_json(silent=True) or {}).get("reinstall") is True
     with _ADMIN_INSTALL_LOCK:
         refused = _install_refusal("rdma", force)
         if refused:
@@ -27242,6 +27339,8 @@ def api_admin_install_rdma():
         # systemd-run --wait --pipe --collect so install_rdma.sh
         # runs in a fresh transient unit with vanilla defaults.
         cmd = ["bash", script, "--auto"]
+        if reinstall:
+            cmd.append("--reinstall")
         unit_name = None
         exit_code_path = _exit_code_path("rdma")
         if exit_code_path:
@@ -27340,6 +27439,77 @@ def api_admin_install_rdma_log():
     })
 
 
+@app.route("/api/admin/install_tool/<kind>", methods=["POST"])
+@require_role("admin")
+def api_admin_install_tool(kind):
+    """Start install_tool.sh for Docker or Ollama. Answers at once; the log
+    is at /api/admin/install_tool/<kind>/log. {"force": true} stops a running
+    install of the same kind first."""
+    if kind not in _ADMIN_INSTALL_TOOL_STATES:
+        return jsonify({"error": f"There is no install for {kind!r}."}), 404
+    force = (request.get_json(silent=True) or {}).get("force") is True
+    with _ADMIN_INSTALL_LOCK:
+        refused = _install_refusal(kind, force)
+        if refused:
+            return refused
+    _ensure_dpdk_tree_deployed()
+    script = "/opt/netgen/resources/dpdk/install_tool.sh"
+    if not os.path.isfile(script):
+        return jsonify({"error": f"{script} is not on this server and could "
+                                 f"not be put there."}), 500
+    log_path = f"/tmp/netgen_install_{kind}_{datetime.now():%Y%m%d_%H%M%S}.log"
+    env = {**os.environ, "HOME": "/root", "TERM": "xterm"}
+    try:
+        exit_code_path = _exit_code_path(kind)
+        cmd = ["bash", script, kind, "--auto"]
+        if exit_code_path:
+            cmd = _keep_exit_code(cmd, exit_code_path)
+        # In its own unit: outside the limits of this service, and it goes on
+        # when netgen restarts.
+        unit, systemd_run = None, _systemd_run_available()
+        if systemd_run:
+            unit = f"netgen-install-{kind}-{_transient_unit_suffix()}.service"
+            cmd = [systemd_run, "--wait", "--pipe", "--collect",
+                   f"--unit={unit}",
+                   f"--description=netgen install_tool.sh {kind}",
+                   "--setenv=HOME=/root", "--", *cmd]
+        with _ADMIN_INSTALL_LOCK:
+            refused = _install_refusal(kind, False)
+            if refused:     # somebody else was faster
+                return refused
+            with open(log_path, "w") as log:
+                proc = subprocess.Popen(
+                    cmd, stdout=log, stderr=subprocess.STDOUT, env=env,
+                    stdin=subprocess.DEVNULL, start_new_session=True)
+            _install_started(kind, proc, log_path, unit, exit_code_path, force)
+    except Exception as exc:
+        _admin_audit(f"install_{kind}", rc="fail", force=force)
+        return jsonify({"error": f"The {_JOB_NAMES[kind]} could not be "
+                                 f"started: {exc}"}), 500
+    return jsonify({"started": True, "pid": proc.pid, "log_path": log_path,
+                    "started_at": _job_states()[kind]["started_at"]})
+
+
+@app.route("/api/admin/install_tool/<kind>/log", methods=["GET"])
+@require_role("viewer")
+def api_admin_install_tool_log(kind):
+    """The log of the last Docker or Ollama install, and how it ended."""
+    if kind not in _ADMIN_INSTALL_TOOL_STATES:
+        return jsonify({"error": f"There is no install for {kind!r}."}), 404
+    state = _job_states()[kind]
+    running, code = _install_result(kind)
+    try:
+        with open(state["log_path"], "rb") as f:
+            log = f.read().decode("utf-8", errors="replace")
+    except (OSError, TypeError):
+        log = ""
+    return jsonify({
+        "running": running, "return_code": code, "log": log,
+        "log_size": len(log), "log_path": state["log_path"],
+        "started_at": state["started_at"],
+        "finished_at": state["finished_at"]})
+
+
 @app.route("/api/admin/upgrade_wheel", methods=["POST"])
 @require_role("admin")
 def api_admin_upgrade_wheel():
@@ -27365,11 +27535,16 @@ def api_admin_upgrade_wheel():
     options = {"force": (request.form.get("force") or
                          request.args.get("force") or "").lower()
                in ("1", "true")}
+    # "ask": this caller shows the refusal and can send force. Devices alone
+    # are no reason to ask its user: they go on during an upgrade.
+    asks = (request.form.get("ask") or "").lower() in ("1", "true")
     refused = _refuse_stop(
-        "upgrade", options, work,
+        "upgrade", options,
+        {**work, "devices": 0} if asks and work["streams"] == 0 else work,
         "shows no new status until the server is back"
         if work["devices"] == 1 else
-        "show no new status until the server is back")
+        "show no new status until the server is back",
+        every_caller=asks)
     if refused:
         return refused
 
@@ -27426,6 +27601,9 @@ def api_admin_upgrade_wheel():
     try:
         import zipfile as _zipfile
         with _zipfile.ZipFile(wheel_path) as _zf:
+            _damaged = _zf.testzip()
+            if _damaged:
+                raise ValueError(f"{_damaged} is damaged")
             _metadata = None
             for _name in _zf.namelist():
                 if _name.endswith(".dist-info/METADATA"):
@@ -27454,7 +27632,8 @@ def api_admin_upgrade_wheel():
             pass
         return jsonify({
             "ok": False,
-            "error": f"Wheel content validation failed: {_ze}",
+            "error": f"This file is not a complete netgen package ({_ze}). "
+                     f"Download it again.",
         }), 400
 
     import hashlib as _hashlib
@@ -27697,6 +27876,13 @@ def _watch_upgrade():
     threading.Thread(target=watch, name="upgrade-watch", daemon=True).start()
 
 
+def _upgrade_reason(log):
+    """What netgen-upgrade says in its last line: why it failed, or what
+    did not work besides. "" when it says nothing (also: older ones)."""
+    said = re.findall(r"NETGEN-RESULT upgrade=\w+ +reason=(.*)", log)
+    return said[-1].strip() if said else ""
+
+
 @app.route("/api/admin/upgrade_wheel/log", methods=["GET"])
 # v0.5.370 (audit upgrade-wheel-log-viewer-role-elevation): pre-fix
 # this GET was `@require_role("viewer")` because the response body
@@ -27745,6 +27931,7 @@ def api_admin_upgrade_wheel_log():
         "restart_scheduled": bool(
             _ADMIN_UPGRADE_STATE.get("restart_scheduled")
             or not running and return_code == 0),
+        "reason": "" if running else _upgrade_reason(data),
         "log": data,
     })
 
@@ -27836,13 +28023,12 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     .scroll { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e5e7eb; vertical-align: top; overflow-wrap: anywhere; }
-    th { background: var(--soft); color: var(--muted); font-weight: 600; font-size: 12px; }
+    th { background: var(--soft); color: var(--muted); font-weight: 600; font-size: 12px; overflow-wrap: normal; }
     td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
     .empty { padding: 10px 0; color: var(--muted); }
     .mgmt { background: #fffbeb; }
     .row-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
     .more-actions > summary { cursor: pointer; color: var(--accent); padding: 5px 0; font-size: 13px; }
-    .more-actions .apart { margin-left: 14px; }
     details.collapse { border-top: 1px solid #e5e7eb; }
     details.collapse:first-of-type { border-top: 0; }
     details.collapse > summary { cursor: pointer; padding: 10px 0; font-weight: 600; font-size: 14px; }
@@ -27875,6 +28061,17 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     .toast.bad { background: #7f1d1d; }
     .toast button { background: none; border: 1px solid rgba(255,255,255,0.6); min-height: 0; padding: 0 8px; flex: none; white-space: nowrap; }
 
+    /* The columns keep their width whatever is in them, and "More" lies over the table. */
+    @media (min-width: 761px) {
+      .cards-table { table-layout: fixed; min-width: 900px; }
+      .more-menu {
+        position: fixed; z-index: 20; display: grid; gap: 2px; min-width: 150px; padding: 6px;
+        background: var(--card); border: 1px solid #9ca3af; border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,0.2);
+      }
+      .more-menu button { text-align: left; border-color: transparent; }
+      .more-menu .apart { display: grid; gap: 2px; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); }
+    }
+
     /* Narrow screens: every table row becomes a small block with named values. */
     @media (max-width: 760px) {
       body { padding: 12px 12px 32px; }
@@ -27883,13 +28080,13 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       button.link, .toast button { min-height: 0; }
       input, select { min-height: 40px; }
       input[type=checkbox] { width: 18px; height: 18px; }
-      table.stack thead { display: none; }
+      table.stack thead, table.stack colgroup { display: none; }
       table.stack, table.stack tbody, table.stack tr, table.stack td { display: block; width: 100%; }
       table.stack tr { border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; margin-bottom: 10px; }
       table.stack td { border: 0; padding: 4px 0; text-align: left; }
       table.stack td[data-label]::before { content: attr(data-label); display: block; color: var(--muted); font-size: 12px; }
-      .more-actions .apart { margin-left: 0; }
       .more-actions > summary { padding: 10px 0; }
+      .more-menu, .more-menu .apart { display: flex; gap: 6px; flex-wrap: wrap; }
     }
   </style>
 </head>
@@ -27986,7 +28183,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     <div class="col">
     <section class="card" id="card-rdma" tabindex="-1">
       <div class="card-head"><h2>RDMA</h2><span class="pill" id="p-rdma">…</span></div>
-      <div class="row"><span class="label">Cards working</span><span class="value" id="p-rdma-ports">…</span></div>
+      <div class="row"><span class="label">Cards</span><span class="value" id="p-rdma-ports">…</span></div>
       <div class="row"><span class="label">Test tools</span><span class="value" id="p-rdma-perftest">…</span></div>
       <div class="row"><span class="label">Kernel modules</span><span class="value" id="p-rdma-mods">…</span></div>
       <p class="t-bad" id="rdma-last" role="status" hidden></p>
@@ -28035,6 +28232,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
           <span role="group" aria-label="Which log to show" class="row-actions">
             <button type="button" class="secondary log-tab" data-source="dpdk" aria-pressed="false">DPDK</button>
             <button type="button" class="secondary log-tab" data-source="rdma" aria-pressed="false">RDMA</button>
+            <button type="button" class="secondary log-tab" data-source="docker" aria-pressed="false" hidden>Docker</button>
+            <button type="button" class="secondary log-tab" data-source="ollama" aria-pressed="false" hidden>Ollama</button>
             <button type="button" class="secondary log-tab" data-source="upgrade" aria-pressed="false">Upgrade</button>
           </span>
           <label><input type="checkbox" id="log-autoscroll" checked>Follow new lines</label>
@@ -28074,8 +28273,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       <details class="collapse" id="card-deps">
         <summary>Basic tools <span class="meta" id="deps-summary"></span></summary>
         <div class="body">
-          <p class="note">Small Linux programs netgen calls. Docker, DPDK and RDMA have their own cards above.</p>
+          <p class="note">What netgen uses on this server. What is missing can be installed from here.</p>
           <div id="deps-table-wrap"><div class="empty">Loading…</div></div>
+          <div class="t-bad" id="tools-last" role="status" hidden></div>
           <div id="deps-install-log" role="status"></div>
           <div class="actions"><button type="button" class="secondary" id="btn-refresh-deps">Check again</button></div>
         </div>
@@ -28147,10 +28347,14 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       </details>
 
       <details class="collapse" id="card-lldp">
-        <summary>Raw neighbour data (LLDP)</summary>
+        <summary>Neighbours (LLDP) <span class="meta" id="lldp-meta"></span></summary>
         <div class="body">
-          <p class="note">What the switches on the other end of each cable sent. Useful when "Connected to" looks wrong.</p>
-          <button type="button" class="secondary" id="btn-lldp-raw">Load neighbour data</button>
+          <p class="note">What the devices on the other end of each cable say about themselves. Useful when "Connected to" looks wrong.</p>
+          <div id="lldp-wrap"><div class="empty">Loading…</div></div>
+          <div class="actions">
+            <button type="button" class="secondary" id="btn-refresh-lldp">Refresh neighbours</button>
+            <button type="button" class="link" id="btn-lldp-raw">Show the raw data</button>
+          </div>
           <pre class="log" id="lldp-raw-view" tabindex="0" aria-label="Raw neighbour data" hidden></pre>
         </div>
       </details>
@@ -28553,6 +28757,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     const INSTALLS = {
       dpdk: { title: 'DPDK install', log: '/api/admin/install_dpdk/log', flag: 'install_running' },
       rdma: { title: 'RDMA install', log: '/api/admin/install_rdma/log', flag: 'rdma_install_running' },
+      docker: { title: 'Docker install', log: '/api/admin/install_tool/docker/log', flag: 'docker_install_running' },
+      ollama: { title: 'Ollama install', log: '/api/admin/install_tool/ollama/log', flag: 'ollama_install_running' },
       upgrade: { title: 'Upgrade', log: '/api/admin/upgrade_wheel/log', flag: 'upgrade_running' },
     };
     function runningInstalls(d) {
@@ -28752,8 +28958,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (!s) return 'not known';
       const since = s.since ? `, last start ${when(s.since)}` : '';
       if (s.active === false) return tone('bad', 'Not running') + escapeHtml(since);
-      if (s.restarting) return tone('warn', `Keeps restarting: ${plural(s.restarts, 'time')}${since}`);
-      return `Running${s.restarts ? escapeHtml(`, restarted ${plural(s.restarts, 'time')}${since}`) : ''}`;
+      const text = `Running${s.restarts ? `, restarted ${plural(s.restarts, 'time')}${since}` : ''}`;
+      return tone(s.affects_devices ? 'warn' : '', text) + (s.note ? `<br><span class="small">${escapeHtml(s.note)}</span>` : '');
     }
     function renderEngine(d) {
       const e = d.engine;
@@ -28762,9 +28968,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         setHtml($('engine-rows'), rowHtml('Docker', 'This server version does not report it.') + rowHtml('Device containers', containerSummaryHtml(null)));
         return;
       }
-      const image = e.frr_image || {}, shaky = (e.containerd || {}).restarting || (e.docker_service || {}).restarting;
-      // Without the image devices still start: the first one makes it.
-      setPill($('p-engine'), e.docker_ok === false ? 'bad' : image.present === false || shaky ? 'warn' : 'ok', e.docker_ok === false ? 'Not working' : image.present === false ? 'Image missing' : shaky ? 'Unstable' : 'Working');
+      const image = e.frr_image || {}, disturbed = (e.containerd || {}).affects_devices || (e.docker_service || {}).affects_devices;
+      // Without the image devices still start: the first one makes it. While none runs, the engine is ready, not at work.
+      setPill($('p-engine'), e.docker_ok === false ? 'bad' : image.present === false || disturbed ? 'warn' : 'ok',
+        e.docker_ok === false ? 'Not working' : image.present === false ? 'Image missing' : disturbed ? 'Interruptions' : (e.containers || {}).running === 0 ? 'Ready' : 'Working');
       const docker = e.docker_ok === false
         ? tone('bad', 'Not answering') + (e.docker_error ? `<br><span class="small">${escapeHtml(e.docker_error)}</span>` : '')
         : `Answers${e.docker_version ? escapeHtml(`, version ${e.docker_version}`) : ''}`;
@@ -28864,16 +29071,20 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       const r = d.rdma || {}, mods = r.modules_loaded || {}, names = Object.keys(mods), missing = names.filter(k => !mods[k]);
       const tools = !!r.perftest_installed, cardsSeen = r.hca_count || 0, up = r.ports_active || 0, all = r.ports_total || 0;
       const usable = r.usable !== false;       // an older server does not say
-      setText($('p-rdma-ports'), !cardsSeen ? 'No RDMA card found' : `${plural(cardsSeen, 'card')}, ${up} of ${plural(all, 'port')} active`);
+      const down = (r.ports_down || []).map(p => `${p.name}: ${p.why}`);
+      setText($('p-rdma-ports'), !cardsSeen ? 'No RDMA card found' : `${plural(cardsSeen, 'card')}, ${up} of ${plural(all, 'port')} active`
+        + (down.length ? ` (${down.slice(0, 3).join(', ')}${down.length > 3 ? `, and ${down.length - 3} more` : ''})` : ''));
       setText($('p-rdma-perftest'), tools ? 'Installed' : 'Not installed');
       setHtml($('p-rdma-mods'), !names.length ? 'Not known' : !missing.length ? 'All loaded'
         : tools && usable ? tone('warn', `Not loaded: ${missing.join(', ')}`) : escapeHtml(`Not loaded: ${missing.join(', ')}`));
-      const idle = tools && cardsSeen && !up;
-      setPill($('p-rdma'), !tools || !usable ? '' : (missing.length || idle ? 'warn' : 'ok'),
-        !usable ? 'Not used here' : !tools ? 'Test tools not installed' : missing.length ? 'Not finished' : idle ? 'No active port' : 'Ready');
-      setText($('btn-install-rdma'), tools ? 'Repair RDMA tools' : 'Install RDMA tools');
-      $('btn-install-rdma').hidden = tools && (!usable || (names.length > 0 && !missing.length));
-      $('rdma-first').hidden = $('btn-install-rdma').hidden;
+      // A port without a cable is no fault of the server.
+      setPill($('p-rdma'), !tools || !usable ? '' : missing.length ? 'warn' : 'ok',
+        !usable ? 'Not used here' : !tools ? 'Test tools not installed' : missing.length ? 'Not finished' : 'Ready');
+      const b = $('btn-install-rdma'), fine = tools && usable && !missing.length;
+      setText(b, !tools ? 'Install RDMA tools' : fine ? 'Reinstall RDMA tools' : 'Repair RDMA tools');
+      b.className = fine ? 'secondary' : '';
+      b.hidden = tools && !usable;
+      $('rdma-first').hidden = tools;
     }
 
     function versionText(d) {
@@ -28898,21 +29109,27 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     }
     const lastText = (l) => l.text || `${(INSTALLS[l.kind] || { title: l.kind }).title} ${l.ok === true ? 'finished' : l.ok === false ? 'failed' : 'ended, but its result is not known'}.`;
     const lastPill = (l) => l.ok === false ? pillHtml('bad', 'Failed') : l.ok ? pillHtml('ok', 'Finished') : pillHtml('', 'Ended');
+    const lastFailed = (l, kind) => `${escapeHtml(lastText(l))} <span class="small">${escapeHtml(when(l.ended || l.started))}</span> <button type="button" class="link" data-show-log="${kind}">Show its log</button>`;
     // The line above the log is about the log that is shown.
     function renderLastInstall(d) {
       const kind = shownLog || ((d.last_install || {}).kind in INSTALLS ? d.last_install.kind : 'dpdk');
       const l = lastOf(d, kind), el = $('last-install');
+      // Only where there is something to show.
+      for (const b of document.querySelectorAll('.log-tab')) if (b.dataset.source in TOOL_INSTALLS) b.hidden = !lastOf(d, b.dataset.source) && !follows[b.dataset.source] && !note[b.dataset.source];
       if (!shownLog && l) markTab(kind);
-      el.hidden = !!follows[kind];
-      if (el.hidden) return;
-      setHtml(el, !l ? (kind === 'upgrade' ? 'No upgrade was started on this page yet.' : `No ${INSTALLS[kind].title} has run here yet.`)
+      // It runs, or it just ended here and the line below already says how.
+      el.hidden = !!follows[kind] || (!l && !!note[kind]);
+      if (!el.hidden) setHtml(el, !l ? (kind === 'upgrade' ? 'No upgrade was started on this page yet.' : `No ${INSTALLS[kind].title} has run here yet.`)
         : `${lastPill(l)} ${escapeHtml(l.reason || lastText(l))} <span class="small">${escapeHtml(when(l.ended || l.started))}${l.log_path ? `, <span class="mono">${escapeHtml(l.log_path)}</span>` : ''}</span>
           ${shownLog ? '' : `<button type="button" class="link" data-show-log="${escapeHtml(kind)}">Show its log</button>`}`);
       for (const k of ['dpdk', 'rdma']) {
         const bad = lastOf(d, k), box = $(`${k}-last`);
         box.hidden = !bad || bad.ok !== false || !!follows[k];
-        if (!box.hidden) setHtml(box, `${escapeHtml(lastText(bad))} <span class="small">${escapeHtml(when(bad.ended || bad.started))}</span> <button type="button" class="link" data-show-log="${k}">Show its log</button>`);
+        if (!box.hidden) setHtml(box, lastFailed(bad, k));
       }
+      const failed = Object.keys(TOOL_INSTALLS).filter(k => !follows[k] && (lastOf(d, k) || {}).ok === false);
+      $('tools-last').hidden = !failed.length;
+      setHtml($('tools-last'), failed.map(k => `<div>${lastFailed(lastOf(d, k), k)}</div>`).join(''));
     }
 
     function renderHardware(d) {
@@ -29050,7 +29267,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (!state && (o.carrier === true || (o.carrier == null && speed > 0))) state = 'up';
       if (!state && o.carrier === false) state = 'down';
       if (!state) state = String(o.operstate || (ifaceIps[i.name] || {}).operstate || '').toLowerCase();
-      return { state: ['up', 'down'].includes(state) ? state : 'unknown', speed: speed > 0 ? speed : null };
+      return { state: ['up', 'down'].includes(state) ? state : 'unknown', speed: speed > 0 ? speed : null, why: o.why || '' };
     }
     const speedText = (mb) => !mb ? '' : mb >= 1000 ? `${Number((mb / 1000).toFixed(1))} Gb/s` : `${mb} Mb/s`;
 
@@ -29072,17 +29289,20 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       const drv = linuxDriver(i), fw = (i.drvinfo || {}).fw_version;
       const btn = (act, text, cls, extra = '') =>
         `<button type="button" class="${cls}" data-idx="${idx}" data-act="${act}" data-key="${n}:${act}" aria-label="${escapeHtml(text)}: ${n}"${extra}>${escapeHtml(text)}</button>`;
-      const linkHtml = !named ? '' : `<br>${link.state === 'up' ? `<span class="t-ok">Link up</span>${link.speed ? ', ' + speedText(link.speed) : ''}`
-        : `<span class="small">${link.state === 'down' ? 'Link down' : 'Link state unknown'}</span>`}`;
+      const linkHtml = !named ? `<span class="small">${hasDpdk(i) ? 'not shown while DPDK has the card' : 'not known'}</span>`
+        : link.state === 'unknown' ? pillHtml('', 'Not known')
+        : `${link.state === 'up' ? pillHtml('ok', 'Up') : pillHtml('', 'Down')}${link.state === 'up' && link.speed ? `<br><span class="small">${speedText(link.speed)}</span>`
+          : link.state === 'down' && link.why ? `<br><span class="small">${escapeHtml(link.why)}</span>` : ''}`;
       const ips = named ? addressesOf(i.name) : [];
       // Turning off and resetting sit last and apart, and never on the management card.
-      const more = !named ? '' : `<details class="more-actions" data-more="${n}"${openMore.has(cardLabel(i)) ? ' open' : ''}><summary aria-label="More for ${n}">More</summary>
-          <span class="row-actions">${btn('flash', 'Blink its light', 'secondary')}${btn('up', 'Turn on', 'secondary', link.state === 'up' ? ' disabled' : '')}${mgmt ? '' :
-            `<span class="row-actions apart">${btn('down', 'Turn off', 'danger', ` data-change${link.state === 'down' ? ' data-off="1" disabled' : ''}`)}${btn('reset', 'Reset', 'danger', ' data-change')}</span>`}</span></details>`;
+      const more = !named ? '' : `<details class="more-actions" data-more="${n}"${openMore.has(cardLabel(i)) ? ' open' : ''}><summary data-key="${n}:more" aria-label="More for ${n}">More</summary>
+          <span class="more-menu">${btn('flash', 'Blink its light', 'secondary')}${btn('up', 'Turn on', 'secondary', link.state === 'up' ? ' disabled' : '')}${mgmt ? '' :
+            `<span class="apart">${btn('down', 'Turn off', 'danger', ` data-change${link.state === 'down' ? ' data-off="1" disabled' : ''}`)}${btn('reset', 'Reset', 'danger', ' data-change')}</span>`}</span></details>`;
       return `<tr class="${mgmt ? 'mgmt' : ''}">
         <td><b>${n}</b>${!named && name ? ' <span class="small">(with DPDK)</span>' : ''}<br><span class="small">${escapeHtml([vendor, model].filter(Boolean).join(' '))}</span>
           <br><span class="small mono">${escapeHtml(i.pci)}</span></td>
-        <td data-label="State">${pillHtml(s.level, s.label)}${linkHtml}${mgmt ? `<br><span class="small">${escapeHtml(i.management_reason || 'You reach this server through this card.')}</span>` : ''}${s.note ? `<br><span class="small">${escapeHtml(s.note)}</span>` : ''}
+        <td data-label="Link">${linkHtml}</td>
+        <td data-label="State">${pillHtml(s.level, s.label)}${mgmt ? `<br><span class="small">${escapeHtml(i.management_reason || 'You reach this server through this card.')}</span>` : ''}${s.note ? `<br><span class="small">${escapeHtml(s.note)}</span>` : ''}
           ${drv ? `<br><span class="small">Driver ${escapeHtml(drv)}${fw ? `, firmware ${escapeHtml(fw)}` : ''}</span>` : ''}</td>
         <td data-label="Addresses">${named ? `${ips.length ? ips.map(a => `<div class="mono">${escapeHtml(a)}</div>`).join('') : '<div class="small">none</div>'}
           ${btn('ips', 'Change addresses', 'link')}` : '<span class="small">none while DPDK has the card</span>'}</td>
@@ -29127,7 +29347,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       const focused = (document.activeElement && document.activeElement.dataset || {}).key;
       wrap._html = null;   // open detail rows live inside, so always draw anew
       setHtml(wrap, (!cards.length ? '<div class="empty">No network card was found.</div>'
-        : `<div class="scroll"><table class="stack"><thead><tr><th>Card</th><th>State</th><th>Addresses</th><th>Connected to</th><th>Traffic</th><th>Actions</th></tr></thead>
+        : `<div class="scroll"><table class="stack cards-table"><colgroup>${[16, 9, 17, 18, 15, 8, 17].map(w => `<col style="width: ${w}%;">`).join('')}</colgroup>
+          <thead><tr><th>Card</th><th>Link</th><th>State</th><th>Addresses</th><th>Connected to</th><th>Traffic</th><th>Actions</th></tr></thead>
           <tbody>${cards.map(cardRowHtml).join('')}</tbody></table></div>`)
         + (others.length ? `<details class="collapse"><summary>Not usable for tests <span class="meta">${others.length}</span></summary><div class="body small">${others.map(i =>
           `<div><b>${escapeHtml(i.name || 'unnamed')}</b>: not a network card in a slot of this server (${escapeHtml(i.pci && i.pci !== 'N/A' ? i.pci : 'no slot address')}).</div>`).join('')}</div></details>` : ''));
@@ -29137,11 +29358,36 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         if (b) toggleDetails(cards[b.dataset.idx], b);
       }
       for (const m of wrap.querySelectorAll('details[data-more]')) {
-        m.addEventListener('toggle', () => { if (m.open) openMore.add(m.dataset.more); else openMore.delete(m.dataset.more); });
+        m.addEventListener('toggle', () => { if (m.open) openMore.add(m.dataset.more); else openMore.delete(m.dataset.more); placeMore(); });
       }
-      if (focused) { const b = [...wrap.querySelectorAll('button[data-key]')].find(x => x.dataset.key === focused); if (b) b.focus(); }
+      placeMore();
+      if (focused) { const b = [...wrap.querySelectorAll('[data-key]')].find(x => x.dataset.key === focused); if (b) b.focus(); }
       refreshButtons();
     }
+
+    // On a wide screen "More" is a small menu over the table: below its word, or above it
+    // where the window ends. On a narrow one it is a part of the row.
+    const menusFloat = () => window.matchMedia('(min-width: 761px)').matches;
+    const openMenus = () => menusFloat() ? [...document.querySelectorAll('.more-actions')].filter(m => m.open) : [];
+    function placeMore() {
+      for (const m of openMenus()) {
+        const menu = m.querySelector('.more-menu'), at = m.querySelector('summary').getBoundingClientRect();
+        const below = at.bottom + 2, above = at.top - menu.offsetHeight - 2;
+        menu.style.top = `${below + menu.offsetHeight > window.innerHeight && above > 0 ? above : below}px`;
+        menu.style.left = `${Math.max(4, Math.min(at.left, window.innerWidth - menu.offsetWidth - 20))}px`;
+      }
+    }
+    function closeMore(except, focus = false) {
+      for (const m of openMenus()) {
+        if (m === except) continue;
+        if (focus) m.querySelector('summary').focus();
+        m.open = false;
+        openMore.delete(m.dataset.more);
+      }
+    }
+    window.addEventListener('resize', placeMore);
+    document.addEventListener('scroll', placeMore, true);   // also of the table itself
+    document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeMore(null, true); });
 
     // What is lost when the card goes away.
     function lossLines(i) {
@@ -29226,7 +29472,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     }
 
     document.addEventListener('click', (ev) => {
-      const btn = ev.target.closest && ev.target.closest('button[data-act]');
+      const at = (sel) => ev.target.closest && ev.target.closest(sel), btn = at('button[data-act]');
+      closeMore(btn ? null : at('.more-actions'), !!at('.more-menu'));   // a choice closes it, and a click elsewhere
       if (!btn) return;
       const i = cards[btn.dataset.idx], act = btn.dataset.act;
       if (!i) return;
@@ -29532,6 +29779,24 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     };
     const NEED = { critical: 'required', recommended: 'recommended', optional: 'optional' };
 
+    // Installs with a log of their own that belong to no other card.
+    const TOOL_INSTALLS = {
+      docker: ['Install Docker on this server?', [
+        'It takes 1 to 3 minutes and changes these things for everyone on this server:',
+        ['Installs Docker from the package sources of the server: docker.io, or docker-ce where the containerd of Docker itself is here.',
+         'Starts it now and at every start of the server. Docker adds its own firewall rules.'],
+        'Nothing is replaced or removed. netgen uses it at once and needs no restart.']],
+      ollama: ['Install Ollama on this server?', [
+        'It answers in the AI assistant without a cloud service. That takes 5 to 20 minutes, depends on the internet line, and changes these things for everyone on this server:',
+        ['Downloads Ollama from GitHub (1.8 GB) and puts it into /usr/local.',
+         'Downloads the language model llama3.2 (2 GB).',
+         'Starts it now and at every start of the server. It answers only programs on this server.'],
+        'Drivers stay as they are.']],
+    };
+    // Which install gets it, or ''. An older server does not say.
+    const toolInstall = (p) => p.install != null ? p.install : p.installed || p.installable === false ? '' : 'package';
+    const toolButton = (p) => p.install === 'image' ? 'Make it now' : p.installed ? 'Get its language model' : 'Install';
+
     async function refreshDeps() {
       const wrap = $('deps-table-wrap');
       try {
@@ -29540,14 +29805,14 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         if (!r.ok) throw new Error(reason(d, r.status));
         const list = d.packages || [], missing = list.filter(p => !p.installed && p.known !== false), must = missing.some(p => p.criticality === 'critical');
         setHtml($('deps-summary'), !list.length ? 'not known' : !missing.length ? 'All basic tools are present.'
-          : tone(must ? 'bad' : 'warn', `${missing.length} missing: ${missing.map(p => p.name).join(', ')}`));
+          : tone(must ? 'bad' : missing.every(p => p.criticality === 'optional') ? '' : 'warn', `${missing.length} missing: ${missing.map(p => p.name).join(', ')}`));
         if (must) $('card-deps').open = true;
         setHtml(wrap, !list.length ? '<div class="empty">The server did not send its list of tools.</div>'
           : `<table class="stack"><thead><tr><th>Tool</th><th>State</th><th>Used for</th><th></th></tr></thead><tbody>${list.map(p =>
             `<tr><td><b>${escapeHtml(p.name)}</b> <span class="small">${escapeHtml(NEED[p.criticality] || p.criticality)}</span></td>
             <td data-label="State">${p.installed ? 'Present' : p.known === false ? pillHtml('', 'Not known') : pillHtml(p.criticality === 'critical' ? 'bad' : p.criticality === 'optional' ? '' : 'warn', 'Missing')}${p.version ? ` <span class="small">${escapeHtml(p.version)}</span>` : ''}</td>
             <td data-label="Used for">${escapeHtml(TOOL_USE[p.name] || p.purpose)}${p.note ? `<br><span class="small">${escapeHtml(p.note)}</span>` : ''}</td>
-            <td>${p.installed || p.installable === false ? '' : `<button type="button" class="secondary btn-dep-install" data-change data-pkg="${escapeHtml(p.name)}" aria-label="Install ${escapeHtml(p.name)}">Install</button>`}</td></tr>`).join('')}</tbody></table>`);
+            <td>${!toolInstall(p) ? '' : `<button type="button" class="secondary btn-dep-install" data-change data-kind="${escapeHtml(toolInstall(p))}" data-pkg="${escapeHtml(p.name)}" aria-label="${toolButton(p)}: ${escapeHtml(p.name)}">${toolButton(p)}</button>`}</td></tr>`).join('')}</tbody></table>`);
         refreshButtons();
       } catch (e) {
         setText($('deps-summary'), 'not known');
@@ -29555,20 +29820,30 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         setHtml(wrap, `<div class="empty">Could not read the list of tools. ${escapeHtml(problem(e))}</div>`);
       }
     }
-    async function installDep(name) {
-      if (!await ask({ title: `Install ${name}?`, ok: 'Install', lines: ['This installs the package on the server. It takes up to 3 minutes and needs the package sources of the server to be reachable.'] })) return;
+    async function installDep(name, kind) {
+      if (kind in TOOL_INSTALLS) {
+        const [title, lines] = TOOL_INSTALLS[kind];
+        return startInstall(kind, `/api/admin/install_tool/${kind}`, title, lines, 'Install');
+      }
+      const image = kind === 'image';
+      if (!await ask(image
+        ? { title: 'Make the image for devices now?', ok: 'Make it now', lines: ['Devices with BGP, OSPF, IS-IS or DHCP run from it. Without this, the first one that starts makes it and takes longer. It takes a few seconds when it came with netgen. Otherwise it is built, which takes up to 10 minutes and needs internet access.'] }
+        : { title: `Install ${name}?`, ok: 'Install', lines: ['This installs the package on the server. It takes up to 3 minutes and needs the package sources of the server to be reachable.'] })) return;
       const log = $('deps-install-log');
-      setHtml(log, `<p class="note">Installing ${escapeHtml(name)}…</p>`);
+      setHtml(log, `<p class="note">${image ? 'Making the image' : `Installing ${escapeHtml(name)}`}…</p>`);
       const res = await change('/api/admin/deps/install', { name }, {
-        ended: (why) => setHtml(log, `<p>${tone('bad', `${name} was not installed. ${why}`)}</p>`),
+        limit: image ? 900 : 0, ended: (why) => setHtml(log, `<p>${tone('bad', `${name} was not installed. ${why}`)}</p>`),
       });
       const detail = res.data.stderr || res.data.stdout || '';
-      setHtml(log, `<p>${res.done ? tone('ok', `${name} is installed.`) : tone('bad', `Could not install ${name}. ${res.data.error || res.data.message || (detail ? 'See below.' : res.text)}`)}</p>${!res.done && detail ? `<pre class="log" tabindex="0">${escapeHtml(detail)}</pre>` : ''}`);
-      await refreshDeps();
+      const [good, bad] = image ? ['The image is there. Devices can use it.', 'Could not make the image.'] : [`${name} is installed.`, `Could not install ${name}.`];
+      setHtml(log, `<p>${res.done ? tone('ok', good) : tone('bad', `${bad} ${res.data.error || res.data.message || (detail ? 'See below.' : res.text)}`)}</p>${!res.done && detail ? `<pre class="log" tabindex="0">${escapeHtml(detail)}</pre>` : ''}`);
+      await Promise.all([refreshDeps(), refreshHealth()]);
     }
     $('deps-table-wrap').addEventListener('click', (ev) => {
       const btn = ev.target.closest('button.btn-dep-install');
-      if (btn) busyWhile(btn, () => installDep(btn.dataset.pkg));
+      if (!btn) return;
+      const own = { dpdk: 'btn-install-dpdk', rdma: 'btn-install-rdma' }[btn.dataset.kind];
+      if (own) $(own).click(); else busyWhile(btn, () => installDep(btn.dataset.pkg, btn.dataset.kind));
     });
     $('btn-refresh-deps').addEventListener('click', () => busyWhile($('btn-refresh-deps'), refreshDeps));
 
@@ -29604,6 +29879,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       iface_flash: 'Blink light', iface_details: 'Read card details', caches_flush: 'Read cards again',
       bind: 'Bind to DPDK', unbind: 'Give back to Linux', address_add: 'Add address', address_remove: 'Remove address',
       hugepages: 'Set memory aside', iommu: 'Change IOMMU', install_dpdk: 'Install DPDK', install_rdma: 'Install RDMA tools',
+      install_docker: 'Install Docker', install_ollama: 'Install Ollama',
       upgrade: 'Upgrade netgen', restart: 'Restart netgen', reboot: 'Reboot server',
       load_modules: 'Load the card driver', install_package: 'Install tool', orphans_reap: 'End left-over DPDK programs',
       add_device: 'Apply device', start_device: 'Start device', remove_device: 'Remove device',
@@ -29643,14 +29919,50 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    // "8 days, 22:11:29" -> seconds
+    function ageSeconds(text) {
+      const m = String(text || '').match(/^(?:(\d+) days?, )?(\d+):(\d\d):(\d\d)$/);
+      return m ? ((Number(m[1] || 0) * 24 + Number(m[2])) * 60 + Number(m[3])) * 60 + Number(m[4]) : null;
+    }
+    function neighboursHtml(list) {
+      const sorted = list.slice().sort((a, b) => a.port.localeCompare(b.port, 'en', { numeric: true }));
+      return `<table class="stack"><thead><tr><th>Card here</th><th>Connected to</th><th>Port there</th><th>Address</th><th>Seen for</th></tr></thead><tbody>${sorted.map(n => {
+        const port = n.port_descr || n.port_id, age = ageSeconds(n.age), about = String(n.sys_descr || '').split('\n')[0];
+        return `<tr><td><b>${escapeHtml(n.port)}</b></td>
+          <td data-label="Connected to">${escapeHtml(n.sys_name || n.chassis_id || 'unnamed device')}${about ? `<br><span class="small">${escapeHtml(about)}</span>` : ''}${
+            n.via && n.via !== 'LLDP' ? `<br><span class="small">by ${escapeHtml(n.via)}</span>` : ''}</td>
+          <td data-label="Port there">${escapeHtml(port || 'not told')}${n.port_id && n.port_id !== port ? `<br><span class="small">ID ${escapeHtml(n.port_id)}</span>` : ''}</td>
+          <td data-label="Address">${(n.mgmt_ips || []).map(a => `<div class="mono">${escapeHtml(a)}</div>`).join('') || '<span class="small">not told</span>'}</td>
+          <td data-label="Seen for">${escapeHtml(age === null ? n.age || 'not known' : duration(age))}</td></tr>`;
+      }).join('')}</tbody></table>`;
+    }
+    async function loadNeighbours() {
+      const wrap = $('lldp-wrap'), view = $('lldp-raw-view');
+      let text = '';
+      try {
+        const r = await api('/api/admin/lldp_raw'), d = await readJson(r);
+        if (r.status === 404) throw new Error('The program lldpd is not on this server. Install it under "Basic tools".');
+        if (!r.ok || d.error) throw new Error(reason(d, r.status));
+        text = d.stdout || '';
+        try { text = JSON.stringify(JSON.parse(text), null, 2); } catch (_) { /* show it as it came */ }
+        text = [text, d.stderr].filter(Boolean).join('\n\n');
+        const list = d.neighbors;
+        if (!list) throw new Error(d.stderr || 'The answer of lldpd was not understood. See the raw data.');
+        setText($('lldp-meta'), list.length ? plural(list.length, 'neighbour') : 'none');
+        setHtml(wrap, list.length ? neighboursHtml(list)
+          : '<div class="empty">Nobody was seen. A switch tells its name about every 30 seconds, if LLDP is on there and the cable is in.</div>');
+      } catch (e) {
+        setText($('lldp-meta'), 'not known');
+        setHtml(wrap, `<div class="empty">Could not read the neighbours. ${escapeHtml(problem(e))}</div>`);
+      }
+      view.textContent = text || 'No data.';
+    }
+    $('btn-refresh-lldp').addEventListener('click', () => busyWhile($('btn-refresh-lldp'), loadNeighbours));
     $('btn-lldp-raw').addEventListener('click', () => busyWhile($('btn-lldp-raw'), async () => {
       const view = $('lldp-raw-view');
-      const r = await api('/api/admin/lldp_raw');
-      const d = await readJson(r);
-      let text = d.stdout || '';
-      try { text = JSON.stringify(JSON.parse(text), null, 2); } catch (_) { /* show it as it came */ }
-      view.textContent = !r.ok || d.error ? `Could not read it. ${reason(d, r.status)}` : [text, d.stderr].filter(Boolean).join('\n\n') || 'No neighbour data.';
-      view.hidden = false;
+      if (view.hidden) await loadNeighbours();
+      view.hidden = !view.hidden;
+      setText($('btn-lldp-raw'), view.hidden ? 'Show the raw data' : 'Hide the raw data');
     }));
 
     $('btn-cache-flush').addEventListener('click', () => busyWhile($('btn-cache-flush'), async () => {
@@ -29695,7 +30007,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     // ---------- install and upgrade logs ----------
     const GIVE_UP_MS = 90000;       // a restart can take this long
     const LOG_KEEP = 1024 * 1024, LOG_MAX = 2 * LOG_KEEP;
-    const logText = { dpdk: '', rdma: '', upgrade: '' };
+    const logText = Object.fromEntries(Object.keys(INSTALLS).map(k => [k, '']));
     let shownLog = null;
 
     const isNearBottom = (el) => el.scrollHeight - el.clientHeight - el.scrollTop < 30;
@@ -29785,7 +30097,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (health) { health[INSTALLS[kind].flag] = false; if ((health.busy || {}).kind === kind) health.busy = null; renderTop(health); }
       refreshButtons();
       refreshHealth();
-      if (kind !== 'upgrade') refreshInterfaces();
+      if (kind !== 'upgrade') { refreshInterfaces(); refreshDeps(); }
     }
 
     async function pollInstall(kind) {
@@ -29835,8 +30147,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     function installResult(kind, d) {
       const t = INSTALLS[kind].title, took = d.elapsed_sec ? ` after ${duration(d.elapsed_sec)}` : '', rc = d.return_code;
       // The last line of the installer has a reason: why it failed, or what is still missing.
-      const mark = { dpdk: /^DPDK-RESULT .*$/gm, rdma: /^RDMA-RESULT .*$/gm }[kind];
-      const why = mark ? ((logText[kind].match(mark) || []).pop() || '').replace(/^.*? reason=/, '').trim() : '';
+      const why = ((logText[kind] || '').match(new RegExp(`^${kind.toUpperCase()}-RESULT .*$`, 'gm')) || ['']).pop().replace(/^.*? reason=/, '').trim();
       if (d.reboot_required || rc === 75) return [`${t} finished${took}. The server needs a reboot before DPDK works.`, false];
       if (d.success === true || rc === 0) return [`${t} finished${took}.${why && ' ' + why}`, false];
       if (rc == null) return [`${t} has ended, but the server did not keep the result. Read the end of the log.`, true];
@@ -29885,7 +30196,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 
     // Starts an install and follows its log. `what` is the POST address.
     async function startInstall(kind, what, title, lines, ok, body = {}) {
-      if (!await ask({ title, lines, ok, checks: { kind, rebuild: !!body.rebuild } })) return;
+      if (!await ask({ title, lines, ok, checks: { kind, rebuild: !!(body.rebuild || body.reinstall) } })) return;
       setNote(kind, 'Starting…');
       const res = await change(what, body, {
         busyOk: 'Stop it and start again', ended: (why) => setNote(kind, `Not started. ${why}`),
@@ -29913,26 +30224,34 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         s.libs ? 'DPDK traffic that runs now can stop.' : '',
       ], s.button, rebuild ? { rebuild: true } : {});
     }));
-    $('btn-install-rdma').addEventListener('click', () => busyWhile($('btn-install-rdma'), () =>
-      startInstall('rdma', '/api/admin/install_rdma', `${$('btn-install-rdma').textContent} on this server?`, [
+    $('btn-install-rdma').addEventListener('click', () => busyWhile($('btn-install-rdma'), () => {
+      const what = $('btn-install-rdma').textContent, again = !!((health || {}).rdma || {}).perftest_installed;
+      return startInstall('rdma', '/api/admin/install_rdma', `${what} on this server?`, [
         'It takes 1 to 3 minutes and changes these things for everyone on this server:',
-        ['Installs rdma-core, perftest, ibverbs-utils, infiniband-diags and their libraries.',
+        [again ? 'Installs rdma-core, perftest, ibverbs-utils, infiniband-diags and their libraries again, in the version that is here. That brings back damaged or deleted files. What is missing is added.'
+          : 'Installs rdma-core, perftest, ibverbs-utils, infiniband-diags and their libraries.',
          'Loads the RDMA kernel modules now and at every start.',
-         'Installs the InfiniBand manager (opensm) but does not turn it on. One that is there already stays as it is.'],
-        'Network software of the card maker that is here (NVIDIA DOCA or OFED) stays as it is: nothing is replaced or removed.',
-      ], 'Install')));
+         again ? 'Leaves an InfiniBand manager (opensm) that is at work alone.'
+           : 'Installs the InfiniBand manager (opensm) but does not turn it on. One that is there already stays as it is.'],
+        'Network software of the card maker that is here (NVIDIA DOCA or OFED) stays as it is: nothing is replaced by another version or removed.',
+        again ? 'RDMA tests that run now can fail.' : '',
+      ], what.split(' ')[0], again ? { reinstall: true } : {});
+    }));
 
     // ---------- upgrade ----------
     const wheelVersion = (name) => (String(name || '').match(/^ostg_trafficgen-([0-9][^-]*)-/i) || [])[1] || '';
     function compareVersions(a, b) {
-      const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+      // A release candidate (1.2.3rc1) comes before the release (1.2.3).
+      const parts = (v) => { const m = String(v).match(/^([\d.]*)(.*)$/); return [...m[1].split('.').map(Number), ...Array(6).fill(0)].slice(0, 6).concat(/^[._-]?(dev|a|b|rc)/.test(m[2]) ? -1 : 0); };
+      const x = parts(a), y = parts(b);
       for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
       return 0;
     }
     // Judges an upgrade by the version that runs, not by the lost connection.
     // state: ok | wait (the restart is still to come) | failed. restarted: null when not known.
-    function upgradeVerdict({ code, expected, before, running, installed, restarted }) {
-      if (code != null && code !== 0) return { state: 'failed', text: `The upgrade failed. The server still runs ${running || 'the old version'}. The reason is at the end of the log.` };
+    // reason: the last word of netgen-upgrade, for a failure or for what did not work besides.
+    function upgradeVerdict({ code, expected, before, running, installed, restarted, reason }) {
+      if (code != null && code !== 0) return { state: 'failed', text: reason ? `The upgrade failed. ${reason}` : `The upgrade failed. The server still runs ${running || 'the old version'}. The reason is at the end of the log.` };
       if (!running) return { state: 'wait', text: 'Waiting for the server…', late: 'The upgrade has ended, but the server does not say which version it runs.' };
       const restart = { state: 'wait', text: `${installed || expected} is installed. Waiting for the restart…`, late: `${installed || expected} is installed, but the server has not restarted. Restart netgen.` };
       if (installed && installed !== running) return restart;
@@ -29940,8 +30259,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (expected && running !== expected) return code === 0 ? { state: 'wait', text: 'Waiting for the restart…', late: wrong } : { state: 'failed', text: wrong };
       // The same version again: only a new process shows that the restart is over.
       if (code === 0 && restarted === false) return restart;
-      if (expected && before === expected) return { state: 'ok', text: `Version ${running} was installed again and runs.` };
-      if (expected || code === 0) return { state: 'ok', text: `Upgraded to ${running}.` };
+      const also = code === 0 && reason ? ` But: ${reason}` : '';
+      if (expected && before === expected) return { state: 'ok', text: `Version ${running} was installed again and runs.${also}` };
+      if (expected || code === 0) return { state: 'ok', text: `Upgraded to ${running}.${also}` };
       return { state: 'failed', text: `The upgrade has ended, but its result is not known. The server runs ${running}. Read the end of the log.` };
     }
     async function judgeUpgrade(d, f) {
@@ -29953,7 +30273,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       const v = upgradeVerdict({
         code: d.return_code, expected: mine.expected || wheelVersion(d.wheel_name), before: mine.before,
         running: h.running_version || h.netgen_version, installed: h.netgen_version,
-        restarted: pid && mine.pid ? pid !== mine.pid : null,
+        restarted: pid && mine.pid ? pid !== mine.pid : null, reason: d.reason,
       });
       const waited = Date.now() - f.endedAt;
       // Right after the start the job may not be visible yet, so an early "old version" is no verdict.
@@ -29970,8 +30290,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (!await ask({
         title: to ? `Upgrade netgen${now ? ` from ${now}` : ''} to ${to}?` : `Install ${file.name}?`,
         ok: (n.streams || []).length ? 'Stop traffic and upgrade' : 'Upgrade', danger: true,
-        lines: [!to ? 'The file name does not look like a netgen package.' : step < 0 ? `Careful: ${to} is older than what runs now.` : step === 0 ? 'This is the same version number as what runs now.' : '',
-                ...stopLines(n), `The file has ${sizeMb(file.size / 1048576)}. The server installs it and restarts by itself, which takes 10 to 30 seconds.`],
+        lines: [!to ? 'The file name does not look like a netgen package.' : step < 0 ? `Careful: ${to} is older than what runs now.` : step === 0 ? 'This is the same version number as what runs now. It is installed again.' : '',
+                ...stopLines(n), `The file has ${sizeMb(file.size / 1048576)}. The server installs it and restarts by itself. That takes about a minute, or two when DPDK's programs have to be built again. If the new version does not start, the one that runs now comes back.`],
       })) return;
       setNote('upgrade', `Uploading ${file.name}…`);
       const form = new FormData();
@@ -30061,7 +30381,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 
     // ---------- start and refresh ----------
     // Closed sections are read when they are opened, and again with Refresh.
-    const SECTION_LOAD = { 'card-journal': loadJournal, 'card-actions': loadActions, 'card-accelerators': refreshAccelerators };
+    const SECTION_LOAD = { 'card-journal': loadJournal, 'card-actions': loadActions, 'card-accelerators': refreshAccelerators, 'card-lldp': loadNeighbours };
     for (const [id, load] of Object.entries(SECTION_LOAD)) $(id).addEventListener('toggle', () => { if ($(id).open) load(); });
 
     function refreshAll() {

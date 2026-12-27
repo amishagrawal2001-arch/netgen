@@ -221,7 +221,7 @@ fill(dlg); dlg.ssh_btn.click()
 assert spin(lambda: boxes, 5)
 (kind, title, text), = boxes
 assert (kind, title) == ('warning', 'Install not started') and workers == []
-for part in ('runs Debian GNU/Linux 12. netgen needs Ubuntu 22.04 or 24.04.',
+for part in ('runs Debian GNU/Linux 12. netgen needs Ubuntu 22.04, 24.04 or 26.04.',
              'nginx, process 77', 'Not enough disk space in /opt'):
     assert part in text and part in dlg.log_view.toPlainText(), (part, text)
 assert dlg.ssh_btn.isEnabled()

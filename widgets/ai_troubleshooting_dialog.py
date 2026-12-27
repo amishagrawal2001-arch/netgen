@@ -194,7 +194,7 @@ class AITroubleshootingDialog(QDialog):
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 2)
         
-        layout.addWidget(splitter)
+        layout.addWidget(splitter, 1)
         
         # Buttons
         button_layout = QHBoxLayout()

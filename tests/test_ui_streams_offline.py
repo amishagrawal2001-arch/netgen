@@ -45,15 +45,16 @@ def place():
             [i.row() for i in T.selectionModel().selectedRows()]]
 at = place(); pump(4.5)
 say(built=len(built), at=at, after=place(), dots=[dot("b1"), dot("a1")],
-    chip=w._stream_count_chip.text())
+    chip=w._stream_count_chip.text(), shown=len(sids()), why=w._stream_empty_label.text())
 w.streams["TG 1 - Port: ens2f0np0"].pop(); w.update_stream_table(); pump(.7)
 say(rows=T.rowCount())
 """, OFFLINE + MORE, rows=35)
     assert out["gone"] and "<b>1</b> running" in out["before"]
     assert out["built"] == 0
-    assert out["at"][0] > 0 and out["at"] == out["after"]
+    assert out["at"] == out["after"]
+    assert out["shown"] == 0 and "TG 1 is offline. Its 33 streams" in out["why"]
     assert out["dots"] == ["Server offline"] * 2
-    assert "<b>0</b> running · 35 total" in out["chip"]
+    assert "<b>0</b> running · 35 total · 35 hidden" in out["chip"]
     assert out["rows"] == 34
 
 
@@ -69,31 +70,29 @@ def edit(sid, change=lambda d: None):
         shown[sid] = box.currentText(), [box.itemText(i) for i in range(box.count())]
         change(d)
     save(look); T.selectRow(row(sid)); w.edit_selected_stream(); pump(.7)
-for s in ("a1", "a2", "b1", "b2", "b3"):
+for s in ("a1", "a2", "a3"):
     edit(s)
 say(shown=shown, kept={s: model(s).get("rx_port") for s in shown}, boxes=BOXES)
-edit("b1", lambda d: d.rx_port_dropdown.setCurrentText("Same as TX Port"))
-say(chosen=model("b1")["rx_port"])
+edit("a1", lambda d: d.rx_port_dropdown.setCurrentText("Same as TX Port"))
+say(chosen=model("a1")["rx_port"])
 """, OFFLINE + """
-rx = {"a1": "TG 1 - Port: ens3f0np0", "a2": "TG 1 - Port: ens1f0np0",
-      "b1": "TG 1 - Port: ens3f0np0", "b2": "TG 1 - Port: gone0",
-      "b3": "TG 1 - Port: ens2f0np0"}
-for l in STREAMS.values():
-    for s in l:
-        s["rx_port"] = rx[s["stream_id"]]
+rx = {"a1": "TG 1 - Port: ens3f0np0", "a2": "TG 1 - Port: gone0",
+      "a3": "TG 0 - Port: ens1f0np0"}
+STREAMS["TG 0 - Port: ens1f0np0"].append(stream("a3", "three"))
+for s in STREAMS["TG 0 - Port: ens1f0np0"]:
+    s["rx_port"] = rx[s["stream_id"]]
 write_session()
-""")
-    rx = {"a1": "TG 1 - Port: ens3f0np0", "a2": "TG 1 - Port: ens1f0np0",
-          "b1": "TG 1 - Port: ens3f0np0", "b2": "TG 1 - Port: gone0",
-          "b3": "TG 1 - Port: ens2f0np0"}
+""", rows=6)
+    rx = {"a1": "TG 1 - Port: ens3f0np0", "a2": "TG 1 - Port: gone0",
+          "a3": "TG 0 - Port: ens1f0np0"}
     assert out["gone"] and out["kept"] == rx and out["boxes"] == []
     assert {s: v[0] for s, v in out["shown"].items()} == {
-        "a1": "TG 1 - ens3f0np0", "a2": "TG 1 - ens1f0np0", "b1": "TG 1 - ens3f0np0",
-        "b2": "TG 1 - gone0 (not in the list now)", "b3": "Same as TX Port"}
+        "a1": "TG 1 - ens3f0np0", "a2": "TG 1 - gone0 (not in the list now)",
+        "a3": "Same as TX Port"}
     for text, items in out["shown"].values():
         assert items.count(text) == 1
         assert "TG 0 - ens3f0np0" in items
-    assert "TG 1 - ens2f0np0" in out["shown"]["b1"][1]
+    assert "TG 1 - ens2f0np0" in out["shown"]["a1"][1]
     assert out["chosen"] == "Same as TX Port"
 
 
@@ -104,13 +103,11 @@ for n in (0, 1):
     SERVERS[n].answers["/api/streams/stats"] = live(*("a1",) if n == 0 else ("b1", "b2"))
 for s in ("a1", "b1", "b2"):
     T.selectRow(row(s)); w.start_stream(); pump(.2)
-say(gone=offline(1))
 def tip():
     return w.apply_stream_button.toolTip()
-T.item(row("a1"), 8).setText("777"); T.item(row("b1"), 8).setText("999")
-save(lambda d: d.frame_size.setText("555"))
-T.selectRow(row("b2")); w.edit_selected_stream(); pump(.7)
-say(before=tip()); SERVERS[1].asked.clear()
+for s, size in ("a1", "777"), ("b1", "999"), ("b2", "555"):
+    T.item(row(s), 8).setText(size)
+say(gone=offline(1), before=tip()); SERVERS[1].asked.clear()
 w.apply_stream(); pump(.6)
 say(first=[tip(), sent("restart")], boxes=BOXES[:]); BOXES.clear()
 away(SERVERS[1], False); w.poll_server_health()

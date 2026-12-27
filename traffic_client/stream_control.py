@@ -71,7 +71,8 @@ class TrafficGenClientStreamControl:
             "Name / Interface / Frame Type / VLAN / L3 / L4 …",
             "Substring filter — matches on Name / Interface / Frame "
             "Type / VLAN / L3 / L4 / RX Port / Flow Tracking. "
-            "Case-insensitive. Empty box shows every stream."
+            "Case-insensitive. An empty box shows every stream of the "
+            "servers whose Select box is ticked."
         )
         self._stream_filter_input.textChanged.connect(
             self._apply_stream_table_filter
@@ -121,6 +122,7 @@ class TrafficGenClientStreamControl:
             self.stream_table.viewport(),
         )
         self._stream_empty_label.setAlignment(Qt.AlignCenter)
+        self._stream_empty_label.setWordWrap(True)
         self._stream_empty_label.setStyleSheet(
             "QLabel { color: #4b5563; font-size: 14px; padding: 32px; "
             "font-weight: 500; background-color: transparent; }"
@@ -302,7 +304,11 @@ class TrafficGenClientStreamControl:
     def _set_stream_count_chip(self, running: int, total: int):
         """Render the action-bar status chip — green when streams are
         running, slate when idle: '● N running · M total'. Mirrors the
-        L2 emulation tab's chip for cross-tab consistency."""
+        L2 emulation tab's chip for cross-tab consistency. The streams of
+        servers that are not selected or offline count too: one that runs
+        there must not go unnoticed."""
+        self._stream_counts = running, total
+        hidden = getattr(self, "_streams_of_other_servers", 0)
         chip = getattr(self, "_stream_count_chip", None)
         if chip is None:
             return
@@ -316,7 +322,10 @@ class TrafficGenClientStreamControl:
         chip.setText(
             f"<span style='color:{dot};'>●</span> "
             f"<b>{running}</b> running · {total} total"
+            + (f" · {hidden} hidden" if hidden else "")
         )
+        chip.setToolTip(
+            f"Hidden: {hidden} on a server that is not selected or is offline." if hidden else "")
         chip.setStyleSheet(
             f"background: {bg}; color: {fg}; font-size: 11px; "
             f"padding: 2px 10px; border-radius: 9px;"
@@ -334,11 +343,33 @@ class TrafficGenClientStreamControl:
             self._stream_empty_label.resize(watched.size())
         return False
 
+    def _why_no_stream_is_shown(self):
+        """What to say instead of an empty table; "" when it shows a stream."""
+        table = self.stream_table
+        rows = range(table.rowCount())
+        if not all(map(table.isRowHidden, rows)):
+            return ""
+        hidden = self._hidden_tg_ids()
+        servers = [self._tg_of_row(row) for row in rows]
+        if rows and all(tg in hidden for tg in servers):
+            return "\n".join(
+                hidden[tg].format(tg=tg, streams="stream" if servers.count(tg) == 1
+                                  else f"{servers.count(tg)} streams")
+                for tg in sorted(set(servers), key=lambda tg: (len(tg), tg)))
+        if rows:
+            return "No stream matches the filter."
+        if any(getattr(self, "streams", {}).values()) and self._selected_port_names():
+            return "No streams on the selected ports."
+        return ("No streams configured.\nSelect a port on the left and click ➕ "
+                "to add a stream.")
+
     def update_stream_empty_state(self):
-        """Show or hide the empty-state placeholder based on the table row count."""
+        """Show or hide the text that stands in for an empty table."""
         if not hasattr(self, "_stream_empty_label"):
             return
-        if self.stream_table.rowCount() == 0:
+        why = self._why_no_stream_is_shown()
+        if why:
+            self._stream_empty_label.setText(why)
             self._stream_empty_label.resize(self.stream_table.viewport().size())
             self._stream_empty_label.raise_()
             self._stream_empty_label.show()
@@ -358,9 +389,12 @@ class TrafficGenClientStreamControl:
     )
 
     def _apply_stream_table_filter(self, *_args):
-        """Hide stream-table rows whose allowlisted columns don't
-        contain the current filter substring (case-insensitive).
-        Empty filter → all rows visible.
+        """Hide the rows of servers whose Select box is not ticked or that
+        are offline, and those whose allowlisted columns don't contain the
+        current filter substring (case-insensitive).
+
+        They stay in the table: the state of their streams goes on, and
+        Start, Edit and the others leave out what is hidden.
 
         Re-invoked from `_do_update_stream_table` after every rebuild
         so the filter survives the periodic stats-driven refresh.
@@ -384,7 +418,14 @@ class TrafficGenClientStreamControl:
             if hi is not None and hi.text() in wanted:
                 cols.append(c)
 
+        away = self._hidden_tg_ids()
+        self._tgs_hidden = set(away)
+        self._streams_of_other_servers = 0
         for r in range(table.rowCount()):
+            if self._tg_of_row(r) in away:
+                self._streams_of_other_servers += 1
+                table.setRowHidden(r, True)
+                continue
             if not needle:
                 table.setRowHidden(r, False)
                 continue
@@ -411,6 +452,48 @@ class TrafficGenClientStreamControl:
                     match = True
                     break
             table.setRowHidden(r, not match)
+        self.update_stream_empty_state()
+        self._set_stream_count_chip(*getattr(self, "_stream_counts", (0, 0)))
+
+    def _show_streams_of_servers(self):
+        """Show or hide streams when a server went offline or came back."""
+        if (getattr(self, "stream_table", None) is not None
+                and set(self._hidden_tg_ids()) != getattr(self, "_tgs_hidden", set())):
+            self._apply_stream_table_filter()
+
+    def _tg_of_row(self, row):
+        """The server of a row of the stream table, as "TG n"."""
+        item = self.stream_table.item(row, 1)
+        # With one server the cell has the port only; the tip has both.
+        tg = split_port(item.toolTip())[0] if item else ""
+        return f"TG {tg}" if tg else ""
+
+    def _hidden_tg_ids(self):
+        """The servers whose streams are not shown, as {"TG n": why}."""
+        selected = getattr(self, "selected_servers", None) or []
+        why = {}
+        for server in getattr(self, "server_interfaces", None) or []:
+            if server not in selected:
+                text = "{tg} is not selected. Tick its Select box on the left to see its {streams}."
+            elif server.get("kept_offline"):
+                text = ("{tg} is marked offline. Server > Make Selected Servers Online "
+                        "brings its {streams} back.")
+            elif not server.get("online", True):
+                text = "{tg} is offline. Its {streams} will be back when it answers."
+            else:
+                continue
+            why[f"TG {server['tg_id']}"] = text
+        return why
+
+    def _select_servers_of(self, ports):
+        """Tick the servers of these ports, to see the streams there."""
+        wanted = {f"TG {split_port(port)[0]}" for port in ports}
+        addresses = {server["address"] for server in self.server_interfaces
+                     if f"TG {server['tg_id']}" in wanted}
+        tree = self.server_tree
+        for item in map(tree.topLevelItem, range(tree.topLevelItemCount())):
+            if item.text(1) in addresses:
+                tree.itemWidget(item, 2).setChecked(True)
 
     # ---------- dirty-edit tracking (#8) ----------
 
@@ -1080,6 +1163,7 @@ class TrafficGenClientStreamControl:
         at once."""
         for port in dict.fromkeys(ports):
             show_port_too(self, port)
+        self._select_servers_of(ports)
         self._do_update_stream_table()
         table = self.stream_table
         rows = [row for row in map(self._row_of, stream_ids) if row is not None]

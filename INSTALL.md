@@ -19,7 +19,7 @@ If you have a Linux box you can SSH into + your operator laptop, the client can 
 8. Click **Install**. The client looks at the server first and shows what is there, what is missing and what it will do (fresh install, upgrade, same version again), then waits for your OK. The package is checked against its published checksum, installed, and the log streams in the window. You can close the window meanwhile: the install carries on, and opening it again shows the same log
 9. When done, **Server → Add TGEN Chassis** → enter the server's address (port 5050) → green LED = ready
 
-Nothing else needs downloading by hand. **Docker must be installed on the server for BGP, OSPF, IS-IS and DHCP**; without it the rest still works. The package includes the Docker image they run in, so they need no internet access, and you can install Docker later without running the install again. They also need the kernel's VRF module, which some Ubuntu cloud images leave out (`sudo apt install linux-modules-extra-$(uname -r)`). On a server without internet access the install warns that lldpd and iputils-arping could not be installed and goes on, which can take up to 4 minutes; LLDP neighbours stay empty until you install lldpd, and DPDK and the RDMA tools need a separate install.
+Nothing else needs downloading by hand. **Docker must be installed on the server for BGP, OSPF, IS-IS and DHCP**; without it the rest still works. The package includes the Docker image they run in, so they need no internet access, and you can install Docker later without running the install again: in the admin console (`http://<server>:5050/admin`), under **Basic tools**. Ollama for the AI assistant, DPDK and the RDMA tools are there too. They also need the kernel's VRF module, which some Ubuntu cloud images leave out (`sudo apt install linux-modules-extra-$(uname -r)`). On a server without internet access the install warns that lldpd and iputils-arping could not be installed and goes on, which can take up to 4 minutes; LLDP neighbours stay empty until you install lldpd, and DPDK and the RDMA tools need a separate install.
 
 If the dialog says the newest release has no server package yet, use **File on this computer** with a package from an earlier release, or [build one](#build-a-tarball-for-a-tag-thats-missing-one).
 
@@ -80,7 +80,7 @@ For headless/CI use, activate from the shell with `netgen-cli license activate -
 
 | Component | Minimum |
 |---|---|
-| Server OS | Ubuntu 22.04 / 24.04 (others work but unsupported) |
+| Server OS | Ubuntu 22.04 / 24.04 / 26.04 |
 | Server disk | 4 GB |
 | Server RAM | 4 GB (8 GB recommended) |
 | Server NIC | Anything with a DPDK PMD; Mellanox / Broadcom / AMD bifurcate (no bind); Intel needs vfio bind |
@@ -128,11 +128,17 @@ First launch → activate the license (see [above](#license-activation)) → **S
 
 Before you upgrade, look at the login settings: `systemctl cat netgen-server` and the files it names. An empty `NETGEN_AUTH_TOKEN=` used to mean "no login", and `$(openssl ...)` in the systemd file was never a secret token. The server now refuses every call until the line has a real token (see [Auth](#auth-optional)) or is removed.
 
-From the admin console: **Tools → Upgrade Wheel** → drag the new `.whl` in. Server restarts itself when pip is done. From a shell on the server:
+Once netgen is installed, the wheel of the new version (`ostg_trafficgen-<new-version>-py3-none-any.whl` from the release) is all a server needs. There are three ways, and all do the same:
+
+- in the client: **Help → Install / Upgrade Server…**, tab **Upgrade running server**
+- in the admin console: **Upgrade netgen**
+- in a shell on the server:
 
 ```bash
-sudo netgen-upgrade /path/to/ostg_trafficgen-<new-version>-py3-none-any.whl
+sudo /opt/netgen-server/bin/netgen-upgrade /path/to/ostg_trafficgen-<new-version>-py3-none-any.whl
 ```
+
+It takes about a minute. Devices, streams and settings stay; running traffic stops. DPDK's programs are built again when the new version has other sources for them. The server needs internet only when the new version needs other Python packages. If the new version can't be installed or doesn't start, the version before comes back, and the last lines say why. The whole log is `/var/log/netgen-upgrade.log`.
 
 ---
 
@@ -199,7 +205,7 @@ Common failure modes:
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `netgen-install` exits early with "Docker missing" | No Docker; FRR/DHCP features won't work | Install Docker, or pass `--skip-docker` (other features still run) |
+| `netgen-install` exits early with "Docker missing" | No Docker; FRR/DHCP features won't work | Pass `--skip-docker` and install Docker afterwards in the admin console, under **Basic tools** (other features run without it) |
 | Make-Ready hangs at "Building DPDK" | apt mirror slow; first install only | Wait — log streams live |
 | Health = **degraded**, `tx_worker binary missing` | DPDK userspace installed but the `tx_worker` build step didn't run | **Tools → DPDK → Make DPDK Ready** — the wizard detects everything else already-done (green) and only runs the tx_worker build (~1 min). `$TX_WORKER_BIN` env is the escape hatch if it's built at a non-standard path. |
 | Install fails with `ModuleNotFoundError: No module named 'certifi'` (or urllib3 / charset_normalizer / idna) | Wheel install path silently skipped a transitive dep, OR `pip3` and `/usr/bin/python3` point at different interpreters | Fixed in v0.5.188 installer. If stuck on older, manual unblock on target: `sudo /usr/bin/python3 -m pip install --force-reinstall certifi urllib3 charset-normalizer idna && sudo systemctl restart netgen-server`. Verify: `head -1 $(which pip3)` should match `/usr/bin/python3 --version`. |

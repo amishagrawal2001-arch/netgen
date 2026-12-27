@@ -2,6 +2,7 @@
 Linux leaves out all the same is not called lost for certain."""
 import ctypes
 import logging
+import os
 import socket
 import struct
 import sys
@@ -487,3 +488,31 @@ def test_the_receiver_takes_all_that_waits_and_then_looks_for_stop(monkeypatch):
 def test_another_system_uses_the_socket_of_scapy(monkeypatch):
     monkeypatch.delattr(socket, "AF_PACKET", raising=False)
     assert rx_socket.roomy_socket([]) is None
+
+
+def test_a_packet_that_waits_is_seen_with_more_than_1024_open_files(running):
+    """select() does not take such a number: the last packets were not counted."""
+    resource = pytest.importorskip("resource")
+    limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+    held = []
+    try:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (4096, limit[1]))
+        except (ValueError, OSError):
+            pytest.skip("not that many files allowed")
+        while not held or held[-1] < 1100:
+            held.append(os.open(os.devnull, os.O_RDONLY))
+        one = running().scapy
+        assert one.fileno() > 1024 and not one.waits()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other:
+            other.sendto(b"a packet", one.ins.getsockname())
+        until = time.monotonic() + 2
+        while not one.waits() and time.monotonic() < until:
+            time.sleep(.01)
+        assert one.waits()
+        one.close()
+        assert not one.waits()
+    finally:
+        for number in held:
+            os.close(number)
+        resource.setrlimit(resource.RLIMIT_NOFILE, limit)

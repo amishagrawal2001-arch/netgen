@@ -76,25 +76,36 @@ def _load_helpers():
 # ─── LLDP hybrid shape (srv06 actual) ───
 
 
-def test_lldp_walker_handles_list_of_single_key_dicts():
-    """srv06's actual shape: 'interface' is a LIST where each
-    element is {iface_name: {...entry...}}. The v0.5.87 walker
-    must extract iface name from the key."""
-    src = _src()
-    # Find the _refresh_lldp_cache function body.
-    m = re.search(
-        r"def _refresh_lldp_cache\(\)[\s\S]+?(?=\n\ndef [a-z_])",
-        src,
-    )
-    body = m.group(0)
-    # The list-of-single-key-dicts heuristic.
-    assert "len(entry) == 1" in body, (
-        "List branch doesn't detect single-key-dict elements"
-    )
-    assert "next(iter(entry.keys()))" in body
-    assert "_entry_keys" in body, (
-        "Walker doesn't compare against known entry fields"
-    )
+def test_every_shape_of_the_lldp_output_is_understood():
+    """The shape depends on the version of lldpd, and one neighbour looks
+    different from several."""
+    import json
+    import run_tgen_server as srv
+    entry = {"via": "LLDP", "age": "0 day, 00:12:05",
+             "chassis": {"switch-1.example.net": {
+                 "id": {"type": "mac", "value": "02:00:00:00:00:aa"},
+                 "descr": "Example switch", "mgmt-ip": "192.0.2.7"}},
+             "port": {"id": {"type": "local", "value": "690"},
+                      "descr": "et-0/0/1"}}
+    old = {"via": "LLDP", "age": "0 day, 00:12:05",
+           "chassis": [{"name": "switch-1.example.net", "descr": "Example switch",
+                        "id": "02:00:00:00:00:aa", "mgmt-ip": ["192.0.2.7"]}],
+           "port": [{"id": "690", "descr": "et-0/0/1"}]}
+    want = {"sys_name": "switch-1.example.net", "sys_descr": "Example switch",
+            "chassis_id": "02:00:00:00:00:aa", "port_id": "690",
+            "port_descr": "et-0/0/1", "mgmt_ips": ["192.0.2.7"],
+            "via": "LLDP", "age": "0 day, 00:12:05"}
+    for ifaces in ({"ens2f0": entry, "ens2f1": entry},
+                   [{"ens2f0": entry}, {"ens2f1": entry}],
+                   [{"name": "ens2f0", **old}, {"name": "ens2f1", **old}]):
+        text = json.dumps({"lldp": {"interface": ifaces}})
+        assert srv._lldp_neighbors(text) == [("ens2f0", want), ("ens2f1", want)]
+    one = {"lldp": [{"interface": [{"name": "ens2f0", **old}]}]}
+    assert srv._lldp_neighbors(json.dumps(one)) == [("ens2f0", want)]
+    one = {"lldp": {"interface": {"name": "ens2f0", **entry}}}
+    assert srv._lldp_neighbors(json.dumps(one)) == [("ens2f0", want)]
+    for nobody in ("", "{}", '{"lldp": {}}', '{"lldp": [{}]}'):
+        assert srv._lldp_neighbors(nobody) == []
 
 
 def test_lldp_parser_extracts_juniper_neighbor_from_real_srv06_shape():

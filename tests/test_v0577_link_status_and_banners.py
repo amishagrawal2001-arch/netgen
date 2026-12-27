@@ -93,15 +93,46 @@ def test_iface_response_includes_link_field():
     assert "_get_link_info(iface)" in post
 
 
-def test_admin_js_renders_link_under_state_pill():
-    """Up with its speed, down, and "unknown" are three different things."""
-    def shown(link):
-        return run_page("return t.text('#iface-table-wrap td[data-label=\"State\"]')",
-                        cards=[card(link=link)])
-    assert "Link up, 100 Gb/s" in shown({"carrier": True, "speed_mbps": 100000})
-    assert "Link up, 100 Mb/s" in shown({"carrier": True, "speed_mbps": 100})
-    assert "Link down" in shown({"carrier": False, "speed_mbps": None})
-    assert "Link state unknown" in shown({"carrier": None, "speed_mbps": None})
+def test_the_link_has_its_own_column():
+    """Up with its speed, down with the reason, and "not known" are three
+    different things."""
+    def shown(link, **more):
+        return run_page("""
+            const at = t.all('.cards-table th').map(x => x.textContent).indexOf('Link');
+            const cell = t.$('.cards-table tbody tr').children[at];
+            return [cell.textContent.trim(), t.text('td[data-label="State"]')];
+        """, cards=[card(link=link, **more)])[0]
+    assert shown({"carrier": True, "speed_mbps": 100000}) == "Up100 Gb/s"
+    assert shown({"carrier": True, "speed_mbps": 100}) == "Up100 Mb/s"
+    assert shown({"carrier": False, "speed_mbps": None}) == "Down"
+    assert shown({"carrier": False, "speed_mbps": None, "why": "no cable"}) == "Downno cable"
+    assert shown({"carrier": None, "speed_mbps": None}) == "Not known"
+    assert shown({}, name="", driver="vfio-pci") == "not shown while DPDK has the card"
+
+
+def test_a_link_that_is_down_says_why(monkeypatch, tmp_path):
+    import run_tgen_server as srv
+    flags = {"off0": "0x1002", "open0": "0x1003", "up0": "0x11043"}
+    real = open
+
+    def fake(path, *a, **k):
+        name, file = str(path).split("/")[-2:]
+        if not str(path).startswith("/sys/class/net/"):
+            return real(path, *a, **k)
+        text = {"flags": flags[name], "operstate": "up" if name == "up0" else "down",
+                "carrier": "1" if name == "up0" else "0"}.get(file)
+        if text is None:
+            raise OSError(22, "Invalid argument")
+        (tmp_path / "f").write_text(text)
+        return real(tmp_path / "f")
+    monkeypatch.setattr("builtins.open", fake)
+    monkeypatch.setattr(srv, "_ethtool_link_fallback", lambda name: {
+        "carrier": False, "why": "no cable"} if name != "up0" else {
+        "carrier": True, "speed_mbps": 100000, "why": ""})
+    assert srv._get_link_info("off0")["why"] == "turned off"
+    assert srv._get_link_info("open0")["why"] == "no cable"
+    up = srv._get_link_info("up0")
+    assert up["carrier"] is True and up["speed_mbps"] == 100000 and "why" not in up
 
 
 # ─────── Banner: reboot_needed ───────

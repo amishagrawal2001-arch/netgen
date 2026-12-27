@@ -377,12 +377,15 @@ def parse_probe(text: str, host: str = "", user: str = "root") -> ServerState:
     return s
 
 
-GET_DOCKER = "sudo apt update && sudo apt install docker.io"    # new: no lists yet
+GET_DOCKER = ("Install it in the admin console, under Basic tools. Or on the "
+              "server: sudo apt update && sudo apt install docker.io")   # new: no lists yet
 START_DOCKER = "sudo systemctl enable --now docker"
 
 # What the installer in the package insists on. Checked here as well: before
 # 230 MB are copied, and before the server that is there is touched.
-SUPPORTED_SYSTEMS = ("ubuntu 22.04", "ubuntu 24.04")    # SUPPORTED_DISTROS there
+SUPPORTED_SYSTEMS = ("ubuntu 22.04", "ubuntu 24.04", "ubuntu 26.04")   # SUPPORTED_DISTROS there
+# The last release whose installer refuses a system that was added later.
+TOO_OLD_FOR = {"ubuntu 26.04": (0, 5, 429)}
 SERVER_PORT = 5050
 # In KB. The unpacked package has 700 MB, and the installer wants 1 GB beside it.
 NEEDED_IN_OPT = 1750 * 1024
@@ -390,13 +393,18 @@ NEEDED_IN_TMP = 260 * 1024
 NEEDED_FOR_DPDK = 2048 * 1024
 
 
-def _in_the_way(s: ServerState) -> List[str]:
+def _in_the_way(s: ServerState, source: Source) -> List[str]:
     """What the package can't be installed with, a sentence or two each."""
     out, host = [], s.host
     if s.arch and s.arch != "x86_64":
         out.append(f"{host} has a {s.arch} processor. The server package only runs on x86_64.")
     if s.os_id and s.os_id not in SUPPORTED_SYSTEMS:
-        out.append(f"{host} runs {s.os_name or s.os_id}. netgen needs Ubuntu 22.04 or 24.04.")
+        out.append(f"{host} runs {s.os_name or s.os_id}. netgen needs Ubuntu 22.04, 24.04 or 26.04.")
+    elif source.kind == "release" and version_key(source.version) \
+            and version_key(source.version) <= TOO_OLD_FOR.get(s.os_id, ()):
+        out.append(f"{host} runs {s.os_name or s.os_id}. The newest release on GitHub, "
+                   f"v{source.version}, does not know that system yet. Install a newer "
+                   f"server package with \"File on this computer\".")
     if s.systemd is False:
         out.append(f"{host} does not run systemd, which starts netgen. A container, for "
                    f"example, has none. Use a real or a virtual server.")
@@ -587,7 +595,7 @@ def checks(s: ServerState) -> List[Check]:
     elif s.docker == "missing":
         out.append(Check(WARN, "Docker", "not installed. "
                                          "BGP, OSPF, IS-IS and DHCP need it. "
-                                         f"On the server: {GET_DOCKER}"))
+                                         f"{GET_DOCKER}"))
     else:
         out.append(Check(UNKNOWN, "Docker", unknown))
 
@@ -636,7 +644,7 @@ def missing_for_protocols(s: Optional[ServerState]) -> List[str]:
     out = []
     if s is not None and s.docker == "missing":
         out.append("Docker is not installed. BGP, OSPF, IS-IS and DHCP need it. "
-                   f"On the server: {GET_DOCKER}")
+                   f"{GET_DOCKER}")
     elif s is not None and s.docker == "stopped":
         out.append("Docker is not running. BGP, OSPF, IS-IS and DHCP need it. "
                    f"On the server: {START_DOCKER}")
@@ -666,6 +674,17 @@ def version_key(version: str) -> tuple:
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+[\w.+-]*", version or ""):
         return ()
     return tuple(int(x) for x in re.findall(r"\d+", version)[:4])
+
+
+def is_older(a: str, b: str) -> bool:
+    """a is an older version than b. 0.5.430rc1 comes before 0.5.430. False
+    when one of them is no version."""
+    def key(version):
+        release, rest = re.match(r"([\d.]*)(.*)", version).groups()
+        numbers = version_key(release)
+        return numbers and (numbers + (0,) * 4)[:4] + (not re.match(r"[._-]?(dev|a|b|rc)", rest),)
+    first, second = key(a or ""), key(b or "")
+    return bool(first and second) and first < second
 
 
 def version_in_name(path: str) -> str:
@@ -720,9 +739,9 @@ def make_plan(s: ServerState, source: Source, dpdk: bool) -> Plan:
             "netgen is already on the server, but its version is unknown."
             if not version_key(old) else
             f"netgen v{old} is already on the server.")
-    elif version_key(old) < version_key(new):
+    elif is_older(old, new):
         plan = Plan(host, UPGRADE, f"Upgrade netgen on {host} from v{old} to {to}", "Upgrade")
-    elif version_key(old) == version_key(new):
+    elif not is_older(new, old):
         plan = Plan(host, REINSTALL, f"netgen {to} is already on {host}", "Reinstall")
     else:
         plan = Plan(host, OLDER, f"{host} has a newer netgen (v{old}) than this package ({to})",
@@ -734,7 +753,7 @@ def make_plan(s: ServerState, source: Source, dpdk: bool) -> Plan:
             f"User {s.user} needs sudo without a password on {host}. "
             f"Set that up, or log in as root.")
     if source.kind != "wheel":
-        plan.blockers += _in_the_way(s)
+        plan.blockers += _in_the_way(s, source)
 
     _plan_transfer(plan, s, source)
     if plan.kind == REINSTALL:

@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  PACKAGE_RUN: '51961568268'
+  PACKAGE_RUN: '52080663237'
   GH_TOKEN: ${{ github.token }}
 jobs:
   fresh:
@@ -96,9 +96,9 @@ jobs:
           kill %1; test ! -e /opt/netgen-server
       - name: A system that is not supported
         run: |
-          sudo cp --remove-destination "$(readlink -f /etc/os-release)" /etc/os-release; sudo sed -i 's/24\.04/26.04/g' /etc/os-release
-          python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" o4 expect="26.04||netgen needs Ubuntu 22.04 or 24.04."
-          sudo sed -i 's/26\.04/24.04/g' /etc/os-release; test ! -e /opt/netgen-server
+          sudo cp --remove-destination "$(readlink -f /etc/os-release)" /etc/os-release; sudo sed -i 's/24\.04/25.10/g' /etc/os-release
+          python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" o4 expect="25.10||netgen needs Ubuntu 22.04, 24.04 or 26.04."
+          sudo sed -i 's/25\.10/24.04/g' /etc/os-release; test ! -e /opt/netgen-server
       - name: Too little disk space
         run: |
           sudo fallocate -l $(( ($(df -Pk / | awk 'NR==2 {print $4}') - 1100000) * 1024 )) /fill; df -h / | cat

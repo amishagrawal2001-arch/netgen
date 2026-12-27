@@ -2,6 +2,94 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [Unreleased]
+
+## [0.5.430] - 2026-12-27
+
+Ubuntu 26.04, an install button for every missing tool, and wheel upgrades
+that end with a server that runs. Client and server belong together: upgrade
+both.
+
+### Added
+
+- **netgen can be installed on Ubuntu 26.04**, with DPDK, RDMA, Docker, the
+  protocols and Ollama. DPDK there is 23.11.8, the maintenance version of the
+  23.11 that 22.04 and 24.04 get: 23.11 itself can't be compiled on 26.04.
+  Release 0.5.429 and older refuse 26.04. The client says so before it copies
+  anything.
+- **Everything that "Basic tools" lists as missing can be installed there.**
+  New in the admin console: Docker, the image for BGP, OSPF, IS-IS and DHCP,
+  and Ollama with a language model for the AI assistant. DPDK and the RDMA
+  tools have a button there too. Each install checks the server first, shows
+  its log and says at the end what went wrong. New:
+  `POST /api/admin/install_tool/docker` and `/ollama`, and `docker` and
+  `ollama` for `GET /api/admin/install_checks/<kind>`.
+  On a server that has Docker's own containerd, as Kubernetes servers do,
+  Docker comes from the same source and that containerd stays as it is.
+- **"Reinstall RDMA tools"** when they are there: the same versions once
+  more, which brings back damaged or deleted files. Nothing is replaced by
+  another version or removed, and a working opensm is left alone.
+- **The network cards have a Link column**: up with its speed, or down with
+  the reason, such as "no cable" or "turned off".
+- **A wheel upgrade brings the version before back** when the new one can't
+  be installed or doesn't start, and says why, in the client, in the admin
+  console and as the last line of `netgen-upgrade`:
+  `NETGEN-RESULT upgrade=failed  reason=...`. A server whose upgrade was cut
+  off, for example by a power cut, is repaired by the next one.
+
+### Changed
+
+- **A wheel upgrade updates all that a new install would bring**: the
+  Python packages that the new version needs, `netgen-install` and
+  `netgen-uninstall`, the systemd service (unless somebody changed it) and
+  DPDK's sender and receiver when their sources changed.
+- **The client asks before an upgrade stops traffic** or goes back to an
+  older version. The server is asked with `ask=1` in
+  `POST /api/admin/upgrade_wheel` and answers 409 with `can_force`.
+- **The LLDP neighbours are a table** (card, device and port on the other
+  end, address, for how long). The raw output is still there below it.
+- **RDMA is "Ready" when it is installed.** A port without a cable is no
+  problem of the installation any more: the card names it and says why.
+- **The stream table shows the streams of the selected servers only**, those
+  with a tick under "Select" that are online. It says how many it hides, and
+  Start All leaves those alone.
+
+### Fixed
+
+- **A wheel with the same version number was not installed** although the
+  upgrade said "complete". A damaged or half-copied wheel is refused before
+  anything is changed, as are one that needs another Python version and one
+  for which there is no space.
+- The upgrade said "complete" when the service was running, also when that
+  was still the old version or one that ended a moment later. It waits for
+  the new version to answer now.
+- "More" in the table of network cards opens above the table. It made the
+  row grow and moved everything below it.
+- **A server that goes offline turns red within about a second** and its
+  streams leave the table. It stayed green for up to 24 seconds. A server
+  that was marked offline stays offline.
+- **Menu entries for one server take the one highlighted on the left**, else
+  the ticked one. With several servers "Clear All Devices" cleared the first
+  one of the list, and eleven entries ignored the choice.
+- **Packet capture**: one that can't start says why, one without packets says
+  so and asks for no file name, and the last second of packets is in the file.
+- With more than 1000 open files, as with very many streams, a Scapy receiver
+  did not count the packets that still waited at the end of a stream.
+- **A failed build of DPDK says why**: the compiler's error, or that memory or
+  disk space ran out. It always said "too little memory".
+- **The check before an install took minutes** on a server whose IPv6 leads
+  nowhere: it tried every IPv6 address of a site first. It takes seconds now.
+- Texts that were cut off in the RFC 2544, Topology Test, License and AI
+  windows. The License window said to restart the client to activate; its
+  button does it at once. The entries of the Tools menu show their tips.
+- **The admin console called the protocol engine "Unstable" while no
+  protocol ran.** Restarts of the services below Docker, which Kubernetes on
+  the same server can cause, are a warning only while a device is running.
+  Without one the card says "Ready", and that nothing is affected.
+- With devices running, the warning said that they can lose their sessions
+  when containerd restarts. They keep running; only starting or changing one
+  can fail at that moment.
+
 ## [0.5.429] - 2026-12-26
 
 Installing a server: what is in the way is said before anything is changed,

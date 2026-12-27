@@ -96,16 +96,71 @@ def test_h2_html_elements_present():
         assert f'id="{_id}"' in src
 
 
-def test_h2_handler_fetches_endpoint():
+NEIGHBOURS = [
+    {"port": "ens10f0", "sys_name": "", "sys_descr": "", "chassis_id": "02:00:00:00:00:bb",
+     "port_id": "eth1", "port_descr": "", "mgmt_ips": [], "via": "CDPv2", "age": ""},
+    {"port": "ens2f0", "sys_name": "switch-1", "sys_descr": "Example <b>OS</b> 1.2\nmore",
+     "chassis_id": "02:00:00:00:00:aa", "port_id": "690", "port_descr": "et-0/0/1",
+     "mgmt_ips": ["192.0.2.7", "2001:db8::7"], "via": "LLDP", "age": "8 days, 22:11:29"}]
+
+
+def _lldp(test, **answer):
+    return run_page(test, extra={"GET /api/admin/lldp_raw": {
+        "json": {"returncode": 0, "stdout": "{}", "stderr": "", **answer}}})
+
+
+def test_neighbours_are_a_table():
+    """It was the JSON of lldpcli."""
+    out = _lldp("""
+        await t.open('#card-lldp');
+        const rows = t.all('#lldp-wrap tbody tr').map(r => r.children.map(c => c.textContent.replace(/\\s+/g, ' ').trim()));
+        return {rows, heads: t.all('#lldp-wrap th').map(x => x.textContent), meta: t.text('#lldp-meta'),
+                raw: t.$('#lldp-raw-view').hidden};
+    """, neighbors=NEIGHBOURS)
+    assert out["heads"] == ["Card here", "Connected to", "Port there", "Address", "Seen for"]
+    assert out["rows"] == [
+        ["ens2f0", "switch-1Example <b>OS</b> 1.2", "et-0/0/1ID 690",
+         "192.0.2.72001:db8::7", "8 d 22 h"],
+        ["ens10f0", "02:00:00:00:00:bbby CDPv2", "eth1", "not told", "not known"]]
+    assert out["meta"] == "2 neighbours" and out["raw"] is True
+
+
+def test_what_is_said_without_neighbours():
+    said = "await t.open('#card-lldp'); return t.text('#lldp-wrap') + '|' + t.text('#lldp-meta');"
+    assert _lldp(said, neighbors=[]).startswith("Nobody was seen.")
+    out = _lldp(said, neighbors=None, returncode=1, stderr="cannot connect to lldpd")
+    assert out == "Could not read the neighbours. cannot connect to lldpd|not known"
+    out = run_page(said, extra={"GET /api/admin/lldp_raw": {
+        "status": 404, "json": {"error": "lldpcli not installed"}}})
+    assert 'Install it under "Basic tools".' in out
+
+
+def test_the_raw_data_can_be_shown_and_hidden():
     """JSON is shown with line breaks; other text as it came."""
     for raw, shown in (('{"lldp":{"a":1}}', '{\n  "lldp": {\n    "a": 1'),
                        ("not json", "not json")):
-        out = run_page("""
+        out = _lldp("""
             await t.click('#btn-lldp-raw');
-            const v = t.$('#lldp-raw-view'); return [v.hidden, v.textContent];
-        """, extra={"GET /api/admin/lldp_raw": {
-            "json": {"returncode": 0, "stdout": raw, "stderr": ""}}})
-        assert out[0] is False and out[1].startswith(shown)
+            const v = t.$('#lldp-raw-view'), first = [v.hidden, v.textContent];
+            await t.click('#btn-lldp-raw'); return [...first, v.hidden];
+        """, stdout=raw, neighbors=[])
+        assert out[0] is False and out[1].startswith(shown) and out[2] is True
+
+
+def test_the_route_sends_the_neighbours(monkeypatch):
+    import subprocess
+    import run_tgen_server as srv
+    text = ['{"lldp": {"interface": [{"ens2f0": {"via": "LLDP", "chassis": '
+            '{"switch-1": {"descr": "x"}}, "port": {"descr": "p1"}}}]}}', 0]
+    monkeypatch.setattr(srv.subprocess, "run", lambda cmd, **k:
+                        subprocess.CompletedProcess(cmd, text[1], text[0], "why"))
+    ask = lambda: srv.app.test_client().get("/api/admin/lldp_raw").get_json()
+    (one,) = ask()["neighbors"]
+    assert (one["port"], one["sys_name"], one["port_descr"]) == ("ens2f0", "switch-1", "p1")
+    text[0] = "no JSON"
+    assert ask()["neighbors"] is None and ask()["stdout"] == "no JSON"
+    text[:] = "", 1
+    assert ask()["neighbors"] is None and ask()["stderr"] == "why"
 
 
 def test_h2_endpoint_still_viewer_gated():

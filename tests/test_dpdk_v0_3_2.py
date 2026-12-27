@@ -182,7 +182,7 @@ def test_v0_3_2_install_sh_validates_clone_artifacts():
     # Look at the clone_dpdk function body specifically so we don't
     # match unrelated meson.build mentions elsewhere.
     body = re.search(
-        r"git clone https://dpdk\.org/git/dpdk.*?log_success \"DPDK cloned",
+        r"git clone https://dpdk\.org/git/\$DPDK_REPO.*?log_success \"DPDK cloned",
         src, flags=re.DOTALL,
     )
     assert body is not None, "clone block not found"

@@ -81,7 +81,11 @@ def _load_handler():
     """Pull the handler out of menu_actions.TrafficGenClientMenuAction
     as an unbound method so we can call it against a mock self."""
     from traffic_client.menu_actions import TrafficGenClientMenuAction
-    return TrafficGenClientMenuAction.mark_selected_servers_offline
+
+    def handler(instance):
+        instance._ticked_or_highlighted.return_value = instance.selected_servers
+        return TrafficGenClientMenuAction.mark_selected_servers_offline(instance)
+    return handler
 
 
 def test_v0_3_10_no_selection_shows_info_dialog():

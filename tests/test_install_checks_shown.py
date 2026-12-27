@@ -51,11 +51,16 @@ def get(server, path):
     return server.app.test_client().get(f"/api/admin/install_checks/{path}")
 
 
-def test_the_server_answers_for_both(server):
+def test_the_server_answers_for_each_kind(server):
     assert get(server, "rdma").get_json() == dict(READY, kind="rdma")
     assert get(server, "dpdk?rebuild=1").get_json()["can_start"] is True
-    assert server.asked == [("rdma", False), ("dpdk", True)]
-    assert get(server, "ollama").status_code == 404
+    # "Reinstall RDMA" asks for more than "Install".
+    assert get(server, "rdma?rebuild=1").status_code == 200
+    assert get(server, "docker").status_code == 200
+    assert get(server, "ollama?rebuild=1").status_code == 200
+    assert server.asked == [("rdma", False), ("dpdk", True), ("rdma", True),
+                            ("docker", False), ("ollama", False)]
+    assert get(server, "vim").status_code == 404
 
 
 def test_the_same_question_is_not_worked_out_twice(server, monkeypatch):
@@ -99,6 +104,33 @@ def test_an_install_makes_the_answer_old(server, monkeypatch):
     server._install_started("rdma", None, "/tmp/x", None, None)
     get(server, "dpdk")
     assert len(server.asked) == 2
+
+
+def test_the_check_says_that_netgen_installs_something_else(server, monkeypatch):
+    """It said "the install waits for it", and the start was refused. A new
+    server gets the small tools it misses right after its first start."""
+    plain = get(server, "docker").get_json()
+    assert plain["can_start"] is True
+    monkeypatch.setitem(server._ADMIN_PACKAGE_STATE, "started_at",
+                        "2026-12-27T00:30:50")
+    answer = get(server, "docker").get_json()       # also a kept answer says so
+    assert answer["can_start"] is False
+    assert answer["summary"].startswith("The install can't work yet: 1 thing")
+    assert [c for c in answer["checks"] if c["id"] == "busy"] == [{
+        "id": "busy", "name": "Package system", "state": "stop",
+        "text": "The package install is running.",
+        "fix": "Wait until it has finished, then check again."}]
+    assert [c for c in answer["checks"] if c["id"] != "busy"] == \
+        [c for c in plain["checks"] if c["id"] != "busy"]
+    monkeypatch.setitem(server._ADMIN_PACKAGE_STATE, "started_at", None)
+    assert get(server, "docker").get_json() == plain
+    assert len(server.asked) == 1
+
+
+def test_a_running_install_is_no_reason_against_itself(server, monkeypatch):
+    monkeypatch.setattr(server, "_job_result", lambda kind: (kind == "rdma", None))
+    assert get(server, "rdma").get_json()["can_start"] is True
+    assert "The RDMA install is running." in str(get(server, "dpdk").get_json())
 
 
 def test_a_check_that_breaks_says_so(server, monkeypatch):

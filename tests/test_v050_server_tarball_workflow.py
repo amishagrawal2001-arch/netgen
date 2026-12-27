@@ -229,9 +229,8 @@ def test_install_script_has_preflight_gate():
         "goes, install proceeds on whatever distro the operator "
         "ran us on."
     )
-    # Ubuntu 22.04 and 24.04 are the two we currently test the
-    # tarball on.
-    for codename in ("22.04", "24.04"):
+    # The three that the tarball was tested on.
+    for codename in ("22.04", "24.04", "26.04"):
         assert codename in src, (
             f"netgen-install's SUPPORTED_DISTROS missing Ubuntu {codename}"
         )

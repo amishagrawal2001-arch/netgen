@@ -181,7 +181,8 @@ def test_w4_poll_fetch_error_bumps_backoff():
     src = _read("traffic_client/statistics_section.py")
     _idx = src.index("def _on_poll_fetch_error(self, server, error_message)")
     body = src[_idx:_idx + 800]
-    assert "self._record_stats_failure(server)" in body
+    # as the other poll: that one bumps it, and shows the server as offline
+    assert "self._on_fetch_error(server, error_message)" in body
 
 
 def test_w4_success_paths_reset_backoff():

@@ -677,7 +677,8 @@ class RdmaTopologyDialog(RdmaRunWindow):
         hh = self._stats_table.horizontalHeader()
         hh.setSectionResizeMode(1, QHeaderView.Stretch)
         hh.setSectionResizeMode(2, QHeaderView.Stretch)
-        hh.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        for column in (0, 3, 4, 5):
+            hh.setSectionResizeMode(column, QHeaderView.ResizeToContents)
         # v0.5.160 followup: 360 was excessive on the empty state.
         # Drop to 200 (enough to comfortably show ~8 rows) and let
         # the stretch=1 below grow it when needed. Stretch already

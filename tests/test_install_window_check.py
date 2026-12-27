@@ -108,7 +108,8 @@ def test_a_fresh_server(host):
     assert _list(s) == {
         "netgen server": (sp.NONE, "not installed"),
         "Docker": (sp.WARN, "not installed. BGP, OSPF, IS-IS and DHCP need it. "
-                            "On the server: sudo apt update && sudo apt install docker.io"),
+                            "Install it in the admin console, under Basic tools. Or on "
+                            "the server: sudo apt update && sudo apt install docker.io"),
         "VRF kernel module": (sp.UNKNOWN, "could not be checked"),
         "DPDK": (sp.NONE, "not installed"),
         "Ollama (AI assistant)": (sp.NONE, "not installed (optional)"),
@@ -419,7 +420,7 @@ def _blockers(state, source=None):
 @pytest.mark.parametrize("release,ok", [
     ('PRETTY_NAME="Ubuntu 22.04.5 LTS"\nID=ubuntu\nVERSION_ID="22.04"\n', True),
     ('PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nID=debian\nVERSION_ID="12"\n', False),
-    ('PRETTY_NAME="Ubuntu 26.04 LTS"\nID=ubuntu\nVERSION_ID="26.04"\n', False),
+    ('PRETTY_NAME="Ubuntu 25.10"\nID=ubuntu\nVERSION_ID="25.10"\n', False),
     ("", True),         # not known: the installer looks again
 ])
 def test_a_system_that_netgen_does_not_run_on(host, release, ok):
@@ -429,8 +430,21 @@ def test_a_system_that_netgen_does_not_run_on(host, release, ok):
         assert found == []
     else:
         name = re.search('PRETTY_NAME="(.*)"', release).group(1)
-        assert found == [f"lab-1 runs {name}. netgen needs Ubuntu 22.04 or 24.04."]
+        assert found == [f"lab-1 runs {name}. netgen needs Ubuntu 22.04, 24.04 or 26.04."]
     assert _blockers(host.ask(), WHEEL) == []
+
+
+def test_ubuntu_26_needs_a_package_that_knows_it(host):
+    """The installer in release 0.5.429 refuses it, after 230 MB were copied."""
+    host.file("etc/os-release", 'PRETTY_NAME="Ubuntu 26.04.1 LTS"\nID=ubuntu\nVERSION_ID="26.04"\n')
+    s = host.ask()
+    for kind in (True, False):
+        (reason,) = _blockers(s, sp.Source("release", "0.5.429", "v0.5.429, 230 MB", kind))
+        assert reason.startswith("lab-1 runs Ubuntu 26.04.1 LTS. ")
+        assert "v0.5.429" in reason and '"File on this computer"' in reason
+    assert _blockers(s, sp.Source("release", "0.5.430", "v0.5.430, 230 MB", True)) == []
+    # A file can be newer than its version says: its own installer decides.
+    assert _blockers(s, sp.Source("package", "0.5.429", "netgen-server-0.5.429-linux-x86_64.tar.gz")) == []
 
 
 def test_the_systems_are_those_of_the_installer():
@@ -506,6 +520,7 @@ def test_what_the_protocols_still_need():
     assert sp.missing_for_protocols(_state(docker="unknown", vrf=None)) == []
     (one,) = sp.missing_for_protocols(_state(docker="missing"))
     assert "Docker is not installed" in one and "sudo apt install docker.io" in one
+    assert "admin console, under Basic tools" in one
     one, two = sp.missing_for_protocols(_state(docker="stopped", vrf=False, kernel="6.8.0-1-x"))
     assert "sudo systemctl enable --now docker" in one
     assert "sudo apt install linux-modules-extra-6.8.0-1-x" in two
@@ -655,6 +670,12 @@ def test_versions():
     assert sp.version_in_name("/x/netgen-server-0.5.428-linux-x86_64 (1).tar.gz") == "0.5.428"
     assert sp.version_in_name("/x/ostg_trafficgen-0.5.427-py3-none-any.whl") == "0.5.427"
     assert sp.version_in_name("/x/whatever.whl") == "" == sp.version_in_name("")
+    older = sp.is_older
+    assert older("0.5.99", "0.5.428") and older("0.5.428rc1", "0.5.428") and older("0.5.427", "0.5.428rc1")
+    assert not any((older("0.5.428", "0.5.428rc1"), older("0.5.428", "0.5.428"), older("", "0.5.428"),
+                    older("0.5.428", "unknown"), older("0.6", "0.6.0")))
+    trial = _state(version="0.5.428rc1")
+    assert sp.make_plan(trial, RELEASE, False).kind == sp.UPGRADE
 
 
 # ─────────────────────────────────────────────────────── logging in

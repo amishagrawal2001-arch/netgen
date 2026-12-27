@@ -97,7 +97,7 @@ jobs:
   tarball:
     name: Server tarball (linux-x86_64)
     # ubuntu-22.04 over 24.04 deliberately: building against older
-    # glibc produces a tarball that works on BOTH 22.04 and 24.04+
+    # glibc produces a tarball that works on 22.04, 24.04 and 26.04
     # (forward-compatible). Building on 24.04 would lock out Jammy.
     # python-build-standalone Pythons are largely glibc-independent
     # but our install script + DPDK build step still link against
@@ -447,7 +447,7 @@ jobs:
             share/netgen/     DPDK, Docker (FRR image included), and other runtime resources
             bin/              Install + upgrade + uninstall scripts
 
-          Install (Ubuntu 22.04 or 24.04):
+          Install (Ubuntu 22.04, 24.04 or 26.04):
             sudo tar -xzf $(basename netgen-server-${VERSION}-linux-x86_64.tar.gz) -C /opt
             sudo mv /opt/netgen-server-${VERSION} /opt/netgen-server
             sudo /opt/netgen-server/bin/netgen-install

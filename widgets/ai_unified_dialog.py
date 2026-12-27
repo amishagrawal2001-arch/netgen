@@ -1212,8 +1212,10 @@ class AIUnifiedDialog(QDialog):
         header_layout = QVBoxLayout(header_widget)
         header_layout.setContentsMargins(16, 16, 16, 16)
         header_layout.setSpacing(6)
+        header_widget.setObjectName("head")
+        # Only the box: without its name every label in it got a frame too.
         header_widget.setStyleSheet("""
-            QWidget {
+            QWidget#head {
                 background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
                     stop:0 #eef2f7, stop:1 #ffffff);
                 border: 1px solid #d7dce3;
@@ -1648,7 +1650,6 @@ class AIUnifiedDialog(QDialog):
         
         browse_pytest_btn = QPushButton("📁 Browse...")
         browse_pytest_btn.setFixedHeight(24)
-        browse_pytest_btn.setFixedWidth(75)
         browse_pytest_btn.setStyleSheet("""
             QPushButton {
                 background-color: #6c757d;
@@ -1680,8 +1681,6 @@ class AIUnifiedDialog(QDialog):
         csv_file_layout.setContentsMargins(0, 0, 0, 0)
         
         csv_label = QLabel("Device CSV:")
-        csv_label.setMinimumWidth(70)
-        csv_label.setMaximumWidth(70)
         self.device_csv_path = QLineEdit()
         self.device_csv_path.setPlaceholderText("Optional: CSV with device name, user, password")
         self.device_csv_path.setReadOnly(True)
@@ -1696,7 +1695,6 @@ class AIUnifiedDialog(QDialog):
         
         browse_csv_btn = QPushButton("📁 Browse...")
         browse_csv_btn.setFixedHeight(24)
-        browse_csv_btn.setFixedWidth(75)
         browse_csv_btn.setStyleSheet("""
             QPushButton {
                 background-color: #6c757d;

@@ -37,7 +37,10 @@
 #   - admin console: Install RDMA tools; client: Tools → RDMA → Setup RDMA
 #     (POST /api/admin/install_rdma)
 #   - install_dpdk.sh, on a server with an NVIDIA/Mellanox card
-#   - by hand: sudo install_rdma.sh [--auto]
+#   - by hand: sudo install_rdma.sh [--auto] [--reinstall]
+#
+# --reinstall: the packages that are here are installed once more, in the same
+# version. For a server where a file of them is damaged or was deleted.
 # =============================================================================
 
 set -euo pipefail
@@ -59,6 +62,7 @@ cd "$SCRIPT_DIR"
 # v0.5.21 lesson — HOME may be unbound when spawned from systemd.
 : "${HOME:=/root}"
 AUTO_MODE="${AUTO_MODE:-0}"
+REINSTALL=0
 
 log_info()    { echo -e "${BLUE}[INFO]${NC} $1"; }
 log_success() { echo -e "${GREEN}[✓]${NC} $1"; }
@@ -90,9 +94,11 @@ trap on_exit EXIT
 for arg in "$@"; do
     case "$arg" in
         --auto) AUTO_MODE=1 ;;
+        --reinstall) REINSTALL=1 ;;
         --help|-h)
-            echo "Usage: $0 [--auto]"
-            echo "  --auto   Non-interactive, no prompts"
+            echo "Usage: $0 [--auto] [--reinstall]"
+            echo "  --auto        Non-interactive, no prompts"
+            echo "  --reinstall   Also install the packages again that are here"
             exit 0 ;;
     esac
 done
@@ -189,11 +195,20 @@ fi
 # replacing or removing other software?
 WANTED=""
 LEFT_OUT=""
-answer="$(ask_checks packages "$WORK")"
+AGAIN=""
+if [[ $REINSTALL -eq 1 ]]; then
+    answer="$(ask_checks packages "$WORK" --again)"
+else
+    answer="$(ask_checks packages "$WORK")"
+fi
 if [[ "$answer" == INSTALL* ]]; then
     while IFS= read -r line; do
         case "$line" in
             "INSTALL "*) WANTED="${line#INSTALL }" ;;
+            "AGAIN "*)   AGAIN="${line#AGAIN }" ;;
+            "KEEP "*)
+                line="${line#KEEP }"
+                log_warning "${line%% *} stays as it is: ${line#* }" ;;
             "LEAVE "*)
                 LEFT_OUT="$LEFT_OUT${line#LEAVE }"$'\n'
                 line="${line#LEAVE }"
@@ -227,6 +242,40 @@ else
             fi
         done
     fi
+fi
+
+# An InfiniBand network that uses the opensm of this server must not lose it.
+if [[ -n "$AGAIN" ]] && systemctl is-active --quiet opensm.service 2>/dev/null && \
+        [[ " $AGAIN" == *" opensm="* ]]; then
+    log_info "opensm is at work here: not installed again."
+    AGAIN="$(printf '%s\n' $AGAIN | grep -v '^opensm=' | tr '\n' ' ' || true)"
+fi
+AGAIN_FAILED=""
+if [[ -n "${AGAIN// /}" ]]; then
+    log_info "Installing again: $AGAIN"
+    # --force-confmiss: brings back a settings file that was deleted. Without
+    # --fix-missing apt says so when it could not get a file.
+    again_cmd="${core_apt_cmd/ --fix-missing/} --reinstall -o Dpkg::Options::=--force-confmiss $APT_SOURCES"
+    set +e
+    eval "$again_cmd $AGAIN" 2>&1 </dev/null | tee -a "$RDMA_APT_LOG"
+    _again_rc=${PIPESTATUS[0]}
+    set -e
+    if [[ $_again_rc -ne 0 ]]; then
+        log_warning "Not all of them could be installed again at once. Trying them one by one..."
+        for pkg in $AGAIN; do
+            set +e
+            eval "$again_cmd $pkg" 2>&1 </dev/null | tee -a "$RDMA_APT_LOG"
+            _pkg_rc=${PIPESTATUS[0]}
+            set -e
+            if [[ $_pkg_rc -ne 0 ]]; then
+                log_warning "${pkg%%=*} could not be installed again (see $RDMA_APT_LOG)"
+                AGAIN_FAILED="$AGAIN_FAILED ${pkg%%=*}"
+            fi
+        done
+    fi
+elif [[ $REINSTALL -eq 1 && -z "$WANTED" ]]; then
+    log_warning "No package could be installed again. Going on with the kernel modules."
+    AGAIN_FAILED="all"
 fi
 
 # v0.5.28: opensm ships with an enabled-by-default service on some
@@ -387,6 +436,11 @@ if [[ ! -f /usr/include/infiniband/verbs.h || ! -f /usr/include/rdma/rdma_cma.h 
     RESULT_REASON="RDMA tests can run. DPDK can't be built for NVIDIA cards yet: libibverbs-dev is missing ($(why_left_out libibverbs-dev))."
 elif [[ ${_mods_loaded} -lt ${_mods_total} ]]; then
     RESULT_REASON="The tools are installed, but the kernel of this server has not all RDMA modules (${_mods_loaded} of ${_mods_total}). On cloud images they are in the package linux-modules-extra-$(uname -r)."
+fi
+if [[ -z "$RESULT_REASON" && "$AGAIN_FAILED" == "all" ]]; then
+    RESULT_REASON="The RDMA tools work, but no package could be installed again. The log says why."
+elif [[ -z "$RESULT_REASON" && -n "$AGAIN_FAILED" ]]; then
+    RESULT_REASON="The RDMA tools work. Not installed again:$(printf '%s' "$AGAIN_FAILED" | sed 's/ /, /g; s/^,//')."
 fi
 log_step "RDMA Is Ready"
 log_success "The test tools are installed (ib_send_bw, ib_write_bw, ib_read_bw)."
