@@ -4,6 +4,30 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+### Fixed
+
+- **RDMA was set up without `ibverbs-utils` on a new server with an NVIDIA
+  card.** netgen installs packages by itself right after its first start, and
+  the installer did not wait for that. The installs of RDMA, Docker and Ollama
+  now wait for another install, for at most 10 minutes, as DPDK's did. So does
+  the one that netgen starts by itself.
+- The install said "RDMA is set up" right below the error. It says now what
+  is missing, also in the last line and in the client's window.
+- **dnsmasq and LLDP could not be installed from the admin console.** Both
+  packages make a user, and the netgen service has not the rights for that:
+  "useradd: failure while writing changes to /etc/shadow". Such small tools are
+  installed outside of the service now, as DPDK and Docker are, and the page
+  shows the real reason when one fails.
+- **On Ubuntu 22.04 five RDMA packages stayed half installed** after the first
+  start of netgen, for the same reason ("groupadd: failure while writing changes
+  to /etc/gshadow"), unless RDMA or DPDK was installed too. They are set up
+  properly now, and a server that has this from before is repaired at the next
+  start of netgen.
+- A tool whose install stopped half way was shown as "Present". It is "Not
+  finished" now, with a button that finishes it.
+- For dnsmasq only the program is installed (`dnsmasq-base`). The full package
+  also starts a name server on port 53, where the one of the system is.
+
 ## [0.5.430] - 2026-12-27
 
 Ubuntu 26.04, an install button for every missing tool, and wheel upgrades

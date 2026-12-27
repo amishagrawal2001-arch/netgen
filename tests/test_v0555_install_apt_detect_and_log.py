@@ -63,7 +63,9 @@ def test_dpdk_apt_update_uses_exit_code_via_pipeline_with_pipefail():
     assert re.search(r'if\s+apt_run\s+"apt-get\s+update[^\n]+;\s*then', body), (
         "Retry loop doesn't decide by the exit code of apt-get update."
     )
-    runner = re.search(r"^apt_run\(\) \{[\s\S]+?^\}", s, re.MULTILINE).group(0)
+    assert 'source "$SCRIPT_DIR/apt_wait.sh"' in s
+    runner = re.search(r"^apt_run\(\) \{[\s\S]+?^\}",
+                       (_DPDK.parent / "apt_wait.sh").read_text(), re.MULTILINE).group(0)
     assert re.search(r'eval "\$cmd"[^\n]+\| tee[^\n]+\) \|\| rc=\$\?', runner)
     assert 'return "$rc"' in runner
     assert re.search(r"^set -\w*o pipefail|^set -\w+ pipefail|set -o pipefail", s, re.MULTILINE)
@@ -71,13 +73,11 @@ def test_dpdk_apt_update_uses_exit_code_via_pipeline_with_pipefail():
 
 def test_rdma_apt_install_tees_to_log_file():
     """install_rdma.sh must tee apt-get install output to a known
-    log file so the wizard can surface it on failure. v0.5.369
-    rewrote the block to be tolerant (`set +e ... set -e` around
-    the eval + `--fix-missing`), but the tee-to-log semantic must
-    survive."""
+    log file so the wizard can surface it on failure. apt_run() of
+    apt_wait.sh does that, with the file that APT_LOG names."""
     s = _RDMA.read_text()
     assert re.search(
-        r"eval\s+\"\$core_apt_cmd[^\"]*\"[\s\S]{0,200}?tee\s+\"?\$RDMA_APT_LOG",
+        r'APT_LOG="\$RDMA_APT_LOG"[\s\S]+?apt_run "\$core_apt_cmd [^"]*\$WANTED"',
         s,
     ), (
         "install_rdma.sh apt install doesn't `tee` output to "
@@ -102,10 +102,8 @@ def test_rdma_apt_failure_preserves_log_context():
     # tail via v0.5.55 legacy, or recovery-hint via v0.5.369).
     assert "$RDMA_APT_LOG" in s
     # Per-package retry appends to the same log (tee -a).
-    assert re.search(
-        r"tee\s+-a\s+\"?\$RDMA_APT_LOG",
-        s,
-    ), (
+    assert re.search(r'apt_run "\$core_apt_cmd [^"]*\$pkg"', s) and \
+        'tee -a "$APT_LOG"' in (_RDMA.parent / "apt_wait.sh").read_text(), (
         "Per-package retry doesn't append to $RDMA_APT_LOG — "
         "operator loses per-package failure context."
     )

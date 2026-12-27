@@ -1,8 +1,9 @@
 #!/bin/bash
 # =============================================================================
-# install_tool.sh — Docker, or Ollama with its language model
+# install_tool.sh — Docker, Ollama with its language model, or one package
 # =============================================================================
 #   sudo install_tool.sh docker|ollama [--auto]
+#   sudo install_tool.sh package NAME
 #
 # docker: the package docker.io of Ubuntu and Debian. netgen runs every device
 #   that uses BGP, OSPF, IS-IS or DHCP in a container. Nothing is replaced or
@@ -14,11 +15,14 @@
 #   program goes to /usr/local, runs as the user "ollama" and answers only on
 #   this server (127.0.0.1:11434). Its language model is 2 GB more.
 #
+# package: one small package of the system, such as ethtool.
+#
 # The last line of the output always says how it ended:
-#   DOCKER-RESULT ok|failed reason=<one sentence>      (or OLLAMA-RESULT)
+#   DOCKER-RESULT ok|failed reason=<one sentence>      (or OLLAMA-, PACKAGE-)
 # "ok" can have a reason too: something that is still missing. Exit code 0: ok.
 #
-# Invoked by the admin console (POST /api/admin/install_tool/docker|ollama).
+# Invoked by the admin console (POST /api/admin/install_tool/docker|ollama, and
+# /api/admin/deps/install for a package).
 # install_checks.py says before if it can work.
 # =============================================================================
 
@@ -42,6 +46,12 @@ log_step() {
 }
 
 TOOL=""
+PACKAGE=""
+if [[ "${1:-}" == "package" && $# -eq 2 && "$2" =~ ^[a-z0-9][a-z0-9.+-]+$ ]]; then
+    TOOL="package"
+    PACKAGE="$2"
+    shift 2
+fi
 for arg in "$@"; do
     case "$arg" in
         docker|ollama) TOOL="$arg" ;;
@@ -50,7 +60,7 @@ for arg in "$@"; do
     esac
 done
 if [[ -z "$TOOL" ]]; then
-    echo "Usage: $0 docker|ollama [--auto]"
+    echo "Usage: $0 docker|ollama [--auto], or $0 package NAME"
     exit 2
 fi
 
@@ -87,6 +97,9 @@ fi
 export DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical
 export APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
 
+# apt_run: an apt command that waits when another program installs packages.
+source "$SCRIPT_DIR/apt_wait.sh"
+
 # get_packages NAME...: --no-remove: apt stops rather than take one away.
 APT_LOG=/tmp/netgen_tool_apt.log
 get_packages() {
@@ -94,21 +107,33 @@ get_packages() {
         fail "netgen can install this only on Ubuntu and Debian (apt-get is missing here)."
     fi
     log_info "Updating the package lists..."
-    if ! apt-get update -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 \
-            -o DPkg::Lock::Timeout=600 >"$APT_LOG" 2>&1; then
+    (umask 077 && : > "$APT_LOG")
+    if ! APT_QUIET=1 apt_run "apt-get update -o APT::Sandbox::User=root -o Acquire::http::Timeout=30"; then
         log_warning "Not every package source of this server works. Going on with the others."
         { grep -E 'NO_PUBKEY|no longer signed|404 +Not Found|^E: ' "$APT_LOG" || true; } | sort -u | head -5
     fi
     log_info "Installing: $*"
-    if apt-get install -y --no-remove --no-install-recommends \
+    (umask 077 && : > "$APT_LOG")
+    if apt_run "apt-get install -y --no-remove --no-install-recommends \
             -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
             -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 \
-            -o DPkg::Lock::Timeout=600 "$@" 2>&1 </dev/null | tee "$APT_LOG"; then
+            -o DPkg::Lock::Timeout=600 $*"; then
         return 0
     fi
-    # apt's own words: what it could not find, or would have to remove.
+    if [[ $APT_LOCKED -eq 1 ]]; then
+        fail "Another program kept the package system of this server busy for $((APT_LOCK_WAIT / 60)) minutes. Try again when it has finished."
+    fi
+    # What a package said before it gave up. apt only says then that dpkg
+    # "returned an error code".
     local why
-    why="$({ grep -E '^E: ' "$APT_LOG" || true; } | head -1 | cut -c4-200)"
+    why="$(awk '/^dpkg: error processing (package|archive) / {
+                    print $5 " could not be set up" (last == "" ? "" : ": " last); exit }
+                { last = /^(Setting up|Unpacking|Preparing to unpack) / ? "" : $0 }' \
+           "$APT_LOG" | cut -c1-300)"
+    # apt's own words: what it could not find, or would have to remove.
+    if [[ -z "$why" ]]; then
+        why="$({ grep -E '^E: ' "$APT_LOG" || true; } | head -1 | cut -c4-200)"
+    fi
     fail "The package system could not install $*: ${why:-see the lines above}"
 }
 
@@ -346,6 +371,14 @@ install_ollama() {
         done_with "Ollama runs, but its language model $MODEL could not be downloaded. Until it is there the AI assistant can't use Ollama. Try again later, or run on the server: ollama pull $MODEL"
     fi
     log_success "$MODEL is here. The AI assistant can use it."
+    done_with
+}
+
+# ---- One package ------------------------------------------------------------
+
+install_package() {
+    get_packages "$PACKAGE"
+    log_success "$PACKAGE is installed."
     done_with
 }
 

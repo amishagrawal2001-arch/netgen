@@ -182,7 +182,8 @@ def package_lock_holder():
     try:
         nodes = {os.stat(_path(p)).st_ino for p in (
             "/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock",
-            "/var/lib/apt/lists/lock") if os.path.exists(_path(p))}
+            "/var/lib/apt/lists/lock", "/var/cache/apt/archives/lock")
+                 if os.path.exists(_path(p))}
     except OSError:
         return ""
     for line in _read("/proc/locks").splitlines():

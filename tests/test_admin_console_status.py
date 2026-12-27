@@ -218,13 +218,15 @@ def tools(server, monkeypatch):
               "/lib/x86_64-linux-gnu/libpcap.so.0.8": "libpcap0.8t64:amd64"}
     host = server.host
     run = host.run
+    states = {}
 
     def dpkg(cmd, **kw):
         if cmd[0] != "dpkg-query":
             return run(cmd, **kw)
         if cmd[1] == "-W":
             known = {n: installed[n] for n in cmd[4:] if n in installed}
-            out = [f"{n}\t{v}\tii \n" for n, v in known.items()]
+            out = [f"{n}\t{v}\t{states.get(n, 'ii ')}\n"
+                   for n, v in known.items()]
             if "dnsmasq" in cmd:    # removed, but its settings are left
                 out.append("dnsmasq\t2.90\trc \n")
         else:
@@ -235,7 +237,8 @@ def tools(server, monkeypatch):
     host.answer("ldconfig", out=(
         "\tlibpcap.so.0.8 (libc6,x86-64) => "
         "/lib/x86_64-linux-gnu/libpcap.so.0.8\n"))
-    return {"have": have, "installed": installed}
+    return {"have": have, "installed": installed, "states": states,
+            "owners": owners}
 
 
 def table(server):
@@ -247,13 +250,13 @@ def test_the_table_names_the_real_package_and_its_version(server, tools):
     rows = table(server)
     assert (rows["lldpd"]["version"], rows["lldpd"]["package"],
             rows["lldpd"]["note"]) == ("1.0.18", "lldpd", "")
-    for name, package, version in (
-            ("dnsmasq", "dnsmasq-base", "2.90"),
-            ("libpcap0.8", "libpcap0.8t64", "1.10.4")):
+    for name, package, version, note in (
+            ("dnsmasq", "dnsmasq-base", "2.90", ""),    # what netgen installs
+            ("libpcap0.8", "libpcap0.8t64", "1.10.4",
+             "Found, from another package (libpcap0.8t64).")):
         assert rows[name]["installed"] is True
-        assert (rows[name]["package"], rows[name]["version"]) == (
-            package, version)
-        assert "from another package" in rows[name]["note"]
+        assert (rows[name]["package"], rows[name]["version"],
+                rows[name]["note"]) == (package, version, note)
     assert rows["ethtool"]["installed"] is False
     assert rows["ethtool"]["version"] == ""
 
@@ -315,11 +318,82 @@ def test_the_table_says_how_to_get_what_it_can_not_install(server, tools):
         r = server.client.post("/api/admin/deps/install", json={"name": name})
         assert r.status_code == 400
         assert "manifest" not in r.get_json()["error"]
-    assert not server.host.ran("apt-get")
+    assert not server.host.ran("install_tool.sh")
+
+
+@pytest.mark.parametrize("state", ["iF ", "iU ", "iHR"])
+def test_a_tool_whose_install_failed_is_not_present(server, tools, state):
+    """dnsmasq "Present" right above "Could not install dnsmasq": its program
+    was there, but the package could not be set up."""
+    tools["states"]["dnsmasq-base"] = state
+    row = table(server)["dnsmasq"]
+    assert (row["installed"], row["unfinished"], row["install"]) == (
+        False, True, "package")
+    assert "stopped half way" in row["note"]
+    # And it can be installed again, which finishes it.
+
+    def finish(cmd):
+        if "install_tool.sh" not in " ".join(cmd):
+            return False
+        tools["states"].clear()
+        return True
+    server.host.answers.insert(0, (finish, 0, "PACKAGE-RESULT ok reason=\n"))
+    r = server.client.post("/api/admin/deps/install", json={"name": "dnsmasq"})
+    assert r.status_code == 200 and r.get_json()["installed"] is True
+    cmd, = server.host.ran("install_tool.sh")
+    # Not the package dnsmasq: that starts a name server.
+    assert cmd[-2:] == ["package", "dnsmasq-base"]
+    assert table(server)["dnsmasq"]["install"] == ""
+
+
+def test_rdma_tools_that_are_half_installed(server, tools, monkeypatch):
+    tools["owners"]["/usr/bin/ib_send_bw"] = "perftest"
+    assert table(server)["RDMA tools"]["installed"] is True
+    tools["states"]["perftest"] = "iU "
+    row = table(server)["RDMA tools"]
+    assert (row["installed"], row["unfinished"], row["install"]) == (
+        False, True, "rdma")
+    assert "stopped half way" in row["note"]
+
+
+def test_a_package_that_waits_for_another_one_is_installed(server, tools):
+    tools["states"]["dnsmasq-base"] = "it "
+    assert table(server)["dnsmasq"]["installed"] is True
+
+
+def test_the_reason_why_a_package_was_not_installed(server, tools):
+    why = ("The package system could not install ethtool: ethtool could not "
+           "be set up: no space left on device")
+    server.host.answer("bash", code=1, out=(
+        f"apt says a lot\n[✗] {why}\nPACKAGE-RESULT failed reason={why}\n"))
+    r = server.client.post("/api/admin/deps/install", json={"name": "ethtool"})
+    assert r.status_code == 500
+    assert r.get_json()["error"] == why
+    assert r.get_json()["stdout"].startswith("apt says a lot")
+    # Nothing was said, or the program is still not there.
+    server.host.answer("bash", code=1, out="")
+    r = server.client.post("/api/admin/deps/install", json={"name": "ethtool"})
+    assert r.get_json()["error"] == "The install stopped before its end."
+    server.host.answer("bash", out="PACKAGE-RESULT ok reason=\n")
+    r = server.client.post("/api/admin/deps/install", json={"name": "ethtool"})
+    assert r.status_code == 500 and "is not there" in r.get_json()["error"]
+
+
+def test_a_package_is_installed_outside_of_the_service(server, tools, monkeypatch):
+    """The service has not all rights of root: a package that makes a user
+    can't be set up there."""
+    from utils import systemd_scope
+    monkeypatch.setattr(systemd_scope, "outside_of_the_service",
+                        lambda what, limit=0, env=None: [
+                            "systemd-run", what, *sorted(env), "--"])
+    server.client.post("/api/admin/deps/install", json={"name": "ethtool"})
+    cmd, = server.host.ran("install_tool.sh")
+    assert cmd[:5] == ["systemd-run", "netgen installs ethtool",
+                       "APT_LOCK_WAIT", "HOME", "--"]
 
 
 def test_an_installed_package_is_in_the_last_changes(server, tools):
-    server.host.answer("apt-get")
+    server.host.answer("bash")
     server.client.post("/api/admin/deps/install", json={"name": "ethtool"})
     last = get(server, "/api/admin/actions")["actions"][0]
     assert (last["action"], last["target"]) == ("install_package", "ethtool")

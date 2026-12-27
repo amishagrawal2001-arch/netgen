@@ -38,6 +38,7 @@ from utils.dpdk_bind_safety import DPDK_DRIVERS, script_errors
 from utils import container_exec, docker_outage, vxlan as vxlan_utils
 from utils import admin_status
 from utils import host_packages as _host_packages
+from utils import systemd_scope as _systemd_scope
 from utils import hugepages as _hugepages
 from utils import own_calls
 from utils import packet_captures
@@ -24876,6 +24877,9 @@ _NETGEN_HOST_DEPS = [
     },
     {
         "name": "dnsmasq",
+        # Only the program. The package dnsmasq also starts a name server on
+        # port 53, where the one of the system is.
+        "package": "dnsmasq-base",
         "binary": "dnsmasq",
         "purpose": "Gives out addresses (DHCP). Usually runs inside a "
                    "container instead.",
@@ -24909,6 +24913,15 @@ def _dep_installed(dep):
     return False
 
 
+def _dep_unfinished(dep):
+    """Whether its program is there, but the install of its package failed."""
+    return _host_packages.where_from([dep])[dep["name"]]["unfinished"]
+
+
+_INSTALL_TOOL_SCRIPT = "/opt/netgen/resources/dpdk/install_tool.sh"
+_DEP_INSTALL_LIMIT = 210        # seconds; the page waits for 240
+
+
 # What the table installs in another way, and what to do instead.
 _DEPS_INSTALLED_ELSEWHERE = {
     "Docker": "Docker has an install of its own: /api/admin/install_tool/docker.",
@@ -24937,7 +24950,7 @@ def _local_ollama():
 def _big_deps():
     """Rows for what is not one system package: (name, criticality, purpose,
     installed, version, note, install). "installed" is None when it is not
-    known. install: which install gets it, "" when there is nothing to do."""
+    known and "half" when its install stopped half way. install: which install gets it, "" when there is nothing to do."""
     import shutil
     found, late = _ADMIN_CHECKS.run({
         "engine": (admin_status.engine_state, _ENGINE_LIMIT),
@@ -24951,7 +24964,9 @@ def _big_deps():
     image = engine["frr_image"]
     dpdk = found["dpdk"] or {}
     vendor = dpdk.get("vendor_copy")
-    rdma = bool(shutil.which("ib_send_bw"))
+    perftest = (found["perftest"] or {}).get("perftest") or {}
+    half = bool(perftest.get("unfinished"))
+    rdma = bool(shutil.which("ib_send_bw")) and not half
     docker_here = docker or bool(shutil.which("docker"))
     ollama = found["ollama"] or {}
     ollama_here = bool(ollama or shutil.which("ollama"))
@@ -24979,8 +24994,9 @@ def _big_deps():
          if vendor and not dpdk.get("installed") else "",
          "" if dpdk.get("installed") else "dpdk"),
         ("RDMA tools", "optional", "Tests RDMA cards (bandwidth and delay).",
-         rdma, ((found["perftest"] or {}).get("perftest") or {}).get(
-             "version", "") if rdma else "", "", "" if rdma else "rdma"),
+         "half" if half else rdma,
+         perftest.get("version", "") if rdma else "",
+         perftest["note"] if half else "", "" if rdma else "rdma"),
         ("Ollama", "optional",
          "Answers in the AI assistant without a cloud service.",
          ollama_here, ollama.get("version", ""),
@@ -25006,18 +25022,22 @@ def api_admin_deps():
             "since_version": dep["since_version"],
             "installed": installed[dep["name"]],
             "installable": True,
-            "install": "" if installed[dep["name"]] else "package",
-            **sources.get(dep["name"],
-                          {"package": "", "version": "", "note": ""}),
+            **sources.get(dep["name"], {"package": "", "version": "",
+                                        "note": "", "unfinished": False}),
         }
         for dep in _NETGEN_HOST_DEPS
     ]
+    for row in rows:
+        # The program is there, but the install of its package failed.
+        row["installed"] = row["installed"] and not row["unfinished"]
+        row["install"] = "" if row["installed"] else "package"
     rows += [
         {
             "name": name, "binary": None, "purpose": purpose,
             "criticality": criticality, "since_version": "",
             # The desktop client reads "installed" as yes or no.
-            "installed": bool(present), "known": present is not None,
+            "installed": bool(present) and present != "half",
+            "unfinished": present == "half", "known": present is not None,
             "installable": False, "package": "",
             "version": version, "note": note, "install": install,
         }
@@ -25030,18 +25050,15 @@ def api_admin_deps():
 @app.route("/api/admin/deps/install", methods=["POST"])
 @require_role("admin")
 def api_admin_deps_install():
-    """v0.5.312: install one whitelisted host dep via apt-get.
+    """v0.5.312: install one whitelisted host dep: install_tool.sh package.
 
     Body: {"name": "iputils-arping"}. Refuses any name not in
     the _NETGEN_HOST_DEPS manifest — no arbitrary apt installs
     from an admin's HTTP session.
 
-    Synchronous with a 3-minute cap. All manifest packages are
-    tiny (< 200 KB) so apt completes quickly on any working
-    mirror; the timeout only bites when dpkg lock is contended
-    (surface hint to the operator so they retry once the other
-    process releases). Uses `DPkg::Lock::Timeout=30` so apt
-    itself waits up to 30 s for the lock before erroring.
+    Synchronous: the packages are tiny. The script waits a minute when
+    another program installs packages, and says in its last line why it
+    failed. It runs outside of this service, which has not all rights of root.
     """
     data = request.get_json(silent=True) or {}
     name = str(data.get("name") or "").strip()
@@ -25055,7 +25072,7 @@ def api_admin_deps_install():
             "error": f"Package {name!r} not in netgen deps manifest",
             "known_deps": [d["name"] for d in _NETGEN_HOST_DEPS],
         }), 400
-    if _dep_installed(dep):
+    if _dep_installed(dep) and not _dep_unfinished(dep):
         return jsonify({
             "success": True,
             "already_installed": True,
@@ -25071,28 +25088,35 @@ def api_admin_deps_install():
         _ADMIN_PACKAGE_STATE.update(
             name=name, started_at=datetime.now().isoformat())
     try:
+        _ensure_dpdk_tree_deployed()
+        env = {"APT_LOCK_WAIT": "60", "HOME": "/root"}
         res = subprocess.run(
-            [
-                "apt-get", "install", "-y",
-                "-o", "DPkg::Lock::Timeout=30",
-                "-o", "APT::Sandbox::User=root",
-                name,
-            ],
-            capture_output=True, text=True, timeout=180,
+            [*_systemd_scope.outside_of_the_service(
+                f"netgen installs {name}", env=env),
+             "bash", _INSTALL_TOOL_SCRIPT, "package",
+             dep.get("package", name)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            errors="replace", timeout=_DEP_INSTALL_LIMIT,
+            stdin=subprocess.DEVNULL, env={**os.environ, **env},
         )
-        installed_now = _dep_installed(dep)
+        installed_now = _dep_installed(dep) and not _dep_unfinished(dep)
         ok = res.returncode == 0 and installed_now
         _admin_audit("install_package", name, rc="ok" if ok else "fail")
+        said = re.findall(r"^PACKAGE-RESULT \S+ reason=(.*)$",
+                          res.stdout or "", re.M)
         payload = {
             "success": ok,
             "installed": installed_now,
             "returncode": res.returncode,
-            # Tail the output so a verbose apt log doesn't blow
-            # the response size, but keep the important bit
-            # (usually the last few lines with "Setting up X ...").
-            "stdout": (res.stdout or "").strip()[-2000:],
-            "stderr": (res.stderr or "").strip()[-2000:],
+            # The last lines are what counts.
+            "stdout": (res.stdout or "").strip()[-4000:],
+            "stderr": "",
         }
+        if not ok:
+            payload["error"] = (said[-1].strip() if said else "") or (
+                "The package system reported no error, but the program is "
+                "not there." if res.returncode == 0 else
+                "The install stopped before its end.")
         return jsonify(payload), (200 if ok else 500)
     except subprocess.TimeoutExpired:
         _admin_audit("install_package", name, rc="fail")
@@ -25100,18 +25124,12 @@ def api_admin_deps_install():
             "success": False,
             "installed": False,
             "error": (
-                "apt-get install timed out after 180 s — another "
-                "apt/dpkg process may hold the lock. Wait for it "
-                "to finish and retry."
+                f"The install did not finish within "
+                f"{_DEP_INSTALL_LIMIT / 60:g} minutes. It can still go on, so "
+                f"look at this list again later. The package sources of this "
+                f"server may be slow."
             ),
         }), 504
-    except FileNotFoundError:
-        _admin_audit("install_package", name, rc="fail")
-        return jsonify({
-            "success": False,
-            "installed": False,
-            "error": "apt-get not found — this host isn't Debian/Ubuntu.",
-        }), 500
     except Exception as exc:
         _admin_audit("install_package", name, rc="fail")
         return jsonify({
@@ -27453,7 +27471,7 @@ def api_admin_install_tool(kind):
         if refused:
             return refused
     _ensure_dpdk_tree_deployed()
-    script = "/opt/netgen/resources/dpdk/install_tool.sh"
+    script = _INSTALL_TOOL_SCRIPT
     if not os.path.isfile(script):
         return jsonify({"error": f"{script} is not on this server and could "
                                  f"not be put there."}), 500
@@ -29810,7 +29828,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         setHtml(wrap, !list.length ? '<div class="empty">The server did not send its list of tools.</div>'
           : `<table class="stack"><thead><tr><th>Tool</th><th>State</th><th>Used for</th><th></th></tr></thead><tbody>${list.map(p =>
             `<tr><td><b>${escapeHtml(p.name)}</b> <span class="small">${escapeHtml(NEED[p.criticality] || p.criticality)}</span></td>
-            <td data-label="State">${p.installed ? 'Present' : p.known === false ? pillHtml('', 'Not known') : pillHtml(p.criticality === 'critical' ? 'bad' : p.criticality === 'optional' ? '' : 'warn', 'Missing')}${p.version ? ` <span class="small">${escapeHtml(p.version)}</span>` : ''}</td>
+            <td data-label="State">${p.installed ? 'Present' : p.known === false ? pillHtml('', 'Not known') : pillHtml(p.criticality === 'critical' ? 'bad' : p.criticality === 'optional' ? '' : 'warn', p.unfinished ? 'Not finished' : 'Missing')}${p.version ? ` <span class="small">${escapeHtml(p.version)}</span>` : ''}</td>
             <td data-label="Used for">${escapeHtml(TOOL_USE[p.name] || p.purpose)}${p.note ? `<br><span class="small">${escapeHtml(p.note)}</span>` : ''}</td>
             <td>${!toolInstall(p) ? '' : `<button type="button" class="secondary btn-dep-install" data-change data-kind="${escapeHtml(toolInstall(p))}" data-pkg="${escapeHtml(p.name)}" aria-label="${toolButton(p)}: ${escapeHtml(p.name)}">${toolButton(p)}</button>`}</td></tr>`).join('')}</tbody></table>`);
         refreshButtons();

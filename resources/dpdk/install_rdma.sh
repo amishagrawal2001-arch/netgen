@@ -152,6 +152,9 @@ core_packages="$needed_packages $dpdk_packages $extra_packages"
 apt_quiet="-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 -o DPkg::Lock::Timeout=600"
 core_apt_cmd="DEBIAN_FRONTEND=noninteractive apt-get install -y $apt_quiet --no-remove --fix-missing"
 
+# apt_run: an apt command that waits when another program installs packages.
+source "$SCRIPT_DIR/apt_wait.sh"
+
 # NVIDIA's package source can have another version than the one that is
 # installed here: its files then give 404, or would replace the network software
 # in use. install_checks.py knows where NVIDIA keeps the version that fits.
@@ -172,11 +175,10 @@ APT_UPDATE_LOG=/tmp/rdma_apt_update.log
 log_info "Updating the package lists (the apt log is $RDMA_APT_LOG)..."
 # v0.5.369 (audit rdma-install-must-not-fail): one broken package source must
 # not stop the install. The other sources still work.
-set +e
-# shellcheck disable=SC2086
-apt-get update -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 $APT_SOURCES >"$APT_UPDATE_LOG" 2>&1
-_apt_update_rc=$?
-set -e
+APT_LOG="$APT_UPDATE_LOG"
+(umask 077 && : > "$APT_LOG")
+_apt_update_rc=0
+APT_QUIET=1 apt_run "apt-get update -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 $APT_SOURCES" || _apt_update_rc=$?
 tail -3 "$APT_UPDATE_LOG"
 if [[ $_apt_update_rc -ne 0 ]]; then
     log_warning "Not every package source of this server works. Going on with the others."
@@ -219,25 +221,27 @@ else
     WANTED="$core_packages"
 fi
 
+APT_LOG="$RDMA_APT_LOG"
+(umask 077 && : > "$APT_LOG")
+KEPT_BUSY=0           # another program was installing packages all the time
 if [[ -z "$WANTED" ]]; then
     log_success "Nothing to install"
-    : > "$RDMA_APT_LOG"
 else
     log_info "Installing: $WANTED"
     # v0.5.369 (audit rdma-install-must-not-fail): all at once, else one by
     # one, so that one bad package can't stop the others.
-    set +e
-    (umask 077 && eval "$core_apt_cmd $APT_SOURCES $WANTED" 2>&1 </dev/null | tee "$RDMA_APT_LOG"; exit "${PIPESTATUS[0]}")
-    _core_rc=$?
-    set -e
-    if [[ $_core_rc -ne 0 ]]; then
-        log_warning "Not everything could be installed at once. Trying the packages one by one..."
+    if ! apt_run "$core_apt_cmd $APT_SOURCES $WANTED"; then
+        KEPT_BUSY=$APT_LOCKED
+        if [[ $KEPT_BUSY -eq 0 ]]; then
+            log_warning "Not everything could be installed at once. Trying the packages one by one..."
+        fi
         for pkg in $WANTED; do
-            set +e
-            eval "$core_apt_cmd $APT_SOURCES --no-install-recommends $pkg" 2>&1 </dev/null | tee -a "$RDMA_APT_LOG"
-            _pkg_rc=${PIPESTATUS[0]}
-            set -e
-            if [[ $_pkg_rc -ne 0 ]]; then
+            if [[ $KEPT_BUSY -eq 1 ]]; then
+                log_warning "Another program kept the package system of this server busy. Not installed: $pkg and what comes after it."
+                break
+            fi
+            if ! apt_run "$core_apt_cmd $APT_SOURCES --no-install-recommends $pkg"; then
+                KEPT_BUSY=$APT_LOCKED
                 log_warning "$pkg could not be installed (see $RDMA_APT_LOG)"
             fi
         done
@@ -256,18 +260,10 @@ if [[ -n "${AGAIN// /}" ]]; then
     # --force-confmiss: brings back a settings file that was deleted. Without
     # --fix-missing apt says so when it could not get a file.
     again_cmd="${core_apt_cmd/ --fix-missing/} --reinstall -o Dpkg::Options::=--force-confmiss $APT_SOURCES"
-    set +e
-    eval "$again_cmd $AGAIN" 2>&1 </dev/null | tee -a "$RDMA_APT_LOG"
-    _again_rc=${PIPESTATUS[0]}
-    set -e
-    if [[ $_again_rc -ne 0 ]]; then
+    if ! apt_run "$again_cmd $AGAIN"; then
         log_warning "Not all of them could be installed again at once. Trying them one by one..."
         for pkg in $AGAIN; do
-            set +e
-            eval "$again_cmd $pkg" 2>&1 </dev/null | tee -a "$RDMA_APT_LOG"
-            _pkg_rc=${PIPESTATUS[0]}
-            set -e
-            if [[ $_pkg_rc -ne 0 ]]; then
+            if ! apt_run "$again_cmd $pkg"; then
                 log_warning "${pkg%%=*} could not be installed again (see $RDMA_APT_LOG)"
                 AGAIN_FAILED="$AGAIN_FAILED ${pkg%%=*}"
             fi
@@ -301,7 +297,7 @@ mlx5_apt_cmd="$core_apt_cmd $APT_SOURCES libmlx5-dev libmlx4-dev"
 if [[ ! -f /usr/include/infiniband/mlx5dv.h ]] && \
         apt-cache policy libmlx5-dev 2>/dev/null | grep -q 'Candidate: [0-9]'; then
     # v0.5.369 (audit rdma-install-must-not-fail): only good to have.
-    if eval "$mlx5_apt_cmd" 2>&1 </dev/null; then
+    if apt_run "$mlx5_apt_cmd"; then
         log_success "libmlx5-dev installed."
     else
         log_warning "libmlx5-dev install failed. RDMA tests work without it."
@@ -410,6 +406,9 @@ fi
 why_left_out() {
     local why
     why="$(printf '%s' "$LEFT_OUT" | sed -n "s/^$1 //p" | head -1)"
+    if [[ -z "$why" && $KEPT_BUSY -eq 1 ]]; then
+        why="another program was installing packages on this server all the time, try again when it has finished"
+    fi
     echo "${why:-see the apt log $RDMA_APT_LOG}"
 }
 
@@ -423,7 +422,12 @@ if [[ -n "$lost" ]]; then
     for pkg in $lost; do
         RESULT_REASON="$RESULT_REASON $pkg ($(why_left_out "$pkg")),"
     done
-    RESULT_REASON="${RESULT_REASON%,}. RDMA tests can't run without it."
+    RESULT_REASON="${RESULT_REASON%,}."
+    if [[ " $lost " == *" perftest "* ]]; then
+        RESULT_REASON="$RESULT_REASON RDMA tests can't run without it."
+    else
+        RESULT_REASON="$RESULT_REASON RDMA tests can run, but netgen can't show what the cards can do."
+    fi
     log_step "RDMA Is Not Ready"
     log_info "Kernel modules: ${_mods_loaded}/${_mods_total} loaded"
     log_error "$RESULT_REASON"

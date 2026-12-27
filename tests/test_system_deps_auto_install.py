@@ -23,6 +23,7 @@ regress quietly.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib
 import logging
 import os
@@ -148,6 +149,137 @@ def test_apt_install_has_timeout():
 
 
 # ---------------------------------------------------------------------
+# Another program installs packages at the same moment. Seen on a new server
+# with an NVIDIA card: the installer of netgen went on with RDMA while the
+# server it had just started installed perftest.
+# ---------------------------------------------------------------------
+
+def _apt_that_is_locked(times, calls):
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        if len(calls) <= times:
+            return subprocess.CompletedProcess(
+                cmd, 100, stdout="", stderr="E: Could not get lock "
+                "/var/cache/apt/archives/lock. It is held by process 7 (apt-get)")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    return fake_run
+
+
+def _start(sd, run, installed, monkeypatch, half=None):
+    naps, turns = [], []
+
+    @contextlib.contextmanager
+    def turn():
+        turns.append("open")
+        try:
+            yield
+        finally:
+            turns.append("closed")
+
+    def sleep(seconds):
+        assert turns[-1] == "closed"    # others can install meanwhile
+        naps.append(seconds)
+
+    monkeypatch.setattr(sd.time, "sleep", sleep)
+    monkeypatch.setattr(sd, "_file_log", lambda _line: None)
+    monkeypatch.setattr(sd, "_detect_package_manager", lambda: "apt")
+    monkeypatch.setattr(sd, "_perftest_installed", lambda: installed())
+    monkeypatch.setattr(sd.host_packages, "unfinished", half or (lambda _names: set()))
+    monkeypatch.setattr(sd.subprocess, "run", run)
+    monkeypatch.setattr(sd.os, "geteuid", lambda: 0)
+    sd.ensure_rdma_userspace_installed(turn=turn)
+    return naps
+
+
+def test_it_waits_for_another_install(monkeypatch):
+    sd, calls = _fresh_module(), []
+    naps = _start(sd, _apt_that_is_locked(2, calls), lambda: len(calls) >= 5, monkeypatch)
+    assert len(naps) == 2 and sd.last_problem == ""
+    assert "--download-only" not in calls[-1] and calls[-1][1] == "install"
+
+
+def test_the_other_one_installed_it(monkeypatch):
+    sd, calls = _fresh_module(), []
+    naps = _start(sd, _apt_that_is_locked(1, calls), lambda: len(calls) >= 1, monkeypatch)
+    assert len(calls) == len(naps) == 1 and sd.last_problem == ""
+
+
+def test_packages_are_set_up_with_all_rights(monkeypatch):
+    """The service has only some rights of root. Fetching needs no more."""
+    sd, calls = _fresh_module(), []
+    monkeypatch.setattr(sd.systemd_scope, "outside_of_the_service",
+                        lambda _what, limit, env: ["systemd-run", str(limit),
+                                                   env["LC_ALL"], "--"])
+    _start(sd, _apt_that_is_locked(0, calls), lambda: len(calls) >= 3, monkeypatch)
+    assert [c[0] for c in calls] == ["apt-get", "apt-get", "systemd-run"]
+    assert calls[-1][:5] == ["systemd-run", "3600", "C", "--", "apt-get"]
+
+
+def test_the_command_that_gives_all_rights(monkeypatch):
+    from utils import systemd_scope as sc
+    monkeypatch.setattr(sc.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(sc.os.path, "isdir", lambda p: p == "/run/systemd/system")
+    monkeypatch.setattr(sc, "_systemd_run_resolved", True)
+    monkeypatch.setattr(sc, "_systemd_run_path", "/usr/bin/systemd-run")
+    assert sc.outside_of_the_service("x y", 60, {"A": "1"}) == [
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--description=x y", "--property=RuntimeMaxSec=60", "--setenv=A=1",
+        "--"]
+    monkeypatch.setattr(sc.os, "geteuid", lambda: 1000)
+    assert sc.outside_of_the_service("x y") == []
+
+
+def test_what_an_older_netgen_left_half_way_is_finished(monkeypatch):
+    """Ubuntu 22.04: ib_send_bw was there, five packages were half installed,
+    and netgen left them like that at every start."""
+    sd, calls = _fresh_module(), []
+    _start(sd, _apt_that_is_locked(0, calls), lambda: True, monkeypatch,
+           half=lambda names: {"libibverbs1"} & set(names) if len(calls) < 3 else set())
+    assert [c[1] for c in calls] == ["update", "install", "install"]
+    assert sd.last_problem == ""
+    sd, calls = _fresh_module(), []
+    _start(sd, _apt_that_is_locked(0, calls), lambda: True, monkeypatch)
+    assert calls == []
+
+
+WARNINGS = ("W: chown to _apt:root of directory /var/cache/apt/archives/partial "
+            "failed - SetupAPTPartialDirectory (1: Operation not permitted)\n" * 4)
+
+
+@pytest.mark.parametrize("said, why, half", [
+    (WARNINGS + "E: Unable to locate package perftest\n",
+     "apt install rc=100: E: Unable to locate package perftest", False),
+    (WARNINGS + "useradd: failure while writing changes to /etc/shadow\n"
+     "dpkg: error processing package tss (--configure):\n subprocess failed\n"
+     "E: Sub-process /usr/bin/dpkg returned an error code (1)\n",
+     "apt install rc=100: tss could not be set up: useradd: failure while "
+     "writing changes to /etc/shadow Run on this server: sudo dpkg "
+     "--configure -a", True)])
+def test_the_reason_is_not_lost_behind_warnings(monkeypatch, said, why, half):
+    """The log ended in the middle of the second warning."""
+    sd = _fresh_module()
+
+    def run(cmd, **_kwargs):
+        fails = cmd[1] == "install" and "--download-only" not in cmd
+        return subprocess.CompletedProcess(cmd, 100 if fails else 0, "Reading\n",
+                                           said if fails else "")
+    _start(sd, run, lambda: False, monkeypatch)
+    assert (sd.last_problem, sd.half_installed) == (why, half)
+
+
+def test_it_does_not_wait_for_ever(monkeypatch):
+    sd, calls = _fresh_module(), []
+    now = [0.0]
+
+    def clock():
+        now[0] += 200
+        return now[0]
+    monkeypatch.setattr(sd.time, "monotonic", clock)
+    naps = _start(sd, _apt_that_is_locked(10 ** 6, calls), lambda: False, monkeypatch)
+    assert 1 <= len(naps) <= 6 and "busy all the time" in sd.last_problem
+
+
+# ---------------------------------------------------------------------
 # Property 4: Distro-aware — detect_package_manager covers the 5
 # supported families.
 # ---------------------------------------------------------------------
@@ -202,6 +334,7 @@ def test_already_installed_short_circuits_without_apt():
         )
 
     with patch.object(sd, "_perftest_installed", return_value=True), \
+         patch.object(sd, "_left_half_way", return_value=False), \
          patch("subprocess.run", side_effect=fake_run):
         sd.ensure_rdma_userspace_installed()
 

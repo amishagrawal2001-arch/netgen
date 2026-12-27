@@ -248,6 +248,55 @@ def test_docker_says_why_it_failed(tool, break_it, why):
     assert run.last.startswith("DOCKER-RESULT failed reason=")
 
 
+# ─── one package ─────────────────────────────────────────────────────────────
+
+def test_one_package(tool):
+    run = tool.run("package", "ethtool")
+    assert run.rc == 0 and run.last == "PACKAGE-RESULT ok reason=", run
+    assert (tool.state / "installed/ethtool").exists()
+    for words in (("package",), ("package", "-y"), ("package", "a; b"),
+                  ("package", "ethtool", "vim"), ("package", "../x")):
+        run = tool.run(*words)
+        assert run.rc == 2 and run.last.startswith("Usage:"), run
+
+
+def test_the_reason_of_the_package_itself(tool):
+    """The page showed the end of the output: "Sub-process /usr/bin/dpkg
+    returned an error code (1)"."""
+    tool._tool(tool.bin / "apt-get", """
+[ "$1" = install ] || exit 0
+cat <<'END'
+Setting up dnsmasq-base (2.92-1ubuntu0.5)…
+useradd: failure while writing changes to /etc/shadow
+dpkg: error processing package dnsmasq-base (--configure):
+ old dnsmasq-base package postinst maintainer script subprocess failed with exit status 1
+dpkg: error processing package dnsmasq (--configure):
+E: Sub-process /usr/bin/dpkg returned an error code (1)
+END
+exit 100""")
+    run = tool.run("package", "dnsmasq")
+    assert run.rc == 1 and run.last == (
+        "PACKAGE-RESULT failed reason=The package system could not install "
+        "dnsmasq: dnsmasq-base could not be set up: useradd: failure while "
+        "writing changes to /etc/shadow"), run
+
+
+def test_docker_waits_for_another_install(tool):
+    tool.set("lock", "/var/cache/apt/archives/lock")
+    tool.set("lock_count", "3")
+    run = tool.run("docker")
+    assert run.rc == 0 and run.last == "DOCKER-RESULT ok reason=", run
+    assert run.out.count("Waiting for it to finish") == 3
+
+
+def test_docker_does_not_wait_for_ever(tool):
+    tool.set("lock_count", "1000000")
+    run = tool.run("docker", env={"APT_LOCK_WAIT": "0"})
+    assert run.rc == 1 and run.last == (
+        "DOCKER-RESULT failed reason=Another program kept the package system "
+        "of this server busy for 0 minutes. Try again when it has finished."), run
+
+
 def test_the_script_is_for_root_and_knows_only_two_tools(tool):
     run = tool.run("docker", env={"FAKE_UID": "1000"})
     assert run.rc == 1 and "must be run as root" in run.last

@@ -70,8 +70,11 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Optional, Tuple
+
+from utils import host_packages, systemd_scope
 
 
 # Module-level once-per-uptime guard. ``_attempted`` flips True the
@@ -99,6 +102,12 @@ DOWNLOAD_TIMEOUT_SEC = 300
 # Setting packages up must not be cut off, that leaves them half installed.
 # This only ends an installer that hangs for good.
 INSTALL_TIMEOUT_SEC = 3600
+
+# How long another program may keep the package system busy. On a new server
+# that is the installer of netgen itself, or the automatic updates.
+LOCK_WAIT_SEC = 900
+_LOCKED = ("Could not get lock", "Unable to acquire the dpkg frontend lock",
+           "Unable to lock", "is locked by another process")
 
 # Why the last install did not finish, for the admin page, and whether it
 # can have left packages half installed.
@@ -165,6 +174,15 @@ def _perftest_installed() -> bool:
     return shutil.which("ib_send_bw") is not None
 
 
+def _left_half_way() -> bool:
+    """Up to 0.5.430 netgen installed the packages with only some rights of
+    root. On Ubuntu 22.04 that left them half installed: the programs are
+    there, and every later install on the server complains."""
+    return bool(host_packages.unfinished(
+        ["perftest", "rdma-core", "libibverbs-dev", "libibverbs1",
+         "ibverbs-providers", "librdmacm1"]))
+
+
 # What makes the package manager only fetch the packages. apk has no such option.
 _DOWNLOAD_ONLY = {"apt": "--download-only", "dnf": "--downloadonly",
                   "yum": "--downloadonly", "zypper": "--download-only"}
@@ -198,6 +216,15 @@ def _build_install_cmd(pm: str, packages: list, download: bool = False) -> list:
     return []
 
 
+class _Busy(Exception):
+    """Another program installs packages right now."""
+
+
+def _is_locked(r: subprocess.CompletedProcess) -> bool:
+    said = f"{r.stderr or ''}{r.stdout or ''}"
+    return r.returncode != 0 and any(text in said for text in _LOCKED)
+
+
 def _apt_update_first() -> Tuple[bool, str]:
     """Refresh apt's package index. apt-get install on a stale
     index is the #1 cause of ``E: Unable to locate package``
@@ -207,17 +234,37 @@ def _apt_update_first() -> Tuple[bool, str]:
         r = subprocess.run(
             ["apt-get", "update"],
             capture_output=True, text=True, timeout=APT_TIMEOUT_SEC,
-            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
+            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive",
+                 "LC_ALL": "C"},
         )
+        if _is_locked(r):
+            raise _Busy
         if r.returncode == 0:
             return True, "apt-get update OK"
         return False, f"apt-get update rc={r.returncode}: {(r.stderr or r.stdout or '').strip()[:200]}"
     except subprocess.TimeoutExpired:
         return False, f"apt-get update timed out after {APT_TIMEOUT_SEC}s"
+    except _Busy:
+        raise
     except FileNotFoundError:
         return False, "apt-get not found (distro mismatch?)"
     except Exception as e:
         return False, f"apt-get update raised: {e}"
+
+
+def _why(r: subprocess.CompletedProcess) -> str:
+    """What went wrong, without the warnings that come before it."""
+    lines = [line.strip() for text in (r.stderr, r.stdout)
+             for line in (text or "").splitlines()
+             if line.strip() and not line.startswith(("W: ", "debconf: "))]
+    before = ""
+    for line in lines:
+        if line.startswith("dpkg: error processing "):
+            package = line.split()[4]
+            return f"{package} could not be set up: {before}"[:300].rstrip(": ")
+        before = line
+    errors = [line for line in lines if line.startswith("E: ")]
+    return (" ".join(errors) or " ".join(lines))[:300]
 
 
 def _give_up(msg: str, half: bool = False) -> None:
@@ -226,15 +273,21 @@ def _give_up(msg: str, half: bool = False) -> None:
     _log(logging.WARNING, msg)
 
 
-def _run_package_manager(cmd: list, timeout: int) -> subprocess.CompletedProcess:
+def _run_package_manager(cmd: list, timeout: int, setting_up: bool = False
+                         ) -> subprocess.CompletedProcess:
+    # C: its messages are read here, in English.
+    env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"}
+    if setting_up:      # needs all rights of root, which netgen does not have
+        cmd = [*systemd_scope.outside_of_the_service(
+            "netgen installs packages", timeout, env), *cmd]
     return subprocess.run(
         cmd, capture_output=True, text=True, timeout=timeout,
-        stdin=subprocess.DEVNULL,
-        env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+        stdin=subprocess.DEVNULL, env={**os.environ, **env})
 
 
 def _install_packages(pm: str) -> None:
-    """Run the package manager; the outcome goes to the log."""
+    """Run the package manager; the outcome goes to the log. Raises _Busy
+    when another program has the lock: nothing was changed then."""
     global last_problem, half_installed
     last_problem, half_installed = "", False
     packages = _PACKAGES[pm]
@@ -264,15 +317,17 @@ def _install_packages(pm: str) -> None:
         except Exception as e:
             _give_up(f"install subprocess raised: {e}")
             return
+        if _is_locked(r):
+            raise _Busy
         if r.returncode != 0:
             _give_up(f"The RDMA tools could not be downloaded: {pm} rc="
-                     f"{r.returncode}: "
-                     f"{(r.stderr or r.stdout or '').strip()[:300]}")
+                     f"{r.returncode}: {_why(r)}")
             return
 
     try:
         r = _run_package_manager(
-            _build_install_cmd(pm, packages), INSTALL_TIMEOUT_SEC)
+            _build_install_cmd(pm, packages), INSTALL_TIMEOUT_SEC,
+            setting_up=True)
     except subprocess.TimeoutExpired:
         _give_up(f"The install of the RDMA tools hung for "
                  f"{INSTALL_TIMEOUT_SEC // 60} minutes and was ended. Packages "
@@ -298,9 +353,12 @@ def _install_packages(pm: str) -> None:
                      "perftest manually")
         return
 
-    said = (r.stderr or r.stdout or "").strip()
-    half = "dpkg --configure" in said or r.returncode < 0
-    _give_up(f"{pm} install rc={r.returncode}: {said[:300]}"
+    if _is_locked(r):
+        raise _Busy
+    said = f"{r.stderr or ''}{r.stdout or ''}"
+    half = (r.returncode < 0 or "dpkg --configure" in said
+            or "dpkg: error processing " in said)
+    _give_up(f"{pm} install rc={r.returncode}: {_why(r)}"
              + (f" Run on this server: sudo {_REPAIR[pm]}" if half else ""), half)
 
 
@@ -343,9 +401,12 @@ def ensure_rdma_userspace_installed(turn=contextlib.nullcontext) -> None:
 
         # Idempotency — if perftest already on PATH, nothing to do.
         if _perftest_installed():
-            _log(logging.INFO,
-                 "perftest (ib_send_bw) already on PATH — skipping")
-            return
+            if not _left_half_way():
+                _log(logging.INFO,
+                     "perftest (ib_send_bw) already on PATH — skipping")
+                return
+            _log(logging.INFO, "an earlier install of the RDMA tools stopped "
+                               "half way, finishing it")
 
         # Distro detection.
         pm = _detect_package_manager()
@@ -364,8 +425,24 @@ def ensure_rdma_userspace_installed(turn=contextlib.nullcontext) -> None:
                  "skipping auto-install (apt-get install needs root)")
             return
 
-        with turn():
-            _install_packages(pm)
+        until = time.monotonic() + LOCK_WAIT_SEC
+        while True:
+            try:
+                with turn():
+                    _install_packages(pm)
+                return
+            except _Busy:
+                # Outside of turn(): waiting must not keep others from an install.
+                if time.monotonic() >= until:
+                    _give_up("perftest not installed: another program kept the "
+                             "package system busy all the time")
+                    return
+            _log(logging.INFO, "another program is installing packages, "
+                               "waiting for it")
+            time.sleep(15)
+            if _perftest_installed() and not _left_half_way():
+                _log(logging.INFO, "perftest was installed meanwhile")
+                return
     except TimeoutError as e:
         _log(logging.WARNING, f"perftest not installed: {e}")
     except Exception as e:
