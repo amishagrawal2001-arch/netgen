@@ -256,16 +256,13 @@ class ISISHandler:
             QMessageBox.warning(self.parent, "No Selection", "Please select an ISIS configuration to edit.")
             return
 
-        # Get unique rows from selection
-        selected_rows = set()
-        for item in selected_items:
-            selected_rows.add(item.row())
-        
-        if len(selected_rows) > 1:
-            QMessageBox.warning(self.parent, "Multiple Selection", "Please select only one ISIS configuration to edit.")
+        # The IPv4 and the IPv6 row of a device are one configuration
+        rows = sorted({item.row() for item in selected_items})
+        if len({device_key(self.parent.isis_table, row) for row in rows}) > 1:
+            QMessageBox.warning(self.parent, "Multiple Selection", "Please select the IS-IS rows of one device to edit.")
             return
         
-        row = list(selected_rows)[0]
+        row = rows[0]
         device_name = self.parent.isis_table.item(row, 0).text()  # Device column
         
         device_info = self.parent._device_of_row(row, self.parent.isis_table)
