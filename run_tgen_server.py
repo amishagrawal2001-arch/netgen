@@ -7021,6 +7021,13 @@ import threading as _threading
 _APPLY_LOCKS: Dict[str, _threading.Lock] = {}
 _APPLY_LOCKS_META_LOCK = _threading.Lock()
 
+# Two devices at once, each with VLAN 30 of its own card: both were to be
+# ``vlan30``, and the second one changed the interface of the first one, or
+# took it for a leftover. The row of a new device is written at the end of its
+# Apply: until then its VLAN is noted here, {id of the request: VLAN}.
+_VLAN_NAME_LOCK = _threading.Lock()
+_VLANS_IN_APPLY: Dict[int, str] = {}
+
 
 def _get_apply_lock(device_id: str) -> _threading.Lock:
     """Get (or lazily create) the per-device Apply lock."""
@@ -7705,7 +7712,9 @@ def apply_device():
         # Step 1: Create VLAN interface if needed
         vlan_error = new_vlan = ""
         if vlan and vlan != "0":
+            _VLAN_NAME_LOCK.acquire()
             try:
+                _VLANS_IN_APPLY[id(data)] = str(vlan)
                 # CRITICAL: Use normalized interface name for VLAN creation
                 if not interface_normalized:
                     error_msg = "Interface name is required for VLAN creation"
@@ -7735,7 +7744,7 @@ def apply_device():
                         _any_claim = any(
                             str(d.get("vlan") or "0") == str(vlan)
                             for d in (device_db.get_all_devices() or [])
-                        )
+                        ) or list(_VLANS_IN_APPLY.values()).count(str(vlan)) > 1
                     except Exception:
                         _any_claim = True
                     if not _any_claim:
@@ -7887,9 +7896,17 @@ def apply_device():
                 result["vlan_created"] = False
                 vlan_error = ("the server did not answer in time" if isinstance(e, subprocess.TimeoutExpired)
                               else str(e) or "see the server log")
+            finally:
+                _VLAN_NAME_LOCK.release()
 
-        if moves and vlan_error and not former_place.is_there(iface_name_for_commands):
-            return _stays_where_it_was(f"VLAN {vlan} could not be created on {interface_normalized}: {vlan_error}")
+        # Never go on with the VLAN of another card: that is another device's.
+        of_another = bool(vlan_error) and _iface_parent(iface_name_for_commands) not in (None, "", interface_normalized)
+        if vlan_error and (of_another or moves and not former_place.is_there(iface_name_for_commands)):
+            reason = f"VLAN {vlan} could not be created on {interface_normalized}: {vlan_error}"
+            if moves:
+                return _stays_where_it_was(reason)
+            logging.error(f"[DEVICE APPLY] {device_name} ({device_id}): {reason}")
+            return jsonify({"error": f"{reason}."}), 400
 
         # v0.5.428: neighbors the device no longer has. FRR kept them, and
         # once the row is written no later Apply knows about them either.
@@ -9369,6 +9386,7 @@ def apply_device():
         )
         return jsonify({"error": str(e)}), 500
     finally:
+        _VLANS_IN_APPLY.pop(id(data), None)
         # v0.5.231 (audit P server-12): always release the per-device
         # Apply lock, whether the body succeeded or exception'd.
         # Skipped when we never acquired one (empty device_id).

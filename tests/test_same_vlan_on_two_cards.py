@@ -8,6 +8,7 @@ first one into its own table, and ran on the wrong card.
 import importlib
 import ipaddress
 import subprocess
+import threading
 import types
 
 import pytest
@@ -202,6 +203,45 @@ def test_each_device_gets_the_vlan_of_its_own_card(lab):
         scripts = [c for c in container.ran if f"ip address {OWN[device_id]}/24" in c]
         assert scripts and all(f"interface {name}\n" in c for c in scripts)
         assert not [c for c in container.ran if f"interface {other}\n" in c]
+
+
+@pytest.mark.parametrize("when", (
+    "link add link ens2f0",         # both find that there is no vlan30 yet
+    "addr add 192.0.2.1"))          # the row of the first one is not written yet
+def test_two_devices_at_once_get_their_own_vlan(lab, monkeypatch, when):
+    """The client applies all chosen devices side by side. The second one got
+    "File exists", and then its MAC went onto the VLAN of the first one."""
+    run, second = lab.kernel.run, []
+
+    def both(cmd, *a, **kw):
+        if when in " ".join(map(str, cmd)) and not second:
+            second.append(threading.Thread(target=apply, args=(lab, D2)))
+            second[0].start()
+            second[0].join(.5)      # it waits for the first one, or is through
+        return run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", both)
+    apply(lab, D1)
+    second[0].join(20)
+    join_threads()
+    is_right(lab)
+    assert not lab.srv._VLANS_IN_APPLY
+
+
+def test_the_vlan_of_another_card_is_never_taken(lab, monkeypatch):
+    """Its own one could not be made: it went on with the other device's."""
+    apply(lab, D1)
+    before, run = dict(lab.kernel.links[FIRST]), lab.kernel.run
+
+    def slow(cmd, *a, **kw):
+        if " ".join(map(str, cmd)) == f"ip link show {FIRST}":
+            raise subprocess.TimeoutExpired(cmd, 5)
+        return run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", slow)
+    answer = lab.srv.app.test_client().post("/api/device/apply", json=body(D2))
+    assert answer.status_code == 400
+    assert answer.get_json()["error"] == (
+        "VLAN 30 could not be created on ens3f0: the server did not answer in time.")
+    assert lab.kernel.links[FIRST] == before and SECOND not in lab.kernel.links
 
 
 @pytest.mark.parametrize("again", [D1, D2])
