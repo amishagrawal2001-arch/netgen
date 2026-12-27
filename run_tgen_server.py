@@ -4669,6 +4669,15 @@ def _end_replaced_device(row):
                            capture_output=True, text=True, timeout=5)
 
 
+def _note_card(card, device_id, stored):
+    """Before the device changes the card. No reason to stop an Apply."""
+    try:
+        host_state.note_card(card, _other_devices(device_id),
+                             again=bool(stored and host_state.is_on_card(stored, card)))
+    except Exception as exc:
+        logging.warning(f"[HOST STATE] the MAC and MTU of {card} were not noted: {exc}")
+
+
 def _give_back_card(card, row):
     """The card has its own MAC and MTU again after this device has left it.
     Returns what stays and why."""
@@ -7776,9 +7785,7 @@ def apply_device():
         on_the_card = not vlan or vlan == "0"
         if on_the_card:
             # It gets its own MAC and MTU back when the device goes.
-            _others = _other_devices(device_id)
-            host_state.note_card(interface_normalized, _others, again=bool(
-                _stored_row and host_state.is_on_card(_stored_row, interface_normalized)))
+            _note_card(interface_normalized, device_id, _stored_row)
         mac_refused_before = ""
         if mac_address and card_mac.takes_only_its_own(interface_normalized):
             mac_wanted, mac_address = mac_address, host_state.own_mac(interface_normalized) or mac_address

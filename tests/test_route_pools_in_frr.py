@@ -60,3 +60,10 @@ def test_the_bgp_cleanup_waits_for_routes_that_are_being_added(rig):   # noqa: F
     assert rig.srv.cleanup_bgp_route_advertisement(DEVICE_ID, "bgpA", 65001, A4) is False
     assert _ospf_device_lock(DEVICE_ID).acquire(timeout=1)
     _ospf_device_lock(DEVICE_ID).release()
+
+
+def test_bgp_tries_a_neighbor_again_soon(rig):      # noqa: F811
+    """FRR waits two minutes after an attempt that came too early."""
+    assert rig.configure(config()) == 200
+    assert {line for line in rig.bgp() if "timers connect" in line} == {
+        f"neighbor {address} timers connect 10" for address in (A4, A6)}

@@ -2955,6 +2955,11 @@ class FRRDockerManager:
             return False
 
 
+def _bgp_connect_retry() -> int:
+    from utils.bgp import CONNECT_RETRY     # that module needs this one
+    return CONNECT_RETRY
+
+
 def _give_back_forwarding(client: Any) -> None:
     """IPv6 forwarding of the server is as it was when no container is left
     in which FRR runs, or can run again."""
@@ -3393,6 +3398,7 @@ def configure_bgp_neighbor(device_id: str, neighbor_config: Dict, device_name: s
             f"neighbor {neighbor_ip} remote-as {neighbor_as}",
             *([f"neighbor {neighbor_ip} update-source {update_source}"] if update_source else []),
             f"neighbor {neighbor_ip} timers {neighbor_config.get('keepalive', 30)} {neighbor_config.get('hold_time', 90)}",
+            f"neighbor {neighbor_ip} timers connect {_bgp_connect_retry()}",
         ])
         
         # Configure address family based on protocol.
