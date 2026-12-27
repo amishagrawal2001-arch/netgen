@@ -212,6 +212,7 @@ def client_stub(qapp):
             self.server_interfaces = servers or [
                 {"tg_id": "0", "address": "http://1.1.1.1", "online": True}
             ]
+            self.selected_servers = list(self.server_interfaces)    # ticked
             self.server_tree = None
 
     for name in NO_OP_HANDLERS:
