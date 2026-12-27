@@ -7,7 +7,13 @@ def ask(path, post=False):
     try:
         with urllib.request.urlopen(q, timeout=90) as r: return r.status, json.load(r)
     except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
-_, c = ask(f"/api/admin/install_checks/{KIND}?fresh=1"); print("can_start", c["can_start"])
+T0 = time.time()
+while True:      # right after its first start the server installs packages by itself: wait for it, as the console says
+    _, c = ask(f"/api/admin/install_checks/{KIND}?fresh=1"); busy = [r["text"] for r in c["checks"] if r["id"] == "busy" and r["state"] == "stop"]
+    others = [r["name"] for r in c["checks"] if r["state"] == "stop" and r["id"] != "busy"]
+    if not busy or others or time.time() - T0 > 300: break
+    print(f"[{time.time()-T0:4.0f}s] busy: {busy}", flush=True); time.sleep(4)
+print("can_start", c["can_start"], f"after {time.time()-T0:.0f}s")
 for r in c["checks"]: print("  ", r["state"], r["name"], "|", r["text"], "|", r["fix"])
 if any(r["text"].rstrip(".").endswith(":") or ": ." in r["text"] for r in c["checks"]): sys.exit("::error::a message without its list")
 if "refused" in OPT:
