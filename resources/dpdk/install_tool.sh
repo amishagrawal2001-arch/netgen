@@ -107,13 +107,13 @@ get_packages() {
         fail "netgen can install this only on Ubuntu and Debian (apt-get is missing here)."
     fi
     log_info "Updating the package lists..."
-    : > "$APT_LOG"
+    (umask 077 && : > "$APT_LOG")
     if ! APT_QUIET=1 apt_run "apt-get update -o APT::Sandbox::User=root -o Acquire::http::Timeout=30"; then
         log_warning "Not every package source of this server works. Going on with the others."
         { grep -E 'NO_PUBKEY|no longer signed|404 +Not Found|^E: ' "$APT_LOG" || true; } | sort -u | head -5
     fi
     log_info "Installing: $*"
-    : > "$APT_LOG"
+    (umask 077 && : > "$APT_LOG")
     if apt_run "apt-get install -y --no-remove --no-install-recommends \
             -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
             -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 \

@@ -356,11 +356,17 @@ CALL = re.compile(
     r"(?:!\s*)?([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?=[\s;)&|]|$)", re.M)
 
 
+SOURCED = re.compile(r'^source "\$SCRIPT_DIR/([\w.]+)"$', re.M)
+
+
 @pytest.mark.parametrize("name", sorted(
-    p.name for p in Path(SCRIPTS).glob("*.sh")))
+    p.name for p in Path(SCRIPTS).glob("*.sh")
+    if p.name != "apt_wait.sh"))        # part of the scripts that source it
 def test_a_script_calls_only_what_it_has(name):
     """dpdk_start.sh bound the card and then stopped at a missing function."""
-    text = (Path(SCRIPTS) / name).read_text(encoding="utf-8")
+    text = SOURCED.sub(
+        lambda m: (Path(SCRIPTS) / m[1]).read_text(encoding="utf-8"),
+        (Path(SCRIPTS) / name).read_text(encoding="utf-8"))
     text = re.sub(r"<<-?\s*(['\"]?)(\w+)\1.*?^\s*\2$", "", text,
                   flags=re.S | re.M)
     text = re.sub(r"(?:^|\s)#.*$", "", text, flags=re.M)
@@ -370,6 +376,20 @@ def test_a_script_calls_only_what_it_has(name):
     assert called & has or not has
     assert not called - has - {"ibv_devices", "tx_worker",      # programs
                                  "x86_64"}      # a label of a "case"
+
+
+def test_the_shared_part_is_used_by_all_that_install_packages():
+    users = {p.name for p in Path(SCRIPTS).glob("*.sh")
+             if "apt_wait.sh" in SOURCED.findall(p.read_text("utf-8"))}
+    assert users == {"install_dpdk.sh", "install_rdma.sh", "install_tool.sh"}
+    for p in Path(SCRIPTS).glob("*.sh"):
+        # Only apt_run changes packages: it waits for other installs. The
+        # exception is a helper that a person runs with --install-deps.
+        if p.name == "dpdk_tx_worker.sh":
+            continue
+        for line in p.read_text("utf-8").splitlines():
+            if re.match(r"\s*(if !? ?)?(sudo )?apt(-get)? (-\S+ )*(install|update)", line):
+                pytest.fail(f"{p.name}: {line}")
 
 
 @pytest.mark.parametrize("count, says", [

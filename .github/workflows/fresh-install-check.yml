@@ -29,9 +29,9 @@ jobs:
           sleep 45; python .github/fresh_install/console.py rdma onlywait
           left() { sudo dpkg --audit | grep "^ " | sed "s/^/AUDIT  $1:/"; echo "HIST   $1: $(sudo dpkg --audit | grep -c '^ ') half installed"; curl -s http://localhost:5050/api/admin/deps | python3 -c "import json,sys;p=[p for p in json.load(sys.stdin)['packages'] if p['name']=='RDMA tools'][0];print('TOOL   $1:',{k:p.get(k) for k in ('installed','unfinished','install','note')})"; }
           left "0.5.430"
-          gh run download 52091758483 -n server-tarball-linux-x86_64 -D "$HOME/new"; mkdir x; tar xzf "$HOME"/new/*.tar.gz -C x; W=$(find x -name "ostg_trafficgen*.whl" | head -1); echo "HIST   $W"
+          mkdir x wh; git archive HEAD | tar x -C x; sed -i 's/^version = .*/version = "0.5.431"/' x/pyproject.toml; python -m pip -q install build; (cd x && python -m build --wheel -o ../wh . > /dev/null); W=$(ls wh/*.whl); echo "HIST   $W"; test -s "$W"
           sudo wc -l < /var/log/netgen-auto-install.log > before
-          curl -s -F "wheel=@$W" http://localhost:5050/api/admin/upgrade_wheel | cut -c1-200 | sed 's/^/TOOL   /'; echo; sleep 60
+          curl -s -F "wheel=@$W" http://localhost:5050/api/admin/upgrade_wheel | cut -c1-200 | sed 's/^/TOOL   /'; echo; for i in $(seq 60); do sleep 5; curl -s http://localhost:5050/api/health | grep -q 0.5.431 && break; done; echo "HIST   now $(curl -s http://localhost:5050/api/health | cut -c1-200)"; curl -s http://localhost:5050/api/health | grep -q 0.5.431
           for i in $(seq 40); do curl -sf http://localhost:5050/api/health >/dev/null && break; sleep 3; done; sleep 40; python .github/fresh_install/console.py rdma onlywait
           sudo tail -n +$(( $(cat before) + 1 )) /var/log/netgen-auto-install.log | sed 's/^/AUTO   /'; left "after the upgrade"
           cd /tmp; apt-get download libibverbs1 perftest; sudo dpkg --unpack libibverbs1*.deb perftest*.deb >/dev/null 2>&1; cd -; left "made by hand"
