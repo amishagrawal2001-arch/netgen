@@ -142,6 +142,30 @@ def _mtu_of_vlans(card: str) -> List[int]:
         return []
 
 
+# ───────── the addresses of DHCP servers
+
+def note_anchor(interface: str, address: str) -> None:
+    """netgen itself gave the interface this address, for a DHCP pool."""
+    with _lock:
+        kept = _read()
+        anchors = kept.setdefault("anchors", {}).setdefault(interface, [])
+        if address not in anchors:
+            anchors.append(address)
+            _write(kept)
+
+
+def is_anchor(interface: str, address: str) -> bool:
+    return address in (_read().get("anchors") or {}).get(interface, [])
+
+
+def forget_anchor(interface: str, address: str) -> None:
+    with _lock:
+        if is_anchor(interface, address):
+            kept = _read()
+            kept["anchors"][interface].remove(address)
+            _write(kept)
+
+
 # ───────── IPv6 forwarding
 
 def _forwarding() -> Optional[str]:

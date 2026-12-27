@@ -19,6 +19,7 @@ from docker.errors import NotFound
 
 import ipaddress
 
+from utils import host_state
 from utils.docker_outage import docker_reason
 from utils.dpdk_bind_safety import CLIENT_ROUTE_METRIC
 from utils.vlan_names import own_name
@@ -1079,6 +1080,28 @@ def _iface_has_ipv4_in_subnet(interface: str, subnet, container=None) -> bool:
     return False
 
 
+def _own_network_of_pool(interface: str, pool_start: str, pool_end: str, container=None):
+    """The network of an address of the interface that has the whole pool in
+    it: 192.0.2.0/24 for the pool .50 to .60 on 192.0.2.1/24."""
+    try:
+        start, end = ipaddress.IPv4Address(pool_start), ipaddress.IPv4Address(pool_end)
+        for ip, prefix in _iface_ipv4_addresses(interface, container=container):
+            network = ipaddress.IPv4Network(f"{ip}/{prefix}", strict=False)
+            if start in network and end in network:
+                return network
+    except Exception as exc:
+        logger.debug("[DHCP] networks of %s not read: %s", interface, exc)
+    return None
+
+
+def _own_netmask_of_pool(interface: str, pool_start: str, pool_end: str, container=None) -> str:
+    """The mask that the clients of this pool get, "" when the interface is not
+    in its network (behind a relay). With the /28 around a small pool a client
+    did not reach the rest of its network, nor its gateway."""
+    network = _own_network_of_pool(interface, pool_start, pool_end, container=container)
+    return str(network.netmask) if network else ""
+
+
 def _ensure_ipv4_address(
     interface: str,
     pool_start: str,
@@ -1178,7 +1201,11 @@ def _ensure_ipv4_address(
         return None
 
     # Already have a usable IPv4? Idempotent.
-    if _iface_has_ipv4_in_subnet(interface, pool_network, container=container):
+    # v0.5.432: one whose own network has the pool in it is usable too. The
+    # pool .50 to .60 is the /28 above .48, so 192.0.2.1/24 did not count,
+    # and the interface got 192.0.2.49/24 as a second address.
+    if _iface_has_ipv4_in_subnet(interface, pool_network, container=container) or (
+            _own_network_of_pool(interface, pool_start, pool_end, container=container)):
         logger.debug("[DHCP] Interface %s already has IPv4 in %s", interface, pool_network)
         return None
 
@@ -1354,6 +1381,7 @@ def _ensure_ipv4_address(
                 "[DHCP] Assigned IPv4 %s/%s to %s for dnsmasq bind",
                 server_ip, mask_bits, interface,
             )
+            host_state.note_anchor(interface, f"{server_ip}/{mask_bits}")
         elif not _already_ok:
             logger.warning(
                 "[DHCP] Failed to assign IPv4 %s/%s to %s: %s",
@@ -1967,6 +1995,14 @@ def _v6_probe_conflict(interface: str, address: str, container=None) -> str:
     """
     if not interface or not address:
         return ""
+    # v0.5.432: the interface can have it already, from the device. It then
+    # answered its own probe, and the server did not start.
+    try:
+        if str(ipaddress.IPv6Address(address)) in {
+                one["ip"] for one in _parse_ipv6(interface, container=container) or []}:
+            return ""
+    except ValueError:
+        pass
     try:
         _which = _run_command(
             ["which", "ndisc6"], timeout=3, container=container,
@@ -2552,6 +2588,11 @@ def _remove_matching_ipv4_anchors(
         else:
             for _cur_ip, _cur_pfx in _current:
                 if _cur_ip == anchor_ip and _cur_pfx != anchor_pfx:
+                    # v0.5.432: it is netgen's own, with the mask of
+                    # another address of the interface.
+                    if host_state.is_anchor(interface, f"{_cur_ip}/{_cur_pfx}"):
+                        _match = (_cur_ip, _cur_pfx)
+                        break
                     logger.warning(
                         "[DHCP] v0.5.420 HH13: anchor sweep for %s/%s "
                         "on %s found %s/%s with a DIFFERENT prefix; "
@@ -2564,6 +2605,7 @@ def _remove_matching_ipv4_anchors(
         if not _match:
             continue
         _remove_ipv4_address(interface, _match[0], _match[1], container=container)
+        host_state.forget_anchor(interface, f"{_match[0]}/{_match[1]}")
         _removed.append(f"{_match[0]}/{_match[1]}")
     return _removed
 
@@ -4920,7 +4962,8 @@ def start_dhcp_server(
             return None
 
         if pool_start and pool_end:
-            _pri_mask = _pool_netmask(pool_start, pool_end)
+            _pri_mask = _own_netmask_of_pool(
+                interface, pool_start, pool_end, container) or _pool_netmask(pool_start, pool_end)
             if _pri_mask:
                 config_lines.append(
                     f"dhcp-range={pool_start},{pool_end},{_pri_mask},{lease_seconds}s"
@@ -4942,7 +4985,8 @@ def start_dhcp_server(
                 continue
             extra_lease = pool.get("lease_time") or lease_seconds
             extra_gw = pool.get("gateway")
-            _extra_mask = _pool_netmask(extra_start, extra_end)
+            _extra_mask = _own_netmask_of_pool(
+                interface, extra_start, extra_end, container) or _pool_netmask(extra_start, extra_end)
             # v0.5.246 (audit U dnsmasq-range): emit EITHER a tagged
             # dhcp-range (when the pool has its own gateway that
             # differs from the global option-3) OR an untagged
