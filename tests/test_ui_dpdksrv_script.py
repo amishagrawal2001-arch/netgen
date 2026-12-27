@@ -368,7 +368,8 @@ def test_a_script_calls_only_what_it_has(name):
     text = re.sub(r"'[^'\n]*'", "''", text)
     called = set(CALL.findall(text))
     assert called & has or not has
-    assert not called - has - {"ibv_devices", "tx_worker"}      # programs
+    assert not called - has - {"ibv_devices", "tx_worker",      # programs
+                                 "x86_64"}      # a label of a "case"
 
 
 @pytest.mark.parametrize("count, says", [

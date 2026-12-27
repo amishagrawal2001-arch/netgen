@@ -151,7 +151,7 @@ def test_c4_confirmation_dialog_before_removal():
     # Returns without action when user declines
     assert "if _confirm != QMessageBox.Yes:" in body
     # Warns clearly when only ports (no top-level) are selected
-    assert "You selected one or more PORTS" in body
+    assert "A port is selected. Click the server itself" in body
 
 
 def test_c4_lists_chassis_addresses_in_prompt():

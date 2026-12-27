@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  PACKAGE_RUN: '52028795980'
+  PACKAGE_RUN: '52029647076'
   GH_TOKEN: ${{ github.token }}
 jobs:
   bare:
@@ -77,7 +77,7 @@ jobs:
           grep -rl download.docker.com /etc/apt/ | xargs -r sudo rm -v; sudo apt-get -qq update; apt-cache policy docker-ce containerd.io docker.io | cat
           python .github/fresh_install/installs.py docker refused="docs.docker.com"
           # The script itself refuses too.
-          sudo bash /opt/netgen/resources/dpdk/install_tool.sh docker && exit 1; dpkg -l containerd.io | tail -1
+          D=$(dirname "$(sudo find /opt/netgen-server -name install_tool.sh | head -1)"); sudo bash "$D/install_tool.sh" docker && exit 1; dpkg -l containerd.io | tail -1
       - name: With the source, Docker comes from there and containerd.io stays
         run: |
           sudo install -m 0755 -d /etc/apt/keyrings; sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
@@ -91,6 +91,7 @@ jobs:
         run: |
           echo "127.0.0.1 registry.ollama.ai" | sudo tee -a /etc/hosts; sleep 3; python .github/fresh_install/installs.py ollama refused="registry.ollama.ai"
           sudo bash /opt/netgen/resources/dpdk/install_tool.sh ollama --auto | tail -12; sudo sed -i '/registry.ollama.ai/d' /etc/hosts
+          for i in $(seq 30); do getent hosts registry.ollama.ai | grep -q 127.0.0.1 || break; sleep 2; done; sleep 3
           python .github/fresh_install/installs.py table | grep Ollama
           python -u .github/fresh_install/installs.py ollama
       - name: RDMA tools and once more

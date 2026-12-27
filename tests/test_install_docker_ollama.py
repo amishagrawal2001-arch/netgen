@@ -114,8 +114,12 @@ def test_ollama_needs_all_of_its_sites(host):
     host.answers -= {"release-assets.githubusercontent.com:443"}
     answer = ic.check("ollama")
     assert not answer["can_start"]
-    assert "release-assets.githubusercontent.com" in \
-        rows(answer)["internet"]["text"]
+    row = rows(answer)["internet"]
+    assert "release-assets.githubusercontent.com" in row["text"]
+    assert row["fix"].startswith("Allow this site in the firewall")
+    host.answers = set()
+    assert rows(ic.check("ollama"))["internet"]["fix"].startswith(
+        "Give the server internet access, allow these sites")
 
 
 def test_with_a_proxy_only_the_proxy_has_to_answer(host):

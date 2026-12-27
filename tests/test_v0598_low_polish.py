@@ -95,10 +95,15 @@ def test_drawer_failure_is_shown_in_the_error_colour():
 
 
 def test_lifecycle_buttons_wrap_on_narrow_viewport():
-    assert run_page("return t.$('button[data-act=\"down\"]').parent.className",
-                    cards=[card()]).startswith("row-actions")
-    rule = re.search(r"\.row-actions \{([^}]*)\}", page()).group(1)
-    assert "flex-wrap: wrap" in rule
+    """They are in the menu "More", and below each other in the card itself
+    on a phone."""
+    assert run_page("return !!t.$('button[data-act=\"down\"]').closest('.more-menu')",
+                    cards=[card()])
+    assert re.search(r"\.row-actions \{([^}]*)\}", page()).group(1).count(
+        "flex-wrap: wrap")
+    phone = page().split("@media (max-width: 760px)")[1]
+    assert "flex-wrap: wrap" in re.search(
+        r"\.more-menu, \.more-menu \.apart \{([^}]*)\}", phone).group(1)
 
 
 def test_refresh_interfaces_keeps_the_table_while_loading():

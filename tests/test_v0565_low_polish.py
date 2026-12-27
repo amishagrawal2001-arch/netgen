@@ -83,7 +83,7 @@ def test_iface_table_wrapped_in_overflow_div():
     css = page()
     assert ".scroll { overflow-x: auto; }" in css
     phone = css[css.index("@media (max-width: 760px)"):]
-    assert "table.stack thead { display: none; }" in phone
+    assert "table.stack thead, table.stack colgroup { display: none; }" in phone
 
 
 def test_every_pill_says_its_state_in_words():
