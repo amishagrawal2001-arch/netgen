@@ -627,7 +627,7 @@ the IOMMU GRUB cmdline. Reboot if prompted.</p>
 
 <table>
 <tr><th>Component</th><th>Minimum</th></tr>
-<tr><td>Server OS</td><td>Ubuntu 22.04 / 24.04</td></tr>
+<tr><td>Server OS</td><td>Ubuntu 22.04 / 24.04 / 26.04</td></tr>
 <tr><td>Server disk</td><td>4 GB</td></tr>
 <tr><td>Server RAM</td><td>4 GB (8 GB recommended)</td></tr>
 <tr><td>Server NIC</td><td>Any with DPDK PMD. NVIDIA/Mellanox: no bind,

@@ -81,7 +81,7 @@ def test_a_good_server_passes(mod, ready):
 def test_what_is_in_the_way_is_named(ready):
     ready.os = ("debian", "12")
     assert ready.check() == (2, "Unsupported OS: this server runs debian 12. "
-                                "netgen needs Ubuntu 22.04 or Ubuntu 24.04.")
+                                "netgen needs Ubuntu 22.04, 24.04 or 26.04.")
     ready.os = ("ubuntu", "24.04")
     ready.free = 0.4
     code, reason = ready.check()
