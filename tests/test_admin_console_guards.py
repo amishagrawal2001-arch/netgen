@@ -973,6 +973,19 @@ def test_a_refused_package_does_not_stay(server):
     assert packages(server) == []
 
 
+def test_a_package_that_was_cut_off_or_damaged(server):
+    """pip would find out after it removed the version that runs."""
+    whole = wheel().getvalue()
+    at = whole.index(b"ostg-trafficgen")
+    for data in (whole[:-30], whole[:at] + b"X" + whole[at + 1:]):
+        r = server.client.post("/api/admin/upgrade_wheel", data={
+            "wheel": (io.BytesIO(data), "ostg_trafficgen-1-py3-none-any.whl")})
+        assert r.status_code == 400
+        assert "not a complete netgen package" in r.get_json()["error"]
+        assert r.get_json()["error"].endswith("Download it again.")
+    assert packages(server) == [] and server.host.commands == []
+
+
 # ---- the first moments of an upgrade ----
 
 @pytest.fixture
@@ -1014,6 +1027,25 @@ def test_the_result_of_an_upgrade_is_reported_at_once(server, upgrade):
         log.write("[INFO] netgen-server upgrade complete.\n")
     answer = upgrade_log(server)
     assert (answer["running"], answer["return_code"]) == (False, 0)
+
+
+@pytest.mark.parametrize("line, code, reason", [
+    ("[INFO] NETGEN-RESULT upgrade=failed  reason=No space left.", 1, "No space left."),
+    ("[INFO] NETGEN-RESULT upgrade=ok  reason=DPDK was not updated.", 0, "DPDK was not updated."),
+    ("[INFO] NETGEN-RESULT upgrade=ok  reason=", 0, ""),
+    ("", 1, ""),       # a netgen-upgrade from before
+])
+def test_an_upgrade_gives_its_reason(server, upgrade, line, code, reason):
+    upload(server)
+    log = server.srv._ADMIN_UPGRADE_STATE["log_path"]
+    with open(log, "a") as f:
+        f.write(line + "\n")
+    assert upgrade_log(server)["reason"] == ""       # it still runs
+    upgrade.code = 0
+    with open(log, "a") as f:
+        f.write("[ERROR] x\n" if code else "[INFO] netgen-server upgrade complete.\n")
+    answer = upgrade_log(server)
+    assert (answer["return_code"], answer["reason"]) == (code, reason)
 
 
 def finish(server, upgrade):
@@ -1107,7 +1139,15 @@ def test_upload_from_the_page_asks_before_it_stops_streams(server):
                   form={"force": "true"}).status_code == 200
 
 
-def test_upload_from_the_desktop_client_works_as_before(server):
+def test_a_client_that_can_ask_its_user_is_told_what_runs(server):
+    server.streams.rows = [{"stream_id": "a"}]
+    r = upload(server, form={"ask": "1"})
+    assert (r.status_code, r.get_json()["can_force"]) == (409, True)
+    assert packages(server) == []
+    assert upload(server, form={"force": "1"}).status_code == 200
+
+
+def test_upload_from_an_older_client_works_as_before(server):
     server.streams.rows = [{"stream_id": "a"}]
     r = upload(server)
     assert r.status_code == 200 and r.get_json()["ok"] is True

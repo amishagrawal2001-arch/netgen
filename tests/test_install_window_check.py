@@ -670,6 +670,12 @@ def test_versions():
     assert sp.version_in_name("/x/netgen-server-0.5.428-linux-x86_64 (1).tar.gz") == "0.5.428"
     assert sp.version_in_name("/x/ostg_trafficgen-0.5.427-py3-none-any.whl") == "0.5.427"
     assert sp.version_in_name("/x/whatever.whl") == "" == sp.version_in_name("")
+    older = sp.is_older
+    assert older("0.5.99", "0.5.428") and older("0.5.428rc1", "0.5.428") and older("0.5.427", "0.5.428rc1")
+    assert not any((older("0.5.428", "0.5.428rc1"), older("0.5.428", "0.5.428"), older("", "0.5.428"),
+                    older("0.5.428", "unknown"), older("0.6", "0.6.0")))
+    trial = _state(version="0.5.428rc1")
+    assert sp.make_plan(trial, RELEASE, False).kind == sp.UPGRADE
 
 
 # ─────────────────────────────────────────────────────── logging in

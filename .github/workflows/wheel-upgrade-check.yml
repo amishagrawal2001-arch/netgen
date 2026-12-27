@@ -1,0 +1,146 @@
+# A trial on machines that are new for every run. Not part of a release.
+name: wheel-upgrade-check
+on:
+  push:
+    branches: ['claude/wheel-upgrade-check']
+permissions:
+  contents: read
+  actions: read
+env:
+  GH_TOKEN: ${{ github.token }}
+  F: .github/fresh_install
+jobs:
+  wheels:
+    name: Test wheels
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: bash $F/wheels.sh "$HOME/w"
+      - uses: actions/upload-artifact@v4
+        with: {name: wheels, path: ~/w, retention-days: 7}
+  every:
+    name: Every way, ubuntu-24.04
+    needs: wheels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - uses: actions/download-artifact@v4
+        with: {name: wheels, path: ~/w}
+      - name: A new server with the published 0.5.429
+        run: |
+          gh release download v0.5.429 --repo ${{ github.repository }} -p 'netgen-server-*' -D "$HOME/pkg"
+          bash $F/prepare.sh docker; sudo modprobe vrf || { sudo apt-get -qq update; sudo apt-get -qq install -y linux-modules-extra-$(uname -r) | tail -1; sudo modprobe vrf; }
+          python $F/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out expect="Server installed" | tail -25
+          echo 'pid() { systemctl show netgen-server -p MainPID --value; }; W() { ls $HOME/w/$1/*.whl; }; A="python -u $F/after.py"; U="python -u $F/upgrade.py"' > "$HOME/env"
+      - name: A device and traffic, then the upgrade in the client's window
+        run: |
+          . $HOME/env; python $F/other.py device; python $F/other.py stream; sudo docker ps -q > before; P=$(pid)
+          $U $(W good) out expect="The server runs netgen 0.5.430rc1 now." && $A $(W good) version=0.5.430rc1 devices=1 newpid=$P marker=0
+          sudo docker ps; sudo docker ps -q | diff before - && echo "the same container"
+      - name: The same version number, while traffic runs
+        run: |
+          . $HOME/env; python $F/other.py stream; P=$(pid)
+          $U $(W again) out yes="Stop it and upgrade" ask="stops 1 running stream" expect="The server runs netgen 0.5.430rc1 now." && $A $(W again) version=0.5.430rc1 devices=1 newpid=$P marker=1
+        if: always()
+      - name: A version that does not start
+        run: |
+          . $HOME/env; $U $(W crash) out expect="the trial says no||(v0.5.430rc1) is back and runs" && $A - version=0.5.430rc1 devices=1 marker=1
+        if: always()
+      - name: A damaged file
+        run: |
+          . $HOME/env; mkdir -p cut; head -c 3000000 $(W needs) > cut/$(basename $(W needs)); P=$(pid)
+          $U cut/*.whl out expect="not a complete netgen package" && $A - version=0.5.430rc1 samepid=$P marker=1; sudo python3 -c "print()" ; sudo /opt/netgen-server/bin/netgen-upgrade cut/*.whl && exit 1; $A - version=0.5.430rc1 samepid=$P marker=1
+        if: always()
+      - name: Another package is needed, without internet
+        run: |
+          . $HOME/env; P=$(pid); echo "127.0.0.1 pypi.org files.pythonhosted.org" | sudo tee -a /etc/hosts
+          $U $(W needs) out expect="also needs cowsay==6.1||can't reach the internet||Nothing was changed" && $A - version=0.5.430rc1 samepid=$P marker=1; sudo sed -i '/pypi.org/d' /etc/hosts
+        if: always()
+      - name: The same with internet
+        run: |
+          . $HOME/env; P=$(pid); $U $(W needs) out expect="The server runs netgen 0.5.432rc1 now." && $A $(W needs) version=0.5.432rc1 has=cowsay newpid=$P devices=1
+        if: always()
+      - name: Back to an older version
+        run: |
+          . $HOME/env; $U $(W good) out yes="Install it anyway" ask="has the older version 0.5.430rc1" expect="The server runs netgen 0.5.430rc1 now." && $A $(W good) version=0.5.430rc1 devices=1
+        if: always()
+      - name: Cut off in the middle, then once more by hand
+        run: |
+          . $HOME/env; sudo /opt/netgen-server/bin/netgen-upgrade $(W needs) > cut.log 2>&1 & 
+          for i in $(seq 600); do grep -q "Successfully installed" cut.log && break; sleep 0.1; done; sudo pkill -9 -f bin/netgen-upgrade; sleep 1; tail -4 cut.log; sudo ls /opt/netgen-server
+          . $HOME/env; sudo /opt/netgen-server/bin/netgen-upgrade $(W good) && $A $(W good) version=0.5.430rc1 devices=1 marker=0
+        if: always()
+      - name: The way of the admin console
+        run: |
+          . $HOME/env; P=$(pid); python -u $F/other.py api $(W again) && $A $(W again) version=0.5.430rc1 devices=1 marker=1 newpid=$P
+        if: always()
+      - name: Over SSH
+        run: |
+          . $HOME/env; P=$(pid); python -u $F/other.py ssh $(W good) "$HOME/key" && $A $(W good) version=0.5.430rc1 devices=1 marker=0 newpid=$P
+        if: always()
+      - run: sudo journalctl -u netgen-server -o cat | grep -iE "error|traceback" | sort | uniq -c | sort -rn | head -20; sudo grep -c . /var/log/netgen-upgrade.log; sudo grep RESULT /var/log/netgen-upgrade.log; sudo docker ps
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: every, path: out, retention-days: 7}
+  dpdk:
+    name: With DPDK and the client 0.5.429, ubuntu-22.04
+    needs: wheels
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - uses: actions/download-artifact@v4
+        with: {name: wheels, path: ~/w}
+      - run: |
+          gh release download v0.5.429 --repo ${{ github.repository }} -p 'netgen-server-*' -D "$HOME/pkg"; bash $F/prepare.sh docker
+          git fetch -q --depth 1 origin tag v0.5.429; mkdir "$HOME/old"; git archive v0.5.429 | tar x -C "$HOME/old"
+          echo 'pid() { systemctl show netgen-server -p MainPID --value; }; W() { ls $HOME/w/$1/*.whl; }; A="python -u $F/after.py"; U="python -u $F/upgrade.py"' > "$HOME/env"
+      - name: A new server with the published 0.5.429 and DPDK
+        run: python $F/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out dpdk minutes=45 expect="Server installed" | tail -25
+      - name: The upgrade in the window of the old client
+        run: |
+          . $HOME/env; P=$(pid); H=$PWD; (cd $HOME/old && python -u $H/$F/upgrade.py $(W good) $H/out expect="Server has restarted") && $A $(W good) version=0.5.430rc1 newpid=$P dpdk=1
+      - name: New sources for the DPDK programs
+        run: |
+          . $HOME/env; P=$(pid); md5sum /usr/local/bin/*_worker; $U $(W dpdk) out expect="The server runs netgen 0.5.433rc1 now." && $A $(W dpdk) version=0.5.433rc1 newpid=$P dpdk=1; ls -l /usr/local/bin/tx_worker | grep "$(date +'%b %e %H')" || ls -l --full-time /usr/local/bin
+        if: always()
+      - name: A version that does not start gives the DPDK programs back
+        run: |
+          . $HOME/env; md5sum /usr/local/bin/*_worker > w1; $U $(W crash) out expect="is back and runs" && $A - version=0.5.433rc1 dpdk=1; md5sum -c w1
+        if: always()
+      - run: sudo grep -E "RESULT|DPDK" /var/log/netgen-upgrade.log | tail -40
+        if: always()
+  new:
+    name: This version's package, ubuntu-26.04
+    needs: wheels
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - uses: actions/download-artifact@v4
+        with: {name: wheels, path: ~/w}
+      - run: |
+          R=${{ github.repository }}; ID=$(gh run list --repo $R --workflow build-server-tarball --commit $GITHUB_SHA --limit 1 --json databaseId --jq '.[0].databaseId')
+          until [ "$(gh run view $ID --repo $R --json status --jq .status)" = completed ]; do sleep 5; done
+          gh run download $ID --repo $R -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l $HOME/pkg; bash $F/prepare.sh docker
+          sudo modprobe vrf || { sudo apt-get -qq update; sudo apt-get -qq install -y linux-modules-extra-$(uname -r) | tail -1; sudo modprobe vrf; }
+          echo "localhost $(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)" >> $HOME/.ssh/known_hosts || { mkdir -p $HOME/.ssh; echo "localhost $(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)" >> $HOME/.ssh/known_hosts; }
+          echo 'pid() { systemctl show netgen-server -p MainPID --value; }; W() { ls $HOME/w/$1/*.whl; }; A="python -u $F/after.py"; U="python -u $F/upgrade.py"' > "$HOME/env"
+          python $F/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out expect="Server installed" | tail -25
+      - name: The upgrade in the client's window
+        run: . $HOME/env; P=$(pid); python $F/other.py device; $U $(W good) out expect="The server runs netgen 0.5.430rc1 now." && $A $(W good) version=0.5.430rc1 devices=1 newpid=$P
+      - name: BGP, OSPF and IS-IS after the upgrade
+        run: OTHERS=1 python -u $F/works.py protocols 22; python -u $F/works.py scapy 22
+      - name: A version that does not start
+        run: . $HOME/env; $U $(W crash) out expect="the trial says no||is back and runs" && $A - version=0.5.430rc1 devices=1
+        if: always()

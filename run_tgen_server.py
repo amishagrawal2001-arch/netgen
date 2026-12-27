@@ -24478,6 +24478,10 @@ def _ensure_netgen_upgrade_script_deployed():
     refreshed script. So the first v0.5.49+ deployment still
     sees the noisy --force-reinstall behaviour; subsequent ones
     are clean.
+
+    netgen-install and netgen-uninstall are kept up to date the same
+    way: the first also adds DPDK later (--dpdk-only), and an old one
+    went on doing that the way of the version that was installed first.
     """
     import hashlib
     dst = "/opt/netgen-server/bin/netgen-upgrade"
@@ -24488,79 +24492,84 @@ def _ensure_netgen_upgrade_script_deployed():
             f"missing; not a tarball install — skipping"
         )
         return
-    # Read the wheel-bundled copy via importlib.resources. This
-    # works whether netgen runs from the installed wheel or from
-    # a dev checkout, because either way `resources.tarball` is a
-    # discoverable package.
-    try:
+    folder, start_line_of = os.path.dirname(dst), b""
+    for script in ("netgen-upgrade", "netgen-install", "netgen-uninstall"):
+        dst = os.path.join(folder, script)
+        # Read the wheel-bundled copy via importlib.resources. This
+        # works whether netgen runs from the installed wheel or from
+        # a dev checkout, because either way `resources.tarball` is a
+        # discoverable package.
         try:
-            # py3.9+: importlib.resources.files()
-            from importlib.resources import files as _ir_files
-            bundled_bytes = (
-                _ir_files("resources.tarball")
-                .joinpath("netgen-upgrade")
-                .read_bytes()
-            )
-        except Exception:
-            # Fallback for older python or odd packaging.
-            import pkgutil
-            bundled_bytes = pkgutil.get_data(
-                "resources.tarball", "netgen-upgrade"
-            )
-            if bundled_bytes is None:
-                raise RuntimeError("pkgutil.get_data returned None")
-    except Exception as e:
-        logging.warning(
-            f"[NETGEN-UPGRADE SELFHEAL] couldn't read bundled "
-            f"copy: {e} — skipping self-heal"
-        )
-        return
-    existing_bytes = b""
-    if os.path.isfile(dst):
-        try:
-            with open(dst, "rb") as f:
-                existing_bytes = f.read()
+            try:
+                # py3.9+: importlib.resources.files()
+                from importlib.resources import files as _ir_files
+                bundled_bytes = (
+                    _ir_files("resources.tarball")
+                    .joinpath(script)
+                    .read_bytes()
+                )
+            except Exception:
+                # Fallback for older python or odd packaging.
+                import pkgutil
+                bundled_bytes = pkgutil.get_data(
+                    "resources.tarball", script
+                )
+                if bundled_bytes is None:
+                    raise RuntimeError("pkgutil.get_data returned None")
         except Exception as e:
             logging.warning(
-                f"[NETGEN-UPGRADE SELFHEAL] couldn't read {dst}: "
-                f"{e} — will try to replace"
+                f"[NETGEN-UPGRADE SELFHEAL] couldn't read bundled "
+                f"copy: {e} — skipping self-heal"
             )
-    # v0.5.428: keep the tarball's sh/Python shim (bundled Python) when
-    # the installed copy has it; see _keep_tarball_shim.
-    bundled_bytes = _keep_tarball_shim(bundled_bytes, existing_bytes)
-    bundled_sha = hashlib.sha256(bundled_bytes).hexdigest()
-    existing_sha = hashlib.sha256(existing_bytes).hexdigest()
-    if existing_sha == bundled_sha:
-        logging.debug(
-            f"[NETGEN-UPGRADE SELFHEAL] {dst} already in sync "
-            f"(sha {bundled_sha[:8]})"
-        )
-        return
-    # Out of date — back up and replace.
-    try:
-        if existing_bytes:
-            backup_path = f"{dst}.bak.{existing_sha[:8]}"
-            if not os.path.exists(backup_path):
-                with open(backup_path, "wb") as f:
-                    f.write(existing_bytes)
-                logging.info(
-                    f"[NETGEN-UPGRADE SELFHEAL] backed up old "
-                    f"version to {backup_path}"
+            continue
+        existing_bytes = b""
+        if os.path.isfile(dst):
+            try:
+                with open(dst, "rb") as f:
+                    existing_bytes = f.read()
+            except Exception as e:
+                logging.warning(
+                    f"[NETGEN-UPGRADE SELFHEAL] couldn't read {dst}: "
+                    f"{e} — will try to replace"
                 )
-        # Atomic write: write to temp then rename.
-        tmp = f"{dst}.new"
-        with open(tmp, "wb") as f:
-            f.write(bundled_bytes)
-        os.chmod(tmp, 0o755)
-        os.replace(tmp, dst)
-        logging.info(
-            f"[NETGEN-UPGRADE SELFHEAL] updated {dst} "
-            f"(old sha {existing_sha[:8]} → new sha {bundled_sha[:8]})"
-        )
-    except Exception as e:
-        logging.warning(
-            f"[NETGEN-UPGRADE SELFHEAL] couldn't write {dst}: {e}"
-        )
+        # v0.5.428: keep the tarball's sh/Python shim (bundled Python) when
+        # the installed copy has it; see _keep_tarball_shim.
+        bundled_bytes = _keep_tarball_shim(
+            bundled_bytes, existing_bytes or start_line_of)
+        start_line_of = start_line_of or bundled_bytes
+        bundled_sha = hashlib.sha256(bundled_bytes).hexdigest()
+        existing_sha = hashlib.sha256(existing_bytes).hexdigest()
+        if existing_sha == bundled_sha:
+            logging.debug(
+                f"[NETGEN-UPGRADE SELFHEAL] {dst} already in sync "
+                f"(sha {bundled_sha[:8]})"
+            )
+            continue
+        # Out of date — back up and replace.
+        try:
+            if existing_bytes:
+                backup_path = f"{dst}.bak.{existing_sha[:8]}"
+                if not os.path.exists(backup_path):
+                    with open(backup_path, "wb") as f:
+                        f.write(existing_bytes)
+                    logging.info(
+                        f"[NETGEN-UPGRADE SELFHEAL] backed up old "
+                        f"version to {backup_path}"
+                    )
+            # Atomic write: write to temp then rename.
+            tmp = f"{dst}.new"
+            with open(tmp, "wb") as f:
+                f.write(bundled_bytes)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, dst)
+            logging.info(
+                f"[NETGEN-UPGRADE SELFHEAL] updated {dst} "
+                f"(old sha {existing_sha[:8]} → new sha {bundled_sha[:8]})"
+            )
+        except Exception as e:
+            logging.warning(
+                f"[NETGEN-UPGRADE SELFHEAL] couldn't write {dst}: {e}"
+            )
 
 
 def _ensure_dpdk_bind_script_current():
@@ -27530,7 +27539,9 @@ def api_admin_upgrade_wheel():
         "upgrade", options, work,
         "shows no new status until the server is back"
         if work["devices"] == 1 else
-        "show no new status until the server is back")
+        "show no new status until the server is back",
+        # "ask": this caller shows the refusal and can send force.
+        every_caller=(request.form.get("ask") or "").lower() in ("1", "true"))
     if refused:
         return refused
 
@@ -27587,6 +27598,9 @@ def api_admin_upgrade_wheel():
     try:
         import zipfile as _zipfile
         with _zipfile.ZipFile(wheel_path) as _zf:
+            _damaged = _zf.testzip()
+            if _damaged:
+                raise ValueError(f"{_damaged} is damaged")
             _metadata = None
             for _name in _zf.namelist():
                 if _name.endswith(".dist-info/METADATA"):
@@ -27615,7 +27629,8 @@ def api_admin_upgrade_wheel():
             pass
         return jsonify({
             "ok": False,
-            "error": f"Wheel content validation failed: {_ze}",
+            "error": f"This file is not a complete netgen package ({_ze}). "
+                     f"Download it again.",
         }), 400
 
     import hashlib as _hashlib
@@ -27858,6 +27873,13 @@ def _watch_upgrade():
     threading.Thread(target=watch, name="upgrade-watch", daemon=True).start()
 
 
+def _upgrade_reason(log):
+    """What netgen-upgrade says in its last line: why it failed, or what
+    did not work besides. "" when it says nothing (also: older ones)."""
+    said = re.findall(r"NETGEN-RESULT upgrade=\w+ +reason=(.*)", log)
+    return said[-1].strip() if said else ""
+
+
 @app.route("/api/admin/upgrade_wheel/log", methods=["GET"])
 # v0.5.370 (audit upgrade-wheel-log-viewer-role-elevation): pre-fix
 # this GET was `@require_role("viewer")` because the response body
@@ -27906,6 +27928,7 @@ def api_admin_upgrade_wheel_log():
         "restart_scheduled": bool(
             _ADMIN_UPGRADE_STATE.get("restart_scheduled")
             or not running and return_code == 0),
+        "reason": "" if running else _upgrade_reason(data),
         "log": data,
     })
 
@@ -30215,14 +30238,17 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     // ---------- upgrade ----------
     const wheelVersion = (name) => (String(name || '').match(/^ostg_trafficgen-([0-9][^-]*)-/i) || [])[1] || '';
     function compareVersions(a, b) {
-      const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+      // A release candidate (1.2.3rc1) comes before the release (1.2.3).
+      const parts = (v) => { const m = String(v).match(/^([\d.]*)(.*)$/); return [...m[1].split('.').map(Number), ...Array(6).fill(0)].slice(0, 6).concat(/^[._-]?(dev|a|b|rc)/.test(m[2]) ? -1 : 0); };
+      const x = parts(a), y = parts(b);
       for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
       return 0;
     }
     // Judges an upgrade by the version that runs, not by the lost connection.
     // state: ok | wait (the restart is still to come) | failed. restarted: null when not known.
-    function upgradeVerdict({ code, expected, before, running, installed, restarted }) {
-      if (code != null && code !== 0) return { state: 'failed', text: `The upgrade failed. The server still runs ${running || 'the old version'}. The reason is at the end of the log.` };
+    // reason: the last word of netgen-upgrade, for a failure or for what did not work besides.
+    function upgradeVerdict({ code, expected, before, running, installed, restarted, reason }) {
+      if (code != null && code !== 0) return { state: 'failed', text: reason ? `The upgrade failed. ${reason}` : `The upgrade failed. The server still runs ${running || 'the old version'}. The reason is at the end of the log.` };
       if (!running) return { state: 'wait', text: 'Waiting for the server…', late: 'The upgrade has ended, but the server does not say which version it runs.' };
       const restart = { state: 'wait', text: `${installed || expected} is installed. Waiting for the restart…`, late: `${installed || expected} is installed, but the server has not restarted. Restart netgen.` };
       if (installed && installed !== running) return restart;
@@ -30230,8 +30256,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (expected && running !== expected) return code === 0 ? { state: 'wait', text: 'Waiting for the restart…', late: wrong } : { state: 'failed', text: wrong };
       // The same version again: only a new process shows that the restart is over.
       if (code === 0 && restarted === false) return restart;
-      if (expected && before === expected) return { state: 'ok', text: `Version ${running} was installed again and runs.` };
-      if (expected || code === 0) return { state: 'ok', text: `Upgraded to ${running}.` };
+      const also = code === 0 && reason ? ` But: ${reason}` : '';
+      if (expected && before === expected) return { state: 'ok', text: `Version ${running} was installed again and runs.${also}` };
+      if (expected || code === 0) return { state: 'ok', text: `Upgraded to ${running}.${also}` };
       return { state: 'failed', text: `The upgrade has ended, but its result is not known. The server runs ${running}. Read the end of the log.` };
     }
     async function judgeUpgrade(d, f) {
@@ -30243,7 +30270,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       const v = upgradeVerdict({
         code: d.return_code, expected: mine.expected || wheelVersion(d.wheel_name), before: mine.before,
         running: h.running_version || h.netgen_version, installed: h.netgen_version,
-        restarted: pid && mine.pid ? pid !== mine.pid : null,
+        restarted: pid && mine.pid ? pid !== mine.pid : null, reason: d.reason,
       });
       const waited = Date.now() - f.endedAt;
       // Right after the start the job may not be visible yet, so an early "old version" is no verdict.
@@ -30260,8 +30287,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (!await ask({
         title: to ? `Upgrade netgen${now ? ` from ${now}` : ''} to ${to}?` : `Install ${file.name}?`,
         ok: (n.streams || []).length ? 'Stop traffic and upgrade' : 'Upgrade', danger: true,
-        lines: [!to ? 'The file name does not look like a netgen package.' : step < 0 ? `Careful: ${to} is older than what runs now.` : step === 0 ? 'This is the same version number as what runs now.' : '',
-                ...stopLines(n), `The file has ${sizeMb(file.size / 1048576)}. The server installs it and restarts by itself, which takes 10 to 30 seconds.`],
+        lines: [!to ? 'The file name does not look like a netgen package.' : step < 0 ? `Careful: ${to} is older than what runs now.` : step === 0 ? 'This is the same version number as what runs now. It is installed again.' : '',
+                ...stopLines(n), `The file has ${sizeMb(file.size / 1048576)}. The server installs it and restarts by itself. That takes about a minute, or two when DPDK's programs have to be built again. If the new version does not start, the one that runs now comes back.`],
       })) return;
       setNote('upgrade', `Uploading ${file.name}…`);
       const form = new FormData();

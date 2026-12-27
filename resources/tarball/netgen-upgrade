@@ -1,76 +1,172 @@
 #!/usr/bin/env python3
-"""netgen-upgrade — install a new wheel into the bundled venv.
-
-The wheel-based routine-upgrade path. Operator-stated requirement
-(v0.5.0 design decision):
-
-  tarball = fresh install / major version bump
-  wheel   = routine patch & minor upgrades  ← this script
+"""netgen-upgrade — install a new wheel into the bundled venv + restart.
 
 Usage:
-  sudo netgen-upgrade /path/to/ostg_trafficgen-0.5.1-py3-none-any.whl
+  sudo netgen-upgrade /path/to/ostg_trafficgen-*.whl
+  sudo netgen-upgrade --install-root /opt/netgen-server <wheel>
+  sudo netgen-upgrade --force-reinstall <wheel>   (also installs all other
+                                                   Python packages again;
+                                                   needs internet)
 
-What this script does:
+What it does (in order):
+  1. Look at the wheel and the server: the file must be complete, there
+     must be room on the disk, and nothing else may be installing netgen.
+  2. Continue with the netgen-upgrade of the wheel, if that one differs.
+  3. Keep a copy of the bundled Python packages (names, not contents, so it
+     takes a second and no room).
+  4. Install the wheel. Always, also one with the version number that is
+     here already. Packages that netgen needs and that are missing or too
+     old are fetched first; only that needs internet.
+  5. Check that all files of the wheel are there and that it loads.
+  6. Update netgen's DPDK programs, if this server has DPDK.
+  7. Restart the server and wait until the new version answers.
 
-  1. Verify root.
-  2. Verify the wheel path exists and is readable.
-  3. Detect the install root (parent.parent of this script, just
-     like netgen-install).
-  4. pip install --upgrade --force-reinstall <wheel> INSIDE the
-     bundled venv. --force-reinstall preserves the v0.4.8 lesson:
-     pip must not silently no-op when it thinks the version matches.
-  5. Verify the new version's deps still import (in case the wheel
-     pulled in new mandatory deps the bundled venv doesn't have).
-  6. systemctl restart netgen-server so the new code loads.
-  7. Verify /api/health responds with the expected new version.
+If anything goes wrong, the version before comes back, and the last lines
+say why. The last line is for programs:
+  NETGEN-RESULT upgrade=ok|failed  reason=...
 
-Why this is dramatically simpler than netgen-install:
+netgen's devices, streams and settings stay. The bundled Python itself is
+only replaced by the full server package (.tar.gz).
 
-  - No system pip touched. The bundled venv has its own pip.
-  - No PEP 668 / EXTERNALLY-MANAGED to escape.
-  - No Docker build, no systemd unit changes, no PATH symlinks.
-  - The systemd unit's ExecStart still points at the same path
-    (<install_root>/netgen-venv/bin/ostg-server); pip replacing the
-    underlying script is transparent to systemd.
-
-This script is intentionally KEPT SHORT — most operator upgrades
-should take <30 seconds vs the multi-minute fresh install.
+Why this exists separately from `netgen-install`: small, frequent upgrades
+don't warrant a full re-install. Pip-installing a 5 MB wheel into the
+bundled venv is fast.
 """
 from __future__ import annotations
 
+import email.parser
+import fcntl
+import json
 import logging
 import os
+import re
+import shutil
+import signal
 import subprocess
 import sys
 import time
-import urllib.request
+import types
+import zipfile
 from pathlib import Path
 
 
 SYSTEMD_UNIT_NAME = "netgen-server.service"
-SERVER_PORT = 5050
+SYSTEMD_UNIT_PATH = Path("/etc/systemd/system/netgen-server.service")
+LOG_PATH = Path("/var/log/netgen-upgrade.log")
+LOCK_PATH = Path("/run/netgen-upgrade.lock")
+# The client writes the process number of a running full install there.
+INSTALL_PID_PATH = Path("/var/run/netgen-install.pid")
+# What install_dpdk.sh remembers about the programs that it built.
+STAMP_DIR = Path("/usr/local/share/netgen")
+
+START_LIMIT_S = 90          # for the new version to answer
+RESTARTS_LIMIT = 3          # systemd started it so often again: it won't work
+PIP_LIMIT_S = 1800
+MB = 1024 * 1024
+
+PACKAGE = "Use the full server package instead (netgen-server-*.tar.gz, with " \
+          "Install / Upgrade Server in the client)"
 
 
 logger = logging.getLogger("netgen-upgrade")
 
 
+class UpgradeStopped(Exception):
+    """str(error): one or two plain sentences for the user, with what to do."""
+
+
+# ─────────────────────────────────────────────────── output
+
+
+class _Console(logging.StreamHandler):
+    """The terminal. Over SSH it can go away; the upgrade must go on."""
+
+    def handleError(self, record):
+        if not isinstance(sys.exc_info()[1], OSError):
+            super().handleError(record)
+            return
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        for fd in (1, 2):
+            os.dup2(nowhere, fd)
+        os.close(nowhere)
+
+
 def _setup_logging() -> None:
+    """To the terminal and to LOG_PATH. Started by the server, our output goes
+    into that file already."""
     logger.setLevel(logging.INFO)
-    sh = logging.StreamHandler(sys.stdout)
+    sh = _Console(sys.stdout)
     sh.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
     logger.addHandler(sh)
+    try:
+        if os.path.samestat(os.fstat(sys.stdout.fileno()), os.stat(LOG_PATH)):
+            return
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        fh = logging.FileHandler(LOG_PATH, mode="w")
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(fh)
+    except OSError:
+        pass
 
 
 def _run(cmd: list[str], *, check: bool = True, capture: bool = False,
-         env: dict | None = None) -> subprocess.CompletedProcess:
+         timeout: float | None = 180) -> subprocess.CompletedProcess:
     logger.info(f"$ {' '.join(cmd)}")
-    return subprocess.run(cmd, check=check, capture_output=capture, text=capture, env=env)
+    return subprocess.run(cmd, check=check, capture_output=capture, text=capture,
+                          timeout=timeout)
+
+
+def _run_shown(cmd: list[str], limit_s: float) -> tuple[int, list[str]]:
+    """Run it, show its output line by line and return it. Stopped together
+    with us, and after limit_s."""
+    logger.info(f"$ {' '.join(cmd)}")
+    proc = subprocess.Popen(cmd, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, start_new_session=True)
+    old_alarm = signal.signal(signal.SIGALRM, lambda *_: _kill(proc))
+    signal.alarm(int(limit_s))
+    lines = []
+    try:
+        for raw in proc.stdout:
+            line = raw.decode("utf-8", "replace").rstrip()
+            if line:
+                lines.append(line)
+                logger.info(line)
+        return proc.wait(), lines
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old_alarm)
+        if proc.poll() is None:
+            _kill(proc)
+            proc.wait()
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _in_words(exc: BaseException) -> str:
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"This command did not end within {exc.timeout:g} seconds: {' '.join(map(str, exc.cmd))}."
+    if isinstance(exc, subprocess.CalledProcessError):
+        said = " ".join(str(exc.stderr or exc.stdout or "").split())[-200:]
+        return (f"This command ended with code {exc.returncode}: {' '.join(map(str, exc.cmd))}"
+                + (f" ({said})." if said else "."))
+    if isinstance(exc, OSError) and exc.strerror:
+        return f"{exc.filename or 'A file'}: {exc.strerror}."
+    return f"{type(exc).__name__}: {exc}"
+
+
+# ─────────────────────────────────────────────────── before anything changes
 
 
 def _require_root() -> None:
     if os.geteuid() != 0:
-        logger.error("netgen-upgrade must run as root. Retry with: sudo netgen-upgrade <wheel>")
-        sys.exit(1)
+        raise UpgradeStopped("netgen-upgrade must run as root. Retry with: sudo netgen-upgrade <wheel>")
 
 
 def _resolve_install_root(argv: list[str]) -> Path:
@@ -82,26 +178,162 @@ def _resolve_install_root(argv: list[str]) -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def _verify_new_version(timeout_s: int = 30) -> bool:
-    """Confirm the server came back up post-restart."""
-    url = f"http://localhost:{SERVER_PORT}/api/health"
-    deadline = time.monotonic() + timeout_s
-    logger.info(f"[VERIFY] Waiting for {url}...")
-    while time.monotonic() < deadline:
+def _wheel_path(argv: list[str]) -> Path:
+    rest = list(argv)
+    if "--install-root" in rest:
+        i = rest.index("--install-root")
+        del rest[i:i + 2]
+    names = [a for a in rest if not a.startswith("--")]
+    if not names:
+        raise UpgradeStopped("No wheel was given. Usage: sudo netgen-upgrade <wheel>")
+    wheel = Path(names[0]).resolve()
+    if not wheel.is_file():
+        raise UpgradeStopped(f"There is no file {wheel}.")
+    if wheel.suffix != ".whl":
+        raise UpgradeStopped(f"{wheel.name} is not a wheel: its name must end with .whl.")
+    return wheel
+
+
+class Wheel:
+    """What is in the file."""
+
+    def __init__(self, path: Path):
+        self.path = path
         try:
-            with urllib.request.urlopen(url, timeout=2) as r:
-                body = r.read().decode("utf-8", "replace")
-                if "netgen_version" in body:
-                    logger.info(f"[VERIFY] ✓ Server back up: {body.strip()}")
-                    return True
-        except Exception:
-            pass
-        time.sleep(2)
-    logger.error(
-        f"[VERIFY] Server did not respond on {url} within {timeout_s}s. "
-        f"Check: journalctl -u {SYSTEMD_UNIT_NAME} -n 50 --no-pager"
-    )
-    return False
+            with zipfile.ZipFile(path) as zf:
+                damaged = zf.testzip()
+                info = next((n for n in zf.namelist()
+                             if re.fullmatch(r"[^/]+\.dist-info/METADATA", n)), "")
+                meta = email.parser.HeaderParser().parsestr(
+                    zf.read(info).decode("utf-8", "replace") if info else "")
+                self.size = sum(i.file_size for i in zf.infolist())
+                self.record = zf.read(info.replace("METADATA", "RECORD")).decode() if info else ""
+        except Exception as exc:    # zipfile, zlib and struct each have their own
+            raise UpgradeStopped(f"{path.name} is damaged or not complete ({exc}). "
+                                 f"Download it again.") from None
+        if damaged:
+            raise UpgradeStopped(f"{path.name} is damaged ({damaged}). Download it again.")
+        if re.sub(r"[-_.]+", "-", meta.get("Name", "")).lower() != "ostg-trafficgen":
+            raise UpgradeStopped(f"{path.name} is not a netgen package.")
+        self.version = meta.get("Version", "")
+        self.requires = meta.get_all("Requires-Dist") or []
+        self.requires_python = meta.get("Requires-Python") or ""
+
+    def script(self, name: str) -> bytes:
+        """bin/<name> of this version; b"" when the wheel has none."""
+        with zipfile.ZipFile(self.path) as zf:
+            try:
+                data = zf.read(f"resources/tarball/{name}")
+            except KeyError:
+                return b""
+        return data if data.startswith(b"#!") else b""
+
+
+def _installed_version(venv: Path) -> str:
+    found = sorted(venv.glob("lib/python3*/site-packages/ostg_trafficgen-*.dist-info"))
+    return found[-1].name[len("ostg_trafficgen-"):-len(".dist-info")] if found else ""
+
+
+def _older(a: str, b: str) -> bool:
+    """a is an older version than b, as far as that can be said."""
+    def key(text):
+        numbers, rest = re.fullmatch(r"(\d+(?:\.\d+)*)?(.*)", text, re.S).groups()
+        release = [int(n) for n in (numbers or "0").split(".")]
+        # 0.5.430rc1 comes before 0.5.430
+        return release + [0] * (6 - len(release)), not re.match(r"[._-]?(dev|a|b|rc)", rest)
+    return bool(a and b) and key(a) < key(b)
+
+
+def _only_one():
+    """No second upgrade, and none during a full install. The lock ends with us."""
+    lock = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise UpgradeStopped("Another upgrade of netgen is running on this server. "
+                             "Wait until it has ended.") from None
+    try:
+        pid = INSTALL_PID_PATH.read_text().strip()
+    except OSError:
+        pid = ""
+    if pid.isdigit() and Path(f"/proc/{pid}").exists():
+        raise UpgradeStopped("netgen is being installed on this server right now. "
+                             "Wait until that has ended.")
+    return lock
+
+
+# Runs in the bundled Python, which has pip and with it `packaging`.
+_ASK_VENV = """
+import importlib.metadata as md, json, platform, sys
+from pip._vendor.packaging.requirements import Requirement
+from pip._vendor.packaging.specifiers import SpecifierSet
+want, missing = json.loads(sys.argv[1]), []
+for text in want["requires"]:
+    r = Requirement(text)
+    if r.marker and not r.marker.evaluate({"extra": ""}):
+        continue
+    try:
+        have = md.version(r.name)
+    except md.PackageNotFoundError:
+        have = None
+    if not have or not r.specifier.contains(have, prereleases=True):
+        missing.append(text)
+here = platform.python_version()
+print(json.dumps({"missing": missing, "python": here, "python_fits":
+                  SpecifierSet(want["python"]).contains(here, prereleases=True)}))
+"""
+
+
+def _ask_venv(python: Path, wheel: Wheel) -> dict:
+    """What the wheel needs and the bundled Python doesn't have."""
+    want = json.dumps({"requires": wheel.requires, "python": wheel.requires_python})
+    try:
+        r = subprocess.run([str(python), "-I", "-c", _ASK_VENV, want], cwd="/",
+                           capture_output=True, text=True, timeout=120)
+        return json.loads(r.stdout.splitlines()[-1])
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as exc:
+        said = (locals().get("r") and r.stderr.strip().splitlines() or [_in_words(exc)])[-1]
+        raise UpgradeStopped(f"The Python that belongs to netgen does not work here ({said}). "
+                             f"{PACKAGE}.") from None
+
+
+def _load_installer(wheel: Wheel | None, root: Path) -> types.ModuleType | None:
+    """netgen-install as a module: a wheel upgrade ends like a full install,
+    so it uses the same steps. None when there is no version of it that
+    knows us."""
+    path = root / "bin" / "netgen-install"
+    try:
+        source = (wheel and wheel.script("netgen-install")) or path.read_bytes()
+        mod = types.ModuleType("netgen_install")
+        mod.__file__ = str(path)
+        exec(compile(source, str(path), "exec"), mod.__dict__)
+        mod.logger.handlers = logger.handlers
+        mod.logger.setLevel(logging.INFO)
+        return mod if hasattr(mod, "_update_dpdk_programs") else None
+    except Exception as exc:
+        logger.info(f"[STARTUP] {path} can't be used: {exc}")
+        return None
+
+
+def _check_room(root: Path, wheel: Wheel, fetches: bool) -> None:
+    need = 2 * wheel.size + (400 if fetches else 50) * MB
+    free = shutil.disk_usage(root).free
+    if free < need:
+        raise UpgradeStopped(f"The disk of this server is almost full: {free // MB} MB are free in "
+                             f"{root}, and the upgrade needs {need // MB} MB. Free some space, "
+                             f"then try again.")
+
+
+def _check_program(root: Path, installer) -> None:
+    """The server that runs must be the one that we are going to change."""
+    pid = _main_pid()
+    program = installer._program_of(pid) if pid else None
+    if program and root not in program.parents:
+        raise UpgradeStopped(f"The netgen server that runs here is not the one in {root}, but uses "
+                             f"{program}. A wheel upgrade would not reach it. {PACKAGE}.")
+
+
+# ─────────────────────────────────────────────────── the netgen-upgrade of the wheel
 
 
 def _keep_tarball_shim(new_bytes, current_bytes):
@@ -140,84 +372,227 @@ def _keep_tarball_shim(new_bytes, current_bytes):
     return b"\n".join((cur[0], cur[1], new[1][3:], new[2]))
 
 
-def _maybe_self_update_and_reexec(wheel: Path, argv: list[str]) -> None:
-    """If the wheel's bundled netgen-upgrade differs from this
-    running script, overwrite this script with the bundled copy
-    and re-exec so the new logic takes effect immediately.
+def _maybe_self_update_and_reexec(wheel: Wheel, argv: list[str]) -> None:
+    """Put the netgen-upgrade of the wheel in our place and start it.
 
-    Re-exec passes ``--no-self-update`` to prevent infinite
-    self-update loops in the unlikely case the wheel's copy
-    still differs after a write (it shouldn't).
-    """
-    import zipfile
-
+    v0.5.103: without this, the fixes in a new netgen-upgrade only took
+    effect with the upgrade after the next one. Best-effort: if it can't be
+    replaced, this version does the job."""
     self_path = Path(__file__).resolve()
-    try:
-        with zipfile.ZipFile(str(wheel)) as zf:
-            # The wheel bundles netgen-upgrade at
-            # resources/tarball/netgen-upgrade (pyproject.toml
-            # package-data declaration).
-            wheel_names = [
-                n for n in zf.namelist()
-                if n.endswith("/resources/tarball/netgen-upgrade")
-                or n.endswith("resources/tarball/netgen-upgrade")
-            ]
-            if not wheel_names:
-                logger.info(
-                    "[SELF-UPDATE] wheel doesn't bundle "
-                    "netgen-upgrade; running with current version"
-                )
-                return
-            new_bytes = zf.read(wheel_names[0])
-    except Exception as exc:
-        logger.warning(
-            f"[SELF-UPDATE] could not read netgen-upgrade from "
-            f"wheel: {exc}. Running with current version."
-        )
+    new_bytes = wheel.script("netgen-upgrade")
+    if not new_bytes:
+        logger.info("[SELF-UPDATE] The wheel has no netgen-upgrade; going on with this one")
         return
-
     try:
         current_bytes = self_path.read_bytes()
-    except Exception as exc:
-        logger.warning(
-            f"[SELF-UPDATE] could not read self at {self_path}: "
-            f"{exc}. Running with current version."
-        )
+        # v0.5.428: keep the tarball's sh/Python shim so the re-exec (and
+        # every later upgrade) runs under the bundled Python, not whatever
+        # python3 is on PATH.
+        new_bytes = _keep_tarball_shim(new_bytes, current_bytes)
+        if new_bytes == current_bytes:
+            logger.info("[SELF-UPDATE] ✓ This is the netgen-upgrade of the wheel")
+            return
+        _write(self_path, new_bytes, 0o755)
+    except OSError as exc:
+        logger.warning(f"[SELF-UPDATE] {_in_words(exc)} Going on with this netgen-upgrade.")
         return
-
-    # v0.5.428: keep the tarball's sh/Python shim so the re-exec (and
-    # every later upgrade) runs under the bundled Python, not whatever
-    # python3 is on PATH.
-    new_bytes = _keep_tarball_shim(new_bytes, current_bytes)
-
-    if new_bytes == current_bytes:
-        logger.info(
-            "[SELF-UPDATE] ✓ wheel's netgen-upgrade matches "
-            "running version; no self-update needed"
-        )
-        return
-
-    logger.info(
-        f"[SELF-UPDATE] wheel's netgen-upgrade differs from "
-        f"{self_path}; updating and re-executing"
-    )
-    try:
-        # Atomic-ish: write to .new, rename over.
-        new_path = self_path.with_suffix(".new")
-        new_path.write_bytes(new_bytes)
-        new_path.chmod(0o755)
-        new_path.replace(self_path)
-    except Exception as exc:
-        logger.warning(
-            f"[SELF-UPDATE] write failed: {exc}. Running with "
-            f"current (stale) version."
-        )
-        return
-
-    # Re-exec with --no-self-update so we don't recurse.
     new_argv = [str(self_path)] + argv + ["--no-self-update"]
-    logger.info(f"[SELF-UPDATE] re-exec: {' '.join(new_argv)}")
+    logger.info(f"[SELF-UPDATE] Going on with the netgen-upgrade of the wheel: {' '.join(new_argv)}")
     os.execv(str(self_path), new_argv)
+
+
+# ─────────────────────────────────────────────────── the version before
+
+
+def _write(path: Path, data: bytes, mode: int) -> None:
+    """A new file in its place, so that nobody finds half of it, and a
+    program that runs keeps its own."""
+    new = path.with_name(path.name + ".new")
+    new.write_bytes(data)
+    new.chmod(mode)
+    new.replace(path)
+
+
+def _second_name(src: str, dst: str) -> None:
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+class Before:
+    """What is changed, as it was: the bundled packages in netgen-venv.before,
+    and single files in memory. pip never writes into a file that is there but
+    makes a new one, so second names of the files are enough of a copy."""
+
+    def __init__(self, root: Path):
+        self.venv = root / "netgen-venv"
+        self.copy = root / "netgen-venv.before"
+        self.pid = _main_pid()
+        self.version = _installed_version(self.venv)
+        self.files: dict[Path, tuple[bytes, int] | None] = {}
+        self.kept = False
+
+    def repair(self) -> None:
+        """An upgrade that was cut off (power, kill) left its copy behind."""
+        for name in ("netgen-venv.before.new", "netgen-venv.failed"):
+            shutil.rmtree(self.venv.with_name(name), ignore_errors=True)
+        if not self.copy.is_dir():
+            return
+        if self.venv.is_dir() and not _load_fault(self.venv / "bin" / "python"):
+            shutil.rmtree(self.copy, ignore_errors=True)
+            return
+        logger.warning("[BACK] An earlier upgrade was cut off: putting the version before it back")
+        self._swap()
+        self.version = _installed_version(self.venv)
+
+    def keep(self) -> None:
+        new = self.copy.with_name(self.copy.name + ".new")
+        shutil.copytree(self.venv, new, symlinks=True, copy_function=_second_name)
+        new.rename(self.copy)
+        self.kept = True
+
+    def keep_file(self, path: Path) -> None:
+        try:
+            self.files[path] = (path.read_bytes(), path.stat().st_mode & 0o777)
+        except FileNotFoundError:
+            self.files[path] = None
+
+    def _swap(self) -> None:
+        failed = self.venv.with_name("netgen-venv.failed")
+        shutil.rmtree(failed, ignore_errors=True)
+        if self.venv.exists():
+            self.venv.rename(failed)
+        try:
+            self.copy.rename(self.venv)
+        except OSError:
+            failed.rename(self.venv)
+            raise
+        shutil.rmtree(failed, ignore_errors=True)
+
+    def put_back(self, installer) -> str:
+        """Returns what became of it, as a sentence for the user."""
+        name = f"The version before (v{self.version})" if self.version else "The version before"
+        logger.info(f"[BACK] {name} gets its place again")
+        try:
+            if self.kept:
+                self._swap()
+            for path, was in self.files.items():
+                if was is None:
+                    path.unlink(missing_ok=True)
+                elif not path.exists() or path.read_bytes() != was[0]:
+                    _write(path, *was)
+            if self.pid and _main_pid() == self.pid and installer._ask_server("/api/health"):
+                return f"Nothing was changed: the server goes on with v{self.version}."
+            _run(["systemctl", "daemon-reload"], check=False)
+            _run(["systemctl", "restart", SYSTEMD_UNIT_NAME], check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.error(f"[BACK] {_in_words(exc)}")
+            return f"{name} could not be put back completely: {_in_words(exc)}"
+        if not installer._verify_running(START_LIMIT_S):
+            return f"{name} was put back, but it does not start either. {_LOG_HINT}"
+        return f"{name} is back and runs, with its devices and settings."
+
+    def forget(self) -> None:
+        shutil.rmtree(self.copy, ignore_errors=True)
+
+
+_LOG_HINT = "(Its log, on the server: journalctl -u netgen-server)"
+
+
+# ─────────────────────────────────────────────────── the new version
+
+
+def _pip(python: Path, *args: str) -> tuple[int, list[str]]:
+    return _run_shown([str(python), "-m", "pip", "install", "--disable-pip-version-check",
+                       "--no-input", "--no-cache-dir", "--progress-bar", "off", *args], PIP_LIMIT_S)
+
+
+def _pip_fault(lines: list[str]) -> str:
+    """Why pip failed: one sentence."""
+    text = "\n".join(lines)
+    if "No space left on device" in text:
+        return "The disk of this server is full."
+    if re.search(r"NameResolutionError|name resolution|Name or service not known|ConnectTimeout|"
+                 r"Failed to establish a new connection|Network is unreachable|ProxyError|"
+                 r"ReadTimeout|Connection to \S+ timed out", text):
+        return "This server can't reach the internet."
+    errors = [line[len("ERROR: "):] for line in lines if line.startswith("ERROR: ")]
+    said = (errors or lines or ["pip gave no reason"])[-1]
+    return f"pip says: {said[:300].rstrip('.')}."
+
+
+def _fetch_missing(python: Path, missing: list[str]) -> None:
+    """Packages that this version of netgen needs and that are not here."""
+    names = ", ".join(re.split(r"\s*;", text)[0].strip() for text in missing)
+    logger.info(f"[INSTALL] This version also needs: {names}. Fetching it from the internet...")
+    code, lines = _pip(python, "--retries", "2", "--timeout", "15", "--upgrade", *missing)
+    if code:
+        raise UpgradeStopped(f"This version of netgen also needs {names}, and that could not be "
+                             f"installed. {_pip_fault(lines)} {PACKAGE}: it brings everything along.")
+
+
+def _install(python: Path, wheel: Wheel, everything: bool) -> None:
+    """v0.5.45: --upgrade alone keeps the ~65 other packages that fit (an
+    upgrade took them all out and put them back in). But it also skips a wheel
+    with the version number that is here, and says nothing. So: this one
+    package, always, and no other."""
+    if everything:
+        code, lines = _pip(python, "--force-reinstall", str(wheel.path))
+    else:
+        code, lines = _pip(python, "--force-reinstall", "--no-deps", "--no-index", str(wheel.path))
+    if code:
+        raise UpgradeStopped(f"The new version could not be installed. {_pip_fault(lines)}")
+
+
+# Runs in the bundled Python. RECORD holds the checksum of each file.
+_CHECK_FILES = """
+import base64, csv, hashlib, importlib.metadata as md, io, sys
+dists = [d for d in md.distributions(path=[p for p in sys.path if p.endswith("site-packages")])
+         if (d.metadata["Name"] or "").lower().replace("_", "-") == "ostg-trafficgen"]
+if len(dists) != 1:
+    sys.exit(f"{len(dists)} versions of netgen are installed at once")
+if dists[0].version != sys.argv[1]:
+    sys.exit(f"version {dists[0].version} is there")
+for name, digest, _ in csv.reader(io.StringIO(sys.stdin.read())):
+    if not digest or ".data/" in name:
+        continue
+    kind, _, want = digest.partition("=")
+    try:
+        with open(dists[0].locate_file(name), "rb") as fh:
+            have = hashlib.new(kind, fh.read()).digest()
+    except OSError:
+        sys.exit(f"{name} is missing")
+    if base64.urlsafe_b64encode(have).rstrip(b"=").decode() != want:
+        sys.exit(f"{name} is another one")
+"""
+
+
+def _check_files(python: Path, wheel: Wheel) -> None:
+    r = subprocess.run([str(python), "-I", "-c", _CHECK_FILES, wheel.version], cwd="/",
+                       input=wheel.record, capture_output=True, text=True, timeout=300)
+    if r.returncode:
+        said = (r.stderr.strip().splitlines() or ["no reason"])[-1]
+        raise UpgradeStopped(f"The new version was not installed completely: {said}.")
+    logger.info(f"[VERIFY] ✓ All files of {wheel.version} are in place")
+
+
+def _load_fault(python: Path) -> str:
+    """Why the server's program does not load; "" when it does. In "/", where
+    the server runs, and with -I: the folder that somebody starts us in can
+    hold files of the same names."""
+    try:
+        r = subprocess.run([str(python), "-I", "-c",
+                            "import flask, scapy.all, requests, psutil, run_tgen_server"],
+                           cwd="/", capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _in_words(exc)
+    if r.returncode == 0:
+        return ""
+    lines = (r.stderr or r.stdout).strip().splitlines() or [f"code {r.returncode}"]
+    for line in lines[-20:]:
+        logger.info(f"  | {line}")
+    return lines[-1][:300]
 
 
 RLIMITS_DROPIN_PATH = Path(
@@ -240,293 +615,94 @@ LimitNPROC=infinity
 def _ensure_rlimits_dropin() -> None:
     """Idempotently install /etc/systemd/system/netgen-server.service.d/
     10-netgen-rlimits.conf with the Mellanox-required rlimits."""
-    parent = RLIMITS_DROPIN_PATH.parent
     try:
-        parent.mkdir(parents=True, exist_ok=True)
-    except Exception as exc:
-        logger.warning(
-            f"[RLIMITS] could not create {parent}: {exc}. "
-            f"Manually drop in LimitMEMLOCK=infinity if Mellanox "
-            f"mlx5 PMD fails with 'Cannot allocate memory'."
-        )
-        return
-
-    # Idempotent: only write if content differs.
-    if RLIMITS_DROPIN_PATH.exists():
-        try:
-            if RLIMITS_DROPIN_PATH.read_text() == RLIMITS_DROPIN_CONTENT:
-                logger.info(
-                    f"[RLIMITS] ✓ {RLIMITS_DROPIN_PATH} already current"
-                )
-                return
-        except Exception:
-            pass  # fall through to overwrite
-
-    try:
+        RLIMITS_DROPIN_PATH.parent.mkdir(parents=True, exist_ok=True)
+        if RLIMITS_DROPIN_PATH.exists() and RLIMITS_DROPIN_PATH.read_text() == RLIMITS_DROPIN_CONTENT:
+            return
         RLIMITS_DROPIN_PATH.write_text(RLIMITS_DROPIN_CONTENT)
-        # daemon-reload is implicit in the systemctl restart that
-        # follows, but be explicit so the rlimits are picked up
-        # even if a subsequent change races the restart.
-        _run(["systemctl", "daemon-reload"], check=False)
-        logger.info(
-            f"[RLIMITS] ✓ Wrote {RLIMITS_DROPIN_PATH}"
-            f" (Mellanox mlx5 PMD MEMLOCK fix)"
-        )
+        logger.info(f"[RLIMITS] ✓ Wrote {RLIMITS_DROPIN_PATH} (Mellanox mlx5 PMD MEMLOCK fix)")
+    except OSError as exc:
+        logger.warning(f"[RLIMITS] {_in_words(exc)} DPDK on NVIDIA/Mellanox cards may fail "
+                       f"with 'Cannot allocate memory'.")
+
+
+def _update_unit(root: Path, installer, before: Before) -> None:
+    """The service file of this version, unless somebody changed the one that
+    is here: then it stays."""
+    old_installer = _load_installer(None, root)
+    write = getattr(old_installer, "_unit_text", None)
+    try:
+        here, new = SYSTEMD_UNIT_PATH.read_text(), installer._unit_text(root)
+    except OSError as exc:
+        logger.info(f"[SYSTEMD] {_in_words(exc)}")
+        return
+    if here == new:
+        return
+    if not write or here != write(root):
+        logger.info(f"[SYSTEMD] {SYSTEMD_UNIT_PATH} is not the one that netgen wrote. It stays as it is.")
+        return
+    before.keep_file(SYSTEMD_UNIT_PATH)
+    _write(SYSTEMD_UNIT_PATH, new.encode(), 0o644)
+    logger.info(f"[SYSTEMD] ✓ Updated {SYSTEMD_UNIT_PATH}")
+
+
+def _update_dpdk(root: Path, installer, before: Before) -> str:
+    """netgen's own DPDK programs must fit the version: an old tx_worker
+    doesn't know new options. Not a reason to stop: without them, netgen sends
+    with Scapy. Returns a note for the user."""
+    if not installer.TX_WORKER_BIN.exists():
+        logger.info("[DPDK] This server has no DPDK: nothing to update")
+        return ""
+    for name in ("tx_worker", "rx_worker"):
+        before.keep_file(installer.TX_WORKER_BIN.with_name(name))
+        before.keep_file(STAMP_DIR / f"{name}.source")
+    logger.info("[DPDK] Updating netgen's programs for DPDK...")
+    try:
+        state, reason = installer._update_dpdk_programs(root)
     except Exception as exc:
-        logger.warning(
-            f"[RLIMITS] could not write {RLIMITS_DROPIN_PATH}: "
-            f"{exc}. Manually drop in LimitMEMLOCK=infinity if "
-            f"Mellanox mlx5 PMD fails."
-        )
+        state, reason = "failed", _in_words(exc)
+    if state == "ok":
+        return ""
+    logger.warning(f"[DPDK] {reason}")
+    return f"DPDK is not up to date: {reason}"
 
 
-def _dpdk_build_env() -> dict:
-    """The environment to build tx_worker and rx_worker with: netgen's own DPDK
-    (install_dpdk.sh puts it there beside somebody else's) goes before the one
-    of the server. The programs keep the folder of its libraries, as when
-    install_dpdk.sh builds them."""
-    env = dict(os.environ)
-    own = f"/opt/netgen-dpdk/lib/{os.uname().machine}-linux-gnu/pkgconfig"
-    env["PKG_CONFIG_PATH"] = ":".join(filter(None, [own, env.get("PKG_CONFIG_PATH")]))
+def _main_pid() -> int:
+    return int(_service("MainPID") or 0)
+
+
+def _service(name: str) -> str:
     try:
-        libdir = subprocess.run(["pkg-config", "--variable=libdir", "libdpdk"], env=env,
-                                capture_output=True, text=True).stdout.strip()
-    except OSError:
-        libdir = ""
-    if libdir:
-        env["LDFLAGS"] = f"-Wl,--disable-new-dtags,-rpath,{libdir}"
-    return env
+        out = subprocess.run(["systemctl", "show", SYSTEMD_UNIT_NAME, "-p", name, "--value"],
+                             capture_output=True, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out if out.isdigit() else ""
 
 
-def _rebuild_tx_worker(install_root: Path, venv_py: Path) -> None:
-    """Rebuild tx_worker.c against the locally-installed DPDK.
-
-    Calls into install_dpdk.sh's dpdk_tx_worker.sh helper if
-    available, otherwise falls back to a direct meson invoke.
-    On success installs the freshly-built binary to
-    /usr/local/bin/tx_worker (the canonical resolver path —
-    see utils/dpdk_tx_worker.py:_resolve_tx_worker_bin).
-    """
-    # Find the wheel-extracted tx_worker source. After pip
-    # install the resources/ tree is under
-    # <venv>/lib/python3.X/site-packages/resources/dpdk/tx_worker.
-    #
-    # v0.5.101 bug (fixed here in v0.5.102): we imported
-    # `resources.dpdk.tx_worker` as a Python package, but it's
-    # not — the tx_worker subdir has no __init__.py, it's a data
-    # subdir under the `resources.dpdk` package. The import
-    # raised ModuleNotFoundError, _rebuild_tx_worker silently
-    # returned, and srv06's binary stayed stale. Operator hit
-    # `unrecognized option '--tx-cores'` on every stream launch
-    # post-v0.5.101-upgrade.
-    #
-    # Fix: locate the `resources.dpdk` package directory (which
-    # IS importable), then join the `tx_worker` subdir and
-    # sanity-check tx_worker.c + meson.build are present.
-    try:
-        rc = subprocess.run(
-            [str(venv_py), "-c",
-             "import resources.dpdk, os; "
-             "print(os.path.dirname(resources.dpdk.__file__))"],
-            capture_output=True, text=True, timeout=10,
-        )
-        if rc.returncode != 0 or not rc.stdout.strip():
-            logger.warning(
-                "[TX_WORKER] could not locate resources.dpdk package "
-                "in the venv; skipping rebuild. If DPDK streams fail "
-                "with 'unrecognized option' errors, re-run "
-                "install_dpdk.sh manually."
-            )
-            return
-        src_dir = Path(rc.stdout.strip()) / "tx_worker"
-        if not (src_dir / "tx_worker.c").exists():
-            logger.warning(
-                f"[TX_WORKER] {src_dir}/tx_worker.c not found — the "
-                f"wheel may not have shipped the source. Skipping "
-                f"rebuild. Re-run install_dpdk.sh from a fresh "
-                f"tarball install to recover."
-            )
-            return
-        if not (src_dir / "meson.build").exists():
-            logger.warning(
-                f"[TX_WORKER] {src_dir}/meson.build not found; "
-                f"skipping rebuild. Re-run install_dpdk.sh manually."
-            )
-            return
-        logger.info(f"[TX_WORKER] source located at {src_dir}")
-    except Exception as exc:
-        logger.warning(
-            f"[TX_WORKER] source lookup failed: {exc}; skipping rebuild"
-        )
-        return
-
-    # Build deps check — if libdpdk-dev / meson / ninja isn't
-    # there, skip with a clear message rather than erroring out
-    # the upgrade.
-    #
-    # v0.5.370 (audit netgen-upgrade-which-false-positive):
-    # pre-fix used `subprocess.run(["which", tool])`, but the
-    # `which` binary is not guaranteed on minimal Ubuntu images
-    # (it's from the `debianutils` package but stripped from
-    # some cloud/container images). When `/usr/bin/which` is
-    # missing, subprocess.run raises FileNotFoundError, but the
-    # code caught nothing — it fell into "returncode != 0" via
-    # exception, wrongly flagging meson/ninja/pkg-config as
-    # missing → skips tx_worker rebuild → operator gets stale
-    # binary reproducing exactly the v0.5.102 bug this rebuild
-    # was designed to prevent. Fix: use `shutil.which()` which
-    # is pure Python, always available, and returns None on
-    # missing rather than raising.
-    import shutil
-    missing = []
-    for tool in ("meson", "ninja"):
-        if shutil.which(tool) is None:
-            missing.append(tool)
-    try:
-        _pkgcfg_rc = subprocess.run(
-            ["pkg-config", "--exists", "libdpdk"],
-            capture_output=True, env=_dpdk_build_env(),
-        ).returncode
-    except FileNotFoundError:
-        # pkg-config itself missing — same failure mode as above,
-        # explicit catch instead of implicit.
-        _pkgcfg_rc = 1
-        missing.append("pkg-config (binary)")
-    if _pkgcfg_rc != 0 and "pkg-config (binary)" not in missing:
-        missing.append("libdpdk-dev (pkg-config)")
-    if missing:
-        logger.warning(
-            f"[TX_WORKER] build deps missing: {', '.join(missing)}. "
-            f"Skipping tx_worker rebuild — the binary at "
-            f"/usr/local/bin/tx_worker may be stale. Run "
-            f"`sudo bash {src_dir.parent}/install_dpdk.sh` "
-            f"to install build deps + rebuild."
-        )
-        return
-
-    build_dir = src_dir / "build"
-    try:
-        # Wipe stale build dir; meson setup is fast.
-        if build_dir.exists():
-            subprocess.run(
-                ["rm", "-rf", str(build_dir)],
-                check=True, timeout=10,
-            )
-        _run(["meson", "setup", str(build_dir), str(src_dir)],
-             check=True, env=_dpdk_build_env())
-        _run(["meson", "compile", "-C", str(build_dir)], check=True)
-    except subprocess.CalledProcessError as exc:
-        logger.warning(
-            f"[TX_WORKER] rebuild failed: {exc}. "
-            f"Binary at /usr/local/bin/tx_worker may be stale; "
-            f"DPDK streams could fail. Re-run install_dpdk.sh "
-            f"to recover."
-        )
-        return
-
-    built = build_dir / "tx_worker"
-    if not built.exists():
-        logger.warning(
-            f"[TX_WORKER] meson reported success but {built} is "
-            f"missing. Skipping install."
-        )
-        return
-
-    try:
-        _run(["install", "-m755", str(built), "/usr/local/bin/tx_worker"],
-             check=True)
-        logger.info(
-            "[TX_WORKER] ✓ Rebuilt and installed to /usr/local/bin/tx_worker"
-        )
-    except subprocess.CalledProcessError as exc:
-        logger.warning(
-            f"[TX_WORKER] install to /usr/local/bin/ failed: {exc}. "
-            f"The freshly-built binary is at {built}; you can copy "
-            f"it manually."
-        )
+def _start_new_version(installer, wheel: Wheel, old_pid: int) -> None:
+    """Restart the server and wait until the new version answers. Any answer
+    was enough before, also one of the old server."""
+    since = time.time()
+    for cmd in (["systemctl", "daemon-reload"], ["systemctl", "reset-failed", SYSTEMD_UNIT_NAME],
+                ["systemctl", "restart", SYSTEMD_UNIT_NAME]):
+        _run(cmd, check=False)
+    logger.info(f"[VERIFY] Waiting until netgen {wheel.version} answers (up to {START_LIMIT_S} seconds)...")
+    deadline, running = time.monotonic() + START_LIMIT_S, ""
+    while time.monotonic() < deadline and int(_service("NRestarts") or 0) < RESTARTS_LIMIT:
+        health = installer._ask_server("/api/health", timeout_s=5)
+        if health:
+            running = str(health.get("running_version") or health.get("netgen_version") or "")
+            if running == wheel.version and _main_pid() not in (0, old_pid):
+                logger.info(f"[VERIFY] ✓ netgen {running} runs")
+                return
+        time.sleep(1)
+    if running and running != wheel.version:
+        raise UpgradeStopped(f"After the restart the server still runs v{running}.")
+    raise UpgradeStopped(installer._why_not_running(since))
 
 
-def _rebuild_rx_worker(install_root: Path, venv_py: Path) -> None:
-    """Rebuild rx_worker.c against the locally-installed DPDK.
-
-    v0.5.105 — RX-side DPDK worker for line-rate accurate capture.
-    Mirrors _rebuild_tx_worker exactly. The same prereqs and skip
-    conditions apply; we don't double up on the meson/ninja/libdpdk
-    checks since if tx rebuild ran, the deps are there.
-
-    Best-effort: missing source dir = wheel didn't ship rx_worker
-    (pre-v0.5.105 wheels). Skip + warn; no DPDK RX feature, falls
-    back to Scapy RX automatically.
-    """
-    try:
-        rc = subprocess.run(
-            [str(venv_py), "-c",
-             "import resources.dpdk, os; "
-             "print(os.path.dirname(resources.dpdk.__file__))"],
-            capture_output=True, text=True, timeout=10,
-        )
-        if rc.returncode != 0 or not rc.stdout.strip():
-            logger.info(
-                "[RX_WORKER] could not locate resources.dpdk package; "
-                "skipping rebuild (Scapy RX still works)."
-            )
-            return
-        src_dir = Path(rc.stdout.strip()) / "rx_worker"
-        if not (src_dir / "rx_worker.c").exists():
-            logger.info(
-                f"[RX_WORKER] {src_dir}/rx_worker.c not present "
-                f"(wheel predates v0.5.105). Skipping; DPDK RX "
-                f"unavailable until a v0.5.105+ wheel is installed."
-            )
-            return
-        if not (src_dir / "meson.build").exists():
-            logger.warning(
-                f"[RX_WORKER] {src_dir}/meson.build missing; skipping."
-            )
-            return
-        logger.info(f"[RX_WORKER] source located at {src_dir}")
-    except Exception as exc:
-        logger.warning(
-            f"[RX_WORKER] source lookup failed: {exc}; skipping rebuild"
-        )
-        return
-
-    build_dir = src_dir / "build"
-    try:
-        if build_dir.exists():
-            subprocess.run(
-                ["rm", "-rf", str(build_dir)],
-                check=True, timeout=10,
-            )
-        _run(["meson", "setup", str(build_dir), str(src_dir)],
-             check=True, env=_dpdk_build_env())
-        _run(["meson", "compile", "-C", str(build_dir)], check=True)
-    except subprocess.CalledProcessError as exc:
-        logger.warning(
-            f"[RX_WORKER] rebuild failed: {exc}. DPDK RX feature "
-            f"unavailable; Scapy RX still works."
-        )
-        return
-
-    built = build_dir / "rx_worker"
-    if not built.exists():
-        logger.warning(
-            f"[RX_WORKER] meson reported success but {built} is "
-            f"missing. Skipping install."
-        )
-        return
-
-    try:
-        _run(["install", "-m755", str(built), "/usr/local/bin/rx_worker"],
-             check=True)
-        logger.info(
-            "[RX_WORKER] ✓ Rebuilt and installed to /usr/local/bin/rx_worker"
-        )
-    except subprocess.CalledProcessError as exc:
-        logger.warning(
-            f"[RX_WORKER] install to /usr/local/bin/ failed: {exc}. "
-            f"The freshly-built binary is at {built}."
-        )
+# ─────────────────────────────────────────────────── main
 
 
 def _help_text() -> str:
@@ -544,175 +720,107 @@ def _help_text() -> str:
     return doc
 
 
-def main() -> int:
-    _setup_logging()
+def _upgrade(argv: list[str]) -> str:
+    """Returns a note for the user, "" as a rule."""
     _require_root()
+    wheel = Wheel(_wheel_path(argv))
+    root = _resolve_install_root(argv)
+    venv, python = root / "netgen-venv", root / "netgen-venv" / "bin" / "python"
+    if not venv.is_dir() and not (root / "netgen-venv.before").is_dir():
+        raise UpgradeStopped(f"There is no netgen server in {root}. {PACKAGE}.")
+    logger.info(f"[STARTUP] Install root: {root}")
+    logger.info(f"[STARTUP] Wheel:        {wheel.path} (version {wheel.version})")
+    lock = _only_one()      # noqa: F841 (held until we end)
 
+    old = _installed_version(venv)
+    # An older version would do its own upgrade with fewer checks than we do.
+    goes_back = _older(wheel.version, old)
+    if "--no-self-update" not in argv and not (goes_back and _load_installer(None, root)):
+        _maybe_self_update_and_reexec(wheel, argv)
+    installer = _load_installer(wheel, root)
+    if installer is None:
+        raise UpgradeStopped(f"{root}/bin/netgen-install is missing or too old. {PACKAGE}.")
+
+    before = Before(root)
+    before.repair()
+    _check_program(root, installer)
+    needs = _ask_venv(python, wheel)
+    if not needs["python_fits"]:
+        raise UpgradeStopped(f"netgen {wheel.version} needs Python {wheel.requires_python}, and this "
+                             f"server's netgen has {needs['python']}. {PACKAGE}: it brings its own Python.")
+    everything = "--force-reinstall" in argv
+    _check_room(root, wheel, bool(needs["missing"]) or everything)
+    if old:
+        logger.info(f"[STARTUP] Here is {old}. " + (
+            "It is newer than the wheel." if goes_back else
+            "The wheel has the same version number: it is installed again."
+            if old == wheel.version else ""))
+
+    try:
+        before.keep()
+        if needs["missing"] and not everything:
+            _fetch_missing(python, needs["missing"])
+        _install(python, wheel, everything)
+        _check_files(python, wheel)
+        fault = _load_fault(python)
+        if fault:
+            raise UpgradeStopped(f"The new version does not work on this server: {fault.rstrip('.')}.")
+        logger.info("[VERIFY] ✓ The new version loads")
+        _ensure_rlimits_dropin()
+        _update_unit(root, installer, before)
+        note = _update_dpdk(root, installer, before)
+        _start_new_version(installer, wheel, before.pid)
+    except BaseException as exc:
+        # A server that worked must not stay down because of its successor.
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)
+        if isinstance(exc, UpgradeStopped):
+            reason = str(exc)
+        elif isinstance(exc, Exception):
+            logger.exception(f"The upgrade stopped: {exc}")
+            reason = _in_words(exc)
+        else:
+            reason = "The upgrade was stopped."
+        raise UpgradeStopped(f"{reason} {before.put_back(installer)}") from None
+
+    before.forget()
+    try:
+        _write(root / "VERSION", f"{wheel.version}\n".encode(), 0o644)
+    except OSError as exc:
+        logger.info(f"[VERIFY] {_in_words(exc)}")
+    return note
+
+
+def main() -> int:
     argv = sys.argv[1:]
     if not argv or argv[0] in ("-h", "--help"):
         print(_help_text())
         return 0
-
-    # First non-flag arg is the wheel path.
-    wheel_path: str | None = None
-    for a in argv:
-        if a.startswith("--"):
-            continue
-        wheel_path = a
-        break
-    if not wheel_path:
-        logger.error("No wheel path supplied. Usage: netgen-upgrade <wheel>")
-        return 1
-    wheel = Path(wheel_path).resolve()
-    if not wheel.exists() or not wheel.is_file():
-        logger.error(f"Wheel not found or not a file: {wheel}")
-        return 1
-    if not wheel.suffix == ".whl":
-        logger.error(f"Not a wheel file (expected .whl extension): {wheel}")
-        return 1
-
-    install_root = _resolve_install_root(argv)
-    venv_pip = install_root / "netgen-venv" / "bin" / "pip"
-    venv_py = install_root / "netgen-venv" / "bin" / "python"
-    if not venv_pip.exists():
-        logger.error(
-            f"Bundled venv pip not found at {venv_pip}. Is this a "
-            f"v0.5.0 tarball install? Pre-v0.5.0 installs (system "
-            f"pip) should use the legacy upgrade flow."
-        )
-        return 1
-
-    logger.info(f"[STARTUP] Install root: {install_root}")
-    logger.info(f"[STARTUP] Wheel:        {wheel}")
-
-    # v0.5.103: self-update from the wheel BEFORE running the
-    # main install logic.
-    #
-    # Operator-bite caught on srv06 (Jun 11 2026): v0.5.101 had
-    # a broken _rebuild_tx_worker (silent ModuleNotFoundError).
-    # v0.5.102 fixed it. But operators upgrading v0.5.101 →
-    # v0.5.102 saw the binary stay stale anyway — because the
-    # OLD (v0.5.101) netgen-upgrade ran the upgrade, and the
-    # v0.5.49 self-heal that copies the new netgen-upgrade from
-    # the wheel onto /opt/netgen-server/bin/ only fires at
-    # server startup, AFTER the upgrade is already done.
-    # Result: new logic doesn't take effect until the NEXT
-    # upgrade.
-    #
-    # Fix: read the wheel's own copy of netgen-upgrade. If it
-    # differs from us (this running script), overwrite ourselves
-    # and re-exec with the same argv. The wheel's logic runs on
-    # the FIRST upgrade attempt, not the second.
-    if not any(a == "--no-self-update" for a in argv):
-        _maybe_self_update_and_reexec(wheel, argv)
-
-    # v0.5.45: dropped --force-reinstall in favour of --upgrade.
-    # Pre-fix, every wheel upgrade uninstalled + reinstalled all
-    # 67 transitive deps — the operator saw a 100+ line log of
-    # `Successfully uninstalled X-Y.Z` followed by
-    # `Successfully installed X-Y.Z` for ~65 packages that DIDN'T
-    # change version. Just wasted time + disk churn + log noise.
-    #
-    # Real operator complaint (Jun 8 2026, v0.5.43 → v0.5.44):
-    # "seems when upgrading the new version it uninstalls first
-    #  then installs again.. pls check if this is necessary?"
-    #
-    # Actual changed-version packages on that upgrade: 2 of 67
-    # (ostg-trafficgen + Flask-Cors).
-    #
-    # `pip install --upgrade <wheel>` with the default
-    # `--upgrade-strategy=only-if-needed` does the right thing:
-    # only touches packages whose installed version doesn't
-    # satisfy the new constraint. Untouched deps keep their
-    # existing site-packages entries.
-    #
-    # Why --force-reinstall was there originally (v0.4.8):
-    # if an operator REBUILT a wheel with the same version
-    # number (typical lab-dev workflow), pip would no-op because
-    # the installed version matched. The fix made every install
-    # re-fetch + replace. But operator-shipped upgrades always
-    # bump the version, so the lab-dev case doesn't apply.
-    #
-    # For the rare "I rebuilt a same-version wheel" case the
-    # operator can pass --force-reinstall as an explicit flag:
-    #   sudo netgen-upgrade --force-reinstall my-rebuilt.whl
-    force_reinstall = "--force-reinstall" in argv
-    pip_cmd = [str(venv_pip), "install", "--no-cache-dir"]
-    if force_reinstall:
-        pip_cmd.append("--force-reinstall")
-        logger.info("[INSTALL] --force-reinstall requested via CLI")
-    else:
-        pip_cmd.append("--upgrade")
-    pip_cmd.append(str(wheel))
+    _setup_logging()
+    # So that a stop still puts the version before back.
+    old_term = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    # Started by hand over SSH, a dropped connection is no reason to stop halfway.
+    old_hangup = signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
-        _run(pip_cmd, check=True)
-    except subprocess.CalledProcessError as exc:
-        logger.error(f"pip install failed: {exc}")
-        return 2
-
-    # Post-install verify (mirrors v0.4.8 install_ostg sanity check):
-    # core deps must still be importable from the venv. New wheels
-    # SHOULDN'T introduce missing deps (we'd have caught that in
-    # CI) but the check is cheap insurance.
-    try:
-        _run(
-            [str(venv_py), "-c",
-             "import flask, scapy.all, requests, psutil, run_tgen_server"],
-            check=True, capture=True,
-        )
-        logger.info("[VERIFY] ✓ Imports still work post-upgrade")
-    except subprocess.CalledProcessError as exc:
-        logger.error(
-            f"Post-upgrade import check failed:\n{exc.stderr or exc.stdout}"
-        )
-        logger.error(
-            "The wheel installed but the venv is now broken. Roll "
-            "back by reinstalling the previous wheel, or do a full "
-            "tarball reinstall."
-        )
-        return 3
-
-    # Operator-bite caught on srv06 (Jun 11 2026): the new
-    # wheel's launcher (utils/dpdk_tx_worker.py) passes flags
-    # like `--tx-cores N` that may not exist in the tx_worker
-    # binary at /usr/local/bin/tx_worker, which was built when
-    # the PREVIOUS wheel installed via install_dpdk.sh Step 6.
-    # Result: every DPDK stream launch errors with
-    #   /usr/local/bin/tx_worker: unrecognized option '--tx-cores'
-    # AND every stream falls back to Scapy at ~10x slower.
-    #
-    # Rebuild tx_worker from the wheel-shipped source so the
-    # binary always matches the launcher. Best-effort: if the
-    # build deps aren't present (libdpdk-dev missing) we WARN
-    # and continue; the launcher can still run Scapy streams.
-    _rebuild_tx_worker(install_root, venv_py)
-    # v0.5.105: rebuild rx_worker too — symmetric companion that
-    # enables line-rate accurate RX counting without going through
-    # the kernel netdev (which overflows at 24M+ pps; see srv06).
-    _rebuild_rx_worker(install_root, venv_py)
-
-    # v0.5.102: drop in the Mellanox rlimits conf for already-
-    # installed servers. v0.5.101 added LimitMEMLOCK=infinity
-    # etc. to the netgen-install systemd unit template, but
-    # netgen-upgrade only does pip install — it never rewrites
-    # /etc/systemd/system/netgen-server.service. Operators
-    # upgrading from <v0.5.101 wheels would never pick up the
-    # Mellanox fix and hit the same mlx5dv_dr_create_domain
-    # failure that motivated v0.5.101. A drop-in conf is safer
-    # than rewriting the unit (preserves operator customizations
-    # of the main file) and idempotent (re-running creates
-    # identical content).
-    _ensure_rlimits_dropin()
-
-    # Restart the unit so the new code is loaded.
-    _run(["systemctl", "restart", SYSTEMD_UNIT_NAME], check=True)
-
-    if _verify_new_version():
-        logger.info("=" * 60)
-        logger.info("netgen-server upgrade complete.")
-        logger.info("=" * 60)
-        return 0
-    return 1
+        note = _upgrade(argv)
+    except UpgradeStopped as exc:
+        reason = " ".join(str(exc).split())
+        logger.error(reason)
+        logger.info(f"NETGEN-RESULT upgrade=failed  reason={reason}")
+        return 1
+    except Exception as exc:
+        logger.exception(f"The upgrade stopped: {exc}")
+        logger.info(f"NETGEN-RESULT upgrade=failed  reason={' '.join(_in_words(exc).split())}")
+        return 1
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
+        signal.signal(signal.SIGHUP, old_hangup)
+    logger.info("=" * 60)
+    # The server and the client of older versions look for this line.
+    logger.info("netgen-server upgrade complete.")
+    logger.info("=" * 60)
+    logger.info(f"NETGEN-RESULT upgrade=ok  reason={' '.join(note.split())}")
+    return 0
 
 
 if __name__ == "__main__":

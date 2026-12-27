@@ -251,6 +251,17 @@ def parse_results(text: str) -> Results:
                    server == "ok", "" if server == "ok" else why)
 
 
+def upgrade_reason(text: str) -> str:
+    """The last word of netgen-upgrade: why it failed, or what did not work
+    besides. "" when it says nothing, as the older ones do."""
+    said = ""
+    for raw in (text or "").splitlines():
+        m = _RESULT_RX.search(clean(raw).strip())
+        if m and m.group(1) == "upgrade":
+            said = " ".join((m.group(3) or "").split())
+    return said
+
+
 # How each of the older installer's own lines about DPDK reads. In the
 # order of the installer, so a later line may correct an earlier one.
 _WHEEL_LINES = (

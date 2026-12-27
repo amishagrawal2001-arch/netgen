@@ -152,14 +152,25 @@ def test_selfheal_updates_an_old_tarball_install_and_keeps_the_shim(tmp_path):
     bak = dst.parent / f"netgen-upgrade.bak.{hashlib.sha256(old).hexdigest()[:8]}"
     assert bak.read_bytes() == old
     assert os.access(dst, os.X_OK)
-    # It still runs under the bundled Python (non-root: stops at the
-    # root check, after the interpreter started).
+    # It still runs under the bundled Python.
     marker = tmp_path / "bundled-python-ran"
     proc = subprocess.run([str(dst), "--help"], capture_output=True, text=True,
                           timeout=60, env=dict(os.environ, PATH="/usr/bin:/bin"))
     assert marker.exists(), proc.stdout + proc.stderr
-    if os.geteuid() != 0:
-        assert "must run as root" in proc.stdout + proc.stderr
+    assert proc.stdout.startswith("netgen-upgrade — install a new wheel"), proc.stderr
+
+
+def test_selfheal_also_updates_the_other_two_scripts(tmp_path):
+    """The DPDK install (netgen-install --dpdk-only) stayed that of the
+    version that was installed first, however often it was upgraded."""
+    root = _build_tree(tmp_path)
+    install, uninstall = root / "bin/netgen-install", root / "bin/netgen-uninstall"
+    fresh = install.read_bytes(), uninstall.read_bytes()
+    install.write_bytes(fresh[0] + b"# an older release\n")
+    uninstall.unlink()          # gets the start line of the others
+    _server_funcs(root / "bin/netgen-upgrade")["_ensure_netgen_upgrade_script_deployed"]()
+    assert (install.read_bytes(), uninstall.read_bytes()) == fresh
+    assert os.access(install, os.X_OK) and os.access(uninstall, os.X_OK)
 
 
 def test_selfheal_still_copies_verbatim_without_the_shim(tmp_path):
@@ -176,6 +187,9 @@ def _wheel_with(tmp_path: Path, script: bytes) -> Path:
     whl = tmp_path / "ostg_trafficgen-9.9.9-py3-none-any.whl"
     with zipfile.ZipFile(whl, "w") as zf:
         zf.writestr("resources/tarball/netgen-upgrade", script)
+        info = "ostg_trafficgen-9.9.9.dist-info/"
+        zf.writestr(info + "METADATA", "Name: ostg-trafficgen\nVersion: 9.9.9\n")
+        zf.writestr(info + "RECORD", "")
     return whl
 
 
@@ -186,7 +200,8 @@ def test_self_update_noop_when_the_wheel_matches(tmp_path, monkeypatch):
     mod = _load_upgrade(dst)
     calls = []
     monkeypatch.setattr(mod.os, "execv", lambda *a: calls.append(a))
-    mod._maybe_self_update_and_reexec(_wheel_with(tmp_path, BUNDLED.read_bytes()), ["x.whl"])
+    mod._maybe_self_update_and_reexec(
+        mod.Wheel(_wheel_with(tmp_path, BUNDLED.read_bytes())), ["x.whl"])
     assert calls == []
     assert dst.read_bytes() == before
 
@@ -199,7 +214,7 @@ def test_self_update_keeps_the_shim_and_reexecs_through_it(tmp_path, monkeypatch
     mod = _load_upgrade(dst)
     calls = []
     monkeypatch.setattr(mod.os, "execv", lambda *a: calls.append(a))
-    mod._maybe_self_update_and_reexec(_wheel_with(tmp_path, newer), ["x.whl"])
+    mod._maybe_self_update_and_reexec(mod.Wheel(_wheel_with(tmp_path, newer)), ["x.whl"])
     written = dst.read_bytes()
     assert written.split(b"\n")[:2] == shim_head
     compile(written, str(dst), "exec")

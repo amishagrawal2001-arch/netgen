@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""netgen-uninstall — remove the netgen-server install.
+
+  sudo netgen-uninstall          # removes systemd unit + symlinks, KEEPS the install tree
+  sudo netgen-uninstall --purge  # removes EVERYTHING: install tree, FRR Docker image, install log
+
+Both also end what netgen set for the next starts of the server: cards bound
+to DPDK, memory pages set aside, drivers loaded for DPDK.
+
+By default the install tree at /opt/netgen-server/ is left in
+place — `netgen-install` from the same tarball will pick up where
+you left off. --purge wipes it entirely (the operator types this,
+so we don't gate it behind a second confirmation; if they want
+guardrails they can take a snapshot).
+
+Idempotent: rerunning on an already-uninstalled system is fine —
+each step skips quietly if its target is gone.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+SYSTEMD_UNIT_PATH = Path("/etc/systemd/system/netgen-server.service")
+SYSTEMD_UNIT_NAME = "netgen-server.service"
+
+# Binds the cards of DPDK again at every start of the server.
+REBIND_UNIT = "netgen-dpdk-rebind.service"
+DPDK_FILES = (
+    f"/etc/systemd/system/{REBIND_UNIT}",
+    "/usr/local/sbin/netgen-dpdk-rebind",
+    "/etc/netgen/dpdk-interfaces.json",
+    "/etc/sysctl.d/99-netgen-hugepages.conf",
+    "/etc/tmpfiles.d/netgen-hugepages.conf",
+    "/etc/modules-load.d/netgen-dpdk.conf",
+    "/etc/modules-load.d/netgen-vfio.conf",
+)
+
+
+logger = logging.getLogger("netgen-uninstall")
+
+
+def _setup_logging() -> None:
+    logger.setLevel(logging.INFO)
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
+    logger.addHandler(sh)
+
+
+def _run(cmd: list[str], *, check: bool = False) -> subprocess.CompletedProcess:
+    logger.info(f"$ {' '.join(cmd)}")
+    return subprocess.run(cmd, check=check)
+
+
+def _require_root() -> None:
+    if os.geteuid() != 0:
+        logger.error("netgen-uninstall must run as root. Retry with: sudo netgen-uninstall")
+        sys.exit(1)
+
+
+def _read(path: str) -> str:
+    try:
+        return Path(path).read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def _give_dpdk_back() -> list[str]:
+    """Take out what DPDK gets at every start. Returns what stays."""
+    there = [p for p in map(Path, DPDK_FILES) if p.exists()]
+    if any(p.name == REBIND_UNIT for p in there):
+        _run(["systemctl", "disable", REBIND_UNIT])
+    for path in there:
+        try:
+            path.unlink()
+            logger.info(f"[DPDK] ✓ Removed {path}")
+        except OSError as exc:
+            logger.warning(f"[DPDK] Failed to remove {path}: {exc}")
+    if there:
+        _run(["systemctl", "daemon-reload"])
+
+    stays = []
+    if there:
+        stays.append("Cards that DPDK has now, and its memory: Linux gets "
+                     "them back when the server is rebooted.")
+    if re.search(r"^[^#]*(intel_iommu|amd_iommu|iommu)=", _read("/etc/default/grub"), re.M):
+        stays.append("The IOMMU options in /etc/default/grub. If nothing else needs "
+                     "them, take them out and run update-grub.")
+    if re.search(r"^\s*nodev\s+/mnt/huge\s", _read("/etc/fstab"), re.M):
+        stays.append("The line for /mnt/huge in /etc/fstab.")
+    if Path("/usr/local/bin/tx_worker").exists():
+        stays.append("DPDK itself and netgen's programs for it, tx_worker and "
+                     "rx_worker, in /usr/local.")
+    return stays
+
+
+def _resolve_install_root(argv: list[str]) -> Path:
+    if "--install-root" in argv:
+        i = argv.index("--install-root")
+        if i + 1 < len(argv):
+            return Path(argv[i + 1]).resolve()
+    return Path(__file__).resolve().parent.parent
+
+
+def main() -> int:
+    _setup_logging()
+    _require_root()
+
+    argv = sys.argv[1:]
+    purge = "--purge" in argv
+
+    install_root = _resolve_install_root(argv)
+    logger.info(f"[STARTUP] Install root: {install_root}")
+    logger.info(f"[STARTUP] Mode:         {'purge (full removal)' if purge else 'service-only (tree preserved)'}")
+
+    # 1. Stop + disable + remove the systemd unit.
+    if SYSTEMD_UNIT_PATH.exists():
+        _run(["systemctl", "stop", SYSTEMD_UNIT_NAME])
+        _run(["systemctl", "disable", SYSTEMD_UNIT_NAME])
+        SYSTEMD_UNIT_PATH.unlink()
+        logger.info(f"[SYSTEMD] ✓ Removed {SYSTEMD_UNIT_PATH}")
+        _run(["systemctl", "daemon-reload"])
+    else:
+        logger.info(f"[SYSTEMD] {SYSTEMD_UNIT_PATH} not present — skipping")
+
+    stays = _give_dpdk_back()
+
+    # 2. Remove PATH symlinks.
+    for name in ("netgen-install", "netgen-upgrade", "netgen-uninstall"):
+        dst = Path("/usr/local/bin") / name
+        if dst.is_symlink() or dst.exists():
+            try:
+                dst.unlink()
+                logger.info(f"[PATH] ✓ Removed {dst}")
+            except Exception as exc:
+                logger.warning(f"[PATH] Failed to remove {dst}: {exc}")
+
+    # 3. Purge mode: tear down everything else.
+    if purge:
+        # 3a. The bundled FRR Docker image.
+        if shutil.which("docker"):
+            # Both tags: removing only one just untags the image.
+            _run(["docker", "image", "rm", "-f", "netgen-frr:latest", "ostg-frr:latest"])
+            # Best effort; the user might not have built it.
+
+        # 3b. Install logs.
+        for name in ("netgen-install.log", "netgen-install-dpdk.log"):
+            log_path = Path(f"/var/log/{name}")
+            if log_path.exists():
+                try:
+                    log_path.unlink()
+                    logger.info(f"[LOG] ✓ Removed {log_path}")
+                except Exception as exc:
+                    logger.warning(f"[LOG] Failed to remove {log_path}: {exc}")
+
+        # 3c. The install tree itself. Be defensive about /opt/netgen-server
+        # specifically — if the operator passed --install-root pointing at
+        # something dangerous (/, /home, /etc), refuse. Whitelist: the
+        # path must contain "netgen" in its basename.
+        if "netgen" not in install_root.name.lower():
+            logger.error(
+                f"Refusing to recursively delete {install_root} — its "
+                f"basename doesn't contain 'netgen'. If you really mean "
+                f"to purge this path, do it manually."
+            )
+            return 2
+        # The version before (.bak) and data that an installation put aside
+        # (.data-<time>) hold devices and settings too.
+        name = install_root.name
+        for tree in [install_root, *(install_root.with_name(name + end) for end in (".bak", ".new", ".deleting", ".failed")),
+                     *sorted(install_root.parent.glob(f"{name}.data-*"))]:
+            if tree.exists():
+                logger.info(f"[TREE] Removing {tree}...")
+                shutil.rmtree(tree)
+                logger.info(f"[TREE] ✓ Removed {tree}")
+    else:
+        logger.info(
+            f"[TREE] Install tree at {install_root} preserved. "
+            f"Run with --purge to remove it."
+        )
+
+    logger.info("=" * 60)
+    logger.info("netgen-server uninstall complete.")
+    if not purge:
+        logger.info("To remove the install tree + Docker image, re-run:")
+        logger.info("  sudo netgen-uninstall --purge")
+    if stays:
+        logger.info("This stays on the server:")
+        for text in stays:
+            logger.info(f"  - {text}")
+    logger.info("=" * 60)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
