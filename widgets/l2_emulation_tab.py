@@ -3481,6 +3481,10 @@ class L2EmulationTab(QWidget):
         and `stop all` (single body-less request).
         """
         from PyQt5.QtCore import QThread, pyqtSignal
+        from utils.server_errors import request_error_reason, response_reason
+        names = {r["sid"]: f"{str(r['session'].get('protocol') or '').upper()} on "
+                           f"{r['session'].get('iface') or 'its port'}"
+                 for r in self._rows if r["sid"] and r["session"]}
 
         class _L2StopWorker(QThread):
             done = pyqtSignal(int, list)  # (ok_count, errors_list)
@@ -3504,9 +3508,9 @@ class L2EmulationTab(QWidget):
                         if r.status_code == 200:
                             _ok = int((r.json() or {}).get("count", 1))
                         else:
-                            _errs.append(f"HTTP {r.status_code}: {r.text[:200]}")
+                            _errs.append(response_reason(r))
                     except Exception as exc:
-                        _errs.append(f"stop-all: {exc}")
+                        _errs.append(request_error_reason(exc))
                 else:
                     for sid in self._sids:
                         try:
@@ -3515,14 +3519,14 @@ class L2EmulationTab(QWidget):
                                 json={"session_id": sid},
                                 headers=self._headers, timeout=5,
                             )
-                            if r.status_code == 200 and (r.json() or {}).get("stopped"):
+                            # "stopped" is false when it had ended before,
+                            # as with a second click on Stop.
+                            if r.status_code == 200:
                                 _ok += 1
                             else:
-                                _errs.append(
-                                    f"{sid}: HTTP {r.status_code} / {r.text[:120]}"
-                                )
+                                _errs.append(f"{names.get(sid, sid)}: {response_reason(r)}")
                         except Exception as exc:
-                            _errs.append(f"{sid}: {exc}")
+                            _errs.append(f"{names.get(sid, sid)}: {request_error_reason(exc)}")
                 self.done.emit(_ok, _errs)
 
         _w = _L2StopWorker(url, sids, all_flag, self._auth_headers())
@@ -3539,7 +3543,8 @@ class L2EmulationTab(QWidget):
             except (ValueError, AttributeError):
                 pass
             if errors:
-                _msg = f"{ok_count} stopped; {len(errors)} failed:\n" + "\n".join(errors[:6])
+                _msg = "\n".join([f"{len(errors)} could not be stopped"
+                                  + (f", {ok_count} stopped:" if ok_count else ":"), *errors[:6]])
                 if len(errors) > 6:
                     _msg += f"\n… and {len(errors) - 6} more"
                 QMessageBox.warning(self, "Stop L2 sessions", _msg)
