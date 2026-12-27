@@ -37,6 +37,18 @@ say(left=names(d), rows=rows(d.pools_table), deleted=[a[1] for a in asked("DELET
     assert out["deleted"] == [f"/api/bgp/pools/{n}" for n in "acd"]
 
 
+def test_ok_closes_the_window_after_the_last_pool_was_deleted():
+    """It said "No route pools to save" and stayed open."""
+    out = run_client(DIALOG + """
+for _ in "abcde":
+    if d.pools_table.rowCount(): remove(d.pools_table, 7, 0)
+BOXES.clear()
+d.save_both_local_and_database(); pump(.2)
+say(left=names(d), said=[b[1] for b in BOXES], closed=not d.isVisible(), accepted=d.result() == d.Accepted)
+""")
+    assert out["left"] == [] and out["said"] == [] and out["closed"] and out["accepted"]
+
+
 def test_the_same_for_the_ospf_pools():
     out = run_client(DIALOG + """
 from widgets.add_ospf_route_dialog import ManageOspfRoutePoolsDialog

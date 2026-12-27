@@ -138,6 +138,7 @@ class ManageRoutePoolsDialog(QDialog):
         self.server_url = server_url or "http://localhost:5051"
         self.save_worker = None
         self._closed = False
+        self._deleted = False       # a pool, in this window
         self.finished.connect(lambda _result: setattr(self, "_closed", True))
         
         # Main layout
@@ -612,6 +613,7 @@ class ManageRoutePoolsDialog(QDialog):
             # In place: the main window can have the same list
             gone = [name for (_, name), problem in zip(pools, answers) if not problem]
             self.route_pools[:] = [pool for pool in self.route_pools if pool["name"] not in gone]
+            self._deleted = self._deleted or bool(gone)
 
         def answered(answers, _error):
             forget(answers)
@@ -700,7 +702,10 @@ class ManageRoutePoolsDialog(QDialog):
                 return
         
         if not self.route_pools:
-            QMessageBox.information(self, "No Pools", "No route pools to save.")
+            if self._deleted:       # the server did that already
+                self.accept()
+            else:
+                QMessageBox.information(self, "No Pools", "No route pools to save.")
             return
         
         # Create progress dialog

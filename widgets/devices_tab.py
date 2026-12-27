@@ -9967,6 +9967,8 @@ class DevicesTab(QWidget):
         
         pool_count = len(self.main_window.bgp_route_pools)
         logger.info(f"Saved {pool_count} route pool(s)")
+        if not pool_count:      # all deleted, and said so
+            return
         QMessageBox.information(self, "Route Pools Saved", 
                               f"Saved {pool_count} route pool(s).\n\n"
                               f"Use 📍 'Attach Route Pools' to assign pools to devices.")
