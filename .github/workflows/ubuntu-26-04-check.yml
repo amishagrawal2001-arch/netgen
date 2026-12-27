@@ -7,7 +7,7 @@ permissions:
   contents: read
   actions: read
 env:
-  PACKAGE_RUN: '52059230602'
+  PACKAGE_RUN: '52060077563'
   GH_TOKEN: ${{ github.token }}
 jobs:
   stock:

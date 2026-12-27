@@ -80,7 +80,7 @@ For headless/CI use, activate from the shell with `netgen-cli license activate -
 
 | Component | Minimum |
 |---|---|
-| Server OS | Ubuntu 22.04 / 24.04 (others work but unsupported) |
+| Server OS | Ubuntu 22.04 / 24.04 / 26.04 |
 | Server disk | 4 GB |
 | Server RAM | 4 GB (8 GB recommended) |
 | Server NIC | Anything with a DPDK PMD; Mellanox / Broadcom / AMD bifurcate (no bind); Intel needs vfio bind |

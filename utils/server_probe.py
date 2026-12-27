@@ -383,7 +383,9 @@ START_DOCKER = "sudo systemctl enable --now docker"
 
 # What the installer in the package insists on. Checked here as well: before
 # 230 MB are copied, and before the server that is there is touched.
-SUPPORTED_SYSTEMS = ("ubuntu 22.04", "ubuntu 24.04")    # SUPPORTED_DISTROS there
+SUPPORTED_SYSTEMS = ("ubuntu 22.04", "ubuntu 24.04", "ubuntu 26.04")   # SUPPORTED_DISTROS there
+# The last release whose installer refuses a system that was added later.
+TOO_OLD_FOR = {"ubuntu 26.04": (0, 5, 429)}
 SERVER_PORT = 5050
 # In KB. The unpacked package has 700 MB, and the installer wants 1 GB beside it.
 NEEDED_IN_OPT = 1750 * 1024
@@ -391,13 +393,18 @@ NEEDED_IN_TMP = 260 * 1024
 NEEDED_FOR_DPDK = 2048 * 1024
 
 
-def _in_the_way(s: ServerState) -> List[str]:
+def _in_the_way(s: ServerState, source: Source) -> List[str]:
     """What the package can't be installed with, a sentence or two each."""
     out, host = [], s.host
     if s.arch and s.arch != "x86_64":
         out.append(f"{host} has a {s.arch} processor. The server package only runs on x86_64.")
     if s.os_id and s.os_id not in SUPPORTED_SYSTEMS:
-        out.append(f"{host} runs {s.os_name or s.os_id}. netgen needs Ubuntu 22.04 or 24.04.")
+        out.append(f"{host} runs {s.os_name or s.os_id}. netgen needs Ubuntu 22.04, 24.04 or 26.04.")
+    elif source.kind == "release" and version_key(source.version) \
+            and version_key(source.version) <= TOO_OLD_FOR.get(s.os_id, ()):
+        out.append(f"{host} runs {s.os_name or s.os_id}. The newest release on GitHub, "
+                   f"v{source.version}, does not know that system yet. Install a newer "
+                   f"server package with \"File on this computer\".")
     if s.systemd is False:
         out.append(f"{host} does not run systemd, which starts netgen. A container, for "
                    f"example, has none. Use a real or a virtual server.")
@@ -735,7 +742,7 @@ def make_plan(s: ServerState, source: Source, dpdk: bool) -> Plan:
             f"User {s.user} needs sudo without a password on {host}. "
             f"Set that up, or log in as root.")
     if source.kind != "wheel":
-        plan.blockers += _in_the_way(s)
+        plan.blockers += _in_the_way(s, source)
 
     _plan_transfer(plan, s, source)
     if plan.kind == REINSTALL:

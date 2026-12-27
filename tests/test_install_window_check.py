@@ -420,7 +420,7 @@ def _blockers(state, source=None):
 @pytest.mark.parametrize("release,ok", [
     ('PRETTY_NAME="Ubuntu 22.04.5 LTS"\nID=ubuntu\nVERSION_ID="22.04"\n', True),
     ('PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\nID=debian\nVERSION_ID="12"\n', False),
-    ('PRETTY_NAME="Ubuntu 26.04 LTS"\nID=ubuntu\nVERSION_ID="26.04"\n', False),
+    ('PRETTY_NAME="Ubuntu 25.10"\nID=ubuntu\nVERSION_ID="25.10"\n', False),
     ("", True),         # not known: the installer looks again
 ])
 def test_a_system_that_netgen_does_not_run_on(host, release, ok):
@@ -430,8 +430,21 @@ def test_a_system_that_netgen_does_not_run_on(host, release, ok):
         assert found == []
     else:
         name = re.search('PRETTY_NAME="(.*)"', release).group(1)
-        assert found == [f"lab-1 runs {name}. netgen needs Ubuntu 22.04 or 24.04."]
+        assert found == [f"lab-1 runs {name}. netgen needs Ubuntu 22.04, 24.04 or 26.04."]
     assert _blockers(host.ask(), WHEEL) == []
+
+
+def test_ubuntu_26_needs_a_package_that_knows_it(host):
+    """The installer in release 0.5.429 refuses it, after 230 MB were copied."""
+    host.file("etc/os-release", 'PRETTY_NAME="Ubuntu 26.04.1 LTS"\nID=ubuntu\nVERSION_ID="26.04"\n')
+    s = host.ask()
+    for kind in (True, False):
+        (reason,) = _blockers(s, sp.Source("release", "0.5.429", "v0.5.429, 230 MB", kind))
+        assert reason.startswith("lab-1 runs Ubuntu 26.04.1 LTS. ")
+        assert "v0.5.429" in reason and '"File on this computer"' in reason
+    assert _blockers(s, sp.Source("release", "0.5.430", "v0.5.430, 230 MB", True)) == []
+    # A file can be newer than its version says: its own installer decides.
+    assert _blockers(s, sp.Source("package", "0.5.429", "netgen-server-0.5.429-linux-x86_64.tar.gz")) == []
 
 
 def test_the_systems_are_those_of_the_installer():

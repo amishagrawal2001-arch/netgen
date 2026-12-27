@@ -26,7 +26,7 @@ for r in c["checks"]: print("  ", r["state"], r["name"], "|", r["text"], "|", r[
 if "refused" in OPT:
     ok = not c["can_start"] and OPT["refused"] in json.dumps(c); print("refused as it should" if ok else "::error::not refused"); sys.exit(not ok)
 if not c["can_start"]: sys.exit("::error::the console refuses to install " + KIND)
-code, a = ask(START, {"reinstall": True} if again else {}); print("start", code, a, flush=True)
+code, a = ask(START, ({"rebuild": True} if KIND == "dpdk" else {"reinstall": True}) if again else {}); print("start", code, a, flush=True)
 if code != 200: sys.exit("::error::the install was not started")
 code2, a2 = ask("/api/admin/install_tool/docker", {}); print("another one meanwhile:", code2, a2.get("error"), flush=True)
 T = time.time(); seen = 0; time.sleep(2)
