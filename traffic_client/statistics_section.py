@@ -1865,10 +1865,11 @@ class TrafficGenClientStatisticsSection():
                     run["listed"] = key in listed
                     # An older server leaves a stream out when it has ended.
                     run["running"] = run["running"] and run["listed"]
+        # All ports: this server's streams can be received on another one,
+        # which was at its counts of the last look until now.
         for iface, stats in statistics.items():
-            if iface.startswith(prefix):
-                stats.update(dict.fromkeys(("tx", "rx", "sent_bytes", "received_bytes"), 0))
-                stats.update(ports.get(iface, {}))
+            stats.update(dict.fromkeys(("tx", "rx", "sent_bytes", "received_bytes"), 0))
+            stats.update(ports.get(iface, {}))
 
     def _count_loss_from_stream_start(self, prefix, statistics, answered):
         """Packets Lost compares the counters of the ports of a stream. They
@@ -3145,6 +3146,9 @@ class TrafficGenClientStatisticsSection():
             elif any(base.get("look", 0) < midway for base in bases):
                 not_known = ("Not known: the counts of these ports did not "
                              "begin together.\nClear Stats begins them again.")
+            elif not sent and any(statistics[name].get("sends_to") and statistics[name].get("tx")
+                                  for name in group):
+                not_known = "Not known: the card that sends does not count its packets."
 
             # When neither this iface nor any peer has TX activity,
             # the loss row is meaningless — show em-dashes. This

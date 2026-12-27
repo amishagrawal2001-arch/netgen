@@ -197,6 +197,10 @@ def _collect_used_lcores() -> set[int]:
 
 _PHY_CTRS_CACHE: dict[str, tuple[float, dict[str, int]]] = {}
 _PHY_CTRS_TTL_S = 0.5
+_IONIC_PHY_CTRS = {
+    "frames_rx_ok": "rx_packets_phy", "frames_tx_ok": "tx_packets_phy",
+    "octets_rx_ok": "rx_bytes_phy", "octets_tx_ok": "tx_bytes_phy",
+}
 
 
 def _mellanox_phy_counters(iface: str) -> dict[str, int] | None:
@@ -208,6 +212,9 @@ def _mellanox_phy_counters(iface: str) -> dict[str, int] | None:
     counters are at the PHY layer — they see ALL traffic regardless
     of who's driving the queues, which is what makes them right for
     measuring DPDK bps where the kernel netdev path is blind.
+
+    v0.5.432: AMD Pensando (ionic) has them under other names. Linux's own
+    counters of such a card can stay at 0 all the time.
 
     Cached briefly (~500 ms) so calls from `/api/interfaces` don't
     fork an ethtool per iface per request when the GUI polls every
@@ -235,6 +242,7 @@ def _mellanox_phy_counters(iface: str) -> dict[str, int] | None:
             continue
         k, _, v = line.partition(":")
         k = k.strip()
+        k = _IONIC_PHY_CTRS.get(k, k)
         if k not in (
             "rx_packets_phy", "tx_packets_phy",
             "rx_bytes_phy", "tx_bytes_phy",
@@ -7392,8 +7400,8 @@ def apply_device():
                     f"is already in use by device '{_peer_name}'. "
                     f"To run multiple devices on the same physical interface, "
                     f"give each device a different VLAN tag. "
-                    f"If '{_peer_name}' is not needed any more, apply with "
-                    f"force=true: that removes it and puts this device there."
+                    f"If '{_peer_name}' is not needed any more, Force Apply "
+                    f"(force=true in the API) removes it and puts this device there."
                 )
                 logging.warning(f"[DEVICE APPLY] Rejected duplicate (iface, vlan): {_msg}")
                 # v0.5.242: extra fields let the client render a

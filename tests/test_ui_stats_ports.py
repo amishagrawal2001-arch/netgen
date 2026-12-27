@@ -259,3 +259,26 @@ STREAMS["TG 1 - Port: ens1f0np0"][0]["status"] = "running"      # when it was sa
 write_session()
 """)
     assert out["seen"] == [["Stopped", "Running"]] * 3 and out["late"] == "Stopped"
+
+
+def test_a_port_of_another_server_is_up_to_date():
+    """It was one look behind: its server's answer is handled first. And a card
+    that does not count what it sends left Packets Lost empty without a word."""
+    out = client("""
+tick(0); pump(.3)
+def far():
+    look(); return [cell(1, A), cell(2, B, 0), cell(10, A), cell(10, B, 0)]
+far()
+stream_is("s1", "Running", 1000, 900, run=5, to=f"{B} on TG 0"); far_boot[B][1] += 900
+say(mute=far(), why=tip(A))
+stream_is("s1", "Running", 2000, 1900, run=5, to=f"{B} on TG 0"); ports_are(a=2000); far_boot[B][1] += 1000
+say(both=far(), clear=tip(A))
+""", """
+far_boot = {name: [5000, 7000] for name in PORTS}
+serve(SERVERS[0], {}, far_boot)
+STREAMS["TG 1 - Port: " + A][0].update(stream_id="s1", rx_port=f"TG 0 - {B}")
+write_session()
+""")
+    assert out["mute"] == ["1,000", "900", DASH, DASH]
+    assert out["why"] == "Not known: the card that sends does not count its packets."
+    assert out["both"] == ["2,000", "1,900", "100", "100"] and out["clear"] == ""
