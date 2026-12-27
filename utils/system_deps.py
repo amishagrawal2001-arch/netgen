@@ -70,6 +70,7 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -99,6 +100,12 @@ DOWNLOAD_TIMEOUT_SEC = 300
 # Setting packages up must not be cut off, that leaves them half installed.
 # This only ends an installer that hangs for good.
 INSTALL_TIMEOUT_SEC = 3600
+
+# How long another program may keep the package system busy. On a new server
+# that is the installer of netgen itself, or the automatic updates.
+LOCK_WAIT_SEC = 900
+_LOCKED = ("Could not get lock", "Unable to acquire the dpkg frontend lock",
+           "Unable to lock", "is locked by another process")
 
 # Why the last install did not finish, for the admin page, and whether it
 # can have left packages half installed.
@@ -198,6 +205,15 @@ def _build_install_cmd(pm: str, packages: list, download: bool = False) -> list:
     return []
 
 
+class _Busy(Exception):
+    """Another program installs packages right now."""
+
+
+def _is_locked(r: subprocess.CompletedProcess) -> bool:
+    said = f"{r.stderr or ''}{r.stdout or ''}"
+    return r.returncode != 0 and any(text in said for text in _LOCKED)
+
+
 def _apt_update_first() -> Tuple[bool, str]:
     """Refresh apt's package index. apt-get install on a stale
     index is the #1 cause of ``E: Unable to locate package``
@@ -207,13 +223,18 @@ def _apt_update_first() -> Tuple[bool, str]:
         r = subprocess.run(
             ["apt-get", "update"],
             capture_output=True, text=True, timeout=APT_TIMEOUT_SEC,
-            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
+            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive",
+                 "LC_ALL": "C"},
         )
+        if _is_locked(r):
+            raise _Busy
         if r.returncode == 0:
             return True, "apt-get update OK"
         return False, f"apt-get update rc={r.returncode}: {(r.stderr or r.stdout or '').strip()[:200]}"
     except subprocess.TimeoutExpired:
         return False, f"apt-get update timed out after {APT_TIMEOUT_SEC}s"
+    except _Busy:
+        raise
     except FileNotFoundError:
         return False, "apt-get not found (distro mismatch?)"
     except Exception as e:
@@ -230,11 +251,13 @@ def _run_package_manager(cmd: list, timeout: int) -> subprocess.CompletedProcess
     return subprocess.run(
         cmd, capture_output=True, text=True, timeout=timeout,
         stdin=subprocess.DEVNULL,
-        env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+        # C: its messages are read here, in English.
+        env={**os.environ, "DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"})
 
 
 def _install_packages(pm: str) -> None:
-    """Run the package manager; the outcome goes to the log."""
+    """Run the package manager; the outcome goes to the log. Raises _Busy
+    when another program has the lock: nothing was changed then."""
     global last_problem, half_installed
     last_problem, half_installed = "", False
     packages = _PACKAGES[pm]
@@ -264,6 +287,8 @@ def _install_packages(pm: str) -> None:
         except Exception as e:
             _give_up(f"install subprocess raised: {e}")
             return
+        if _is_locked(r):
+            raise _Busy
         if r.returncode != 0:
             _give_up(f"The RDMA tools could not be downloaded: {pm} rc="
                      f"{r.returncode}: "
@@ -298,6 +323,8 @@ def _install_packages(pm: str) -> None:
                      "perftest manually")
         return
 
+    if _is_locked(r):
+        raise _Busy
     said = (r.stderr or r.stdout or "").strip()
     half = "dpkg --configure" in said or r.returncode < 0
     _give_up(f"{pm} install rc={r.returncode}: {said[:300]}"
@@ -364,8 +391,24 @@ def ensure_rdma_userspace_installed(turn=contextlib.nullcontext) -> None:
                  "skipping auto-install (apt-get install needs root)")
             return
 
-        with turn():
-            _install_packages(pm)
+        until = time.monotonic() + LOCK_WAIT_SEC
+        while True:
+            try:
+                with turn():
+                    _install_packages(pm)
+                return
+            except _Busy:
+                # Outside of turn(): waiting must not keep others from an install.
+                if time.monotonic() >= until:
+                    _give_up("perftest not installed: another program kept the "
+                             "package system busy all the time")
+                    return
+            _log(logging.INFO, "another program is installing packages, "
+                               "waiting for it")
+            time.sleep(15)
+            if _perftest_installed():
+                _log(logging.INFO, "perftest was installed meanwhile")
+                return
     except TimeoutError as e:
         _log(logging.WARNING, f"perftest not installed: {e}")
     except Exception as e:

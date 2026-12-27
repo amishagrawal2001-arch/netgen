@@ -243,6 +243,39 @@ def test_apt_lost_a_package_that_the_checks_promised(rdma):
     assert run.rc == 1 and "perftest (see the apt log " in run.last, run
 
 
+def test_it_waits_for_another_install(rdma):
+    """A server with an NVIDIA card, netgen 0.5.430: netgen itself installed
+    packages right after its first start. apt gave up at the lock of its
+    folder for downloads, and ibverbs-utils was lost."""
+    rdma.set("lock", "/var/cache/apt/archives/lock")
+    rdma.set("lock_count", "4")
+    run = rdma.run("--auto")
+    assert run.rc == 0 and run.last == "RDMA-RESULT ok reason=", run
+    assert installed(rdma) >= {*TOOLS, *FOR_DPDK, *EXTRAS}
+    assert run.out.count("Waiting for it to finish") == 4
+    assert "one by one" not in run.out
+
+
+def test_it_does_not_wait_for_ever(rdma):
+    rdma.set("lock_count", "1000000")
+    run = rdma.run("--auto", env={"APT_LOCK_WAIT": "1"})
+    assert run.rc == 1, run
+    assert run.last == (
+        "RDMA-RESULT failed reason=Not installed: ibverbs-utils (another "
+        "program was installing packages on this server all the time, try again "
+        "when it has finished), perftest (another program was installing "
+        "packages on this server all the time, try again when it has "
+        "finished). RDMA tests can't run without it."), run
+    assert len(installs(run)) == 1      # not once more for every package
+
+
+def test_only_the_list_of_cards_is_missing(rdma):
+    (rdma.state / "unavailable/ibverbs-utils").write_text("")
+    run = rdma.run("--auto")
+    assert run.rc == 1 and run.last.endswith(
+        "RDMA tests can run, but netgen can't show what the cards can do."), run
+
+
 def test_the_tools_are_there_but_not_the_files_for_dpdk(rdma):
     for name in FOR_DPDK:
         (rdma.state / "unavailable" / name).write_text("")
@@ -354,9 +387,15 @@ def test_dpdk_says_why_rdma_could_not_be_set_up(nvidia):
 
 
 def test_dpdk_goes_on_when_only_the_rdma_tests_are_missing(nvidia):
+    """It said "RDMA is set up" right below the error."""
     (nvidia.state / "unavailable/perftest").write_text("")
     run = nvidia.run("--auto", "--with-rdma")
-    assert_ready(nvidia, run)
+    assert run.rc == 0 and builds(run), run
+    assert "RDMA is set up" not in run.out
+    assert run.last.startswith(
+        "DPDK-RESULT ok reason=Not all of the RDMA tools could be installed. "
+        "Not installed: perftest"), run
+    assert "'Setup RDMA' in the client" in run.last
 
 
 def test_without_an_nvidia_card_rdma_is_left_alone(server):  # noqa: F811

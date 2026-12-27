@@ -38,6 +38,8 @@ def card(tmp_path, monkeypatch):
     monkeypatch.setattr(dpdk_tx_worker, "_resolve_tx_worker_bin", lambda *a: programs["tx_worker"])
     monkeypatch.setattr(dpdk_rx_worker, "_resolve_rx_worker_bin", lambda *a: programs["rx_worker"])
     monkeypatch.setattr(dpdk_tx_worker, "_iface_to_bdf", lambda port: "0000:01:00.0")
+    # This computer can have another card there.
+    monkeypatch.setattr(dpdk_tx_worker, "_pci_vendor", lambda bdf: "")
     monkeypatch.setenv("ASAN_OPTIONS", "detect_leaks=0")
     monkeypatch.setenv("CARD_TX", str(tmp_path / "tx.pcap"))
     monkeypatch.setenv("CARD_RX", str(tmp_path / "rx.pcap"))

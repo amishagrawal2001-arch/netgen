@@ -1,6 +1,7 @@
 """tx_worker prints the count of all its packets as its last line, when it was
 told to stop or when its duration is over. That count stays: without it, the
 packets of the last second were missing in the statistics."""
+import gc
 import os
 import subprocess
 import sys
@@ -55,6 +56,8 @@ def run(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: types.SimpleNamespace(
         returncode=1, stdout="", stderr=""))
     monkeypatch.setattr(dpdk, "_iface_to_bdf", lambda port: "0000:01:00.0")
+    # This computer can have another card there.
+    monkeypatch.setattr(dpdk, "_pci_vendor", lambda bdf: "")
     monkeypatch.setattr(gen, "stream_tracker", gen.StreamTracker())
     pid = tmp_path / "pid"
 
@@ -110,6 +113,7 @@ def test_tx_worker_ends_while_an_earlier_line_is_handled(run, monkeypatch):
 def test_with_more_than_1024_open_files(run):
     """The output of tx_worker has a number that select() does not take."""
     resource = pytest.importorskip("resource")
+    gc.collect()    # tests before this one can have left thousands of files open
     limit = resource.getrlimit(resource.RLIMIT_NOFILE)
     held = []
     try:

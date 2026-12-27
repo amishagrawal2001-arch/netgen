@@ -166,7 +166,7 @@ def test_install_rdma_sh_handles_mlx5_install_failure():
     )
     # And the if/else around the optional install must log a warning
     # rather than fail the script.
-    assert re.search(r"if\s+eval\s+\"\$mlx5_apt_cmd\"", src) or \
+    assert re.search(r"if\s+(?:eval|apt_run)\s+\"\$mlx5_apt_cmd\"", src) or \
            re.search(r"if\s+eval\s+\"\$mlx5_install_cmd\"", src), (
         "install_rdma.sh should conditionally eval the mlx5 batch + "
         "warn on failure (not abort the script)"

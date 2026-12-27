@@ -66,6 +66,7 @@ _netgen_dpdk_set() {
 RESULT_STATE="failed"
 FAIL_REASON=""
 OK_NOTE=""            # DPDK works, but not with every card of this server
+RDMA_NOTE=""          # DPDK works, but not all of the RDMA tools could be installed
 INSTALLING=0          # 1 once the work starts: --help needs no result line
 SUMMARY_DONE=0
 CURRENT_STEP="the start"
@@ -107,7 +108,7 @@ _netgen_dpdk_on_exit() {
     [[ $INSTALLING -eq 1 ]] || exit "$rc"
     if [[ $rc -eq 0 || $rc -eq 75 ]]; then
         RESULT_STATE="ok"
-        FAIL_REASON="$OK_NOTE"
+        FAIL_REASON="${OK_NOTE:-$RDMA_NOTE}"
     else
         [[ "$RESULT_STATE" == "ok" ]] && RESULT_STATE="failed"
         if [[ -z "$FAIL_REASON" ]]; then
@@ -359,16 +360,23 @@ mlx5_build_files_present() {
 RDMA_FIRST="Press 'Install RDMA tools' in the admin console, or 'Setup RDMA' in the client"
 
 set_up_rdma_first() {
-    local out reason
+    local out reason state
     log_info "Setting up RDMA first..."
     out="$(mktemp)"
     # fd 9 is the lock of this script: a service that a package starts must not
     # keep it.
     bash "$SCRIPT_DIR/install_rdma.sh" --auto </dev/null 2>&1 9>&- | tee "$out" || true
     reason="$(sed -n 's/^RDMA-RESULT [a-z]* reason=//p' "$out" | tail -1)"
+    state="$(sed -n 's/^RDMA-RESULT \([a-z]*\) reason=.*/\1/p' "$out" | tail -1)"
     rm -f "$out"
     if mlx5_build_files_present; then
-        log_success "RDMA is set up. Going on with DPDK."
+        if [[ "$state" == "ok" ]]; then
+            log_success "RDMA is set up. Going on with DPDK."
+        else
+            RDMA_NOTE="Not all of the RDMA tools could be installed. ${reason:-The reason is in the log.} To try it again: the button for the RDMA tools in the admin console, or 'Setup RDMA' in the client."
+            add_todo "$RDMA_NOTE"
+            log_warning "The RDMA files that DPDK needs are here, but not all of the RDMA tools. Going on with DPDK."
+        fi
         return 0
     fi
     fail failed "DPDK needs the RDMA files (libibverbs-dev) for the NVIDIA/Mellanox card of this server, and they could not be installed. ${reason:-The reason is in the log.}"
@@ -621,40 +629,9 @@ check_internet() {
 
 # ─── packages ────────────────────────────────────────────────────────────────
 
-# Seconds to wait for another program that is installing packages, for the whole
-# run and not for every command again.
+# apt_run: an apt command that waits when another program installs packages.
 APT_LOCK_WAIT=600
-APT_WAITED=0
-APT_LOCKED=0          # 1 when the last apt command gave up waiting
-
-# Runs an apt command and shows its output. On a fresh server the automatic
-# updates often hold the package lock for some minutes: wait, but not forever.
-apt_run() {
-    local cmd="$1" part rc start=$SECONDS before=$APT_WAITED
-    APT_LOCKED=0
-    part="$(mktemp)"
-    while :; do
-        rc=0
-        # The log is for root only. fd 9 is the lock of this script: a service
-        # that a package starts must not keep it.
-        (umask 077 && eval "$cmd" </dev/null 2>&1 9>&- | tee -a "$APT_LOG" "$part") || rc=$?
-        if [[ $rc -eq 0 ]]; then break; fi
-        if ! grep -c -e 'Could not get lock' -e 'Unable to acquire the dpkg frontend lock' \
-                -e 'Unable to lock' -e 'is locked by another process' "$part" >/dev/null; then
-            break
-        fi
-        APT_WAITED=$((before + SECONDS - start))
-        if [[ $APT_WAITED -ge $APT_LOCK_WAIT ]]; then
-            APT_LOCKED=1
-            break
-        fi
-        log_info "Another program is installing packages on this server. Waiting for it to finish ($APT_WAITED of at most $APT_LOCK_WAIT seconds)..."
-        sleep 10
-        : > "$part"
-    done
-    rm -f "$part"
-    return "$rc"
-}
+source "$SCRIPT_DIR/apt_wait.sh"
 
 APT_UPDATED=0
 apt_refresh() {

@@ -7,61 +7,50 @@ permissions:
   contents: read
   actions: read
 env:
-  PACKAGE_RUN: '52080663237'
   GH_TOKEN: ${{ github.token }}
 jobs:
-  no_lists:
-    name: New server where apt-get update never ran
-    runs-on: ubuntu-24.04
+  nvidia:
+    name: NVIDIA card, ${{ matrix.what }}, ${{ matrix.os }}, lock ${{ matrix.lock }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {what: '0.5.430', run: '52080663237', os: ubuntu-24.04, lock: held}
+          - {what: '0.5.430', run: '52080663237', os: ubuntu-24.04, lock: free}
+          - {what: fixed, run: '52089321831', os: ubuntu-24.04, lock: held}
+          - {what: fixed, run: '52089321831', os: ubuntu-22.04, lock: held}
+          - {what: fixed, run: '52089321831', os: ubuntu-24.04, lock: free}
+          - {what: fixed, run: '52089321831', os: ubuntu-22.04, lock: free}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
-      - run: gh run download "$PACKAGE_RUN" -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
-      - run: bash .github/fresh_install/prepare.sh docker
-      - name: LLDP and arping are here, so the installer asks for no lists
+      - run: gh run download "${{ matrix.run }}" -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
+      - run: bash .github/fresh_install/prepare.sh nodocker
+      - name: This server seems to have an NVIDIA card
         run: |
-          sudo apt-get -qq update; sudo apt-get -qq install -y lldpd iputils-arping >/dev/null
-          # The usual sources of a new server, instead of the mirror list of this machine.
-          printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' | sudo tee /etc/apt/sources.list.d/ubuntu.sources
-          sudo rm -rf /var/lib/apt/lists/*
-          python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out expect="Server installed"
-          echo "lists right after the install: $(ls /var/lib/apt/lists | grep -c Packages)"
-      - name: The server first gets what it misses by itself, then there are no lists again
+          mkdir -p /tmp/pci/0000:99:00.0; for d in /sys/bus/pci/devices/*; do [ -e "$d" ] && ln -s "$(readlink -f "$d")" /tmp/pci/; done
+          echo 0x15b3 > /tmp/pci/0000:99:00.0/vendor; echo 0x020000 > /tmp/pci/0000:99:00.0/class; echo 0x101d > /tmp/pci/0000:99:00.0/device
+          sudo mount --bind /tmp/pci /sys/bus/pci/devices; ls /sys/bus/pci/devices; dpkg -l | grep -E "ibverbs|perftest|rdma" || echo "no RDMA package yet"
+      - name: Install with DPDK
         run: |
-          python -u .github/fresh_install/console.py rdma onlywait
-          sudo rm -rf /var/lib/apt/lists/*; test -z "$(ls /var/lib/apt/lists | grep Packages)"
-      - run: python -u .github/fresh_install/console.py rdma
-        timeout-minutes: 12
-      - name: The same for DPDK
+          if [ "${{ matrix.lock }}" = held ]; then sudo python3 -u .github/fresh_install/hold_apt.py install_rdma.sh 45 > held.txt & fi
+          python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out dpdk minutes=45 expect="Server installed" > drive.txt || echo "drive: $?"
+          cat held.txt 2>/dev/null || true; grep -E "RDMA-RESULT|DPDK-RESULT|NETGEN-RESULT|RDMA is set up|not all of the RDMA|Waiting for it to finish|one by one|could not be installed|Could not get lock" drive.txt | sed 's/^/SAID /' | cut -c1-420
+          sed -n '/What the user saw/,$p' drive.txt
+      - name: What is there
         run: |
-          sudo rm -rf /var/lib/apt/lists/*
-          python .github/fresh_install/console.py dpdk
+          for p in ibverbs-utils perftest rdma-core libibverbs-dev librdmacm-dev rdmacm-utils infiniband-diags opensm mstflint; do echo "HAVE $p $(dpkg-query -W -f '${Status}' $p 2>/dev/null || echo missing)"; done
+          sudo sed 's/^/AUTO /' /var/log/netgen-auto-install.log; sudo journalctl -u netgen-server -o short-iso | grep AUTO-INSTALL | sed 's/^/AUTO /' | cut -c1-250
+      - name: Docker, while another program has the lock
+        if: matrix.what == 'fixed'
+        run: |
+          sudo python3 -u .github/fresh_install/hold_apt.py now 25 & sleep 2
+          sudo bash /opt/netgen-server/share/netgen/resources/dpdk/install_tool.sh docker --auto 2>&1 | grep -E "Waiting|RESULT|\[" | sed 's/^/DOCKER /' | tail -14
+          docker version --format '{{.Server.Version}}' || sudo docker version --format '{{.Server.Version}}'
       - run: bash .github/fresh_install/state.sh
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: no-lists, path: out, retention-days: 7}
-  same:
-    name: Both PyQt5 on one machine, ${{ matrix.n }}
-    strategy:
-      fail-fast: false
-      matrix: {n: [1, 2, 3, 4, 5, 6]}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: {python-version: '3.12'}
-      - run: |
-          sudo apt-get -qq update; sudo apt-get -qq install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 libglib2.0-0 >/dev/null
-          python -m pip -q install -r requirements.txt pytest
-          V=/sys/bus/pci/devices/0000:01:00.0/vendor; export QT_QPA_PLATFORM=offscreen
-          echo "SAME device at 0000:01:00.0: $(cat $V 2>/dev/null || echo none)"
-          for v in 5.15.11 5.15.13 5.15.11 5.15.13; do python -m pip -q install PyQt5==$v
-            echo "SAME PyQt5 $(python -c 'from PyQt5.QtCore import PYQT_VERSION_STR as p; print(p)'): $(python -m pytest -q -p no:cacheprovider tests/test_ui_exact_numbers.py 2>&1 | tail -1)"; done
-          python - <<'P'
-          import re; p = "tests/test_ui_exact_numbers.py"; t = open(p).read(); a = '    monkeypatch.setattr(end.dpdk, "_iface_to_bdf", lambda port: "0000:01:00.0")\n'
-          assert a in t; open(p, "w").write(t.replace(a, a + '    monkeypatch.setattr(end.dpdk, "_pci_vendor", lambda bdf: "")\n'))
-          P
-          echo "SAME with a pretended card that is not looked up: $(python -m pytest -q -p no:cacheprovider tests/test_ui_exact_numbers.py 2>&1 | tail -1)"
+        with: {name: 'nvidia-${{ strategy.job-index }}', path: drive.txt, retention-days: 7}

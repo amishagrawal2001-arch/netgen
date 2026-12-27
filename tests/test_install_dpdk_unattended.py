@@ -91,7 +91,7 @@ if [ $sim = 0 ] && [ -s "$STATE/lock_count" ]; then
   n=$(cat "$STATE/lock_count")
   if [ "$n" -gt 0 ]; then
     echo $((n - 1)) > "$STATE/lock_count"
-    echo "E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 77 (unattended-upgr)"
+    echo "E: Could not get lock $(cat "$STATE/lock" 2>/dev/null || echo /var/lib/dpkg/lock-frontend). It is held by process 77 (unattended-upgr)"
     exit 100
   fi
 fi
@@ -222,7 +222,7 @@ class Server:
             shutil.copy(DPDK / worker / f"{worker}.c", self.pkg / worker)
         # A program that was built elsewhere and doesn't run here (the package has one).
         self._tool(self.pkg / "tx_worker/build/tx_worker", "echo stale; exit 127")
-        for name in ("dpdk_tx_worker.sh", "verify_dpdk.sh"):
+        for name in ("dpdk_tx_worker.sh", "verify_dpdk.sh", "apt_wait.sh"):
             shutil.copy(DPDK / name, self.pkg)
         self.rdma_script = self._copy_script("install_rdma.sh")
         self.script = self._copy_script("install_dpdk.sh")

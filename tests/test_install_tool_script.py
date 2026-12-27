@@ -248,6 +248,22 @@ def test_docker_says_why_it_failed(tool, break_it, why):
     assert run.last.startswith("DOCKER-RESULT failed reason=")
 
 
+def test_docker_waits_for_another_install(tool):
+    tool.set("lock", "/var/cache/apt/archives/lock")
+    tool.set("lock_count", "3")
+    run = tool.run("docker")
+    assert run.rc == 0 and run.last == "DOCKER-RESULT ok reason=", run
+    assert run.out.count("Waiting for it to finish") == 3
+
+
+def test_docker_does_not_wait_for_ever(tool):
+    tool.set("lock_count", "1000000")
+    run = tool.run("docker", env={"APT_LOCK_WAIT": "0"})
+    assert run.rc == 1 and run.last == (
+        "DOCKER-RESULT failed reason=Another program kept the package system "
+        "of this server busy for 0 minutes. Try again when it has finished."), run
+
+
 def test_the_script_is_for_root_and_knows_only_two_tools(tool):
     run = tool.run("docker", env={"FAKE_UID": "1000"})
     assert run.rc == 1 and "must be run as root" in run.last

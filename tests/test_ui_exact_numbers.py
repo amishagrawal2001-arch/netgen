@@ -287,6 +287,8 @@ def test_the_dpdk_sender_says_what_it_dropped(monkeypatch, tmp_path):
         returncode=1, stdout="", stderr=""))
     monkeypatch.setattr("utils.systemd_scope.build_systemd_run_prefix", lambda **_kw: [])
     monkeypatch.setattr(end.dpdk, "_iface_to_bdf", lambda port: "0000:01:00.0")
+    # This computer can have another card there.
+    monkeypatch.setattr(end.dpdk, "_pci_vendor", lambda bdf: "")
     binary = tmp_path / "tx_worker"
     binary.write_text(end.WORKER.format(
         python=sys.executable, seconds=0.2, at_end="").replace(

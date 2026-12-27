@@ -1,6 +1,7 @@
 """The receiver has room for the packets that come while it cannot run, and what
 Linux leaves out all the same is not called lost for certain."""
 import ctypes
+import gc
 import logging
 import os
 import socket
@@ -493,6 +494,7 @@ def test_another_system_uses_the_socket_of_scapy(monkeypatch):
 def test_a_packet_that_waits_is_seen_with_more_than_1024_open_files(running):
     """select() does not take such a number: the last packets were not counted."""
     resource = pytest.importorskip("resource")
+    gc.collect()    # tests before this one can have left thousands of files open
     limit = resource.getrlimit(resource.RLIMIT_NOFILE)
     held = []
     try:

@@ -4,6 +4,16 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+### Fixed
+
+- **RDMA was set up without `ibverbs-utils` on a new server with an NVIDIA
+  card.** netgen installs packages by itself right after its first start, and
+  the installer did not wait for that. The installs of RDMA, Docker and Ollama
+  now wait for another install, for at most 10 minutes, as DPDK's did. So does
+  the one that netgen starts by itself.
+- The install said "RDMA is set up" right below the error. It says now what
+  is missing, also in the last line and in the client's window.
+
 ## [0.5.430] - 2026-12-27
 
 Ubuntu 26.04, an install button for every missing tool, and wheel upgrades
