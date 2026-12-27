@@ -139,6 +139,18 @@ export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 DPDK_DIR="${DPDK_DIR:-/opt/dpdk-build}"
 # Only this folder is ours to clean up. One given with --dpdk-dir is not.
 OWN_DPDK_DIR="/opt/dpdk-build"
+# DPDK 23.11. On Ubuntu after 24.04 its maintenance version, which has the same
+# ABI: 23.11 itself can't be compiled there, two of its network drivers define
+# types that the system defines now too. dpdk_version() in install_checks.py
+# says the same.
+DPDK_VERSION="23.11"
+DPDK_REPO="dpdk"
+UBUNTU="$(sed -n 's/^ID="\{0,1\}ubuntu"\{0,1\}$/yes/p' /etc/os-release 2>/dev/null || true)"
+UBUNTU="${UBUNTU:+$(sed -n 's/^VERSION_ID="\{0,1\}\([0-9]*\)\..*/\1/p' /etc/os-release)}"
+if [[ "${UBUNTU:-0}" -gt 24 ]]; then
+    DPDK_VERSION="23.11.8"
+    DPDK_REPO="dpdk-stable"
+fi
 AUTO_MODE="${AUTO_MODE:-0}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 REBUILD=0
@@ -425,7 +437,14 @@ check_dpdk_installed() {
 }
 
 have_source() {
-    [[ -f "$DPDK_DIR/meson.build" && -d "$DPDK_DIR/lib" ]]
+    [[ -f "$DPDK_DIR/meson.build" && -d "$DPDK_DIR/lib" ]] && ! source_does_not_build
+}
+
+# 23.11 in our own folder, where only the maintenance version can be compiled:
+# left there by an install that failed.
+source_does_not_build() {
+    [[ "$DPDK_DIR" == "$OWN_DPDK_DIR" && "$DPDK_VERSION" != "23.11" ]] \
+        && [[ "$(cat "$DPDK_DIR/VERSION" 2>/dev/null || true)" == "23.11.0" ]]
 }
 
 pkg_installed() {
@@ -594,7 +613,7 @@ check_internet() {
         fi
         log_success "The DPDK download site can be reached"
     fi
-    if [[ -z "$missing" && ( -n "$DPDK_PC" || -f "$DPDK_DIR/meson.build" ) ]]; then
+    if [[ -z "$missing" ]] && { [[ -n "$DPDK_PC" ]] || have_source; }; then
         log_success "Everything needed is already here: no download"
     fi
     return 0
@@ -906,9 +925,9 @@ step_clone_dpdk() {
     if [[ -e "$dpdk_name" ]]; then
         # A clone that was cut off can still hold everything.
         if [[ -d "$dpdk_name/.git" ]]; then
-            (cd "$dpdk_name" && git checkout -f v23.11) >/dev/null 2>&1 || true
+            (cd "$dpdk_name" && git checkout -f "v$DPDK_VERSION") >/dev/null 2>&1 || true
         fi
-        if [[ -f "$dpdk_name/meson.build" && -d "$dpdk_name/lib" ]]; then
+        if [[ -f "$dpdk_name/meson.build" && -d "$dpdk_name/lib" ]] && ! source_does_not_build; then
             cd "$SCRIPT_DIR"
             log_success "DPDK source ready (reused existing clone)"
             _netgen_dpdk_set source_ready ok
@@ -916,7 +935,7 @@ step_clone_dpdk() {
         fi
         # Only our own folder is removed: --dpdk-dir can name anything.
         if [[ "$DPDK_DIR" == "$OWN_DPDK_DIR" ]]; then
-            log_info "$DPDK_DIR holds no complete DPDK source: removing it for a fresh download"
+            log_info "$DPDK_DIR holds no DPDK source that can be built here: removing it for a fresh download"
             rm -rf "$dpdk_name"
         elif [[ -n "$(ls -A "$dpdk_name" 2>/dev/null)" ]]; then
             fail failed "$DPDK_DIR is not empty and holds no DPDK source. Empty it or name another folder with --dpdk-dir."
@@ -936,9 +955,9 @@ step_clone_dpdk() {
     export GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60
     local _clone_ok=0 _clone_rc _try
     local _clone_attempts=(
-        "git clone --depth 1 --branch v23.11 https://dpdk.org/git/dpdk $dpdk_name"
-        "git clone --depth 1 --branch v23.11 https://github.com/DPDK/dpdk.git $dpdk_name"
-        "git clone https://dpdk.org/git/dpdk $dpdk_name"
+        "git clone --depth 1 --branch v$DPDK_VERSION https://dpdk.org/git/$DPDK_REPO $dpdk_name"
+        "git clone --depth 1 --branch v$DPDK_VERSION https://github.com/DPDK/$DPDK_REPO.git $dpdk_name"
+        "git clone https://dpdk.org/git/$DPDK_REPO $dpdk_name"
     )
     for _try in "${_clone_attempts[@]}"; do
         log_info "clone: $_try"
@@ -956,14 +975,14 @@ step_clone_dpdk() {
     if [[ $_clone_ok -ne 1 ]]; then
         fail failed "DPDK could not be downloaded from dpdk.org or github.com."
         log_info "Without access to them, put the source on this server yourself:"
-        log_info "  1) Download https://fast.dpdk.org/rel/dpdk-23.11.tar.xz on another computer"
+        log_info "  1) Download https://fast.dpdk.org/rel/dpdk-$DPDK_VERSION.tar.xz on another computer"
         log_info "  2) Copy it here and unpack it into $DPDK_DIR"
         log_info "  3) Run this script again"
         return 1
     fi
 
     cd "$dpdk_name"
-    git checkout v23.11 2>/dev/null || true
+    git checkout "v$DPDK_VERSION" 2>/dev/null || true
     # Find a cut-off download now, not in the middle of the build.
     if [[ ! -f meson.build ]] || [[ ! -d lib ]]; then
         fail failed "The DPDK download in $DPDK_DIR is not complete. Run the installation again."
@@ -1147,6 +1166,38 @@ build_jobs() {
     echo "$cpus"
 }
 
+# From the output of the build: thousands of lines, and the reason is somewhere
+# in the middle.
+why_not_built() {
+    local line
+    if grep -c -E 'Killed|[Oo]ut of memory|Cannot allocate memory|memory exhausted' "$1" >/dev/null; then
+        echo "Building DPDK failed: this server ran out of memory. The build needs about 4 GB."
+    elif grep -c 'No space left on device' "$1" >/dev/null; then
+        echo "Building DPDK failed: the disk of this server is full. The build needs about 2 GB."
+    else
+        line="$({ grep -E '(^|[ :])(fatal )?error: |cannot find -l|undefined reference to ' "$1" || true; } | sed -n 1p | cut -c1-200)"
+        echo "Building DPDK failed${line:+: $line}. The output of the build shows more."
+    fi
+}
+
+# DPDK's driver for NVIDIA cards links the library of mstflint when it is there,
+# and "Install RDMA" puts it there. Ubuntu 26.04 has it only as an archive of C++
+# parts, which can't be linked into DPDK: the build stopped at 95 %. It is left
+# out then. It serves only DPDK's "host shaper", which netgen doesn't use.
+leave_out_mtcr() {
+    local file="$DPDK_DIR/drivers/common/mlx5/linux/meson.build" out
+    # Somebody else's source is not changed.
+    [[ "$DPDK_DIR" == "$OWN_DPDK_DIR" ]] || return 0
+    grep -c "find_library('mtcr_ul', required:false)" "$file" >/dev/null 2>&1 || return 0
+    out="$(mktemp)" || return 0
+    if ! echo 'int mopen(const char *); int main(void) { return !mopen(""); }' \
+            | cc -x c - -o "$out" -lmtcr_ul >/dev/null 2>&1; then
+        sed -i.netgen "s/cc\.find_library('mtcr_ul', required:false)/dependency('', required: false)/" "$file"
+        log_info "DPDK is built without mstflint's libmtcr_ul: it is not installed or can't be linked here"
+    fi
+    rm -f "$out"
+}
+
 # Step 5: Build DPDK
 step_build_dpdk() {
     log_step "Step 5: Building DPDK"
@@ -1206,6 +1257,7 @@ step_build_dpdk() {
     # failed instead of just ending. Nothing is installed before all is built,
     # so a DPDK that works today stays as it is.
     _netgen_dpdk_set dpdk_built failed
+    leave_out_mtcr
     cd "$DPDK_DIR"
     log_info "Configuring DPDK build (disabling: ${meson_disable})..."
     if ! meson setup build "${meson_opts[@]}"; then
@@ -1214,8 +1266,8 @@ step_build_dpdk() {
     fi
 
     log_info "Compiling DPDK (this may take 10-30 minutes)..."
-    if ! ninja -C build -j "$(build_jobs)"; then
-        fail failed "Building DPDK failed. The output of the build shows why; too little memory is a common cause (about 4 GB are needed)."
+    if ! ninja -C build -j "$(build_jobs)" 2>&1 | tee build/netgen-build.log; then
+        fail failed "$(why_not_built build/netgen-build.log)"
         return 1
     fi
 
