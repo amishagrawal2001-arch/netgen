@@ -32,8 +32,33 @@ def test_the_dhcp_containers_go_too(lab, monkeypatch):
     assert stopped == [(D1, "client", True), (D1, "server", True)]
 
 
-def test_without_docker_the_place_is_free_all_the_same(lab, monkeypatch):
+def broken(*_a, **_k):
+    raise RuntimeError("no answer")
+
+
+def removal_fails(_id, _name, remove, report):
+    report.update(container_found=True, container_name=f"ostg-frr-{D1}", container_removed=False,
+                  error=RuntimeError("device or resource busy"))
+    return True
+
+
+@pytest.mark.parametrize("stop, why", [
+    (lambda *_a, **_k: False, "see the server log"),
+    (removal_fails, "device or resource busy"),
+    (broken, "no answer")])
+def test_a_container_that_stays_does_not_keep_the_place_and_is_named(lab, monkeypatch, stop, why):
+    """The row stayed as well when a step failed: two devices had one place.
+    And nobody said that the FRR of the former one still runs."""
     apply(lab, D1)
-    monkeypatch.setattr("utils.frr_docker.stop_frr_container", lambda *_a, **_k: False)
-    apply(lab, D2, force=True)
+    with monkeypatch.context() as m:
+        m.setattr("utils.frr_docker.stop_frr_container", stop)
+        answer = apply(lab, D2, force=True)
     assert lab.db.get_device(D1) is None and lab.db.get_device(D2)
+    said, = [one["message"] for one in answer["warnings"] if one["code"] == "replaced_device_left"]
+    assert f"ostg-frr-{D1} of the replaced device could not be removed ({why})" in said
+    assert f"docker rm -f ostg-frr-{D1}" in said
+
+
+def test_nothing_is_said_when_all_is_gone(lab):
+    apply(lab, D1)
+    assert "replaced_device_left" not in str(apply(lab, D2, force=True))

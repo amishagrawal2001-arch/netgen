@@ -4879,23 +4879,38 @@ def _other_devices(device_id):
 def _end_replaced_device(row):
     """Force Apply: the device that has the place goes, with its containers,
     routing table, tunnel and addresses. The VLAN stays, the new device gets
-    it. (No goodbye to its DHCP server, which can be out of reach.)"""
-    from utils.dhcp import _stop_dhcp_container
+    it. (No goodbye to its DHCP server, which can be out of reach.)
+
+    Returns {container that is still there: why}. A step that fails does not
+    keep the others from being done."""
+    from utils.dhcp import _get_dhcp_container, _stop_dhcp_container
+    from utils.docker_outage import docker_reason
     from utils.frr_docker import stop_frr_container
-    device_id = row.get("device_id")
+    device_id, left = row.get("device_id"), {}
     if not device_id:
-        return
+        return left
     vxlan_utils.tear_down_the_tunnels_of(row)
     for mode in ("client", "server"):
-        _stop_dhcp_container(device_id, mode=mode, remove=True)
-    stop_frr_container(device_id, row.get("device_name"), remove=True)
+        if not _stop_dhcp_container(device_id, mode=mode, remove=True):
+            there = _get_dhcp_container(device_id, mode=mode)
+            if there is not None:
+                left[there.name] = "see the server log"
+    said = {}
+    done = stop_frr_container(device_id, row.get("device_name"), remove=True, report=said)
+    if not (done and (said.get("container_removed") or said.get("container_found") is False)):
+        left[said.get("container_name") or f"ostg-frr-{device_id}"] = (
+            docker_reason(said["error"]) if said.get("error") else "see the server log")
     card, vlan = host_state.card_of(row.get("interface")), str(row.get("vlan") or "0").strip()
     interface = vlan_interface(vlan, card) if vlan not in ("", "0") else card
     for address, mask in ((row.get("ipv4_address"), row.get("ipv4_mask") or "24"),
                           (row.get("ipv6_address"), row.get("ipv6_mask") or "64")):
         if address and interface:
-            subprocess.run(["ip", "addr", "del", f"{str(address).split('/')[0]}/{mask}", "dev", interface],
-                           capture_output=True, text=True, timeout=5)
+            try:
+                subprocess.run(["ip", "addr", "del", f"{str(address).split('/')[0]}/{mask}", "dev", interface],
+                               capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.SubprocessError) as exc:
+                logging.warning(f"[DEVICE APPLY] {address} of the replaced device stays on {interface}: {exc}")
+    return left
 
 
 def _note_card(card, device_id, stored):
@@ -7390,6 +7405,7 @@ def apply_device():
         # peer row(s) first, then continue with the apply. Logged
         # loudly so an accidental force still leaves an audit trail.
         _force_apply = bool(data.get("force") or data.get("force_apply"))
+        replaced_left = {}
         try:
             from utils.device_database import DeviceDatabase
             _vlan_norm = str(vlan or "0").strip() or "0"
@@ -7451,7 +7467,12 @@ def apply_device():
                         # row went, so its FRR went on with the same
                         # address and router-id as the new device, and
                         # nothing on the server knew it any more.
-                        _end_replaced_device(DeviceDatabase().get_device(_stale_id) or {})
+                        _stale_row = DeviceDatabase().get_device(_stale_id) or {}
+                        try:
+                            replaced_left.update(_end_replaced_device(_stale_row))
+                        except Exception as _end_exc:   # the place is free all the same
+                            logging.exception(f"[DEVICE APPLY] force=true: {_stale_id} was not ended")
+                            replaced_left[f"ostg-frr-{_stale_id}"] = str(_end_exc)
                         _rem = DeviceDatabase().remove_device(_stale_id)
                         logging.warning(
                             "[DEVICE APPLY] force=true: DB delete for stale "
@@ -7703,7 +7724,11 @@ def apply_device():
             logging.error(f"[DEVICE APPLY] {error_msg}")
             return jsonify({"error": error_msg}), 400
         
-        apply_warnings = []
+        apply_warnings = [{
+            "code": "replaced_device_left",
+            "message": f"The container {container} of the replaced device could not be removed ({why}) and can "
+                       f"disturb this one. Remove it on the server: docker rm -f {container}",
+        } for container, why in replaced_left.items()]
         # v0.5.428: IS-IS unticked in Edit Device. Before a stopped container
         # is replaced below (vtysh may not answer yet in a new one) and before
         # the row changes: its dhcp_mode names the container.
