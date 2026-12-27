@@ -176,7 +176,7 @@ log_info "Updating the package lists (the apt log is $RDMA_APT_LOG)..."
 # v0.5.369 (audit rdma-install-must-not-fail): one broken package source must
 # not stop the install. The other sources still work.
 APT_LOG="$APT_UPDATE_LOG"
-: > "$APT_LOG"
+(umask 077 && : > "$APT_LOG")
 _apt_update_rc=0
 APT_QUIET=1 apt_run "apt-get update -o APT::Sandbox::User=root -o Acquire::http::Timeout=30 $APT_SOURCES" || _apt_update_rc=$?
 tail -3 "$APT_UPDATE_LOG"
