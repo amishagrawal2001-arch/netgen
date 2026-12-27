@@ -74,6 +74,8 @@ import time
 from pathlib import Path
 from typing import Optional, Tuple
 
+from utils import systemd_scope
+
 
 # Module-level once-per-uptime guard. ``_attempted`` flips True the
 # moment ``ensure_rdma_userspace_installed`` starts work — even if
@@ -247,12 +249,16 @@ def _give_up(msg: str, half: bool = False) -> None:
     _log(logging.WARNING, msg)
 
 
-def _run_package_manager(cmd: list, timeout: int) -> subprocess.CompletedProcess:
+def _run_package_manager(cmd: list, timeout: int, setting_up: bool = False
+                         ) -> subprocess.CompletedProcess:
+    # C: its messages are read here, in English.
+    env = {"DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"}
+    if setting_up:      # needs all rights of root, which netgen does not have
+        cmd = [*systemd_scope.outside_of_the_service(
+            "netgen installs packages", timeout, env), *cmd]
     return subprocess.run(
         cmd, capture_output=True, text=True, timeout=timeout,
-        stdin=subprocess.DEVNULL,
-        # C: its messages are read here, in English.
-        env={**os.environ, "DEBIAN_FRONTEND": "noninteractive", "LC_ALL": "C"})
+        stdin=subprocess.DEVNULL, env={**os.environ, **env})
 
 
 def _install_packages(pm: str) -> None:
@@ -297,7 +303,8 @@ def _install_packages(pm: str) -> None:
 
     try:
         r = _run_package_manager(
-            _build_install_cmd(pm, packages), INSTALL_TIMEOUT_SEC)
+            _build_install_cmd(pm, packages), INSTALL_TIMEOUT_SEC,
+            setting_up=True)
     except subprocess.TimeoutExpired:
         _give_up(f"The install of the RDMA tools hung for "
                  f"{INSTALL_TIMEOUT_SEC // 60} minutes and was ended. Packages "

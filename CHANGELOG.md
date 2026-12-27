@@ -13,6 +13,15 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
   the one that netgen starts by itself.
 - The install said "RDMA is set up" right below the error. It says now what
   is missing, also in the last line and in the client's window.
+- **dnsmasq and LLDP could not be installed from the admin console.** Both
+  packages make a user, and the netgen service has not the rights for that:
+  "useradd: failure while writing changes to /etc/shadow". Such small tools are
+  installed outside of the service now, as DPDK and Docker are, and the page
+  shows the real reason when one fails.
+- A tool whose install stopped half way was shown as "Present". It is "Not
+  finished" now, with a button that finishes it.
+- For dnsmasq only the program is installed (`dnsmasq-base`). The full package
+  also starts a name server on port 53, where the one of the system is.
 
 ## [0.5.430] - 2026-12-27
 

@@ -19,6 +19,7 @@ srv06.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 _SERVER_PY = Path(__file__).resolve().parents[1] / "run_tgen_server.py"
@@ -147,16 +148,17 @@ def test_install_endpoint_whitelists_manifest_names_only():
     assert '"known_deps"' in body
 
 
-def test_install_endpoint_uses_apt_get_with_lock_timeout():
-    """apt-get install with -o DPkg::Lock::Timeout=30 so we don't
-    hang forever when another apt/dpkg process is running. The
-    outer subprocess timeout is 180 s as belt-and-suspenders."""
+def test_install_endpoint_waits_for_locks_but_not_forever():
+    """install_tool.sh waits for another apt/dpkg process, here at
+    most a minute. The page waits for 240 s, the server for less."""
     src = _src()
     idx = src.index("def api_admin_deps_install():")
-    body = src[idx:idx + 3000]
-    assert '"apt-get", "install", "-y"' in body
-    assert '"DPkg::Lock::Timeout=30"' in body
-    assert "timeout=180" in body
+    body = src[idx:src.index("\n@app.route", idx)]
+    assert '_INSTALL_TOOL_SCRIPT, "package"' in body
+    assert '"APT_LOCK_WAIT": "60"' in body
+    assert "timeout=_DEP_INSTALL_LIMIT" in body
+    assert int(re.search(r"_DEP_INSTALL_LIMIT = (\d+)", src).group(1)) < 240
+    assert "'/api/admin/deps/install': 240" in src
 
 
 def test_install_endpoint_verifies_installed_post_apt():
@@ -165,20 +167,16 @@ def test_install_endpoint_verifies_installed_post_apt():
     installed_now`, not just returncode."""
     src = _src()
     idx = src.index("def api_admin_deps_install():")
-    body = src[idx:idx + 3000]
+    body = src[idx:src.index("\n@app.route", idx)]
     assert "installed_now = _dep_installed(dep)" in body
     assert "res.returncode == 0 and installed_now" in body
 
 
 def test_install_endpoint_handles_apt_not_found():
-    """On non-Debian hosts (RHEL, Alpine), apt-get isn't there.
-    FileNotFoundError should return a friendly error, not a
-    server-side crash."""
-    src = _src()
-    idx = src.index("def api_admin_deps_install():")
-    body = src[idx:src.index("\n@app.route", idx)]
-    assert "except FileNotFoundError:" in body
-    assert "isn't Debian/Ubuntu" in body
+    """On non-Debian hosts (RHEL, Alpine), apt-get isn't there: the
+    script says so (test_install_tool_script.py)."""
+    script = (_SERVER_PY.parent / "resources/dpdk/install_tool.sh").read_text()
+    assert "only on Ubuntu and Debian" in script
 
 
 # ─────────────────────────── Admin HTML card

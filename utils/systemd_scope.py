@@ -35,7 +35,7 @@ import logging
 import os
 import re
 import shutil
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +77,27 @@ def has_systemd_run() -> bool:
             "reaping still applies)"
         )
     return _systemd_run_path is not None
+
+
+def outside_of_the_service(description: str, limit_s: int = 0,
+                           env: Optional[Dict[str, str]] = None) -> List[str]:
+    """What goes before a command that installs packages: it runs in a unit of
+    its own then, and this process still gets its output and exit code.
+
+    The service has only some of the rights of root. A package that makes a
+    user (dnsmasq, lldpd) can't be set up with those: "useradd: failure while
+    writing changes to /etc/shadow". It also goes on when netgen restarts.
+
+    Empty without systemd or when this is not root. `env` is for the command,
+    which gets nothing of the environment of this process."""
+    if (os.geteuid() != 0 or not has_systemd_run()
+            or not os.path.isdir("/run/systemd/system")):
+        return []
+    return [
+        _systemd_run_path or "systemd-run", "--wait", "--pipe", "--collect",
+        "--quiet", f"--description={description}",
+        *([f"--property=RuntimeMaxSec={limit_s}"] if limit_s else []),
+        *(f"--setenv={k}={v}" for k, v in (env or {}).items()), "--"]
 
 
 def sanitise_unit_name(role: str, stream_id: str) -> str:

@@ -17,17 +17,22 @@ def _dpkg_query(*args):
 
 
 def _installed(names):
-    """{package: version} for those of `names` that are installed."""
+    """({package: version} for those of `names` that are installed, and the
+    set of those whose install stopped half way)."""
     if not names:
-        return {}
-    found = {}
+        return {}, set()
+    found, unfinished = {}, set()
     for line in _dpkg_query(
             "-W", "-f", "${Package}\t${Version}\t${db:Status-Abbrev}\n",
             *sorted(names)).splitlines():
         package, version, status = (line.split("\t") + ["", ""])[:3]
-        if status.startswith("ii"):
+        # The second letter: i installed, W and t only wait for another
+        # package, U unpacked, F half set up, H half installed.
+        if status[1:2] in ("i", "W", "t"):
             found[package] = version
-    return found
+        elif status[1:2] in ("U", "F", "H"):
+            unfinished.add(package)
+    return found, unfinished
 
 
 def _library_file(needle):
@@ -54,11 +59,14 @@ def _owner(path):
 
 
 def where_from(deps):
-    """{name: {"package", "version", "note"}} for tools that are there.
+    """{name: {"package", "version", "note", "unfinished"}} for tools that
+    are there. unfinished: the program is there, but the install of its
+    package stopped half way.
 
-    `deps` are the tools: {"name", "binary"} or {"name", "check_grep"}.
+    `deps` are the tools: {"name", "binary"} or {"name", "check_grep"}, and
+    "package" when that has another name.
     """
-    declared = _installed([dep["name"] for dep in deps])
+    declared, _ = _installed([dep["name"] for dep in deps])
     owners = {}
     for dep in deps:
         name = dep["name"]
@@ -67,7 +75,8 @@ def where_from(deps):
         path = (shutil.which(dep["binary"]) if dep.get("binary")
                 else _library_file(dep.get("check_grep") or ""))
         owners[name] = path and _owner(path)
-    versions = _installed({owner for owner in owners.values() if owner})
+    versions, unfinished = _installed(
+        {owner for owner in owners.values() if owner})
     out = {}
     for dep in deps:
         name = dep["name"]
@@ -75,7 +84,11 @@ def where_from(deps):
         out[name] = {
             "package": package or "",
             "version": declared.get(name) or versions.get(package) or "",
-            "note": (f"Found, from another package ({package})."
-                     if package and package != name else ""),
+            "note": ("Its install stopped half way. Install it again to "
+                     "finish it." if package in unfinished else
+                     f"Found, from another package ({package})."
+                     if package and package not in (name, dep.get("package"))
+                     else ""),
+            "unfinished": package in unfinished,
         }
     return out

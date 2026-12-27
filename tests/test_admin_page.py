@@ -1162,6 +1162,26 @@ def test_missing_tool_is_named_and_can_be_installed():
     assert "E: no route to host" in out[2]
 
 
+def test_a_failed_install_is_not_called_present():
+    """"Could not install dnsmasq" below a table that said "Present"."""
+    out = run_page("""
+        const row = t.text('#deps-table-wrap tbody tr');
+        await t.click('.btn-dep-install'); await t.click('#ask-ok');
+        return [row, t.text('#deps-install-log')];
+    """, extra={
+        "GET /api/admin/deps": {"json": {"packages": [
+            {"name": "dnsmasq", "purpose": "x", "criticality": "optional",
+             "installed": False, "unfinished": True, "install": "package",
+             "note": "Its install stopped half way."}]}},
+        "POST /api/admin/deps/install": {"json": {
+            "success": False, "error": "dnsmasq-base could not be set up: no.",
+            "stdout": "Setting up dnsmasq-base"}}})
+    assert "Not finished" in out[0] and "Present" not in out[0]
+    assert "Missing" not in out[0] and "Install" in out[0]
+    assert "Could not install dnsmasq. dnsmasq-base could not be set up: no." \
+        in out[1] and "Setting up dnsmasq-base" in out[1]
+
+
 def test_support_files_are_not_called_safe_to_share():
     """The server takes login tokens out; addresses and names stay in."""
     text = run_page("return t.text('#support-card')")

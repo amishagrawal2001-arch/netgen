@@ -659,8 +659,8 @@ def test_a_package_install_from_the_table_counts_as_running(
     monkeypatch.setattr(server.srv, "_dep_installed", lambda dep: False)
     during = []
 
-    def apt_get(cmd):
-        if cmd[0] != "apt-get":
+    def script(cmd):
+        if "package" not in cmd:
             return False
         for path in ("/api/system/restart_service",
                      "/api/admin/install_dpdk", "/api/admin/install_rdma"):
@@ -668,7 +668,7 @@ def test_a_package_install_from_the_table_counts_as_running(
                 path, json={}, headers=PAGE, environ_base=CALLER)
             during.append((r.status_code, r.get_json().get("code")))
         return True
-    server.host.answers.insert(0, (apt_get, 0, ""))
+    server.host.answers.insert(0, (script, 0, ""))
     post(server, "/api/admin/deps/install", {"name": "lldpd"})
     assert during == [(409, "BUSY")] * 3
     assert server.srv._busy()["kind"] == ""
@@ -680,7 +680,7 @@ def test_a_package_install_waits_for_other_installs(server, monkeypatch):
     install_running(server)
     r = post(server, "/api/admin/deps/install", {"name": "lldpd"})
     assert (r.status_code, r.get_json()["code"]) == (409, "BUSY")
-    assert not server.host.ran("apt-get")
+    assert not server.host.ran("install_tool.sh")
 
 
 @pytest.fixture

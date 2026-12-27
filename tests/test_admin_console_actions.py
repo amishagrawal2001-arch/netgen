@@ -29,13 +29,14 @@ def cards(server, monkeypatch):
     host = server.host
     for words in (("ip", "link", "set"), ("ip", "addr", "add"),
                   ("ip", "addr", "del"), ("ip", "addr", "show"),
-                  ("ip", "link", "show"), ("ip", "-d"), ("apt-get",)):
+                  ("ip", "link", "show"), ("ip", "-d"), ("bash",),
+                  ("dpkg-query",)):
         host.answer(*words)
     real = os.path.isdir
     monkeypatch.setattr(os.path, "isdir", lambda p: (
         True if str(p).startswith("/sys/class/net/") else real(p)))
     monkeypatch.setattr(server.srv, "_dep_installed",
-                        lambda dep: bool(host.ran("apt-get")))
+                        lambda dep: bool(host.ran("install_tool.sh")))
     return server
 
 
