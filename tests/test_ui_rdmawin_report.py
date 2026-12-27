@@ -99,6 +99,14 @@ def test_what_perftest_prints_in_every_run_is_no_reason(rc, lines, said):
     assert why_failed({"returncode": rc, "error": _format_rc_error(rc, printed(*lines))}) == said
 
 
+@pytest.mark.parametrize("reason", [
+    "No answer from 192.0.2.20, port 19000, within 10 seconds. Can this server reach that address?",
+    "Timed out: the test did not end within 90 seconds."])
+def test_why_netgen_itself_ended_it_is_said(reason):
+    """It showed "ended on the server (signal 15)" instead of the first one."""
+    assert why_failed({"returncode": -15, "error": reason}) == reason
+
+
 @pytest.mark.parametrize("p99, worst", [((55.0, 80.0, 10.4), 80.0), ((None, 7.0), 7.0), ((None, None), None)])
 def test_the_p99_of_several_workers_is_the_worst(p99, worst):
     """An average of 99th percentiles is not one."""

@@ -1139,8 +1139,10 @@ def _within_vrf(cmd: List[str], role: str, opts: Dict[str, Any]) -> List[str]:
                              capture_output=True, text=True, timeout=5)
     except (ValueError, OSError, subprocess.SubprocessError):
         return cmd
-    # Through a router it can be the address of the management card as well.
-    neighbor = way.returncode == 0 and " dev " in way.stdout and " via " not in way.stdout
+    # Through a router it can be the address of the management card as well. An
+    # address of this server is "local": both halves are here, and wait outside.
+    neighbor = (way.returncode == 0 and " dev " in way.stdout and " via " not in way.stdout
+                and not way.stdout.startswith("local "))
     return ["ip", "vrf", "exec", vrf, *cmd] if neighbor else cmd
 
 
