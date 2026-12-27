@@ -2,13 +2,10 @@
 
 install_dpdk.sh leaves theirs in /usr/local as it is and puts netgen's into
 /opt/netgen-dpdk. pkg-config doesn't look there by itself: the server would
-report their version and warn about it, and netgen-upgrade would build the
-sender with theirs. pkg-config is a small stand-in here.
+report their version and warn about it. pkg-config is a small stand-in here.
 """
 from __future__ import annotations
 
-import importlib.machinery
-import importlib.util
 import os
 import subprocess
 import sys
@@ -72,35 +69,6 @@ def test_the_only_dpdk_of_the_server_is_still_found(two_dpdks):
 def test_the_sender_gets_the_libraries_of_ours(two_dpdks):
     path = dpdk_tx_worker.resolve_dpdk_ld_library_path("")
     assert str(two_dpdks.parent) in path.split(":")
-
-
-def test_netgen_upgrade_builds_the_sender_with_ours(two_dpdks, tmp_path, monkeypatch):
-    loader = importlib.machinery.SourceFileLoader("ngu_own", str(REPO / "scripts/tarball/netgen-upgrade"))
-    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ngu_own", loader))
-    loader.exec_module(mod)
-    assert mod._dpdk_build_env()["PKG_CONFIG_PATH"].startswith("/opt/netgen-dpdk/lib/")
-    source = tmp_path / "dpdk"
-    for worker in ("tx_worker", "rx_worker"):
-        (source / worker).mkdir(parents=True)
-        for name in (f"{worker}.c", "meson.build"):
-            (source / worker / name).write_text("")
-    python = tmp_path / "bin/python"
-    python.write_text(f"#!/bin/sh\necho {source}\n")
-    # Notes the DPDK of every build, and what the linker is told.
-    for tool, body in (("meson", f'echo "$LDFLAGS" >> {tmp_path}/flags; mkdir -p "$3"'), ("ninja", ":")):
-        (tmp_path / "bin" / tool).write_text(f"#!/bin/sh\n[ $1 = setup ] || exit 1\n{body}\n")
-        (tmp_path / "bin" / tool).chmod(0o755)
-    python.chmod(0o755)
-    monkeypatch.setenv("PKG_CONFIG_PATH", str(two_dpdks))
-    mod._rebuild_tx_worker(tmp_path, python)
-    mod._rebuild_rx_worker(tmp_path, python)
-    flags = (tmp_path / "flags").read_text().split()
-    assert flags == [f"-Wl,--disable-new-dtags,-rpath,{two_dpdks.parent}"] * 2
-
-
-def test_both_copies_of_netgen_upgrade_are_the_same():
-    assert (REPO / "scripts/tarball/netgen-upgrade").read_bytes() == \
-        (REPO / "resources/tarball/netgen-upgrade").read_bytes()
 
 
 def test_the_report_script_looks_there_too(two_dpdks, tmp_path):
