@@ -281,9 +281,19 @@ def _ospf_removal_lines(blocks: Dict[str, List[str]], families: List[str]) -> Li
     nothing is left of them."""
     lines: List[str] = []
     for family in families:
-        lines += [f"no {router}" for router in _ospf_routers(blocks, family)]
+        # Off the interfaces first: no neighbor sees what follows.
         for header, area in _ospf_interface_areas(blocks, family).items():
             lines += [header, f" no {area}", "exit"]
+        for router in _ospf_routers(blocks, family):
+            if family == "IPv4":
+                # FRR 8.5.2: with a static default route in the VRF, as the
+                # gateway of a device is one, ``redistribute static`` (route
+                # pools) starts a timer that "no router ospf" leaves behind,
+                # and ospfd crashed (signal 11), also long after the pools
+                # were detached. This stops the timer.
+                lines += [router, " default-information originate always",
+                          " no default-information originate", "exit"]
+            lines.append(f"no {router}")
     return lines
 
 

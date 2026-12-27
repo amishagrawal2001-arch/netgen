@@ -18,6 +18,11 @@ container image), including the exact answers:
 * a line unknown in the current node is tried in the parent node, so one
   bogus ``interface TG 0 - ngt0`` moves every following line and ``exit``
   one level up.
+* with a static default route in the VRF (the gateway of the device),
+  ``redistribute static`` starts a timer in ospfd that "no router ospf" leaves
+  behind: signal 11, also after "no redistribute static". Only ``no
+  default-information originate`` after ``... originate always`` stops it.
+  ospf6d has no such timer.
 """
 from __future__ import annotations
 
@@ -80,6 +85,7 @@ class FakeFrr:
         self.running_config_result = None
         self.saved = None
         self.neighbors = {"IPv4": 0, "IPv6": 0}
+        self.timers = set()     # the "router ospf" lines that ospfd would crash with
         self._lock = threading.Lock()
         self.ifaces["lo"] = [
             "ip address 192.255.0.11/32", "ip ospf passive",
@@ -168,6 +174,8 @@ class FakeFrr:
             if not no:
                 self._node, self._cur = "router", body
                 self.routers.setdefault(body, [])
+            elif body in self.timers:
+                return "% ospfd: Received signal 11"
             elif self.routers.pop(body, None) is None and b[1] == "ospf6":
                 return "OSPFv3 is not configured"
         elif b[0] == "route-map" and len(b) >= 2:
@@ -225,6 +233,14 @@ class FakeFrr:
             elif not have:
                 lines.append(body)
             return ""
+        if v4 and body in ("default-information originate", "default-information originate always"):
+            if no:
+                self.timers.discard(self._cur)
+            elif any(self.area("IPv4", name) for name in self.ifaces):
+                return "% a neighbor was sent a default route"
+            return ""
+        if v4 and line.startswith("redistribute static"):
+            self.timers.add(self._cur)
         for prefix in (("ospf router-id" if v4 else "ospf6 router-id"),
                        "graceful-restart", "redistribute static"):
             if body == prefix or body.startswith(prefix + " "):
