@@ -1200,13 +1200,20 @@ def check_ollama(checks, folder):
     good = sites_that_answer({s for s in sites if s != "local"} | from_here)
     silent = sorted(s.split(":")[0] for s in from_here - good)
     if silent:
+        sites_word = "this site" if len(silent) == 1 else "these sites"
         checks.add("internet", "Internet", "stop",
                    f"No answer from {_sentence(silent)}. Ollama and its "
                    f"language model come from there."
                    if not proxy else
                    f"The proxy of this server ({silent[0]}) does not answer.",
-                   "Give the server internet access, or set your proxy in "
-                   "/etc/apt/apt.conf.d, then check again.")
+                   # Others answer, so it is not the whole internet.
+                   f"Allow {sites_word} in the firewall of your network, then "
+                   f"check again." if from_here & good else
+                   f"Give the server internet access, allow {sites_word} in the "
+                   f"firewall of your network, or set your proxy in "
+                   f"/etc/apt/apt.conf.d, then check again."
+                   if not proxy else
+                   "Correct it in /etc/apt/apt.conf.d, then check again.")
     else:
         checks.add("internet", "Internet", "ok", "Reachable. The sites that "
                    "have Ollama and its language model answer." if not proxy
