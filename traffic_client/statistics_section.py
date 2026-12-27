@@ -196,6 +196,10 @@ class StreamLoss:
             self.value = self.value[:2] + (
                 "This is from while the stream ran: the server does not have "
                 "the count of its receiver any more.",)
+        elif running and tx > 0 and stream.get("all_sent") and not self.numbers(stream, start):
+            share, _sure, text = self._ended(tx, tx - rx, missing, ahead)
+            self.value = share, not share, text + (
+                "\nAll is sent. The last ones may still be counted." if share else "")
         elif running and tx > 0:
             numbers = self.numbers(stream, start)
             self.value = self._running(tx, rx, missing, ahead, stream, numbers)

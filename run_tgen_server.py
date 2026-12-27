@@ -2997,6 +2997,9 @@ def stream_stats():
             s.update(_notes_of(row) if row else _end_notes.get(s["stream_id"], {}))
             if _far_of(row):
                 s["rx_engine"] = _far_of(row).engine
+            # It still runs until the card is closed and the last packets came.
+            if row and row.get("all_sent") and s["tx_count"] >= row["tx_count"]:
+                s.update(all_sent=True, tx_rate=0.0)
 
         # v0.5.114: switch-cap detector. When the stream's
         # TX is firing but the RX iface's kernel counter is
@@ -3068,8 +3071,7 @@ def stream_stats():
                         f"{(1 - rx_rate / tx_rate) * 100:.0f}% "
                         f"of frames. Likely causes: "
                         f"(1) switch storm-control / pps cap "
-                        f"(common at line-rate, "
-                        f"verified ~650kpps on srv06's QFX); "
+                        f"(common at line-rate); "
                         f"(2) source MAC is synthetic — see "
                         f"'Use port MAC' in the dialog; "
                         f"(3) destination MAC doesn't match "

@@ -1484,6 +1484,7 @@ def on_stream_stopped(interface, stream_id, reason="manual"):
             _stop_evt.set()
         except Exception as _e:
             logging.debug(f"[STREAM-STOP] stop_event.set() raised: {_e}")
+    stream["all_sent"] = True       # it still waits for the last packets to come
     _far = getattr(stream.get("numbers"), "is_far", False)     # another server counts
     if _far:
         stream["numbers"].sent_all.set()
@@ -1511,7 +1512,8 @@ def on_stream_stopped(interface, stream_id, reason="manual"):
                 f"RX drain wait (event) for stream '{stream_name}' "
                 f"on {rx_interface}"
             )
-            _got = _drained_evt.wait(timeout=10.0 if _far else 5.0)
+            _most = 10.0 if _far else 5.0
+            _got = _drained_evt.wait(timeout=_most)
             if _got:
                 logging.info(
                     f"RX drain complete for stream '{stream_name}' "
@@ -1519,7 +1521,7 @@ def on_stream_stopped(interface, stream_id, reason="manual"):
                 )
             else:
                 logging.warning(
-                    f"RX drain timeout (5s) for stream '{stream_name}' "
+                    f"RX drain timeout ({_most:.0f}s) for stream '{stream_name}' "
                     f"on {rx_interface} — tail packets may be lost. "
                     f"Sniffer thread may be wedged."
                 )

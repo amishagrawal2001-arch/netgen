@@ -103,6 +103,17 @@ def test_the_last_count_of_tx_worker_is_kept(run, seconds, stop_after, at_end):
     assert took < 5
 
 
+def test_the_rate_is_0_while_the_card_still_closes(run, monkeypatch):
+    """An AMD card needs 5 seconds for that, after the last packet."""
+    kept, keep = {}, gen.stream_tracker.set_stream_field
+    monkeypatch.setattr(gen.stream_tracker, "set_stream_field", lambda port, sid, field, value: (
+        kept.update({field: (value, time.monotonic())}), keep(port, sid, field, value)))
+    closes = """print("STAT_FINAL stream=x tx=250 drop=0", flush=True); time.sleep(1.5); sys.exit(0)"""
+    assert run(0.1, closes)[:2] == ([250], 0)
+    assert kept["worker_rate"][0] == 0 and kept["all_sent"][0] is True
+    assert time.monotonic() - kept["all_sent"][1] > 1
+
+
 def test_tx_worker_ends_while_an_earlier_line_is_handled(run, monkeypatch):
     counts = gen.stream_tracker.update_tx_by_id
     monkeypatch.setattr(gen.stream_tracker, "update_tx_by_id",

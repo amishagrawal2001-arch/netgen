@@ -781,6 +781,9 @@ def run_stream(
                 if trouble != told:
                     told = trouble
                     _tell(tracker, interface, stream_id, told)
+            elif tx_abs:        # its last count; some cards need seconds to close after that
+                _keep(tracker, interface, stream_id, "worker_rate", 0.0)
+                _keep(tracker, interface, stream_id, "all_sent", True)
             LOG.debug("[dpdk] STAT: stream=%s tx_abs=%s current=%s delta=%s",
                       stream_id, tx_abs, current, delta)
             return
