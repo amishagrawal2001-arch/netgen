@@ -26295,6 +26295,19 @@ def api_rdma_perftest_installed():
                         "version": None, "error": str(exc)}), 500
 
 
+def _reached_at(ipv6: bool) -> Optional[str]:
+    """The address of this server that the client has just called, None when
+    that is no use to another one (behind a proxy, or not of this family)."""
+    try:
+        address = ipaddress.ip_address(str(_this_connection()[1]).split("%")[0])
+    except ValueError:
+        return None
+    address = getattr(address, "ipv4_mapped", None) or address
+    if address.is_loopback or address.is_unspecified or address.is_link_local or (address.version == 6) != ipv6:
+        return None
+    return str(address)
+
+
 def _select_listen_addr_for(device: Optional[str], ib_port: Optional[int]) -> Optional[str]:
     """Best-effort: derive the IPv4 the perftest server should advertise
     to its peer. Walks /sys/class/net for an interface tied to the
@@ -26370,7 +26383,7 @@ def api_rdma_perftest_start():
 
     Response on success:
       {status: "started", job_id, handshake_id,
-       listen_port, listen_addr (server only), cmd, tool, record}
+       listen_port, listen_addr and reached_at (server only), cmd, tool, record}
 
     Response on failure, also when perftest ended at once:
       400 {status: "error", error: "<operator-readable reason>"}
@@ -26485,6 +26498,7 @@ def api_rdma_perftest_start():
         **result,
         "handshake_id": pairing["handshake_id"],
         "listen_addr": listen_addr,
+        "reached_at": _reached_at(bool(opts.get("ipv6"))) if role == "server" else None,
         "record": pairing["record"],
     })
 

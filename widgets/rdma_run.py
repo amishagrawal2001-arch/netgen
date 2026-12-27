@@ -465,7 +465,13 @@ class RdmaRunWindow(Tinted):
         return notes + ([params["note"]] if params.get("note") else [])
 
     def _peer_addr(self, server: Half, data: Dict[str, Any]) -> str:
-        return urlparse(server.url).hostname or ""
+        """Where the client side finds the server side. The name of the server
+        is only good for this computer: the other server can have another
+        address for it, or none, and then could not connect."""
+        host = urlparse(server.url).hostname or ""
+        if re.fullmatch(r"[\d.]+|.*:.*", host):
+            return host
+        return data.get("reached_at") or host
 
     # ───────── end
 

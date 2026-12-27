@@ -1046,20 +1046,16 @@ class _L2ConfigDialog(QDialog):
     def _build_lldp_panel(self) -> QWidget:
         w = QGroupBox("LLDP parameters")
         f = QFormLayout(w)
-        # v0.5.268 (L2-B3 + L2-B4): default Chassis ID + System
-        # Name to the CLIENT hostname so two netgen boxes on the
-        # same broadcast domain don't both advertise "netgen-host"
-        # / "netgen" and fold together on neighbor switches.
-        import socket as _socket
-        try:
-            _client_host = _socket.gethostname() or "netgen-host"
-        except Exception:
-            _client_host = "netgen-host"
-        self._lldp_chassis_id = QLineEdit(_client_host)
+        # v0.5.268 (L2-B3 + L2-B4): two netgen boxes on the same broadcast
+        # domain must not both be "netgen-host": a switch folds them into
+        # one neighbor. v0.5.432: nor the name of this computer, which was
+        # the same for all servers. Blank: each server's own name.
+        self._lldp_chassis_id = QLineEdit()
+        self._lldp_chassis_id.setPlaceholderText("the server's own name")
         self._lldp_chassis_id.setToolTip(
             "LLDP Chassis ID TLV — locally unique per host. Two "
             "netgen boxes with the same value fold into one neighbor "
-            "entry on the switch. Defaults to the client hostname."
+            "entry on the switch. Blank: the name of the server."
         )
 
         # v0.5.268 (L2-B2): default Port ID to the current Interface
@@ -1098,11 +1094,11 @@ class _L2ConfigDialog(QDialog):
         self._sync_port_id = _sync_port_id_from_iface
         _sync_port_id_from_iface()
 
-        self._lldp_system_name = QLineEdit(_client_host)
+        self._lldp_system_name = QLineEdit()
+        self._lldp_system_name.setPlaceholderText("the server's own name")
         self._lldp_system_name.setToolTip(
             "LLDP System Name TLV — displayed by neighbor switches "
-            "as the remote system name. Defaults to the client "
-            "hostname; override for lab identity strings."
+            "as the remote system name. Blank: the name of the server."
         )
         self._lldp_system_description = QLineEdit("Netgen L2 emulator")
         self._lldp_ttl = QSpinBox()
@@ -1642,9 +1638,10 @@ class _L2ConfigDialog(QDialog):
                     _reject(f"Source MAC: {err}")
                     return
             body.update({
-                "chassis_id": self._lldp_chassis_id.text().strip(),
+                # None: the server takes its own name
+                "chassis_id": self._lldp_chassis_id.text().strip() or None,
                 "port_id": self._lldp_port_id.text().strip(),
-                "system_name": self._lldp_system_name.text().strip(),
+                "system_name": self._lldp_system_name.text().strip() or None,
                 "system_description": self._lldp_system_description.text().strip(),
                 "ttl_s": self._lldp_ttl.value(),
                 "interval_s": self._lldp_interval.value(),

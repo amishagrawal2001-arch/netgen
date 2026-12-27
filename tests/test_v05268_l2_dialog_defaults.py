@@ -82,14 +82,13 @@ def test_lldp_port_id_no_longer_hardcoded_eth0_only():
 # --- L2-B3: Chassis ID defaults to hostname -----------------------
 
 
-def test_lldp_chassis_id_defaults_to_client_hostname():
-    assert "v0.5.268 (L2-B3" in L2
-    idx = L2.find("v0.5.268 (L2-B3")
-    body = L2[idx:idx + 1500]
-    # socket.gethostname() (aliased locally to _socket) drives the
-    # default, with "netgen-host" ONLY as the exception fallback.
-    assert "_socket.gethostname()" in body
-    assert "self._lldp_chassis_id = QLineEdit(_client_host)" in body
+def test_lldp_names_are_those_of_the_server():
+    """v0.5.432: they were the name of the client's computer, the same for
+    every server. Blank now, see tests/test_lldp_names.py."""
+    assert "v0.5.268 (L2-B3 + L2-B4)" in L2
+    assert "gethostname" not in L2
+    for field in ("chassis_id", "system_name"):
+        assert f"self._lldp_{field} = QLineEdit()" in L2
 
 
 def test_lldp_chassis_id_no_longer_hardcoded_string():
@@ -99,12 +98,6 @@ def test_lldp_chassis_id_no_longer_hardcoded_string():
 
 
 # --- L2-B4: System Name defaults to hostname ----------------------
-
-
-def test_lldp_system_name_defaults_to_client_hostname():
-    assert "v0.5.268 (L2-B3 + L2-B4)" in L2 or "L2-B4" in L2
-    # System Name reuses the same _client_host that Chassis ID does.
-    assert "self._lldp_system_name = QLineEdit(_client_host)" in L2
 
 
 def test_lldp_system_name_no_longer_hardcoded_string():

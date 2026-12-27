@@ -468,7 +468,7 @@ class _StatefulTcpConfigDialog(QDialog):
         # Server-side TLS fields ----
         cert_row = QHBoxLayout()
         self._tls_cert = QLineEdit()
-        self._tls_cert.setPlaceholderText("/path/on/the/server/cert.pem  (required for server TLS)")
+        self._tls_cert.setPlaceholderText("/path/on/the/server/cert.pem  (empty: the server makes one)")
         cert_browse = QPushButton("Browse…")
         cert_browse.clicked.connect(
             lambda: self._browse_file(self._tls_cert, "Choose cert PEM")
@@ -481,7 +481,7 @@ class _StatefulTcpConfigDialog(QDialog):
 
         key_row = QHBoxLayout()
         self._tls_key = QLineEdit()
-        self._tls_key.setPlaceholderText("/path/on/the/server/key.pem  (required for server TLS)")
+        self._tls_key.setPlaceholderText("/path/on/the/server/key.pem  (empty: the server makes one)")
         key_browse = QPushButton("Browse…")
         key_browse.clicked.connect(
             lambda: self._browse_file(self._tls_key, "Choose key PEM")
@@ -641,10 +641,11 @@ class _StatefulTcpConfigDialog(QDialog):
             if tls:
                 cert = self._tls_cert.text().strip()
                 key = self._tls_key.text().strip()
-                if not cert or not key:
+                if bool(cert) != bool(key):
                     _reject(
-                        "Server TLS requires both a cert PEM and a key PEM "
-                        "path, as they are on the server."
+                        "Give both the certificate and its key, as they are "
+                        "on the server, or neither: the server then makes a "
+                        "certificate of its own."
                     )
                     return
                 # NOTE: we deliberately do NOT os.path.isfile() the

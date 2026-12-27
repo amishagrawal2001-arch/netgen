@@ -582,12 +582,21 @@ def start_lacp(
 # database for cable-trace tests.
 
 
+def _own_name() -> str:
+    """The name that this server shows in LLDP."""
+    import socket
+    try:
+        return socket.gethostname().split(".")[0] or "netgen-host"
+    except OSError:
+        return "netgen-host"
+
+
 def start_lldp(
     iface: str,
     *,
-    chassis_id: str = "netgen-host",
+    chassis_id: str = "",   # blank -> the name of this server
     port_id: str = "",   # blank -> the name of the port
-    system_name: str = "netgen",
+    system_name: Optional[str] = None,   # None -> the name of this server
     system_description: str = "Netgen L2 emulator",
     ttl_s: int = 120,
     interval_s: float = 30.0,
@@ -608,6 +617,8 @@ def start_lldp(
         _iface_mac(iface) or "00:11:22:33:44:02"
     )
     port_id = (port_id or "").strip() or iface
+    chassis_id = (chassis_id or "").strip() or _own_name()
+    system_name = _own_name() if system_name is None else system_name
     sid = str(uuid.uuid4())
     config = {
         "chassis_id": chassis_id, "port_id": port_id,
@@ -1453,7 +1464,7 @@ def _scale_kwargs_bfd(base: Dict[str, Any], n: int, iface: str) -> Dict[str, Any
 # What the factories take when a request leaves these out. Only a number that
 # is there can count on; without them every session was the same one.
 _SCALE_DEFAULTS: Dict[str, Dict[str, Any]] = {
-    "lldp": {"chassis_id": "netgen-host", "system_name": "netgen"},
+    "lldp": {"chassis_id": _own_name(), "system_name": _own_name()},
     "lacp": {"port_number": 1},
     "vrrp": {"vrid": 1, "virtual_ips": ["192.168.1.254"]},
     "igmp": {"group": "239.1.1.1"},

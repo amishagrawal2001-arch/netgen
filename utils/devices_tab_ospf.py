@@ -240,8 +240,8 @@ class OSPFHandler:
         self.parent.add_ospf_button           = _ospf_btn("add.png",     "Add OSPF")
         self.parent.edit_ospf_button          = _ospf_btn("edit.png",    "Edit OSPF Configuration")
         self.parent.delete_ospf_button        = _ospf_btn("remove.png",  "Delete OSPF Configuration")
-        self.parent.attach_route_pools_button = _ospf_btn("readd.png",   "Attach Route Pools to OSPF Device")
-        self.parent.detach_route_pools_button = _ospf_btn("remove.png",  "Detach Route Pools from OSPF Device")
+        self.parent.attach_ospf_route_pools_button = _ospf_btn("readd.png",   "Attach Route Pools to OSPF Device")
+        self.parent.detach_ospf_route_pools_button = _ospf_btn("remove.png",  "Detach Route Pools from OSPF Device")
 
         # Runtime group (right)
         self.parent.apply_ospf_button   = _ospf_btn("apply.png",   "Apply OSPF Configurations to Server (selected rows, or all devices if none is selected)", style=BTN_APPLY)
@@ -253,8 +253,8 @@ class OSPFHandler:
         self.parent.add_ospf_button.clicked.connect(self.prompt_add_ospf)
         self.parent.edit_ospf_button.clicked.connect(self.prompt_edit_ospf)
         self.parent.delete_ospf_button.clicked.connect(self.prompt_delete_ospf)
-        self.parent.attach_route_pools_button.clicked.connect(self.prompt_attach_route_pools)
-        self.parent.detach_route_pools_button.clicked.connect(self.prompt_detach_route_pools)
+        self.parent.attach_ospf_route_pools_button.clicked.connect(self.prompt_attach_route_pools)
+        self.parent.detach_ospf_route_pools_button.clicked.connect(self.prompt_detach_route_pools)
         self.parent.apply_ospf_button.clicked.connect(self.apply_ospf_configurations)
         self.parent.ospf_start_button.clicked.connect(self.start_ospf_protocol)
         self.parent.ospf_stop_button.clicked.connect(self.stop_ospf_protocol)
@@ -262,8 +262,8 @@ class OSPFHandler:
 
         for b in (self.parent.add_ospf_button, self.parent.edit_ospf_button,
                   self.parent.delete_ospf_button,
-                  self.parent.attach_route_pools_button,
-                  self.parent.detach_route_pools_button):
+                  self.parent.attach_ospf_route_pools_button,
+                  self.parent.detach_ospf_route_pools_button):
             ospf_controls.addWidget(b)
 
         sep = QLabel()
