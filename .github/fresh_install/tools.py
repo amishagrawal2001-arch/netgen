@@ -12,6 +12,7 @@ def show(name):
 bad = 0
 for arg in sys.argv[1:]:
     fails, name = arg.startswith("fails:"), arg.split(":")[-1]
+    if arg.startswith("half:"): p = show(name); bad += not (p["unfinished"] and not p["installed"] and p["install"] == "package")
     for _ in range(60):                      # the server installs something itself
         if show(name) and (a := ask("/api/admin/deps/install", {"name": name}))[1].get("code") != "BUSY": break
         time.sleep(5)

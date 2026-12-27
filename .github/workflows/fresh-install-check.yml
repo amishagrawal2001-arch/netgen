@@ -8,40 +8,53 @@ permissions:
   actions: read
 env:
   GH_TOKEN: ${{ github.token }}
+  APT: sudo apt-get -o DPkg::Lock::Timeout=300
 jobs:
   tools:
-    name: Small tools, ${{ matrix.what }}, ${{ matrix.os }}
+    name: Small tools again, ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {what: '0.5.430', run: '52080663237', os: ubuntu-26.04}
-          - {what: fixed, run: '52090294272', os: ubuntu-26.04}
-          - {what: fixed, run: '52090294272', os: ubuntu-24.04}
-          - {what: fixed, run: '52090294272', os: ubuntu-22.04}
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
-      - run: gh run download "${{ matrix.run }}" -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
+      - run: gh run download 52090294272 -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
       - run: bash .github/fresh_install/prepare.sh nodocker
-      - run: sudo apt-get purge -y dnsmasq dnsmasq-base lldpd ethtool 2>&1 | tail -2; getent passwd dnsmasq _lldpd || echo "no users of these packages"
       - run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out minutes=15 expect="Server installed" > drive.txt || echo "drive $?"; tail -12 drive.txt
-      - name: The buttons
+      - name: The buttons, when none of the tools is there
         run: |
-          python .github/fresh_install/console.py onlywait || true
-          sudo apt-get purge -y lldpd ethtool 2>&1 | tail -1; sudo userdel _lldpd 2>/dev/null || true
-          rc=0; if [ "${{ matrix.what }}" = fixed ]; then python .github/fresh_install/tools.py dnsmasq lldpd ethtool || rc=1; else python .github/fresh_install/tools.py fails:dnsmasq fails:lldpd ethtool; fi
-          dpkg -l | grep -E "dnsmasq|lldpd|ethtool" | awk '{print "DPKG  ", $1, $2, $3}'; getent passwd dnsmasq _lldpd | sed 's/^/USER   /'; sudo dpkg --audit | sed 's/^/AUDIT  /'
-          echo "NAMES  $(systemctl is-active dnsmasq 2>&1) $(systemctl is-active lldpd 2>&1) port 53: $(sudo ss -lntup | grep ':53 ' | grep -o 'users:.*' | sort -u | tr '\n' ' ')"; exit $rc
-      - name: A server that 0.5.430 left half way, with the new version
-        if: matrix.what == '0.5.430'
+          python .github/fresh_install/console.py rdma onlywait
+          $APT purge -y dnsmasq dnsmasq-base lldpd ethtool 2>&1 | tail -2; for u in dnsmasq _lldpd; do sudo userdel $u 2>/dev/null || true; done; getent passwd dnsmasq _lldpd || echo "NAMES  no users of these packages"
+          rc=0; python .github/fresh_install/tools.py dnsmasq lldpd ethtool || rc=1
+          getent passwd dnsmasq _lldpd | sed 's/^/USER   /'; sudo dpkg --audit | sed 's/^/AUDIT  /'
+          $APT purge -y dnsmasq-base 2>&1 | tail -1; cd /tmp && apt-get download dnsmasq-base && sudo dpkg --unpack dnsmasq-base*.deb; cd -; sudo dpkg --audit | tail -2 | sed 's/^/AUDIT  /'
+          python .github/fresh_install/tools.py half:dnsmasq || rc=1
+          dpkg -l | grep -E "dnsmasq|lldpd|ethtool" | awk '{print "DPKG  ", $1, $2, $3}'; sudo dpkg --audit | sed 's/^/AUDIT  /'
+          echo "NAMES  $(systemctl is-active dnsmasq 2>&1) $(systemctl is-active lldpd 2>&1)"; exit $rc
+  now:
+    name: Small tools, what to press with 0.5.430
+    runs-on: ubuntu-26.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: gh run download 52080663237 -n server-tarball-linux-x86_64 -D "$HOME/pkg"; ls -l "$HOME/pkg"
+      - run: bash .github/fresh_install/prepare.sh nodocker
+      - run: python .github/fresh_install/drive.py "$(ls $HOME/pkg/*.tar.gz)" "$HOME/key" out minutes=15 expect="Server installed" > drive.txt || echo "drive $?"; tail -12 drive.txt
+      - name: dnsmasq fails, then Docker, then the RDMA tools once more
         run: |
-          gh run download 52090294272 -n server-tarball-linux-x86_64 -D "$HOME/new"
-          python .github/fresh_install/drive.py "$(ls $HOME/new/*.tar.gz)" "$HOME/key" out2 minutes=15 > drive2.txt || echo "drive $?"; tail -8 drive2.txt
-          python .github/fresh_install/console.py onlywait || true
-          rc=0; python .github/fresh_install/tools.py dnsmasq lldpd || rc=1
-          dpkg -l | grep -E "dnsmasq|lldpd" | awk '{print "DPKG  ", $1, $2, $3}'; sudo dpkg --audit | sed 's/^/AUDIT  /'
-          echo "NAMES  $(systemctl is-active dnsmasq 2>&1) $(systemctl is-active lldpd 2>&1)"; getent hosts archive.ubuntu.com | head -1; exit $rc
+          python .github/fresh_install/console.py rdma onlywait
+          python .github/fresh_install/tools.py fails:dnsmasq; dpkg -l | grep -E "dnsmasq" | awk '{print "DPKG  ", $1, $2, $3}'
+          python -u .github/fresh_install/console.py docker 2>&1 | tail -6 | sed 's/^/TOOL   /' | cut -c1-300
+          dpkg -l | grep -E "dnsmasq|docker.io" | awk '{print "DPKG  ", $1, $2, $3}'; sudo dpkg --audit | sed 's/^/AUDIT  /'
+          echo "NAMES  docker $(sudo docker version --format '{{.Server.Version}}' 2>&1) dnsmasq service $(systemctl is-active dnsmasq 2>&1) resolved $(systemctl is-active systemd-resolved)"; getent hosts archive.ubuntu.com | head -1 | sed 's/^/NAMES  /'
+          $APT purge -y ibverbs-utils 2>&1 | tail -1; $APT install -y perftest 2>&1 | tail -1
+          curl -s -X POST -H 'Content-Type: application/json' -d '{"reinstall": true}' http://localhost:5050/api/admin/install_rdma | cut -c1-200 | sed 's/^/TOOL   /'; echo
+          for i in $(seq 60); do sleep 5; curl -s http://localhost:5050/api/admin/install_rdma/log > log.json; python3 -c "import json;d=json.load(open('log.json'));raise SystemExit(d.get('running') is not False)" && break; done
+          python3 -c "import json;d=json.load(open('log.json'));print('\n'.join('TOOL   '+l for l in d['log'].splitlines()[-4:]))" | cut -c1-300
+          for p in ibverbs-utils perftest rdma-core; do echo "DPKG   $p $(dpkg-query -W -f '${Status}' $p 2>/dev/null || echo missing)"; done
