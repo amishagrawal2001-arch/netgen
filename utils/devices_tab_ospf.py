@@ -25,6 +25,7 @@ from utils.devices_tab_bgp import (
 from utils.devices_tab_background import in_background, wait_for_turn
 from utils.devices_tab_rows import (
     PARTLY_UP, device_cell, device_key, keeps_view, neighbors_in_one_row, select_again)
+from utils.local_time import clock_time
 from utils.pending_apply import edits, ospf_edited
 from utils.qthread_keepalive import keep
 from utils.server_errors import (
@@ -727,8 +728,8 @@ class OSPFHandler:
                             for column in (5, 6):
                                 self.parent.ospf_table.item(row, column).setToolTip(all_of_them)
                             self.parent.ospf_table.setItem(row, 7, QTableWidgetItem(priority))     # Priority
-                            self.parent.ospf_table.setItem(row, 8, QTableWidgetItem(dead_timer))   # Dead Timer
-                            self.parent.ospf_table.setItem(row, 9, QTableWidgetItem(uptime))        # Uptime
+                            self.parent.ospf_table.setItem(row, 8, QTableWidgetItem(clock_time(dead_timer)))   # Dead Timer
+                            self.parent.ospf_table.setItem(row, 9, QTableWidgetItem(clock_time(uptime)))        # Uptime
                             
                             # Graceful Restart (column 10) - Checkbox for graceful restart
                             graceful_restart_checkbox = QCheckBox()

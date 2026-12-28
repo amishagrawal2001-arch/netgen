@@ -655,10 +655,8 @@ def say_marked_for_removal(tab, protocol, name):
         f"to finish removing it, or add {protocol} to the device again.")
 
 
-def _state_of_neighbor(row, neighbor_ip):
-    """The state of one BGP neighbor from the server's row of the device. An
-    older server only knows one state for all neighbors of an address family:
-    with several, each was shown as "Established" when one of them was."""
+def _find_neighbor(row, neighbor_ip):
+    """(what the server said about this neighbor or None, all of the device)"""
     neighbors = row.get("bgp_neighbors")
     if isinstance(neighbors, str):
         try:
@@ -666,9 +664,17 @@ def _state_of_neighbor(row, neighbor_ip):
         except ValueError:
             neighbors = None
     wanted = normalize_neighbor_ip(neighbor_ip)
-    for neighbor in neighbors or ():
-        if normalize_neighbor_ip(neighbor.get("neighbor_ip")) == wanted:
-            return neighbor.get("state") or "Unknown"
+    return next((neighbor for neighbor in neighbors or ()
+                 if normalize_neighbor_ip(neighbor.get("neighbor_ip")) == wanted), None), neighbors
+
+
+def _state_of_neighbor(row, neighbor_ip):
+    """The state of one BGP neighbor from the server's row of the device. An
+    older server only knows one state for all neighbors of an address family:
+    with several, each was shown as "Established" when one of them was."""
+    neighbor, neighbors = _find_neighbor(row, neighbor_ip)
+    if neighbor:
+        return neighbor.get("state") or "Unknown"
     if neighbors:
         return "Idle"                       # the server lists others, not this one
     family = "ipv6" if ":" in neighbor_ip else "ipv4"
@@ -1024,6 +1030,23 @@ class BGPHandler:
 
 
 
+    def _routes_item(self, device_id, neighbor_ip, state):
+        """The cell with the routes of a session. It was "0" for every one,
+        also when the neighbor had sent some."""
+        found, row = self.parent.device_db_snapshot.lookup(device_id)
+        neighbor = _find_neighbor(row, neighbor_ip)[0] if found != PENDING and row else None
+        received, sent = ((neighbor or {}).get(f"prefixes_{way}") for way in ("received", "sent"))
+        if state != "Established":
+            item = QTableWidgetItem("0")
+        elif received is None:              # an older server does not say
+            item = QTableWidgetItem("")
+            item.setToolTip("This server does not tell how many routes there are.")
+        else:
+            item = QTableWidgetItem(f"{received} in / {sent or 0} out")
+            item.setToolTip(f"{received} routes accepted from {neighbor_ip}, {sent or 0} sent to it.")
+        item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+        return item
+
     def _get_single_bgp_neighbor_state(self, device_id, neighbor_ip, device_info=None):
         """Helper function to get BGP state for a single neighbor (used in parallel execution)."""
         try:
@@ -1368,7 +1391,8 @@ class BGPHandler:
                                 self.parent.bgp_table.setItem(row, 7, QTableWidgetItem(bgp_state))
                                 
                                 # Routes (column 8)
-                                self.parent.bgp_table.setItem(row, 8, QTableWidgetItem("0"))
+                                self.parent.bgp_table.setItem(row, 8, self._routes_item(
+                                    device.get("device_id"), ipv4_ip, bgp_state))
                                 
                                 # Route Pools (column 9) - show attached pool names
                                 route_pools = bgp_config.get("route_pools", {}).get(ipv4_ip, [])
@@ -1440,7 +1464,8 @@ class BGPHandler:
                                 self.parent.bgp_table.setItem(row, 7, QTableWidgetItem(bgp_state))
                                 
                                 # Routes (column 8)
-                                self.parent.bgp_table.setItem(row, 8, QTableWidgetItem("0"))
+                                self.parent.bgp_table.setItem(row, 8, self._routes_item(
+                                    device.get("device_id"), ipv6_ip, bgp_state))
                                 
                                 # Route Pools (column 9) - show attached pool names
                                 route_pools = bgp_config.get("route_pools", {}).get(ipv6_ip, [])

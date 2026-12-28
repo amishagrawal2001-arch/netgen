@@ -871,13 +871,19 @@ def _neighbors_in_text(text: str) -> List[Dict[str, Any]]:
     neighbors: Dict[Any, Dict[str, Any]] = {}
     for one in found:
         one["state"] = "Up" if one["state"].strip() == "Up" else "Down"
-        one["level"] = f"Level-{one['level'] or 2}"
+        one["level"] = _level_name(one["level"])
         key = one["area"], one["system_id"], one["interface"], one["state"]
         if key in neighbors and neighbors[key]["level"] != one["level"]:
             neighbors[key]["level"] = "Level-1-2"
         else:
             neighbors[key] = one
     return list(neighbors.values())
+
+
+def _level_name(number: Any) -> str:
+    """FRR counts Level 1 as 1 and Level 2 as 2, so 3 is both of them, which a
+    neighbor on a point-to-point link has. It was shown as "Level-3"."""
+    return "Level-1-2" if str(number) == "3" else f"Level-{number or 2}"
 
 
 # v0.5.432: a neighbor FRR 8.5 keeps on a point-to-point link although it is
@@ -1045,7 +1051,7 @@ def get_isis_status(device_id: str, device_name: str, container_id: str) -> Dict
                             "type": "ISIS",
                             "interface": interface_info.get("name", ""),
                             "area": area.get("area", ""),
-                            "level": f"Level-{circuit.get('level', 2)}",
+                            "level": _level_name(circuit.get("level")),
                             "net": interface_info.get("area-address", {}).get("isonet", ""),
                             "system_id": adj_info,
                             "priority": "64",  # Default priority

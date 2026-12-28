@@ -291,7 +291,9 @@ class BGPStatusMonitor:
                         'neighbor_ip': neighbor_ip,
                         'neighbor_as': neighbor.get('neighbor_as'),
                         'state': neighbor_state,
-                        'uptime': neighbor.get('uptime')
+                        'uptime': neighbor.get('uptime'),
+                        'prefixes_received': neighbor.get('prefixes_received'),
+                        'prefixes_sent': neighbor.get('prefixes_sent'),
                     }
                     bgp_neighbors.append(neighbor_status)
 

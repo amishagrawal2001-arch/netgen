@@ -18,6 +18,7 @@ from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.devices_tab_bgp import agrees_to_all, delete_rows, selected_families, with_route_pools
 from utils.devices_tab_background import wait_for_turn
 from utils.devices_tab_rows import device_cell, device_key, keeps_view, neighbors_in_one_row
+from utils.isis_net import isis_net_area
 from utils.qthread_keepalive import keep
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, request_error_reason, response_reason)
@@ -1457,16 +1458,21 @@ class ISISHandler:
                             # Interface - show device VLAN interface
                             self.parent.isis_table.setItem(row, 4, QTableWidgetItem(device_interface))
                             
-                            # ISIS Area
-                            area = neighbor.get("area", isis_config.get("area_id", ""))
-                            self.parent.isis_table.setItem(row, 5, QTableWidgetItem(area))
+                            # ISIS Area: "CORE", the name FRR has for its own
+                            # process, stood here.
+                            isis_net = isis_config.get("area_id") or ""
+                            area = isis_net_area(neighbor.get("net") or isis_net)
+                            self.parent.isis_table.setItem(row, 5, QTableWidgetItem(area or isis_net))
                             
-                            # Level
-                            level = neighbor.get("level", isis_config.get("level", "Level-2"))
-                            self.parent.isis_table.setItem(row, 6, QTableWidgetItem(level))
+                            # Level and Net are the device's own: both can be
+                            # changed here. The area of the neighbor stood for
+                            # the Net.
+                            level = isis_config.get("level") or neighbor.get("level") or "Level-2"
+                            level_item = QTableWidgetItem(level)
+                            level_item.setToolTip(f"The adjacency is {neighbor.get('level') or level}.")
+                            self.parent.isis_table.setItem(row, 6, level_item)
                             
                             # ISIS Net (editable)
-                            isis_net = neighbor.get("net", isis_config.get("area_id", ""))
                             isis_net_item = QTableWidgetItem(isis_net)
                             isis_net_item.setFlags(isis_net_item.flags() | Qt.ItemIsEditable)  # Ensure editable
                             self.parent.isis_table.setItem(row, 7, isis_net_item)
@@ -1566,7 +1572,8 @@ class ISISHandler:
                         self.parent.isis_table.setItem(row, 4, QTableWidgetItem(device_interface))
                         
                         # ISIS Area (for first row)
-                        self.parent.isis_table.setItem(row, 5, QTableWidgetItem(isis_config.get("area_id", "")))
+                        self.parent.isis_table.setItem(row, 5, QTableWidgetItem(
+                            isis_net_area(isis_config.get("area_id")) or isis_config.get("area_id") or ""))
                         
                         # Level (for first row)
                         self.parent.isis_table.setItem(row, 6, QTableWidgetItem(isis_config.get("level", "Level-2")))
@@ -1636,7 +1643,8 @@ class ISISHandler:
                             self.parent.isis_table.setItem(row, 4, QTableWidgetItem(device_interface))
                             
                             # ISIS Area
-                            self.parent.isis_table.setItem(row, 5, QTableWidgetItem(isis_config.get("area_id", "")))
+                            self.parent.isis_table.setItem(row, 5, QTableWidgetItem(
+                            isis_net_area(isis_config.get("area_id")) or isis_config.get("area_id") or ""))
                             
                             # Level
                             self.parent.isis_table.setItem(row, 6, QTableWidgetItem(isis_config.get("level", "Level-2")))
