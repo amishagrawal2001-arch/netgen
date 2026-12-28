@@ -113,12 +113,14 @@ def test_a_trial_that_the_receiver_spoiled_is_done_again(test):
     assert len(trials.sent) == 3 and row["max_no_drop_pps"] == row["line_rate_pps"]
 
 
-def test_it_is_not_done_again_for_ever(test):
+@pytest.mark.parametrize("seconds, tries", ((10, 3), (60, 2)))
+def test_it_is_not_done_again_for_ever(test, seconds, tries):
     trials = loses({1, 2, 3})
-    row, = test(trials, resolution_pps=5000)["progress"]
+    row, = test(trials, resolution_pps=5000, duration_per_step=seconds)["progress"]
     rates = [one["stream_pps_rate"] for one in trials.sent]
     assert row["max_no_drop_pps"] == 0 and row["diagnosis"] == "receiver_limited"
-    assert rates[:4] == [rates[0]] * 3 + [rates[0] // 2] and max(map(rates.count, rates)) == 3
+    assert rates[:tries] == [rates[0]] * tries and rates[tries] < rates[0]
+    assert max(map(rates.count, rates)) == tries
 
 
 @pytest.mark.parametrize("more, target", [

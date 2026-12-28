@@ -32424,7 +32424,11 @@ def _rfc2544_why_not(answer):
 
 # A trial is done again when the receiving server itself lost no more than this.
 _RFC2544_OWN_LOSS_PCT = 0.1
-_RFC2544_TRIES = 3
+
+
+def _rfc2544_tries(seconds):
+    """How often one rate is tried at most: long trials would take too long."""
+    return 3 if seconds <= 10 else 2
 
 
 def _rfc2544_lost_in_receiver(row):
@@ -32689,7 +32693,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             # about the network. One such moment ended the search far too low.
             if (target_loss_pct < loss_pct <= target_loss_pct + _RFC2544_OWN_LOSS_PCT
                     and not cancelled_mid_sleep
-                    and sum(one["pps"] == trying_pps for one in attempts) < _RFC2544_TRIES):
+                    and sum(one["pps"] == trying_pps for one in attempts) < _rfc2544_tries(duration_s)):
                 attempts[-1]["repeated"] = True
                 again = trying_pps
 
