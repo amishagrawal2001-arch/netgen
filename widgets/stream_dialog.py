@@ -27,6 +27,7 @@ from utils.stream_input import (
     validate_ipv4, validate_ipv6, validate_host,
     validate_frame_sizes, validate_hex_number, validate_labels,
 )
+from utils import udp_ports
 from utils.dpdk_tx_worker import dpdk_compatibility_check, dpdk_leaves_out
 from utils.rdma_stream_engine import PERFTEST_PORT, peer_command, split_peer
 from utils.pcap import as_recorded, settings_of, why_no_file
@@ -279,8 +280,9 @@ worker floods uncapped) but the achievable flood is bounded by
 nowhere near line rate. Surprising and wrong.</p>
 
 <p><b>What the launcher does at start-up</b>, only when
-the <i>Rate</i> is <b>Line Rate</b> AND <i>TX cores</i> is <b>Automatic</b>
-(the stream has no <code>dpdk_tx_cores</code>):</p>
+<i>TX cores</i> is <b>Automatic</b> (the stream has no
+<code>dpdk_tx_cores</code>). At another rate than <b>Line Rate</b> it counts
+with that rate and adds half of it, because a core sends less on some cards:</p>
 
 <ol>
   <li>Read <code>/sys/class/net/&lt;iface&gt;/speed</code>
@@ -298,8 +300,6 @@ the <i>Rate</i> is <b>Line Rate</b> AND <i>TX cores</i> is <b>Automatic</b>
   </li>
   <li>Round the result up to the next supported step
       (<code>1 / 2 / 4 / 8 / 12 / 16</code>; cap at 16).</li>
-  <li>Use the result <i>only if it's higher</i> than what's already configured
-      — auto-pick never decreases your value.</li>
 </ol>
 
 <p><b>Auto-pick by frame size on a 400G link</b>:</p>
@@ -1132,8 +1132,8 @@ where noted; sensible defaults are applied):</p>
       <td><span class="dpdk">DPDK only.</span> Use <code>tx_worker</code> backend.
           Requires <code>L4 == "UDP"</code>.</td></tr>
   <tr><td class="dpdk"><code>dpdk_tx_cores</code></td><td>int</td>
-      <td><span class="dpdk">DPDK only.</span> 1–16. Default 1. With Line Rate
-          + default 1, the launcher auto-bumps based on link speed.</td></tr>
+      <td><span class="dpdk">DPDK only.</span> 1–32. Without it,
+          the server uses as many as the rate needs, up to 16.</td></tr>
   <tr><td class="dpdk"><code>enable_timestamps</code></td><td>bool</td>
       <td><span class="dpdk">DPDK + UDP only.</span> Embeds a 16-byte NLAT
           header at the start of each UDP payload for one-way latency
@@ -1253,7 +1253,7 @@ For ICMP / TCP, leave DPDK off.
           "ipv4": { "ipv4_source": "10.0.0.1",
                     "ipv4_destination": "10.0.0.2" },
           "udp":  { "udp_source_port": "1234",
-                    "udp_destination_port": "4791" }
+                    "udp_destination_port": "5001" }
         }
       }]
     }
@@ -1359,7 +1359,7 @@ the right number of TX queues (12 for 400G@1500B). To pin manually, add
           "ipv4": { "ipv4_source": "10.0.0.1",
                     "ipv4_destination": "10.0.0.2" },
           "udp":  { "udp_source_port": "1234",
-                    "udp_destination_port": "4791" }
+                    "udp_destination_port": "5001" }
         }
       }]
     }
@@ -1715,7 +1715,7 @@ min/avg/p50/p99/max latency over a rolling sample window.</p>
 <pre>{
   "ok": true,
   "iface": "enp181s0f1np1",
-  "udp_port": 4791,
+  "udp_port": 5001,
   "samples_seen": 1502341,
   "samples_decoded": 1502340,
   "samples_skipped": 1,
@@ -1732,7 +1732,7 @@ min/avg/p50/p99/max latency over a rolling sample window.</p>
   <tr><td><code>iface</code></td>
       <td>Required. The RX-side interface to sniff.</td></tr>
   <tr><td><code>udp_port</code></td>
-      <td>Optional. UDP destination port to filter. Default 4791.</td></tr>
+      <td>Optional. UDP destination port to filter. Default 5001.</td></tr>
 </table>
 
 <p>The sampler is started lazily on first query for an iface. It ends when
@@ -6052,7 +6052,7 @@ class AddStreamDialog(QDialog):
         for n in (1, 2, 4, 8, 12, 16, 24, 32):
             self.dpdk_tx_cores_combo.addItem(str(n), n)
         tip = ("How many CPU cores send this stream, each with a queue of its own on the card.\n"
-               "Automatic: at Line Rate as many as the port needs, up to 16, and 1 at other rates.\n\n"
+               "Automatic: as many as the rate needs, up to 16.\n\n"
                "Measured on a Mellanox CX-7 (100G):\n"
                "  • 1 core: 4.5 Mpps (64 bytes) or 49 Gbps (1500 bytes)\n"
                "  • 2 cores: 9.1 Mpps or 100 Gbps\n"
@@ -6316,8 +6316,11 @@ class AddStreamDialog(QDialog):
                                + " Without a flag, SYN is sent." * (not tcp["tcp_flags"]))
         source, destination = (str(udp[f"udp_{end}_port"]).strip().lstrip("0")
                                for end in ("source", "destination"))
-        self._udp_hint.setText("" if source and destination else
-                               f"0: DPDK sends {source or 1234} > {destination or 4791}.")
+        self._udp_hint.setText(
+            f"0: DPDK sends {source or udp_ports.SOURCE} > {destination or udp_ports.DESTINATION}."
+            if not (source and destination) else
+            "An RX card with RDMA keeps packets to this port to itself: they would look lost."
+            if destination == str(udp_ports.RDMA) else "")
 
     def _rate(self):
         """(rate type, its value, frame size), None for a value that is wrong.
@@ -6610,8 +6613,10 @@ class AddStreamDialog(QDialog):
         for buttons in self._choices.values():
             next(iter(buttons.values())).setChecked(True)
         for button, tip in (
-                (self.l4_rocev2, "RDMA over Ethernet, in UDP to port 4791."),
-                (self.l4_uec, "Ultra Ethernet, in UDP to port 4791."),
+                (self.l4_rocev2, "RDMA over Ethernet, in UDP to port 4791. An RX card with RDMA keeps\n"
+                                 "these packets to itself, so their loss can't be measured there."),
+                (self.l4_uec, "Ultra Ethernet, in UDP to port 4791. An RX card with RDMA keeps\n"
+                              "these packets to itself, so their loss can't be measured there."),
                 (self.payload_none, "The bytes after the headers are 00."),
                 (self.payload_pattern, "Repeated to the frame size. With Measure loss the first bytes "
                                        "carry the mark.")):

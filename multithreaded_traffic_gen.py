@@ -33,7 +33,7 @@ from utils.generic import (
     _apply_frame_size, build_generic_packet, get_packet_config, mean_frame_size, next_frame_size)
 from utils.rdma_perf import start_ibperf_server
 from utils.rdma_perf import perf_stats
-from utils import pcap
+from utils import pcap, udp_ports
 from utils.udp import payload_pattern
 from scapy.layers.inet import UDP
 from scapy.layers.inet6 import IPv6
@@ -651,7 +651,7 @@ def _write_mark(pkt, sig: bytes, short: bytes, pattern: bytes = b""):
         return pkt
     load = bytes(last.load)
     start = _start_of(pattern, load) if pattern else len(load.rstrip(b"\0"))
-    if load[2:4] == b"\xff\xff" and UDP in pkt and pkt[UDP].dport == 4791:
+    if load[2:4] == b"\xff\xff" and UDP in pkt and pkt[UDP].dport == udp_ports.RDMA:
         start = max(start, 12)      # a RoCEv2 header can end with zeros
     room = len(load) - start
     if len(sig) > room >= len(short):
@@ -768,7 +768,7 @@ def _marked_for_others(stream_id, l4, dport):
     own = stream_id.encode()[:8]
     if len(own) == 8:
         header = {"tcp": "((tcp[12] & 0xf0) >> 2)"}.get(l4, "8")
-        for start in [header] + (["20"] if l4 == "udp" and dport == 4791 else []):
+        for start in [header] + (["20"] if l4 == "udp" and dport == udp_ports.RDMA else []):
             terms.append(
                 f"(ip[2:2] >= 20 + {start} + 46 and {l4}[{start}] = 0x5b "
                 f"and ({l4}[{start}+37] = 0x23 or {l4}[{start}+37] = 0x2f) "
@@ -2041,7 +2041,7 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
     # The window keeps the fields of all protocols, so take those of the one
     # that is sent.
     if kind in ("rocev2", "uec") and not dpdk_hint:
-        sport, dport = None, 4791       # whatever the UDP fields say
+        sport, dport = None, udp_ports.RDMA     # whatever the UDP fields say
     else:
         name, ports_pd = ("tcp", tcp_pd) if l4 == "tcp" else ("udp", udp_pd)
         sport = _pick_int(ports_pd.get(f"{name}_source_port"),
@@ -2052,7 +2052,7 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
                           stream_data.get(f"{name}_dport")) or None
         # For DPDK hint we ensure a narrow tuple
         if dpdk_hint:
-            sport, dport = sport or 1234, dport or 4791
+            sport, dport = sport or udp_ports.SOURCE, dport or udp_ports.DESTINATION
         if ports_pd.get(f"{name}_increment_source_port") or "--src-port-count" in counts:
             sport = None
         if ports_pd.get(f"{name}_increment_destination_port") or "--dst-port-count" in counts:

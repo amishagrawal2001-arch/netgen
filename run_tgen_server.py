@@ -29,6 +29,7 @@ from multithreaded_traffic_gen import (
     is_receiver_vlan,
     StreamTracker, _build_rx_selector_for_stream, generate_packets, on_stream_stopped,
     start_rx_counter, stream_tracker)
+from utils import udp_ports
 from utils.device_manager import DeviceManager
 from utils.generic import mean_frame_size
 from utils.helpers import increment_ip, increment_ipv6, increment_mac, is_interface_up
@@ -918,9 +919,9 @@ def _notes_of(row):
 _card_counts = {}
 
 
-def _look_at_card(stream_id, interface):
+def _look_at_card(stream_id, interface, stream):
     from utils.card_counts import CardCounts
-    _card_counts[stream_id] = CardCounts(interface)
+    _card_counts[stream_id] = CardCounts(interface, udp_ports.goes_to_rdma(stream))
 
 
 def _since_start_on_card(stream_id):
@@ -3650,7 +3651,7 @@ def _start_receiver(stream_data, rx_interface, engine):
         return {"not_counted": stream_data["loss_not_measured"]}
     if far is None:
         if stream_data.get("flow_tracking_enabled"):
-            _look_at_card(stream_id, rx_interface)
+            _look_at_card(stream_id, rx_interface, stream_data)
         return _maybe_start_dpdk_rx_for_stream(
             stream_id=stream_id, rx_interface=rx_interface, stream_data=stream_data)
     try:
@@ -3679,7 +3680,7 @@ def _count_for_other_server(stream_id, interface, stream, sent_by, tracker, stop
     by_dpdk = sent_by == "dpdk"
     stream = {**stream, "interface": interface, "rx_interface": interface, "flow_tracking_enabled": True}
     stream.pop("rx_pci_bdf", None)      # of a card of the sender
-    _look_at_card(stream_id, interface)
+    _look_at_card(stream_id, interface, stream)
     outcome = _maybe_start_dpdk_rx_for_stream(
         stream_id=stream_id, rx_interface=interface, stream_data=stream, sent_by=sent_by)
     if is_interface_up(interface):
@@ -4053,7 +4054,7 @@ def start_traffic():
                              f"{fallback_reason}")
             if engine.get("tx_cores_auto_picked"):
                 logging.info(
-                    f"[DPDK] '{stream_name}' Line Rate auto-picked "
+                    f"[DPDK] '{stream_name}' auto-picked "
                     f"tx_cores={engine['actual_tx_cores']} on {interface_name}"
                 )
 
@@ -4396,7 +4397,7 @@ def stop_traffic():
                 rows = stream_tracker.find_streams_by_name(interface, stream_name)
         _tell_to_end(rows)
         found.append(rows)
-    give_up_at = time.monotonic() + 8.0     # the client waits 15 s for the answer
+    give_up_at = time.monotonic() + 10.0    # the client waits 15 s for the answer
 
     for entry, rows in zip(stop_list, found):
         interface = entry.get("interface")
@@ -31577,7 +31578,7 @@ _RE_PCI_BDF = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9]$")
 def api_admin_dpdk_rx_start():
     """Spawn an rx_worker. Body:
       {"stream_id": "udp-test", "pci_bdf": "0000:2b:00.1",
-       "vlan": 100, "dst_port": 4791, "src_ip": "10.0.0.1",
+       "vlan": 100, "dst_port": 5001, "src_ip": "10.0.0.1",
        "duration_s": 60, "rx_queues": 1, "lcores": "0,1,2"}
 
     Required: stream_id, pci_bdf. All filter fields are optional;
@@ -31723,7 +31724,7 @@ def api_admin_dpdk_rx_probe():
         "duration_s": 10,             ← default 10, capped 1..120
         "expected_pps": 100000,       ← optional, drives the verdict
         "vlan": 100,                  ← optional filter dim
-        "dst_port": 4791,             ← optional
+        "dst_port": 5001,             ← optional
         "src_port": 1234,             ← optional
         "src_ip": "10.0.0.1",         ← optional
         "dst_ip": "10.0.0.2"          ← optional
@@ -32276,6 +32277,7 @@ def dpdk_recommend_tx_cores():
         headroom by recommending the next supported step (1/2/4/8/12/16).
       • If target_pps is 0 (line rate), we compute target as link_speed/frame.
     """
+    from utils.dpdk_tx_worker import _read_link_speed_mbps, core_reaches, cores_for
     try:
         iface = (request.args.get("iface") or "").strip()
         try:
@@ -32291,7 +32293,6 @@ def dpdk_recommend_tx_cores():
 
         link_mbps = 0
         if iface:
-            from utils.dpdk_tx_worker import _read_link_speed_mbps
             link_mbps = _read_link_speed_mbps(iface)
 
         # Line-rate target if user didn't specify pps
@@ -32302,26 +32303,10 @@ def dpdk_recommend_tx_cores():
         if target_pps <= 0:
             target_pps = line_pps or 100_000_000  # fallback if no link info
 
-        # Per-core ceiling estimate (calibrated, conservative).
-        # Small frames are CPU-bound; large frames are mempool/PCIe-bound and
-        # scale nearly the same per-core because frame builds dominate.
-        if frame_size <= 128:
-            per_core_pps = 4_500_000
-        elif frame_size <= 512:
-            per_core_pps = 4_300_000
-        else:
-            per_core_pps = 4_100_000
-
+        per_core_pps = core_reaches(frame_size)
         # Need this many cores in theory
         need = max(1, (target_pps + per_core_pps - 1) // per_core_pps)
-
-        # Round up to a supported step (1, 2, 4, 8, 12, 16)
-        steps = [1, 2, 4, 8, 12, 16]
-        recommended = steps[-1]
-        for s in steps:
-            if s >= need:
-                recommended = s
-                break
+        recommended = cores_for(target_pps, frame_size)
 
         # Format an explanation the UI can show as a tooltip
         if link_mbps > 0:
@@ -32503,12 +32488,14 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
                 "mac":  {"mac_source_address": mac_src,
                          "mac_destination_address": mac_dst},
                 "ipv4": {"ipv4_source": ip_src, "ipv4_destination": ip_dst},
-                "udp":  {"udp_source_port": "1234", "udp_destination_port": "4791"},
+                "udp":  {"udp_source_port": str(udp_ports.SOURCE),
+                         "udp_destination_port": str(udp_ports.DESTINATION)},
             },
         }
         if dpdk_enable:
             stream_data["dpdk_enable"] = True
-            stream_data["dpdk_tx_cores"] = int(dpdk_tx_cores or 1)
+            if dpdk_tx_cores:       # else as many as the rate needs
+                stream_data["dpdk_tx_cores"] = int(dpdk_tx_cores)
             # Scapy counts far less than DPDK sends, and that was said to be
             # the loss. The latency is read from packets that Linux gets.
             if not capture_latency:
@@ -32521,7 +32508,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         sampler = None
         if capture_latency:
             stream_data["enable_timestamps"] = True
-            sampler = _get_or_start_latency_sampler(rx_iface or tx_iface)
+            sampler = _get_or_start_latency_sampler(rx_iface or tx_iface, udp_ports.DESTINATION)
             if sampler:
                 sampler.reset()
 
@@ -32550,6 +32537,19 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             _RFC2544_STATE["active_stream_id"] = stream_id
             _RFC2544_STATE["active_tx_iface"] = tx_iface
 
+        def _read_stats_once():
+            try:
+                _r = own_calls.get(f"{base_url}/api/streams/stats",
+                                   params={"status": "all"}, timeout=10)
+                _streams = _r.json().get("active_streams", []) if _r.ok else []
+                _ours = next((s for s in _streams if s.get("stream_id") == stream_id), None)
+                if _ours is None:
+                    return 0, 0, {}
+                return int(_ours.get("tx_count") or 0), int(_ours.get("rx_count") or 0), _ours
+            except Exception as _e:
+                logging.debug(f"[RFC 2544] stats read failed: {_e}")
+                return 0, 0, {}
+
         # Wait for duration plus a small settle window, but check the
         # cancel flag in 0.5s slices so a /stop click takes effect
         # within ~half a second instead of waiting the full
@@ -32572,6 +32572,19 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
                     cancelled_mid_sleep = True
                     break
 
+        # A card can need seconds before it sends. The sender ends by itself
+        # after the whole time of the trial, so its rate is exact then.
+        has_ended = False
+        while not why_not and not cancelled_mid_sleep and slept < target + 15:
+            now = _read_stats_once()[2]
+            has_ended = bool(now.get("all_sent")) or str(now.get("status", "Running")).lower() != "running"
+            if has_ended:
+                break
+            _t.sleep(0.5)
+            slept += 0.5
+            with _RFC2544_LOCK:
+                cancelled_mid_sleep = bool(_RFC2544_STATE.get("stop_requested"))
+
         # Stop and read final counters
         try:
             own_calls.post(f"{base_url}/api/traffic/stop",
@@ -32583,7 +32596,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         if why_not:
             raise RuntimeError(why_not)
         tx_window_end = _t.monotonic()
-        actual_tx_window_s = max(0.001, tx_window_end - tx_window_start)
+        actual_tx_window_s = duration_s if has_ended else max(0.001, tx_window_end - tx_window_start)
 
         # v0.5.261 (audit RFC-6): pre-fix a single _t.sleep(0.5)
         # before reading stats. The DPDK rx_worker + Scapy stream
@@ -32593,19 +32606,6 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         # spurious loss. Instead poll every 250 ms and accept
         # when TWO consecutive samples' tx/rx deltas are < 0.1%,
         # capped at 3 s so a truly-dead stream doesn't wedge us.
-        def _read_stats_once():
-            try:
-                _r = own_calls.get(f"{base_url}/api/streams/stats",
-                                   params={"status": "all"}, timeout=10)
-                _streams = _r.json().get("active_streams", []) if _r.ok else []
-                _ours = next((s for s in _streams if s.get("stream_id") == stream_id), None)
-                if _ours is None:
-                    return 0, 0, {}
-                return int(_ours.get("tx_count") or 0), int(_ours.get("rx_count") or 0), _ours
-            except Exception as _e:
-                logging.debug(f"[RFC 2544] stats read failed: {_e}")
-                return 0, 0, {}
-
         _prev_tx = _prev_rx = -1
         tx = rx = 0
         _wait_deadline = _t.monotonic() + 3.0
@@ -32684,7 +32684,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             target_loss_pct=target_loss_pct,
             duration_s=actual_tx_window_s,
         )
-        if step_diag and diagnosis is None:
+        if step_diag and (diagnosis is None or step_diag == "sender_limited"):
             # First diagnosis sticks — operator sees the explanation
             # in the per-frame-size progress entry.
             diagnosis = step_diag
@@ -33257,7 +33257,7 @@ def _why_no_latency_sampler(iface):
     return _too_many_latency_samplers()
 
 
-def _get_or_start_latency_sampler(iface, udp_port=4791):
+def _get_or_start_latency_sampler(iface, udp_port=udp_ports.DESTINATION):
     """Return a running LatencySampler for the given iface + port.
     Starts one if none exists yet. Returns None if scapy/libpcap
     unavailable.
@@ -33301,7 +33301,7 @@ def latency_stats():
 
     Query params:
       iface     - network interface name (required)
-      udp_port  - UDP dst port to filter (default 4791)
+      udp_port  - UDP dst port to filter (default 5001)
 
     Response:
       {
@@ -33317,11 +33317,11 @@ def latency_stats():
     if not iface:
         return jsonify({"ok": False, "error": "iface required"}), 400
     try:
-        udp_port = int(request.args.get("udp_port") or 4791)
+        udp_port = int(request.args.get("udp_port") or udp_ports.DESTINATION)
     except Exception:
-        udp_port = 4791
+        udp_port = udp_ports.DESTINATION
     if not 0 < udp_port < 65536:
-        udp_port = 4791
+        udp_port = udp_ports.DESTINATION
 
     s = _latency_sampler_of((iface, udp_port))
     if s is None:

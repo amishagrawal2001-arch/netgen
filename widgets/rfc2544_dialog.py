@@ -51,6 +51,9 @@ _LIMITS = {
     "tx_rate_limited": (
         "The sender was the limit: it did not reach the rate that was to be tested.\n"
         "DPDK sends the most."),
+    "sender_limited": (
+        "The sender was the limit: it did not reach a higher rate. Nothing was lost at this one,\n"
+        "so the network may do more. DPDK sends the most."),
 }
 
 

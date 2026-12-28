@@ -47,7 +47,9 @@ def _decide_step(tx: int, rx: int, trying_pps: int,
     Returns (new_lo, new_hi, new_last_good, diagnosis) where
     ``diagnosis`` is None on a normal step or ``"tx_rate_limited"``
     when the iteration revealed that the TX path itself can't reach
-    the asked rate (Scapy ceiling, CPU bottleneck, etc.).
+    the asked rate (Scapy ceiling, CPU bottleneck, etc.), and
+    ``"sender_limited"`` when it lost nothing but was slower than asked for:
+    then the rate that it had is the result, and nobody can find a higher one.
 
     The TX-rate-limit detection is the v0.4.0 fix for the operator-
     reported scenario where:
@@ -83,6 +85,9 @@ def _decide_step(tx: int, rx: int, trying_pps: int,
 
     # Normal binary search step.
     if loss_pct <= target_loss_pct:
+        if tx_pps_actual < 0.95 * trying_pps:
+            reached = max(last_good, int(tx_pps_actual))
+            return (reached, reached, reached, "sender_limited")
         return (trying_pps, hi_pps, trying_pps, None)
     return (lo_pps, trying_pps, last_good, None)
 

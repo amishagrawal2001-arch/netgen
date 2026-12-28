@@ -58,10 +58,9 @@ def test_stats_read_replaces_bare_half_second_sleep():
         line for line in body.splitlines()
         if line.lstrip() == "_t.sleep(0.5)"
     ]
-    # There is still ONE `_t.sleep(0.5)` inside the duration-wait
-    # loop — that's expected. But not TWO (which would mean the old
-    # flush-window sleep is still present).
-    assert len(live_bare_flush_sleeps) <= 1
+    # One is in the wait for the duration, one in that for a late sender.
+    # A third would be the old flush-window sleep.
+    assert len(live_bare_flush_sleeps) <= 2
 
 
 # --- RFC-9: measure actual TX window -----------------------------
@@ -72,7 +71,7 @@ def test_actual_tx_window_measured():
     assert "audit RFC-9" in body
     assert "tx_window_start = _t.monotonic()" in body
     assert "tx_window_end = _t.monotonic()" in body
-    assert "actual_tx_window_s = max(0.001, tx_window_end - tx_window_start)" in body
+    assert "duration_s if has_ended else max(0.001, tx_window_end - tx_window_start)" in body
 
 
 def test_decide_step_uses_actual_tx_window():

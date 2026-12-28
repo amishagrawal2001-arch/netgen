@@ -18,6 +18,7 @@ from widgets.empty_state_overlay import EmptyStateOverlay
 # Capture before the rebuild, restore after.
 from utils.table_sort_state import capture_sort_state, restore_sort_state
 from traffic_client.stream_logic import find_port_key
+from utils import udp_ports
 from utils.card_counts import explain
 from utils.far_rx import elsewhere
 from utils.stream_ports import counted_elsewhere, on_other_server, rx_of, split_port, why_no_loss
@@ -649,7 +650,7 @@ def port_that_measures(stream):
 
 def latency_ports(streams):
     """{stream ID: the UDP port that its packets go to}, for the server, which
-    finds the timestamps by it. DPDK sends to 4791 when the stream says 0."""
+    finds the timestamps by it. DPDK sends to its own when the stream says 0."""
     ports = {}
     for stream in (one for group in streams.values() for one in group):
         udp = (stream.get("protocol_data") or {}).get("udp") or {}
@@ -658,7 +659,8 @@ def latency_ports(streams):
             port = int(udp.get("udp_destination_port") or 0) if l4 == "UDP" else 0
         except (TypeError, ValueError):
             port = 0
-        ports[stream.get("stream_id")] = port if 0 < port < 65536 else 4791
+        ports[stream.get("stream_id")] = port if 0 < port < 65536 else (
+            udp_ports.RDMA if l4 in ("RoCEv2", "UEC") else udp_ports.DESTINATION)
     return ports
 
 
@@ -753,7 +755,7 @@ class StatisticsFetchWorker(QThread):
 
                         def sampler_of(s):
                             sid = s.get("stream_id") or s.get("id")
-                            return port_that_measures(s), self.udp_ports.get(sid, 4791)
+                            return port_that_measures(s), self.udp_ports.get(sid, udp_ports.DESTINATION)
 
                         wanted = dict.fromkeys(
                             sampler_of(s) for s in stream_stats

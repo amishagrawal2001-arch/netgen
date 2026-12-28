@@ -9,6 +9,8 @@ import threading
 import time
 from typing import Dict, Optional
 
+from utils.udp_ports import RDMA
+
 KEEP_SECS = 0.5         # one look for all streams of a port
 STATISTICS = "/sys/class/net/{}/statistics/{}"
 # Frames that the port got, and those that it had no room for
@@ -65,16 +67,18 @@ def read(interface: str) -> Optional[Dict[str, int]]:
 
 
 class CardCounts:
-    """The counts of a port since a stream began."""
+    """The counts of a port since a stream began. ``rdma``: the packets go to
+    the port of RDMA, see udp_ports."""
 
-    def __init__(self, interface: str):
-        self.interface, self.first = interface, read(interface)
+    def __init__(self, interface: str, rdma: bool = False):
+        self.interface, self.first, self.rdma = interface, read(interface), rdma
 
     def since(self) -> Optional[Dict[str, int]]:
         now = read(self.interface) if self.first else None
         if not now or any(now.get(name, -1) < count for name, count in self.first.items()):
             return None         # no such port, or its counts began anew
-        return {name: count - self.first[name] for name, count in now.items() if name in self.first}
+        return {**{name: count - self.first[name] for name, count in now.items() if name in self.first},
+                **({"rdma": True} if self.rdma else {})}
 
 
 def explain(card: Optional[Dict[str, int]], port: str, sent: int, received: int) -> str:
@@ -83,6 +87,11 @@ def explain(card: Optional[Dict[str, int]], port: str, sent: int, received: int)
     card = card or {}
     came, linux = card.get("came") or 0, card.get("linux")
     lost = card.get("dropped", 0) + card.get("no_room", 0)
+    if not received and card.get("rdma") and came >= max(10, sent / 10):
+        return (f"The card of {port} counted {came:,} frames since the stream began, but netgen got "
+                f"none.\nThe stream goes to UDP port {RDMA}, and a card with RDMA keeps such packets to "
+                f"itself.\nThey reached the server, so the network is not the cause. To measure the "
+                f"loss,\nsend to another UDP port.")
     if not received and linux is not None and came >= max(10, sent / 10) and linux < came / 100:
         return (f"The card of {port} counted {came:,} frames since the stream began, but gave "
                 f"Linux {f'only {linux:,}' if linux else 'none'}.\nThey reached the server, so the "

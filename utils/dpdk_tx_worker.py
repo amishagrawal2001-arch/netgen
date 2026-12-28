@@ -19,6 +19,8 @@ import threading
 import time
 from typing import Optional, Dict, Any, List
 
+from utils import udp_ports
+
 LOG = logging.getLogger("dpdk_tx_worker")
 
 # Where install_dpdk.sh puts netgen's DPDK when the usual place has one of
@@ -45,6 +47,8 @@ WORK_WITH_LINUX = ("0x15b3", "0x1414")
 
 # The first tx_worker builds a frame in one buffer of this size.
 ONE_BUFFER = 2048
+# So long, besides 3 s, a card may take to close when a stream is stopped
+CLOSE_SECS = 6.5
 
 
 def pkg_config_env() -> Dict[str, str]:
@@ -416,9 +420,28 @@ def _tx_cores_for(stream_data, interface, pps, frame_size) -> "tuple[int, bool]"
             if auto > tx_cores:
                 return auto, True
         return tx_cores, False
+    if not _user_specified_tx_cores(stream_data):
+        # Half as much again: a core sends less on some cards.
+        tx_cores = cores_for(pps * 3 // 2, frame_size)
+        return tx_cores, tx_cores > 1
     # tx_worker shares the rate out. A core that gets 0 of it sends as fast
     # as it can.
     return min(tx_cores, pps), False
+
+
+def cores_for(pps: int, frame_size: int) -> int:
+    """How many cores send this rate: 1, 2, 4, 8, 12 or 16.
+
+    Per-core ceilings calibrated on Mellanox CX-7 + EPYC:
+      <=128B:  4.5 Mpps/core   (CPU-bound for tiny pkts)
+      <=512B:  4.3 Mpps/core
+      else:    4.1 Mpps/core   (mempool/PCIe-bound for large pkts)"""
+    per_core = core_reaches(frame_size)
+    return next((n for n in (1, 2, 4, 8, 12) if n * per_core >= pps), 16)
+
+
+def core_reaches(frame_size: int) -> int:
+    return 4_500_000 if frame_size <= 128 else 4_300_000 if frame_size <= 512 else 4_100_000
 
 
 def resolve_engine(stream_data: Dict[str, Any],
@@ -523,7 +546,7 @@ def run_stream(
     numa = _bdf_numa_node(bdf)
 
     # Resolve target rate first — needed below to decide whether to
-    # auto-bump tx_cores for Line Rate streams.
+    # pick the number of cores.
     # v0.5.253 (audit DPDK-2): pass iface + frame_size so Load-% math
     # scales off the real link speed, not the historical 1 GbE baseline.
     vlan_id = fields["vlan_id"]
@@ -539,15 +562,7 @@ def run_stream(
     # EAL needs (1 main + tx_cores workers) lcores total.
     tx_cores, auto_picked = _tx_cores_for(stream_data, interface, pps, frame_size)
     if auto_picked:
-        # User picked "Line Rate" without overriding tx_cores. Derive a
-        # value from the interface speed so a single-queue worker doesn't
-        # cap the rate well below the link's actual capacity (e.g. 49 Gbps
-        # on a 400G link). Same calibrated math as /api/dpdk/recommend.
-        LOG.info(
-            "[dpdk] Line Rate auto-picked tx_cores=%d for %s (frame=%dB, "
-            "link-derived); set 'TX Cores (queues)' explicitly to override.",
-            tx_cores, interface, frame_size,
-        )
+        LOG.info("[dpdk] auto-picked tx_cores=%d for %s (frame=%dB)", tx_cores, interface, frame_size)
 
     # Resolve tx_worker binary (env → packaged → relative fallbacks)
     bin_path = tx_worker_bin or _resolve_tx_worker_bin()
@@ -726,7 +741,7 @@ def run_stream(
     seen_output = False
     error_lines = []
     progress = _Progress(interface, pps or _compute_line_pps(interface, frame_size), shared)
-    told = None
+    told, sent_all = None, False
 
     # v0.3.2: stdout reader switched from `for line in proc.stdout:`
     # (blocking iteration, can park the thread indefinitely if DPDK
@@ -744,7 +759,7 @@ def run_stream(
         """Inner dispatch — extracted so both the poll-based main
         loop AND the drain-on-exit path can use the same routing
         logic for EAL / STAT / generic-error lines."""
-        nonlocal seen_output, told
+        nonlocal seen_output, told, sent_all
         line = raw_line.rstrip()
         if not line:
             return
@@ -781,7 +796,9 @@ def run_stream(
                 if trouble != told:
                     told = trouble
                     _tell(tracker, interface, stream_id, told)
-            elif tx_abs:        # its last count; some cards need seconds to close after that
+                return
+            sent_all = True     # its last count; some cards need seconds to close after that
+            if tx_abs:
                 _keep(tracker, interface, stream_id, "worker_rate", 0.0)
                 _keep(tracker, interface, stream_id, "all_sent", True)
             LOG.debug("[dpdk] STAT: stream=%s tx_abs=%s current=%s delta=%s",
@@ -891,6 +908,8 @@ def run_stream(
         #   1. SIGINT the known process group (graceful — tx_worker's
         #      handler sets keep_running=0 and the workers drain).
         #   2. If it doesn't exit in 3s, escalate to SIGKILL on the group.
+        #      It gets more time when it has only the card to close: the
+        #      driver of AMD needs 6 s, and is not ended in the middle of it.
         # Then sweep any orphan tx_worker for the SAME stream_id that
         # might have survived a previous launcher (e.g. server SIGKILL).
         # Without the sweep, repeated start/stop cycles would leak
@@ -908,6 +927,9 @@ def run_stream(
                 try:
                     _give_up_at = time.monotonic() + 3.0
                     _read_until_it_has_ended(3.0)
+                    if sent_all:
+                        _give_up_at += CLOSE_SECS
+                        _read_until_it_has_ended(CLOSE_SECS)
                     proc.wait(timeout=max(0.0, _give_up_at - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     LOG.warning("[dpdk] tx_worker pid=%s did not exit on SIGINT, escalating to SIGKILL",
@@ -1476,15 +1498,16 @@ def _resolve_l2_l3_l4(stream_data: Dict[str, Any]) -> Dict[str, Any]:
                 pass
         return default
 
-    # Defaults if unset/zero: sport=1234, dport=4791 (good match with RoCEv2/UDP)
+    # Not 4791: a card with RDMA keeps those packets to itself, and the whole
+    # stream looked lost.
     udp_sport = _pick_port(udp_pd.get("udp_source_port"),
                            stream_data.get("udp_source_port"),
                            stream_data.get("udp_sport"),
-                           default=1234)
+                           default=udp_ports.SOURCE)
     udp_dport = _pick_port(udp_pd.get("udp_destination_port"),
                            stream_data.get("udp_destination_port"),
                            stream_data.get("udp_dport"),
-                           default=4791)
+                           default=udp_ports.DESTINATION)
 
     # v0.5.124: use the shared resolver. Originally inlined in
     # v0.5.120/121; v0.5.124 hoists to utils/vlan_helpers so the
@@ -1658,14 +1681,7 @@ def _user_specified_tx_cores(stream_data: Dict[str, Any]) -> bool:
 
 def _auto_tx_cores_for_line_rate(interface: str, frame_size: int) -> int:
     """Pick a tx_cores value sufficient to saturate the interface's link
-    speed at the given frame size. Mirrors /api/dpdk/recommend's math.
-    Returns 1 if the link speed can't be read.
-
-    Per-core ceilings calibrated on Mellanox CX-7 + EPYC:
-      <=128B:  4.5 Mpps/core   (CPU-bound for tiny pkts)
-      <=512B:  4.3 Mpps/core
-      else:    4.1 Mpps/core   (mempool/PCIe-bound for large pkts)
-    Rounds up to a supported step (1, 2, 4, 8, 12, 16; cap at 16)."""
+    speed at the given frame size. Returns 1 if the link speed can't be read."""
     try:
         if not interface:
             return 1
@@ -1674,17 +1690,7 @@ def _auto_tx_cores_for_line_rate(interface: str, frame_size: int) -> int:
             return 1
         # L1 bytes per frame = frame_size + 20 (preamble + IFG)
         line_pps = max(1, (link_mbps * 1_000_000) // ((max(60, int(frame_size)) + 20) * 8))
-        if frame_size <= 128:
-            per_core = 4_500_000
-        elif frame_size <= 512:
-            per_core = 4_300_000
-        else:
-            per_core = 4_100_000
-        need = max(1, (line_pps + per_core - 1) // per_core)
-        for s in (1, 2, 4, 8, 12, 16):
-            if s >= need:
-                return s
-        return 16
+        return cores_for(line_pps, frame_size)
     except Exception:
         return 1
 

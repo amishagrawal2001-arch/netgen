@@ -125,7 +125,7 @@ def test_latency_stats_reset_runtime():
 
 
 def test_sampler_cache_key_is_tuple():
-    idx = SERVER.find("def _get_or_start_latency_sampler(iface, udp_port=4791):")
+    idx = SERVER.find("def _get_or_start_latency_sampler(iface, udp_port=udp_ports.DESTINATION):")
     end = SERVER.find("\n\n@app.route", idx + 1)
     body = SERVER[idx:end if end > 0 else idx + 2500]
     assert "audit latency-7" in body

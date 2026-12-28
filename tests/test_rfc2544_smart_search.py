@@ -39,7 +39,7 @@ def test_decide_normal_no_loss_advances_lo():
     """Standard binary search step on a clean iteration: loss ≤ target
     sets last_good + lo to trying_pps; hi unchanged."""
     lo, hi, last_good, diag = _rfc2544_decide_step(
-        tx=14_880_000, rx=14_880_000,
+        tx=14_880_000 * 60, rx=14_880_000 * 60,
         trying_pps=14_880_000,
         lo_pps=0, hi_pps=595_000_000, last_good=0,
         target_loss_pct=0.0,
@@ -133,9 +133,8 @@ def test_decide_triggers_even_with_partial_rx():
     assert diag == "tx_rate_limited"
 
 
-def test_decide_does_not_trigger_when_no_loss():
-    """If loss ≤ target_loss_pct, we don't care about TX shortfall —
-    the result is "this rate works", advance lo."""
+def test_what_a_slow_sender_reached_is_the_result():
+    """It said 297,619,047 pps for a sender that sent 833."""
     lo, hi, last_good, diag = _rfc2544_decide_step(
         tx=50_000, rx=50_000,                  # 0% loss
         trying_pps=297_619_047,
@@ -143,9 +142,8 @@ def test_decide_does_not_trigger_when_no_loss():
         target_loss_pct=0.0,
         duration_s=60,
     )
-    assert lo == 297_619_047
-    assert last_good == 297_619_047
-    assert diag is None
+    assert lo == hi == last_good == 833
+    assert diag == "sender_limited"
 
 
 def test_decide_clamps_new_hi_to_existing_hi():

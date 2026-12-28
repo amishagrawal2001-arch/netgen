@@ -114,6 +114,14 @@ def test_the_rate_is_0_while_the_card_still_closes(run, monkeypatch):
     assert time.monotonic() - kept["all_sent"][1] > 1
 
 
+@pytest.mark.parametrize("sent_all, rc", [(True, 0), (False, -9)])
+def test_a_card_that_closes_is_not_ended_in_the_middle_of_it(run, sent_all, rc):
+    """The driver of AMD needs 6 s, and was killed after 3."""
+    closes = ("""print("STAT_FINAL stream=x tx=250 drop=0", flush=True); """ if sent_all else "") + \
+        """time.sleep(4); sys.exit(0)"""
+    assert run(30, closes, stop_after=0.1)[1] == rc
+
+
 def test_tx_worker_ends_while_an_earlier_line_is_handled(run, monkeypatch):
     counts = gen.stream_tracker.update_tx_by_id
     monkeypatch.setattr(gen.stream_tracker, "update_tx_by_id",

@@ -8,6 +8,7 @@ pytest.importorskip("flask")
 from tests.test_loss_between_servers import (       # noqa: E402,F401
     STREAM, call, row, srv, start, there, until, wire)
 from utils import card_counts                       # noqa: E402
+from utils.udp_ports import goes_to_rdma           # noqa: E402
 
 
 @pytest.fixture
@@ -45,11 +46,22 @@ def test_the_counts_since_a_stream_began(port):
     port(linux=10, frames_rx_ok=950)
     assert counts.since() == {"linux": 0, "no_room": 0, "came": 900}
     assert card_counts.CardCounts("gone0").since() is None
+    assert card_counts.CardCounts("eth1", rdma=True).since()["rdma"] is True
+
+
+@pytest.mark.parametrize("l4, to, rdma", [("UDP", "4791", True), ("UDP", "5001", False), ("UDP", None, False),
+                                          ("RoCEv2", "0", True), ("UEC", "0", True), ("TCP", "4791", False)])
+def test_the_port_that_an_rdma_card_keeps(l4, to, rdma):
+    stream = {"protocol_selection": {"L4": l4}, "protocol_data": {"udp": {"udp_destination_port": to}}}
+    assert goes_to_rdma(stream) is rdma and goes_to_rdma({**stream, "L4": "ICMP"}) is False
 
 
 @pytest.mark.parametrize("card, sent, received, says", [
     ({"came": 1000, "linux": 0, "no_room": 0}, 1000, 0, "gave Linux none"),
     ({"came": 1000, "linux": 3, "no_room": 0}, 1000, 0, "gave Linux only 3"),
+    ({"came": 1000, "linux": 0, "rdma": True}, 1000, 0, "UDP port 4791"),   # not "switch off the power"
+    ({"came": 1000, "rdma": True}, 1000, 0, "a card with RDMA keeps"),
+    ({"came": 1000, "linux": 1000, "rdma": True}, 1000, 1000, ""),
     ({"came": 1000, "linux": 990}, 1000, 0, ""),        # they came, but as other packets
     ({"came": 3, "linux": 0}, 1000, 0, ""),             # some LLDP
     ({"came": 1000}, 1000, 0, ""),                      # DPDK has the port

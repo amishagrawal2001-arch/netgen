@@ -137,3 +137,41 @@ def test_the_speed_of_a_card_that_dpdk_has(test, monkeypatch, speed, rate, says)
     state = test(trials, link_speed_mbps=0)
     assert asked == ["eth0"] and says in str(state["error"]) if says else state["error"] is None
     assert [one["stream_pps_rate"] for one in trials.sent][:1] == ([rate] if rate else [])
+
+
+def test_it_says_the_rate_that_the_sender_had(test):
+    """It was the asked one, so 100 % of the line rate for any sender."""
+    row, = test(Trials(best=10**9, tx_count=lambda _r: 20_000, rx_count=lambda _r: 20_000))["progress"]
+    assert (row["max_no_drop_pps"], row["diagnosis"], len(row["attempts"])) == (2000, "sender_limited", 1)
+
+
+def test_the_trials_are_not_what_an_rdma_card_keeps(test):
+    """They went to its port, and none was ever counted. One core sent them."""
+    test(trials := Trials(), dpdk_enable=True)
+    assert trials.sent[0]["protocol_data"]["udp"]["udp_destination_port"] == "5001"
+    assert "dpdk_tx_cores" not in trials.sent[0]
+    test(trials := Trials(), dpdk_enable=True, dpdk_tx_cores=3)
+    assert trials.sent[0]["dpdk_tx_cores"] == 3
+
+
+@pytest.mark.parametrize("ends", [{"status": "Stopped"}, {"status": "Running", "all_sent": True}])
+def test_a_trial_ends_when_all_is_sent(test, monkeypatch, ends):
+    """A card needs seconds to begin. It was stopped before it had sent all."""
+    import time
+    trials, stopped = Trials(), []
+    began = []
+
+    def row(what):
+        def value(rate):
+            late = time.monotonic() - began[-1] < 16
+            return {"status": "Running", "all_sent": False}[what] if late else ends.get(what)
+        return value
+    trials.row = {"status": row("status"), "all_sent": row("all_sent")}
+    post = trials.post
+
+    def noted(url, json, **how):
+        (began if url.endswith("/start") else stopped).append(time.monotonic())
+        return post(url, json, **how)
+    trials.post = noted
+    got, = test(trials)["progress"]
+    assert stopped[0] - began[0] >= 16 and got["diagnosis"] is None and got["pct_of_line_rate"] == 100

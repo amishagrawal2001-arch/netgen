@@ -95,7 +95,7 @@ SERVERS[0].answers["/api/latency/stats"] = latency
 seen = {}
 from traffic_client import statistics_section as section
 S = w.stream_statistics_table
-wait(lambda: S.rowCount() == 5 and len(set(asked)) == 3, 8)
+wait(lambda: S.rowCount() == 5 and len(set(asked)) == 4, 8)
 from collections import Counter
 say(asked=sorted(set(asked)), most=max(Counter(asked).values()), least=min(Counter(asked).values()), cells={S.item(n, 0).text(): [S.item(n, c).text() for c in range(S.columnCount())] for n in range(S.rowCount())})
 """, """
@@ -107,8 +107,8 @@ SERVERS[0].answers["/api/streams/stats"] = {"active_streams": [{"stream_id": sid
     "tx_count": 10, "rx_count": 10, "tx_rate": 1.0, "rx_rate": 1.0, "dpdk_enable": True, "enable_timestamps": True} for sid in "abcde"]}
 write_session()
 """)
-    assert out["asked"] == ["4791", "5000", "6000"], out
+    assert out["asked"] == ["4791", "5000", "5001", "6000"], out
     assert out["most"] - out["least"] <= 1, "once for each port"
-    shown = {name: [port for port in ("4791", "5000", "6000")
+    shown = {name: [port for port in ("4791", "5000", "5001", "6000")
                     if any(port in cell.replace(",", "") for cell in cells)] for name, cells in out["cells"].items()}
-    assert shown == {"a": ["5000"], "b": ["5000"], "c": ["4791"], "d": ["6000"], "e": ["4791"]}, out["cells"]
+    assert shown == {"a": ["5000"], "b": ["5000"], "c": ["5001"], "d": ["6000"], "e": ["4791"]}, out["cells"]

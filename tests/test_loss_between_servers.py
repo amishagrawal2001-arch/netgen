@@ -40,8 +40,8 @@ class Wire:
     def sends(self, stream, interface, stop):
         """generate_packets()"""
         self.sent_with.append(dict(stream))
-        n = 0
-        while not stop.wait(0.02):
+        n, end = 0, stream.get("stream_duration_mode") == "Seconds" and stream["stream_duration_seconds"] * 50
+        while not stop.wait(0.02) and (not end or n < end * 10):
             for _ in range(10):
                 self.packets.append((stream["stream_id"], n))
                 srv.stream_tracker.update_tx_by_id(interface, stream["stream_id"])

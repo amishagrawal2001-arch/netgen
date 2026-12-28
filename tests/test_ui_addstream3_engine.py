@@ -231,14 +231,16 @@ def test_the_window_says_what_0_and_no_flag_mean(request):
     out = run(WINDOW + """
 def udp(d):
     got = [d._udp_hint.text()]; d.udp_destination_port_field.setText("0"); pump(.05); got.append(d._udp_hint.text())
-    d.udp_source_port_field.setText("0"); pump(.05); return got + [d._udp_hint.text()], ok(d)
+    d.udp_source_port_field.setText("0"); pump(.05); got.append(d._udp_hint.text())
+    d.udp_source_port_field.setText("1"); d.udp_destination_port_field.setText("4791"); pump(.05); got.append("RDMA" in d._udp_hint.text())
+    d.udp_source_port_field.setText("0"); d.udp_destination_port_field.setText("0"); return got, ok(d)
 def tcp(d):
     d.l4_tcp.setChecked(True); pump(.05); got = [d._tcp_hint.text()]; d.flag_ack.setChecked(False); pump(.05); return got + [d._tcp_hint.text()]
 say(udp=new(udp), tcp=new(tcp), added=everything())
 """)
-    assert out["udp"] == [["", "0: DPDK sends 1234 > 4791.", "0: DPDK sends 1234 > 4791."], True]
+    assert out["udp"] == [["", "0: DPDK sends 1234 > 5001.", "0: DPDK sends 1234 > 5001.", True], True]
     assert ["SYN is sent" in one for one in out["tcp"]] == [False, True]
     lab = request.getfixturevalue("lab")
     lab.card("ngt0", "0000:01:00.0")
     args = lab.start("ngt0", **{**out["added"][0], "stream_id": "s1", "dpdk_enable": True, "engine": "dpdk"})
-    assert (option(args, "--src-port"), option(args, "--dst-port")) == ("1234", "4791")
+    assert (option(args, "--src-port"), option(args, "--dst-port")) == ("1234", "5001")

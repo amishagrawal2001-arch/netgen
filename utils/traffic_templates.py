@@ -20,6 +20,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
+from utils.udp_ports import DESTINATION
+
 
 # Common building blocks — reused across templates so changing a
 # default MAC propagates everywhere.
@@ -38,7 +40,7 @@ _DEFAULT_SRC_IP4 = "10.0.0.1"
 _DEFAULT_DST_IP4 = "10.0.0.2"
 
 
-def _udp_eth_ipv4(src_port: str = "1234", dst_port: str = "4791") -> Dict[str, Any]:
+def _udp_eth_ipv4(src_port: str = "1234", dst_port: str = str(DESTINATION)) -> Dict[str, Any]:
     return {
         "mac": {
             "mac_source_address": _DEFAULT_SRC_MAC,
@@ -266,7 +268,7 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "udp_increment_source_port": True,
                     "udp_source_port_step": "1",
                     "udp_source_port_count": "4096",
-                    "udp_destination_port": "4791",
+                    "udp_destination_port": str(DESTINATION),
                 },
             },
         },
@@ -361,7 +363,7 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "udp_preset": "Custom",
                     "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
-                    "udp_destination_port": "4791",
+                    "udp_destination_port": str(DESTINATION),
                 },
             },
         },
@@ -414,7 +416,7 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "udp_preset": "Custom",
                     "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
-                    "udp_destination_port": "4791",
+                    "udp_destination_port": str(DESTINATION),
                 },
             },
         },
@@ -459,7 +461,7 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "udp_preset": "Custom",
                     "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
-                    "udp_destination_port": "4791",
+                    "udp_destination_port": str(DESTINATION),
                 },
             },
         },
@@ -504,7 +506,7 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "udp_preset": "Custom",
                     "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
-                    "udp_destination_port": "4791",
+                    "udp_destination_port": str(DESTINATION),
                 },
             },
         },
@@ -550,7 +552,7 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "udp_preset": "Custom",
                     "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
-                    "udp_destination_port": "4791",
+                    "udp_destination_port": str(DESTINATION),
                 },
             },
         },
@@ -660,7 +662,7 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "udp_preset": "Custom",
                     "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
-                    "udp_destination_port": "4791",
+                    "udp_destination_port": str(DESTINATION),
                 },
             },
         },
@@ -707,7 +709,7 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "udp_preset": "Custom",
                     "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
-                    "udp_destination_port": "4791",
+                    "udp_destination_port": str(DESTINATION),
                 },
             },
         },
@@ -751,7 +753,7 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "udp_increment_source_port": True,
                     "udp_source_port_step": "1",
                     "udp_source_port_count": "1024",
-                    "udp_destination_port": "4791",
+                    "udp_destination_port": str(DESTINATION),
                 },
             },
         },
@@ -1013,7 +1015,7 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "udp_preset": "Custom",
                     "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
-                    "udp_destination_port": "4791",
+                    "udp_destination_port": str(DESTINATION),
                 },
             },
         },
@@ -1062,7 +1064,7 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "udp_preset": "Custom",
                     "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
-                    "udp_destination_port": "4791",
+                    "udp_destination_port": str(DESTINATION),
                 },
             },
         },

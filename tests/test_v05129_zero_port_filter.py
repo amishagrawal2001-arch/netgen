@@ -91,8 +91,8 @@ def test_zero_ports_are_what_tx_worker_sends():
     from utils.dpdk_tx_worker import _resolve_l2_l3_l4
     sends = _resolve_l2_l3_l4(_stream())
     kw = _capture_kwargs(_stream())
-    assert (kw["src_port"], kw["dst_port"]) == (1234, 4791)
-    assert (sends["udp_sport"], sends["udp_dport"]) == (1234, 4791)
+    assert (kw["src_port"], kw["dst_port"]) == (1234, 5001)
+    assert (sends["udp_sport"], sends["udp_dport"]) == (1234, 5001)
 
 
 def test_real_port_propagates():
@@ -121,7 +121,7 @@ def test_garbage_port_coerced_to_none():
         stream = _stream(dst_port=port)
         assert _capture_kwargs(stream)["dst_port"] in (
             None, _resolve_l2_l3_l4(stream)["udp_dport"])
-        assert _resolve_l2_l3_l4(stream)["udp_dport"] == 4791
+        assert _resolve_l2_l3_l4(stream)["udp_dport"] == 5001
 
 
 def test_one_is_a_real_port_and_passes_through():

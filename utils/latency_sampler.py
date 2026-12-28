@@ -60,6 +60,8 @@ from dataclasses import dataclass, field
 from statistics import median
 from typing import Dict, Optional
 
+from utils import udp_ports
+
 LOG = logging.getLogger("latency_sampler")
 
 # Wire format of the timestamp header. See tx_worker.c struct nlat_hdr.
@@ -169,14 +171,14 @@ class LatencySampler:
     """Background thread that sniffs `iface` and decodes NLAT headers.
 
     Usage:
-        s = LatencySampler(iface="enp181s0f1np1", udp_port=4791)
+        s = LatencySampler(iface="enp181s0f1np1", udp_port=5001)
         s.start()
         ...
         print(s.stats())
         s.stop()
     """
 
-    def __init__(self, iface: str, udp_port: Optional[int] = 4791,
+    def __init__(self, iface: str, udp_port: Optional[int] = udp_ports.DESTINATION,
                  window_size: int = 10000, idle_s: Optional[float] = IDLE_S):
         self.iface = iface
         self.idle_s = idle_s      # None: until stop()
@@ -511,8 +513,8 @@ def main(argv=None):
     parser.add_argument("--iface",
                         help="Interface to sniff (e.g. enp181s0f1np1). "
                              "Use --list-interfaces to see what's available.")
-    parser.add_argument("--udp-port", type=int, default=4791,
-                        help="UDP destination port to filter (default: 4791)")
+    parser.add_argument("--udp-port", type=int, default=udp_ports.DESTINATION,
+                        help="UDP destination port to filter (default: 5001)")
     parser.add_argument("--window", type=int, default=10000,
                         help="Rolling sample window size (default: 10000)")
     parser.add_argument("--interval", type=float, default=1.0,
