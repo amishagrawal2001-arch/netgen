@@ -237,13 +237,13 @@ def test_retry_interval_is_5_seconds():
 
 
 def test_banner_text_mentions_auto_install():
-    """The red banner must hint that v0.3.18+ servers auto-install
+    """The red banner must hint that the server can install it by itself
     in the background — operator should know not to SSH in
     immediately, the dialog will recover on its own."""
     d = _make_dialog()
     d._on_installed_resp("server", {"installed": False}, "")
     txt = d._status_label.text().lower()
-    assert "auto" in txt or "background" in txt, (
+    assert "by itself" in txt, (
         f"banner should mention auto-install behaviour: {txt!r}"
     )
     d.close()

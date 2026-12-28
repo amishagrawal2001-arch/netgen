@@ -2247,7 +2247,8 @@ If DPDK still fails:
 
         progress = self._make_dpdk_progress(
             "Unbinding from DPDK",
-            f"Releasing {interface_name or pci} on {server_address}...",
+            f"Releasing {interface.get('former_name') or interface_name or pci} "
+            f"on {server_address}...",
         )
         worker = _DpdkApiWorker(
             # The server stops after a minute and then says how the card is.
@@ -2257,8 +2258,10 @@ If DPDK still fails:
 
         def cb(data, err):
             progress.close()
+            # Linux has no name for a bound card; this is the one from before.
             self._handle_unbind_result(
-                interface_name, pci, kernel_driver, is_unbound, data, err
+                interface.get("former_name") or interface_name, pci, kernel_driver,
+                is_unbound, data, err
             )
 
         worker.done.connect(cb)

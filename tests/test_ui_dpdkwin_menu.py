@@ -224,3 +224,19 @@ def test_the_guide_begins_with_setup_dpdk():
     guide = (ROOT / "widgets/stream_dialog.py").read_text()
     first = re.search(r"Tools → DPDK → [★ ]*(\w+ \w+)", guide)
     assert first and first[1] == "Setup DPDK"
+
+
+def test_unbind_names_the_card_and_what_it_has_again():
+    """It said "0000:5e:00.0 is back with Linux"."""
+    out = client("""
+select(0)
+A["/api/dpdk/unbind"] = {"success": True, "driver": "ice", "had": [],
+                         "set_up_again": ["address 192.0.2.7/24", "MTU 9000"]}
+w._perform_unbind(SERVERS[0].url, BOUND)
+wait(lambda: len(BOXES) > 1); say(boxes=BOXES)
+""", f"""
+BOUND = {({**INTEL, "name": "0000:5e:00.0 (no interface)", "former_name": "ens3f0", "pci": "0000:5e:00.0", "driver": "vfio-pci"})!r}
+""")
+    text = str(out["boxes"][-1])
+    assert "ens3f0 is back with Linux (driver ice)" in text and "0000:5e:00.0" not in text
+    assert "It has again: address 192.0.2.7/24, MTU 9000." in text
