@@ -18,6 +18,7 @@ from widgets.empty_state_overlay import EmptyStateOverlay
 # Capture before the rebuild, restore after.
 from utils.table_sort_state import capture_sort_state, restore_sort_state
 from traffic_client.stream_logic import find_port_key
+from utils.card_counts import explain
 from utils.far_rx import elsewhere
 from utils.stream_ports import counted_elsewhere, on_other_server, rx_of, split_port, why_no_loss
 
@@ -3461,6 +3462,10 @@ class TrafficGenClientStatisticsSection():
                     raw_tx - raw_rx - sb.get("lost", 0), sb.get("ahead", 0),
                     sb.get("numbers"))
                 loss_low = loss.low
+                where = explain(stream.get("rx_card"), stream.get("rx_interface") or interface,
+                                raw_tx, raw_rx) if loss_pct else ""
+                if where:
+                    loss_tip = f"{loss_tip}\n\n{where}"
             
             # Format interface name with TG ID if available
             if tg_id is not None:
@@ -3664,7 +3669,7 @@ class TrafficGenClientStatisticsSection():
                 # act on instead of just stating the symptom.
                 rx_item.setForeground(QColor("#b45309"))
                 summary = wdw.get("summary") or "Wire is dropping frames."
-                rx_item.setToolTip(
+                rx_item.setToolTip(summary if wdw.get("reason") == "card" else
                     f"⚠ Wire delivery warning\n\n{summary}\n\n"
                     f"See Help → DPDK Workflow Guide → "
                     f"Troubleshooting: RX = 0 with DPDK."

@@ -907,7 +907,30 @@ def _notes_of(row):
         troubles.append(f"The receiver on {far.name}: {far.last['trouble']}")
     if any(troubles):
         notes["last_error"] = "\n".join(filter(None, troubles))
+    card = far.last.get("rx_card") if far else _since_start_on_card(row["stream_id"])
+    if card:
+        notes["rx_card"] = card
     return notes
+
+
+# {stream id: CardCounts} of the port that receives it
+_card_counts = {}
+
+
+def _look_at_card(stream_id, interface):
+    from utils.card_counts import CardCounts
+    _card_counts[stream_id] = CardCounts(interface)
+
+
+def _since_start_on_card(stream_id):
+    from utils.dpdk_bind_safety import pci_of_iface
+    from utils.dpdk_rx_manager import registry as _rx_registry
+    counts = _card_counts.get(stream_id)
+    said = counts.since() if counts else None
+    card = pci_of_iface(counts.interface) if said else None
+    if card and _rx_registry().on_card(card):
+        said.pop("linux")       # DPDK takes the packets
+    return said
 
 
 def _far_of(row):
@@ -929,6 +952,7 @@ def _keep_last_counts(row):
         _end_notes[row["stream_id"]] = notes
     else:
         _end_notes.pop(row["stream_id"], None)
+    _card_counts.pop(row["stream_id"], None)
     counted = _maybe_stop_dpdk_rx_for_stream(stream_id=row["stream_id"])
     rx_count, rx_engine = _received(
         row.get("rx_count", 0), counted, died=not (counted or {}).get("final"))
@@ -3085,6 +3109,12 @@ def stream_stats():
                         "reason": "flow_tracking_disabled",
                     }
                     continue
+                from utils.card_counts import explain
+                on_card = explain(s.get("rx_card"), rx_iface, s["tx_count"] or 0, s["rx_count"] or 0)
+                if on_card:         # it is not the wire
+                    s["wire_delivery_warning"] = {
+                        "tx_rate": tx_rate, "rx_rate": rx_rate, "summary": on_card, "reason": "card"}
+                    continue
                 # TX is firing and RX is essentially zero.
                 # Hint at the most likely causes ordered by
                 # what we actually saw in the srv06 saga.
@@ -3561,9 +3591,12 @@ def _start_receiver(stream_data, rx_interface, engine):
     from utils.far_rx import NotCounted
     stream_id = stream_data["stream_id"]
     far = _far_receivers.get(stream_id)
+    _card_counts.pop(stream_id, None)
     if stream_data.get("loss_not_measured"):
         return {"not_counted": stream_data["loss_not_measured"]}
     if far is None:
+        if stream_data.get("flow_tracking_enabled"):
+            _look_at_card(stream_id, rx_interface)
         return _maybe_start_dpdk_rx_for_stream(
             stream_id=stream_id, rx_interface=rx_interface, stream_data=stream_data)
     try:
@@ -3592,6 +3625,7 @@ def _count_for_other_server(stream_id, interface, stream, sent_by, tracker, stop
     by_dpdk = sent_by == "dpdk"
     stream = {**stream, "interface": interface, "rx_interface": interface, "flow_tracking_enabled": True}
     stream.pop("rx_pci_bdf", None)      # of a card of the sender
+    _look_at_card(stream_id, interface)
     outcome = _maybe_start_dpdk_rx_for_stream(
         stream_id=stream_id, rx_interface=interface, stream_data=stream, sent_by=sent_by)
     if is_interface_up(interface):
@@ -3615,7 +3649,10 @@ def _counts_for_other_server(row, tracker):
     counted = row.get("last") if ended else registry.latest_for(stream_id)
     died = not (counted or {}).get("final") if ended else registry.has_died(stream_id)
     count, engine = _received(seen.get("rx_count", 0), counted, died)
-    said = {"rx_count": count, "rx_engine": engine, "trouble": registry.trouble_for(stream_id)}
+    said = {"rx_count": count, "rx_engine": engine, "trouble": registry.trouble_for(stream_id),
+            "rx_card": _since_start_on_card(stream_id)}
+    if ended:
+        _card_counts.pop(stream_id, None)
     if engine == "dpdk":
         return {**said, "rx_left_out": missed_in(counted)}
     if ended or not registry.counts_for(stream_id):
