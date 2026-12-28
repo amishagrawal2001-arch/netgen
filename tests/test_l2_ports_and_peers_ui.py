@@ -69,8 +69,11 @@ def sent(monkeypatch):
     monkeypatch.setattr(T, "_JsonPostWorker", Worker)
     monkeypatch.setattr(T, "_JsonFetchWorker", Worker)
     monkeypatch.setattr(T, "keep", lambda w: w, raising=False)
+    # A real thread must be kept: a timer of an earlier test can start one now,
+    # and without that Qt ends the whole program.
     import utils.qthread_keepalive as ka
-    monkeypatch.setattr(ka, "keep", lambda w: w)
+    keep = ka.keep
+    monkeypatch.setattr(ka, "keep", lambda w: w if isinstance(w, Worker) else keep(w))
     return out
 
 
