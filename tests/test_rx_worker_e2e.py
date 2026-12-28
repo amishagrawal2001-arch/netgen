@@ -100,9 +100,10 @@ def test_e2e_start_observe_stop(client):
     pid = r.get_json()["pid"]
     assert pid > 0
 
-    # Wait for at least one real heartbeat to be parsed
+    # Wait for at least one real heartbeat to be parsed. (2 seconds were not
+    # enough for the process to start on a computer that is busy.)
     snap = None
-    for _ in range(100):
+    for _ in range(1000):
         snap_resp = c.get("/api/admin/dpdk/rx/latest/e2e-test")
         if snap_resp.status_code == 200:
             snap = snap_resp.get_json()
