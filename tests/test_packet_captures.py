@@ -10,12 +10,14 @@ from utils import packet_captures as pc
 
 TCPDUMP = f'''#!{sys.executable}
 import signal, sys, time
-port, path = sys.argv[2], sys.argv[4]
+given = dict(zip(sys.argv[1::2], sys.argv[2::2])); port, path = given["-i"], given["-w"]
 def say(text): print(text, file=sys.stderr, flush=True)
 if port == "nosuch0":
     say("tcpdump: nosuch0: No such device exists")
     say("(No such device exists)"); sys.exit(1)
 file = open(path, "wb"); file.write(b"h" * 24); file.flush()
+if port == "new0" and given.get("-Z") != "root":
+    say("tcpdump: Couldn't change ownership of savefile"); sys.exit(1)
 say("tcpdump: listening on " + port + ", link-type EN10MB (Ethernet), snapshot length 262144 bytes")
 if port == "down0":
     say("tcpdump: pcap_loop: The interface went down"); say("0 packets captured"); sys.exit(1)
@@ -47,6 +49,13 @@ def tcpdump(tmp_path, monkeypatch):
     for one in pc._running.values():
         one.proc.kill()
         one.proc.wait()
+
+
+def test_tcpdump_keeps_the_file_as_it_is(tmp_path, monkeypatch):
+    """Version 4.99.6 gives it to another user. The service must not do that,
+    and no capture started on Ubuntu 26.04."""
+    monkeypatch.setattr(pc.sys, "platform", "linux")
+    assert pc.start("new0", str(tmp_path / "a.pcap")) == "" and pc.stop("new0")
 
 
 def test_a_port_that_cannot_be_captured_is_an_error(tmp_path):
