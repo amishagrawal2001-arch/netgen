@@ -26,7 +26,7 @@
  *  CARD_CLOCK=own      Time passes only while all threads wait, so the result
  *                      is the same on a busy computer, and there at once. Then:
  *  CARD_STOP_AFTER=s   gets a signal so many seconds after the start: CARD_SIGNAL=n
- *  CARD_PAUSE_AT=s     no thread runs for a second
+ *  CARD_PAUSE_AT=s     no thread runs for a second, or for CARD_PAUSE=s
  */
 #define _GNU_SOURCE
 #include "standin.h"
@@ -67,7 +67,7 @@ static void clock_to(uint64_t t)
     if (pause_at) t = RTE_MIN(t, RTE_MAX(pause_at, now_own));
     for (int i = 0; i < RTE_MAX_LCORE; i++) if (wake_at[i]) t = RTE_MIN(t, RTE_MAX(wake_at[i], now_own));
     now_own = RTE_MAX(now_own, t);
-    if (pause_at && now_own >= pause_at) { pause_at = 0; now_own += 1000000000ULL; }
+    if (pause_at && now_own >= pause_at) { pause_at = 0; now_own += (uint64_t)(setting("CARD_PAUSE", 1) * 1e9); }
     if (stop_at && now_own >= stop_at) { stop_at = 0; raise((int)setting("CARD_SIGNAL", SIGINT)); }
     for (int i = 0; i < RTE_MAX_LCORE; i++) if (wake_at[i] && wake_at[i] <= now_own) { wake_at[i] = 0; awake++; }
     pthread_cond_broadcast(&clock_moved);

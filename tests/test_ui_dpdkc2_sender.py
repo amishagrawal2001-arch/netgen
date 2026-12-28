@@ -76,6 +76,17 @@ def test_a_pause_is_not_made_up_for_at_line_rate():
     assert most_within(run, 0.01) <= 200        # 100 are asked for
 
 
+@pytest.mark.parametrize("cores", (1, 4))
+def test_a_short_pause_is_made_up_for_little_by_little(cores):
+    """Linux held all cores for a moment, and what they had missed went out at
+    once: more than a card can take when the packets are small."""
+    run = send(dict(pause_at=0.5, pause=0.004), pps=100_000 * cores, cores=cores, duration=1).end()
+    assert run.final == (100_000 * cores, 0)            # nothing is left out
+    gaps = [b - a for (a, _), (b, _) in zip(run.frames, run.frames[1:])]
+    assert max(gaps) >= 0.0035                          # the pause was there
+    assert most_within(run, 0.003) <= (300 * 4 / 3 + 2 * 64) * cores
+
+
 def test_line_rate_gives_every_flow_its_share():
     """What the card had no room for was thrown away: always the end of a group
     of 64 packets, so always the same of the 256 flows."""
