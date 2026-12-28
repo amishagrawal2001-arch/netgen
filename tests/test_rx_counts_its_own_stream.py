@@ -16,7 +16,6 @@ def receiver(monkeypatch):
     class Sniffer:
         def __init__(self, prn=None, lfilter=None, **_kw):
             self.prn, self.lfilter = prn, lfilter
-            self.filter = _kw.get("filter")
             started.append(self)
 
         def start(self):
@@ -164,11 +163,3 @@ def test_the_answers_of_a_device_are_no_packets_of_the_stream(receiver, answer):
     sniffer.gets(Ether() / IPv6(src="2001:db8::1", dst="2001:db8::2") / TCP(sport=40005, dport=50005))
     sniffer.gets(Ether() / IPv6(src="2001:db8::2", dst="2001:db8::1") / TCP(sport=50005, dport=40005, flags=answer))
     assert count() == 1
-
-
-@pytest.mark.parametrize("system, begins", [("linux", "inbound and ("), ("darwin", "((")])
-def test_what_the_server_sends_itself_is_left_out(receiver, monkeypatch, system, begins):
-    """libpcap knows "inbound" on Linux only."""
-    monkeypatch.setattr(gen.sys, "platform", system)
-    sniffer, _count = receiver("one", l4="udp", src_ip="192.0.2.1", dst_ip="192.0.2.2", sport=1, dport=2)
-    assert sniffer.filter.startswith(begins)

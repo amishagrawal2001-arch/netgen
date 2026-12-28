@@ -21,7 +21,6 @@ import logging
 import math
 import os
 import subprocess
-import sys
 import threading
 import uuid
 
@@ -931,10 +930,6 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     final_bpf = _build_bpf(sel, stream_id)
     if not final_bpf:
         final_bpf = "udp or tcp or icmp or icmp6"
-    if sys.platform.startswith("linux"):
-        # What this server sends on the port is not received: the resets with
-        # which a device answers a TCP stream were counted as its packets.
-        final_bpf = f"inbound and ({final_bpf})"
     logging.info(f"[RX] BPF applied on {sniff_iface}: {final_bpf}")
 
     # ---- local state ----
