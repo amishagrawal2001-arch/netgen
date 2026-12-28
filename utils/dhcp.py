@@ -355,6 +355,13 @@ def _collect_gateway_routes(dhcp_config: Dict, additional_pools: list) -> list:
     return unique
 
 
+def _runs(pidfile: str, container=None) -> bool:
+    """Whether a dhclient wrote this file. "dhclient -r" without one has nothing
+    to end, and with -6 it took 5 seconds at each start of a client. It gives
+    back only a lease that it finds in the file of leases, so say that too."""
+    return _run_command(["test", "-s", pidfile], timeout=5, container=container).returncode == 0
+
+
 def _run_command(cmd, timeout: int = 10, check: bool = False, container=None):
     """Run a subprocess command (optionally inside a container) and capture output.
 
@@ -3581,11 +3588,12 @@ def start_dhcp_client(
 
     if ipv4_enabled:
         try:
-            _run_command(
-                ["dhclient", "-4", "-r", "-pf", pidfile_v4, interface],
-                timeout=5,
-                container=container,
-            )
+            if _runs(pidfile_v4, container):
+                _run_command(
+                    ["dhclient", "-4", "-r", "-pf", pidfile_v4, "-lf", leasefile_v4, interface],
+                    timeout=5,
+                    container=container,
+                )
         except Exception as exc:
             logger.debug("[DHCP] dhclient release error (safe to ignore): %s", exc)
 
@@ -3802,11 +3810,12 @@ def start_dhcp_client(
         else:
             logger.info("[DHCP] dhcp6c not found; falling back to dhclient -6 for %s", interface)
             try:
-                _run_command(
-                    ["dhclient", "-6", "-r", "-pf", pidfile_v6, interface],
-                    timeout=5,
-                    container=container,
-                )
+                if _runs(pidfile_v6, container):
+                    _run_command(
+                        ["dhclient", "-6", "-r", "-pf", pidfile_v6, "-lf", leasefile_v6, interface],
+                        timeout=5,
+                        container=container,
+                    )
             except Exception as exc:
                 logger.debug("[DHCP] dhclient -6 release error (safe to ignore): %s", exc)
 
@@ -4002,7 +4011,10 @@ def stop_dhcp_client(device_db, device_id: str, interface: str, container=None) 
     pidfile_v4_legacy   = os.path.join(DHCLIENT_PID_DIR, f"dhclient-{interface}.pid")
     for _pf in (pidfile_v4_suffixed, pidfile_v4_legacy):
         try:
-            _run_command(["dhclient", "-4", "-r", "-pf", _pf, interface], timeout=5, container=container)
+            if _runs(_pf, container):
+                _run_command(["dhclient", "-4", "-r", "-pf", _pf, "-lf", os.path.join(
+                    DHCLIENT_LEASE_DIR, f"dhclient-{interface}-ipv4.leases"), interface],
+                    timeout=5, container=container)
         except Exception as exc:
             logger.debug("[DHCP] dhclient -4 release error (pf=%s): %s", _pf, exc)
 
@@ -4010,10 +4022,12 @@ def stop_dhcp_client(device_db, device_id: str, interface: str, container=None) 
     # start_dhcp_client uses on the dhclient -6 fallback path.
     pidfile_v6 = os.path.join(DHCLIENT_PID_DIR, f"dhclient-{interface}-ipv6.pid")
     try:
-        _run_command(
-            ["dhclient", "-6", "-r", "-pf", pidfile_v6, interface],
-            timeout=5, container=container,
-        )
+        if _runs(pidfile_v6, container):
+            _run_command(
+                ["dhclient", "-6", "-r", "-pf", pidfile_v6, "-lf", os.path.join(
+                    DHCLIENT_LEASE_DIR, f"dhcp6c-{interface}.leases"), interface],
+                timeout=5, container=container,
+            )
     except Exception as exc:
         logger.debug("[DHCP] dhclient -6 release error: %s", exc)
 
