@@ -96,3 +96,16 @@ tick(0); w.clear_all_devices_on_server(); wait(lambda: BOXES); pump(.5)
 say(left=sorted(d["Device Name"] for rows in w.all_devices.values() for d in rows), box=BOXES[-1][1])
 """)
     assert out["left"] == ["new", "three"] and out["box"] == "Partial cleanup"
+
+
+def test_a_device_that_the_server_does_not_have_is_not_running():
+    """Of a saved session, with changes to apply. It is kept, and said "Running"."""
+    out = run_client(HELP + """
+def row(name, **more): return {"Device Name": name, "device_id": name, "Status": "Running", "_needs_apply": True, **more}
+w.all_devices.update({"TG 0 - ens1f0np0": [row("gone"), row("there"), row("applied now", _applied_at=1e12)]})
+SERVERS[0].answers["/api/device/database/devices"] = {"count": 1, "devices": [
+    {"device_id": "there", "device_name": "there", "interface": "ens1f0np0", "status": "Running"}]}
+def states(): return {d["Device Name"]: d["Status"] for rows in w.all_devices.values() for d in rows}
+w.devices_tab.reload_devices_from_server(); wait(lambda: states()["gone"] != "Running"); say(states=states())
+""")
+    assert out["states"] == {"gone": "Stopped", "there": "Running", "applied now": "Running"}

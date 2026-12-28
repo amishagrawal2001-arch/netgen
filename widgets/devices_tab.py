@@ -4647,6 +4647,9 @@ class DevicesTab(QWidget):
                             # In-flight edit — keep even if not seen
                             # on server yet.
                             _kept.append(_dev)
+                            if (_did not in merged_seen_ids and _dev.get("Status") == "Running"
+                                    and _dev.get("_applied_at", 0) < answered[str(extract_tg(_iface))]):
+                                _dev["Status"] = "Stopped"      # it is not on the server
                             continue
                         if _dev.get("_applied_at", 0) >= answered[str(extract_tg(_iface))]:
                             # Added by an Apply that the answer does not know yet.
