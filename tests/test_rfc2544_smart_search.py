@@ -110,7 +110,7 @@ def test_decide_tx_rate_limit_threshold_is_10_percent():
         target_loss_pct=0.0, duration_s=1,
     )
     assert diag15 is None
-    assert hi15 == 1_000_000  # normal step lowered hi to trying
+    assert hi15 == 150_000  # the rate that it had: no trial at 500,000
 
 
 def test_decide_triggers_even_with_partial_rx():

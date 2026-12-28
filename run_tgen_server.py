@@ -2908,9 +2908,10 @@ def stream_stats():
                 or protocol_selection.get("dpdk_enable")
                 or str(stream_data.get("engine") or "").strip().lower() == "dpdk"
             )
-            dpdk_tx_cores = 1
+            dpdk_tx_cores, one_flow = 1, False
             if dpdk_enable:
-                from utils.dpdk_tx_worker import resolve_actual_tx_cores
+                from utils.dpdk_tx_worker import _resolve_count_flags, resolve_actual_tx_cores
+                one_flow = not _resolve_count_flags(stream_data)
                 try:        # the stream does not say it when it is automatic
                     dpdk_tx_cores, _ = resolve_actual_tx_cores(
                         stream_data, stream.get("interface"))
@@ -3025,6 +3026,7 @@ def stream_stats():
                 # Engine surface (so the client can render a multi-queue badge)
                 "dpdk_enable": dpdk_enable,
                 "dpdk_tx_cores": dpdk_tx_cores,
+                "one_flow": one_flow,
                 # One-way latency timestamping flag — see ts_enabled above.
                 "enable_timestamps": ts_enabled,
                 # Add internal fields for debugging
@@ -32494,6 +32496,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         }
         if dpdk_enable:
             stream_data["dpdk_enable"] = True
+            # One flow goes to one core of the receiver, and that was the limit.
+            stream_data["src_port_count"] = 64
             if dpdk_tx_cores:       # else as many as the rate needs
                 stream_data["dpdk_tx_cores"] = int(dpdk_tx_cores)
             # Scapy counts far less than DPDK sends, and that was said to be

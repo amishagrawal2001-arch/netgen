@@ -149,7 +149,7 @@ def test_the_trials_are_not_what_an_rdma_card_keeps(test):
     """They went to its port, and none was ever counted. One core sent them."""
     test(trials := Trials(), dpdk_enable=True)
     assert trials.sent[0]["protocol_data"]["udp"]["udp_destination_port"] == "5001"
-    assert "dpdk_tx_cores" not in trials.sent[0]
+    assert "dpdk_tx_cores" not in trials.sent[0] and trials.sent[0]["src_port_count"] == 64
     test(trials := Trials(), dpdk_enable=True, dpdk_tx_cores=3)
     assert trials.sent[0]["dpdk_tx_cores"] == 3
 

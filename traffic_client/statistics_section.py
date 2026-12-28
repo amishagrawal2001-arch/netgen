@@ -3471,6 +3471,11 @@ class TrafficGenClientStatisticsSection():
                                 raw_tx, raw_rx) if loss_pct else ""
                 if where:
                     loss_tip = f"{loss_tip}\n\n{where}"
+                if loss_pct and (where or loss.too_slow) and stream.get("one_flow") \
+                        and stream.get("rx_engine") == "dpdk":
+                    loss_tip += ("\nAll its packets are one flow, and one core of the receiver gets them all.\n"
+                                 "Let the UDP source port count up (Increment), for example 64 ports: then\n"
+                                 "all its cores take part.")
             
             # Format interface name with TG ID if available
             if tg_id is not None:

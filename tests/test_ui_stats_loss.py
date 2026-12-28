@@ -224,6 +224,8 @@ card = {"came": 1000, "dropped": 30, "no_room": 20, "linux": 950}
 end = dict(status="Stopped", rate=0.0, rx_interface="ens2")
 say(some=loss(1000, 950, rx_card=card, **end) and S.item(0, 10).toolTip(),
     none=loss(1000, 1000, run="2", rx_card=card, **end) and S.item(0, 10).toolTip(),
+    one=[loss(1000, 950, run=f"6{n}", rx_card=card, one_flow=n < 2, rx_engine=eng, **end) and
+         "source port count up" in S.item(0, 10).toolTip() for n, eng in enumerate(("dpdk", "scapy", "dpdk"))],
     wire=loss(1000, 950, run="3", rx_card={"came": 950, "linux": 950}, **end) and S.item(0, 10).toolTip(),
     kept=loss(1000, 0, run="4", rx_card={"came": 1000, "linux": 0}, **end) and S.item(0, 10).toolTip(),
     cell=loss(3000, 0, run="5", wire_delivery_warning={"reason": "card", "summary": "The card"}) and
@@ -233,6 +235,7 @@ say(some=loss(1000, 950, rx_card=card, **end) and S.item(0, 10).toolTip(),
         "50 of 1,000 packets were not received.\n\nThe card of ens2 had no room for 50 frames since "
         "the stream began.\nThese are lost in the receiving server, not in the network.")
     assert out["none"] == "0 of 1,000 packets were not received."
+    assert out["one"] == [True, False, False]
     assert out["wire"] == "50 of 1,000 packets were not received."
     assert "gave Linux none" in out["kept"] and out["cell"] == "The card"
 

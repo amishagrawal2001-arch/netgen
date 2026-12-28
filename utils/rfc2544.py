@@ -89,7 +89,9 @@ def _decide_step(tx: int, rx: int, trying_pps: int,
             reached = max(last_good, int(tx_pps_actual))
             return (reached, reached, reached, "sender_limited")
         return (trying_pps, hi_pps, trying_pps, None)
-    return (lo_pps, trying_pps, last_good, None)
+    if tx_pps_actual < 0.95 * trying_pps:       # it was lost at the rate that it had
+        trying_pps = max(1, int(tx_pps_actual))
+    return (lo_pps, max(lo_pps, min(hi_pps, trying_pps)), last_good, None)
 
 
 def _check_reachable(ip_dst: str, tx_iface: str,
