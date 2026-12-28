@@ -96,7 +96,7 @@ def test_bfd_last_error_seeded_before_return():
     assert "_arp_fail_diag: Optional[str] = None" in body
     # The seed happens inside `if _arp_fail_diag:` after
     # _register_and_start (so the counters object exists).
-    seed_idx = body.find("if _arp_fail_diag:")
+    seed_idx = body.find("if _arp_fail_diag:", body.find("_register_and_start(sess"))
     register_idx = body.find("_register_and_start(sess, _factory")
     return_idx = body.rfind("return sid")
     assert 0 < register_idx < seed_idx < return_idx, (

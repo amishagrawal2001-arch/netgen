@@ -1042,6 +1042,14 @@ class _L2ConfigDialog(QDialog):
         f.addRow("Port Number:", self._lacp_port_number)
         f.addRow("State:", self._lacp_state)
         f.addRow("Timing:", self._lacp_fast)
+        self._lacp_join = QCheckBox("Join the LAG of the partner")
+        self._lacp_join.setChecked(True)
+        self._lacp_join.setToolTip(
+            "In sync, Collecting and Distributing follow the partner, so that "
+            "a switch takes the port into its LAG. Without it only the flags "
+            "above are sent."
+        )
+        f.addRow("Partner:", self._lacp_join)
         return w
 
     def _build_lldp_panel(self) -> QWidget:
@@ -1412,8 +1420,9 @@ class _L2ConfigDialog(QDialog):
         self._bfd_state.addItem("Init (2)",       2)
         self._bfd_state.addItem("AdminDown (0)",  0)
         self._bfd_state.setToolTip(
-            "BFD session state we declare in each control packet. Up = "
-            "peer sees us as alive; Down = simulate us going down."
+            "Up: the session comes up together with the peer. Down: "
+            "simulate us going down. With a Your Discriminator other than "
+            "0 the state is sent as it is, whatever the peer says."
         )
 
         # v0.5.269 (L2-C2/C3/C5): blank defaults → server auto-derives
@@ -1623,6 +1632,7 @@ class _L2ConfigDialog(QDialog):
                 "port_priority": self._lacp_port_priority.value(),
                 "port_number": self._lacp_port_number.value(),
                 "state": self._lacp_state.value(),
+                "join": self._lacp_join.isChecked(),
                 "fast": self._lacp_fast.isChecked(),
             })
         elif proto == "lldp":
@@ -2599,7 +2609,8 @@ class L2EmulationTab(QWidget):
             mine.sort(key=lambda p: bool(p.get("lost")))
             taken.update(p["id"] for p in mine)
             rows.append({"key": f"s:{sid}", "sid": sid, "session": s,
-                         "peers": mine, "sees_us": link.get("sees_us")})
+                         "peers": mine, "sees_us": link.get("sees_us"),
+                         "note": link.get("note")})
         rows += [{"key": f"p:{i}", "sid": "", "session": None, "peers": [p],
                   "sees_us": None}
                  for i, p in by_id.items() if i not in taken]
@@ -2858,6 +2869,9 @@ class L2EmulationTab(QWidget):
                 color = "#166534"
             elif row["sees_us"] is False:
                 state += " · doesn't see us yet"
+                color = "#b45309"
+            if row.get("note") and not p.get("lost"):
+                state += f" · {row['note']}"
                 color = "#b45309"
             heard = [q.get("frames") for q in peers
                      if q.get("frames") is not None]

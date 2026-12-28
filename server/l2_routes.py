@@ -86,7 +86,7 @@ _VLAN_KEYS = ("vlan_id", "vlan_pcp", "outer_vlan_id", "outer_vlan_pcp")
 _PROTOCOL_FACTORIES = {
     "lacp": ("start_lacp",      ("system_priority", "system_mac", "key",
                                  "port_priority", "port_number", "state",
-                                 "fast", "duration_s") + _VLAN_KEYS),
+                                 "fast", "duration_s", "join") + _VLAN_KEYS),
     "lldp": ("start_lldp",      ("chassis_id", "port_id", "system_name",
                                  "system_description", "ttl_s",
                                  "interval_s", "duration_s", "src_mac") + _VLAN_KEYS),
