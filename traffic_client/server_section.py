@@ -1,5 +1,7 @@
 #server_section.py#
 import logging
+import re
+
 import requests
 
 logger = logging.getLogger(__name__)
@@ -9,7 +11,7 @@ from PyQt5.QtWidgets import (
     QHeaderView, QRadioButton, QGroupBox, QGridLayout, QTabWidget, QScrollArea, QCheckBox,
     QInputDialog, QSplitter, QAction, QMenu, QAbstractItemView, QSizePolicy, QTreeWidget,
     QTreeWidgetItem, QTextEdit, QSpacerItem, QFileDialog, QMessageBox,
-    QFrame, QStyledItemDelegate
+    QApplication, QFrame, QStyle, QStyledItemDelegate
 )
 from PyQt5.QtGui import QIcon, QPainter, QPixmap, QColor, QFont, QPolygonF
 from PyQt5.QtCore import QItemSelectionModel, QModelIndex, QPointF, QRectF, Qt, QSize, QTimer
@@ -62,13 +64,19 @@ class _ServerTree(QTreeWidget):
 
 
 class _AddressDelegate(QStyledItemDelegate):
-    """Shows a server's address without "http://", so that the part that
-    differs is seen in a narrow column. The item keeps the whole address."""
+    """Shows a server's address without "http://", and in a narrow column also
+    without the usual port, so that the part that differs is seen: two servers
+    were both "lab-r...:5050". The item keeps the whole address."""
 
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
         option.text = option.text.split("://")[-1]
         option.textElideMode = Qt.ElideMiddle
+        style = option.widget.style() if option.widget else QApplication.style()
+        room = option.rect.width() - 2 * (
+            style.pixelMetric(QStyle.PM_FocusFrameHMargin, option, option.widget) + 1)
+        if option.rect.isValid() and option.fontMetrics.horizontalAdvance(option.text) > room:
+            option.text = re.sub(r":5050$", "", option.text)
 
 
 # For the list of ports: seconds to reach a server, and seconds for its answer.
