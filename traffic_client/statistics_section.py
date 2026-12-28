@@ -181,11 +181,25 @@ class StreamLoss:
         missing -= (start or (0, 0))[1]
         return (sent, min(sent, max(0, missing))) if sent > 0 else None
 
-    def read(self, stream, tx, rx, missing=None, ahead=0, start=None):
+    @staticmethod
+    def at_once(stream, start=None):
+        """(how many were sent when the receiver counted, how many of them had
+        not come, by so many that can be wrong), or None. ``start``: as for
+        numbers()."""
+        said = stream.get("at_once")
+        if not said or start is False:
+            return None
+        sent, came, unsure = said
+        before = start or (0, 0, 0)
+        sent, missing, unsure = sent - before[0], sent - came - before[1], unsure + before[2]
+        return (sent, missing, unsure) if sent > unsure else None
+
+    def read(self, stream, tx, rx, missing=None, ahead=0, start=None, at_click=None):
         """(loss in %, or None while it is not known; False when it may also
         be less; a text about it). ``tx`` and ``rx``: since the start or since
         Clear Stats. ``missing``: tx - rx, and what may be lost since then.
-        ``ahead``: see ahead_at_click(). ``start``: see numbers()."""
+        ``ahead``: see ahead_at_click(). ``start``: see numbers(), ``at_click``:
+        the same for at_once()."""
         asked_at = stream.get("_asked_at", 0)
         if asked_at < self.asked_at:
             return self._said()         # the late answer of the slower poll
@@ -205,8 +219,12 @@ class StreamLoss:
         elif running and tx > 0:
             numbers = self.numbers(stream, start)
             self.value = self._running(tx, rx, missing, ahead, stream, numbers)
+            both = self.at_once(stream, at_click)
             if numbers and not self.silent:
                 self.value = self._exact(*numbers)
+            elif both and not self.silent:
+                self.value = self._about(*both)
+                self.least = max(0, both[1] - both[2])
         elif tx > 0:
             self.value = self._ended(tx, tx - rx, missing, ahead)
             self.lost = 0 if ahead else max(0, missing)
@@ -277,6 +295,17 @@ class StreamLoss:
     def _exact(tx, lost):
         return lost * 100.0 / tx, True, (
             f"{lost:,} of {tx:,} packets were not received.")
+
+    @staticmethod
+    def _about(sent, missing, unsure):
+        if missing > unsure:
+            return min(100.0, missing * 100.0 / sent), True, (
+                f"About {missing:,} of {sent:,} packets were not received.")
+        most = min(sent, max(0, missing) + unsure)
+        return most * 100.0 / sent, False, (
+            f"At most {most:,} of {sent:,} packets are lost. It can be fewer or none: the\n"
+            f"sender and the receiver count at different moments. The exact loss is\n"
+            f"shown when the stream has ended.")
 
     @classmethod
     def _ended(cls, tx, lost, missing, ahead):
@@ -3461,7 +3490,7 @@ class TrafficGenClientStatisticsSection():
                 loss_pct, loss_sure, loss_tip = loss.read(
                     stream, tx_count, rx_count,
                     raw_tx - raw_rx - sb.get("lost", 0), sb.get("ahead", 0),
-                    sb.get("numbers"))
+                    sb.get("numbers"), sb.get("at_once"))
                 loss_low = loss.low
                 where = explain(stream.get("rx_card"), stream.get("rx_interface") or interface,
                                 raw_tx, raw_rx) if loss_pct else ""
@@ -4326,6 +4355,7 @@ class TrafficGenClientStatisticsSection():
                 "sent": tx, "received": rx,
                 "on_way": on_way, "lost": lost, "ahead": ahead, "numbers": numbers,
                 "came": came, "missing": missing,
+                "at_once": StreamLoss.at_once(s) or False,
                 "run": s.get("started_at"),
                 "_asked_at": s.get("_asked_at", 0),
             }

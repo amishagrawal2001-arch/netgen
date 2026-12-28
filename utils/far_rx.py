@@ -19,6 +19,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from utils.at_once import OtherClock
+
 logger = logging.getLogger(__name__)
 
 PATH = "/api/receive/by-ticket/"
@@ -202,6 +204,7 @@ class FarReceiver:
             self._urls.insert(0, f"http://{at.netloc}")
         self.last: Dict[str, Any] = {}
         self.engine, self.trouble, self._dropped = "scapy", None, None
+        self.clock, self.came_when = OtherClock(), []
         self.sent_all = threading.Event()       # the sender has ended
         self._http = requests.Session()
         self._http.trust_env = False        # no proxy between two servers of a lab
@@ -253,6 +256,7 @@ class FarReceiver:
 
     def _take(self, said: Dict[str, Any], tracker, interface: str) -> None:
         # Never back: a slow answer can come after a later one.
+        self.came_when = self.clock.ours(said.get("came_when") or ()) if self.clock.since else []
         if int(said.get("rx_count") or 0) >= int(self.last.get("rx_count") or 0):
             self.last = said
             tracker.set_stream_field(interface, self.stream_id, "rx_count", int(said.get("rx_count") or 0))
@@ -264,8 +268,11 @@ class FarReceiver:
             while not stop_event.wait(max(ASK_SECS, FarReceiver._following / 50)):
                 dropped, self._dropped = self._dropped, None
                 try:
-                    self._take(self._ask("counts", 4, **dict(
-                        zip(("dropped", "queues"), dropped or ()))), tracker, interface)
+                    asked = time.time()
+                    said = self._ask("counts", 4, **dict(zip(("dropped", "queues"), dropped or ())))
+                    if said.get("now"):         # not of an older server
+                        self.clock.read(asked, float(said["now"]), time.time())
+                    self._take(said, tracker, interface)
                     self.trouble = None
                 except NotCounted as exc:
                     self.trouble = str(exc)

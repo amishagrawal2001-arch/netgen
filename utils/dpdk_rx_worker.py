@@ -173,6 +173,13 @@ class RxHandle:
             return None
         return packets / seconds
 
+    def came_when(self) -> list:
+        """Its last two counts, see utils/at_once.py."""
+        with _LATEST_LOCK:
+            last = self._previous, self._latest
+        return [(float(one["ts"]), int(one["matched_pkts"])) for one in last
+                if one.get("ts") and one.get("matched_pkts")]
+
     def trouble(self) -> Optional[str]:
         """Why it doesn't count any more, for the user, or None."""
         if self.has_died():

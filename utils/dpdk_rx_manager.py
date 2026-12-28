@@ -232,6 +232,11 @@ class RxRegistry:
         handle = self._handle(stream_id)
         return handle.rate() if handle else None
 
+    def came_when(self, stream_id: str) -> list:
+        """The last counts of its worker and their times."""
+        handle = self._handle(stream_id)
+        return handle.came_when() if handle else []
+
     def trouble_for(self, stream_id: str) -> Optional[str]:
         """Why the worker of the stream doesn't count any more, or None."""
         handle = self._handle(stream_id)

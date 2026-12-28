@@ -174,6 +174,25 @@ def test_a_new_run_a_late_answer_and_an_older_server():
                 seq_expected=6100, seq_missing=0) == (0, True)
 
 
+def test_the_counts_of_one_moment_tell_it_early():
+    """"≤ 14.14%" stood at a stream at line rate that lost nothing."""
+    def says(sent, came, unsure, asked, loss=StreamLoss("1"), **more):
+        return loss.read(dict({
+            "started_at": "1", "status": "Running", "tx_rate": 32e6, "rx_engine": "dpdk", "dpdk_enable": True,
+            "rx_interface": "eth1 on TG 1", "_asked_at": asked, "at_once": [sent, came, unsure]}, **more),
+            sent + 30_000_000, came, **({"at_click": more["click"]} if "click" in more else {}))
+    share, sure, text = says(600_000_000, 599_900_000, 300_000, 20)
+    assert share == pytest.approx(0.0667, abs=.001) and not sure and text.startswith("At most 400,000 of")
+    share, sure, text = says(700_000_000, 693_000_000, 300_000, 22)
+    assert (share, sure) == (pytest.approx(1), True) and text.startswith("About 7,000,000 of 700,000,000")
+    # Clear Stats was at the first look.
+    assert says(700_000_000, 599_900_000, 300_000, 24, click=(600_000_000, 100_000, 300_000))[:2] == (100, True)
+    # What it was at the click is not known: only the two counts are left.
+    assert not says(700_000_000, 693_000_000, 300_000, 26, click=False)[2].startswith("About 7,000,000")
+    # The end: every packet is known.
+    assert says(0, 899_000_000, 0, 28, status="Stopped", tx_rate=0, at_once=None)[1] is True
+
+
 ROWS = """
 S = w.stream_statistics_table
 w.poll_stream_stats = w.fetch_and_update_statistics = lambda *a, **k: None

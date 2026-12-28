@@ -343,12 +343,15 @@ class Registry:
     has_died = lambda self, _id: self.died          # noqa: E731
     counts_for = lambda self, _id: not self.died    # noqa: E731
     trouble_for = lambda self, _id: "rx_worker ended" if self.died else None     # noqa: E731
+    rate_for = lambda self, _id: 450.0              # noqa: E731
+    came_when = lambda self, _id: [(7.5, 450), (8.5, 900)]      # noqa: E731
 
 
 @pytest.mark.parametrize("latest,died,last,said", [
     # It counts, and Linux sees none of the packets.
     ({"matched_pkts": 900, "hw_imissed": 3}, False, None,
-     {"rx_count": 900, "rx_engine": "dpdk", "rx_left_out": 3}),
+     {"rx_count": 900, "rx_engine": "dpdk", "rx_left_out": 3, "rx_rate": 450.0,
+      "came_when": [(7.5, 450), (8.5, 900)]}),
     # It has not counted yet. What Scapy knows about gaps is not its own.
     (None, False, None, {"rx_count": 40, "rx_engine": "scapy"}),
     # It has ended: these are its last counts.
@@ -389,6 +392,35 @@ def test_dpdk_there_counts_for_the_sender(there, wire, monkeypatch):
     stop()
     last = row()
     assert (last["rx_count"], last["rx_engine"], last["rx_left_out"]) == (600, "dpdk", 9)
+
+
+def test_the_two_counts_of_dpdk_are_those_of_one_moment(there, wire, monkeypatch):
+    """At 400 Gbit/s a second between them is 8% of what a stream sends in 12.
+    The clock of the other server is an hour ahead, and one of 10 is lost."""
+    began, now, pps = time.time(), time.time, 1000
+    monkeypatch.setattr(srv, "_maybe_start_dpdk_rx_for_stream", lambda **_how: {
+        "requested": True, "actual": "dpdk", "reason": None, "pid": 77})
+    monkeypatch.setattr(srv, "_counts_for_other_server", lambda _row, _tracker: None)
+    monkeypatch.setattr(srv, "far_receivers", srv._new_far_receivers())
+
+    def read(*_):
+        at = began + int((now() - began) * 4) / 4
+        return {"rx_count": int((at - began) * pps * .9), "rx_engine": "dpdk", "rx_left_out": 0, "rx_rate": 900.0,
+                "came_when": [(at + 3600, int((at - began) * pps * .9))], "now": now() + 3600}
+    monkeypatch.setattr(srv.far_receivers, "_read", read)
+    start({**there, "ticket": ticket()}, rx_engine="dpdk", rx_pci_bdf="0000:01:00.0")
+    kept = srv.stream_tracker.find_stream_by_id("eth0", "s1")
+
+    def look():
+        kept["sent_when"] = [(began + n / 4, n * pps // 4) for n in range(int((now() - began) * 4) + 1)]
+        return row()
+    assert until(lambda: look().get("at_once") and look()["at_once"][0] > 1500)
+    said = look()
+    sent, came, unsure = said["at_once"]
+    assert sent - came == pytest.approx(sent / 10, abs=unsure + 1) and unsure < sent / 20
+    assert said["rx_rate"] == 900
+    stop()
+    assert not row().get("at_once")
 
 
 def test_the_sender_can_ask_it_all_that_it_asks_its_own_receiver():

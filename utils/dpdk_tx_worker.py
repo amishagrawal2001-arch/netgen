@@ -20,6 +20,7 @@ import time
 from typing import Optional, Dict, Any, List
 
 from utils import udp_ports
+from utils.at_once import KEEP
 
 LOG = logging.getLogger("dpdk_tx_worker")
 
@@ -792,6 +793,8 @@ def run_stream(
                                    int(m.group(4) or 0))
             if line.startswith("STAT "):
                 _keep(tracker, interface, stream_id, "worker_rate", progress.pace(tx_abs, time.monotonic()))
+                progress.told = [*progress.told[1 - KEEP:], (time.time(), tx_abs)]
+                _keep(tracker, interface, stream_id, "sent_when", progress.told)
                 trouble = progress.read(tx_abs, line)
                 if trouble != told:
                     told = trouble
@@ -1066,6 +1069,7 @@ class _Progress:
         self.interface, self.rate, self.shared = interface, rate, shared
         self.counts = []
         self.seen = []
+        self.told = []      # see utils/at_once.py
 
     def pace(self, sent: int, now: float) -> Optional[float]:
         """Packets per second, None after the first line. Whoever asks from
