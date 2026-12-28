@@ -3,7 +3,7 @@ import random
 
 import pytest
 
-from utils.at_once import KEEP, OtherClock, compare
+from utils.at_once import KEEP, OtherClock, compare, or_the_last
 
 
 def run(seconds, lost=lambda t: 0.0, pps=32.5e6, ahead=0.0, trip=0.01, seed=1):
@@ -59,3 +59,16 @@ def test_a_clock_that_was_set_is_noticed():
     assert clock.ahead == pytest.approx(10) and clock.unsure == pytest.approx(.001), "a slow answer"
     clock.read(300, 350.01, 300.02)
     assert clock.ours([(350, 7)]) == [(pytest.approx(300), 7)]
+
+
+def test_the_end_of_the_sender_does_not_make_it_unknown():
+    """The table showed "≤ 19.63%" for a second, at a stream that lost 0.01%."""
+    sent = [(n, n * 1000) for n in range(20, 26)]
+    at = or_the_last([24000, 24000, 21], None, sent, 25.2)
+    assert at == (25.2, [24000, 24000, 21])
+    assert or_the_last(None, at, sent, 28.0) == at, "it has sent all, the receiver still counts"
+    newer = or_the_last([25000, 24990, 21], at, sent, 25.9)
+    assert newer == (25.9, [25000, 24990, 21])
+    # The sender goes on, and the receiver has not counted for some seconds.
+    assert or_the_last(None, at, [*sent, (30, 30000)], 30.1)[1] is None
+    assert or_the_last(None, None, sent, 25)[1] is None and or_the_last(None, None, None, 25)[1] is None

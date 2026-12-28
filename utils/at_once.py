@@ -9,6 +9,7 @@ counted.
 from typing import List, Optional, Sequence, Tuple
 
 KEEP = 6            # counts of the sender: the receiver's can be some seconds old
+STAYS = 4.0         # seconds without a new comparison, see or_the_last()
 READ = 0.02         # seconds: a worker's line is read a little later
 DRIFT = 1e-4        # of the time: two clocks do not go exactly alike
 
@@ -29,6 +30,18 @@ def compare(sent: Counts, came: Counts, unsure: float = 0.0) -> Optional[List[in
                         int(rate * (unsure + READ) + changes * (ended - began) / 4) + 1]
             before = rate
     return None
+
+
+def or_the_last(known: Optional[List[int]], before: Optional[Tuple[float, List[int]]],
+                sent: Counts, now: float) -> Tuple[float, Optional[List[int]]]:
+    """(when, what compare() has said last). ``before``: what this returned at
+    the last look. The sender is ready first, and then there is no count of it
+    that is late enough. Not when the receiver has stopped to count."""
+    if known:
+        return now, known
+    if before and sent and before[0] >= sent[-1][0] - STAYS:
+        return before
+    return 0.0, None
 
 
 class OtherClock:

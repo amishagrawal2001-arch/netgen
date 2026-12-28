@@ -214,7 +214,10 @@ class StreamLoss:
                 "the count of its receiver any more.",)
         elif running and tx > 0 and stream.get("all_sent") and not self.numbers(stream, start):
             share, _sure, text = self._ended(tx, tx - rx, missing, ahead)
-            self.value = share, not share, text + (
+            sure, both = not share, self.at_once(stream, at_click)
+            if both and self._about(*both)[0] < share:
+                share, sure, text = self._about(*both)      # rx is seconds old here
+            self.value = share, sure, text + (
                 "\nAll is sent. The last ones may still be counted." if share else "")
         elif running and tx > 0:
             numbers = self.numbers(stream, start)

@@ -30,7 +30,7 @@ from multithreaded_traffic_gen import (
     StreamTracker, _build_rx_selector_for_stream, generate_packets, on_stream_stopped,
     start_rx_counter, stream_tracker)
 from utils import udp_ports
-from utils.at_once import compare
+from utils.at_once import compare, or_the_last
 from utils.device_manager import DeviceManager
 from utils.generic import mean_frame_size
 from utils.helpers import increment_ip, increment_ipv6, increment_mac, is_interface_up
@@ -3136,11 +3136,15 @@ def stream_stats():
             far = _far_of(row)
             if far:
                 s["rx_engine"] = far.engine
-            if s["status"] == "Running" and s.get("rx_engine") == "dpdk" and row and not row.get("all_sent"):
-                s["at_once"] = compare(row.get("sent_when"), far.came_when if far else
-                                       _rx_registry().came_when(s["stream_id"]), far.clock.unsure or 0 if far else 0)
+            if s["status"] == "Running" and s.get("rx_engine") == "dpdk" and row:
+                compared = or_the_last(
+                    compare(row.get("sent_when"), far.came_when if far else
+                            _rx_registry().came_when(s["stream_id"]), far.clock.unsure or 0 if far else 0),
+                    row.get("compared"), row.get("sent_when"), time.time())
+                stream_tracker.set_stream_field(s["interface"], s["stream_id"], "compared", compared)
+                s["at_once"] = compared[1]
                 # From here it is that of the moments at which we asked there.
-                if far and not far.trouble and far.last.get("rx_rate") is not None:
+                if far and not far.trouble and far.last.get("rx_rate") is not None and not row.get("all_sent"):
                     s["rx_rate"] = far.last["rx_rate"]
             # It still runs until the card is closed and the last packets came.
             if row and row.get("all_sent") and s["tx_count"] >= row["tx_count"]:

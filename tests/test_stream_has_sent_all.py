@@ -5,6 +5,7 @@ a loss of up to 66 % where none was.
 """
 import os
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -70,3 +71,30 @@ def test_an_exact_loss_stays_exact():
     row = {"started_at": "1", "status": "Running", "rx_engine": "scapy", "all_sent": True}
     said = loss.read(dict(row, tx_rate=0.0, seq_expected=5000, seq_missing=50), 6000, 4950)
     assert said[:2] == (1.0, True)
+
+
+def test_the_loss_is_not_guessed_while_it_ends(told, monkeypatch):
+    """Two counts of one moment are compared. The sender ends first, so there
+    was nothing to compare until the older counts had come from the database."""
+    far = SimpleNamespace(engine="dpdk", came_when=[(9.5, 9500)], clock=SimpleNamespace(unsure=0),
+                          trouble=None, last={}, name="B")
+    monkeypatch.setattr(srv, "_far_of", lambda _row: far)
+    monkeypatch.setattr(srv.time, "time", lambda: 10.2)
+    counts = {"sent_when": [(n, n * 1000) for n in range(5, 11)]}
+    first = told(8000, 10000, 1000.0, **counts)["at_once"]
+    assert first[:2] == [9500, 9500]
+    far.came_when = [(10.5, 10500), (11.5, 11000)]
+    ends = told(8000, 11000, 1000.0, all_sent=True, **counts)
+    assert "all_sent" not in ends and ends["at_once"] == first
+    assert told(11000, 11000, 0.0, all_sent=True, **counts)["at_once"] == first
+
+
+def test_the_count_of_the_receiver_is_older_than_that_of_the_sender():
+    """At the end "≤ 2.65%" came after "≤ 0.13%", and then 0.01%."""
+    row = {"started_at": "1", "status": "Running", "rx_engine": "dpdk", "dpdk_enable": True, "tx_rate": 0.0,
+           "all_sent": True, "at_once": [9500, 9500, 10]}
+    share, sure, text = StreamLoss("1").read(row, 11000, 10000)
+    assert (round(share, 2), sure) == (.11, False) and "may still be counted" in text
+    assert StreamLoss("1").read(row, 11000, 11000)[:2] == (0, True), "all have come"
+    lost = StreamLoss("1").read(dict(row, at_once=[9500, 7600, 10]), 11000, 8000)
+    assert lost[:2] == (20.0, True)
