@@ -4,6 +4,10 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+### Fixed
+
+- Install / Upgrade Server: a typed path that starts with `~` works. The key field suggests `~/.ssh/id_ed25519`, and typing exactly that gave "Pick a valid SSH key file." The same goes for the package and installer fields.
+
 ## [0.5.432] - 2026-12-28
 
 Fixes from a full regression test through the client: two servers with NVIDIA
