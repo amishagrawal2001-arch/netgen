@@ -14,6 +14,7 @@
  *  CARD_KEEPS_MTU=1    a change of the MTU fails
  *  CARD_NEEDS_RXQ=1    it does not start without a receive queue
  *  CARD_MEMORY_MB=n    huge pages for packet buffers
+ *  CARD_NO_SHARING=1   it can't put several packets into one buffer
  *  CARD_GBPS=n         speed of the line, else endless
  *  CARD_FREES=n        it gives back send descriptors in groups of n
  *  CARD_LINK_AFTER=s   the link comes up so many seconds after the start, what
@@ -223,6 +224,7 @@ static void *run_job(void *p)
     return NULL;
 }
 
+static int shares;      /* several packets in one buffer */
 int rte_eal_init(int argc, char **argv)
 {
     int i;
@@ -231,6 +233,7 @@ int rte_eal_init(int argc, char **argv)
         if (!strcmp(argv[i], "-l") && i + 1 < argc)
             for (char *s = argv[++i]; s && *s; s = strchr(s, ',') ? strchr(s, ',') + 1 : NULL)
                 lcores[nb_lcores++] = (unsigned)atoi(s);
+        else if (!strcmp(argv[i], "-a") && i + 1 < argc) { shares = strstr(argv[++i], "mprq_en=1") != NULL; LOG("card %s", argv[i]); }
     if (!nb_lcores) nb_lcores = 1;
     fprintf(stderr, "EAL: Detected CPU lcores: 16\n");
     if (i >= argc) return argc - 1;
@@ -428,6 +431,7 @@ int rte_eth_dev_start(uint16_t port_id)
     (void)port_id;
     if (!configured || is_started) return -EINVAL;
     if (card()->needs_queues && (!nb_rxq || !nb_txq)) wrong("bnxt without a receive or a send queue");
+    if (shares && setting("CARD_NO_SHARING", 0)) return -ENOMEM;
     if (setting("CARD_NEEDS_RXQ", 0) && !nb_rxq) { LOG("start refused"); return -EINVAL; }
     for (unsigned q = 0; q < nb_rxq; q++) {
         if (!rx_descs[q]) return -EINVAL;

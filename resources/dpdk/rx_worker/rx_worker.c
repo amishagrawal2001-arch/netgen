@@ -74,7 +74,7 @@
  * and at 8 Mpps that is all of RX_QUEUE_SIZE. */
 #define LONG_QUEUE_SIZE 16384
 #define MORE_BUFFERS 2047     /* than a long queue holds */
-#define SHORT_BUFFER 2560     /* bytes of memory for one of its packets */
+#define SHORT_BUFFER 2432     /* bytes of memory for one of its packets */
 #define BURST_SIZE 64
 #define MAX_RX_QUEUES 16
 #define MAX_MTU 9216
@@ -86,6 +86,18 @@
 #ifndef SYS_NODES
 #define SYS_NODES "/sys/devices/system/node"
 #endif
+#ifndef SYS_PCI
+#define SYS_PCI "/sys/bus/pci/devices"
+#endif
+
+/* With a buffer for each packet a 400G card of NVIDIA takes about 140 Mpps, and
+ * drops some already at half of that. It can also put small packets behind each
+ * other into one buffer, 256 of them with 256 bytes each: that makes 230 Mpps. */
+#define SMALL_FRAME 256
+#define SHARED_BUFFERS ",mprq_en=1,rxqs_min_mprq=1,mprq_log_stride_num=8,mprq_log_stride_size=8"
+#define SHARED_COPIES 5       /* so many times its queue does the driver allocate */
+#define OWN_BUFFERS "NETGEN_RX_OWN_BUFFERS"
+static int g_shared = 0;
 
 /* Signal-safe stop flag — same idiom as tx_worker. */
 static volatile sig_atomic_t g_stop = 0;
@@ -249,7 +261,7 @@ static void put_mtu_back(unsigned int if_index)
 
 /* Is it at most half of the free huge pages here? The other half is for the
  * programs that start after this one, first of all the sender. */
-static int enough_memory(uint64_t bytes)
+static int enough_memory(uint64_t bytes, int percent)
 {
     static const unsigned int page_kb[] = {2048, 1048576};
     uint64_t free_bytes = 0;
@@ -267,7 +279,7 @@ static int enough_memory(uint64_t bytes)
         }
         fclose(f);
     }
-    return !known || bytes <= free_bytes / 2;
+    return !known || bytes <= free_bytes / 100 * percent;
 }
 
 /* 0 also when the driver can't tell. */
@@ -322,10 +334,49 @@ static int start_port(const struct rte_eth_dev_info *info, uint16_t num_queues, 
     return 0;
 }
 
+/* Before DPDK starts, for that is when it reads what the card shall do. */
+static void ask_for_shared_buffers(int argc, char **argv)
+{
+    static char card[256];
+    char path[256], driver[256];
+    int at = 0, size = 0;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "-a") == 0) at = i + 1;
+        if (strcmp(argv[i], "--frame-size") == 0) size = atoi(argv[i + 1]);
+    }
+    if (getenv(OWN_BUFFERS) || !at || size <= 0 || size > SMALL_FRAME || strchr(argv[at], ',')) return;
+    snprintf(path, sizeof(path), SYS_PCI "/%s/driver", argv[at]);
+    ssize_t len = readlink(path, driver, sizeof(driver) - 1);
+    if (len < 0) return;
+    driver[len] = 0;
+    if (!strstr(driver, "mlx5")) return;
+    if (snprintf(card, sizeof(card), "%s" SHARED_BUFFERS, argv[at]) >= (int)sizeof(card)) return;
+    argv[at] = card;
+    g_shared = 1;
+}
+
+/* An older card, or one with a large MTU, or too little memory. */
+static int with_own_buffers(char **argv)
+{
+    fprintf(stderr, "starting again with a buffer for each packet\n");
+    rte_eth_dev_close(0);
+    rte_eal_cleanup();
+    setenv(OWN_BUFFERS, "1", 1);
+    execv("/proc/self/exe", argv);
+    execv(argv[0], argv);
+    perror("could not start again");
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
+    char **first_argv = calloc((size_t)argc + 1, sizeof(*argv));
+    if (!first_argv) return 1;
+    memcpy(first_argv, argv, (size_t)argc * sizeof(*argv));
+    ask_for_shared_buffers(argc, argv);
     int eal_args = rte_eal_init(argc, argv);
     if (eal_args < 0) {
+        if (g_shared) return with_own_buffers(first_argv);
         fprintf(stderr, "EAL init failed\n");
         return 1;
     }
@@ -418,7 +469,7 @@ int main(int argc, char **argv)
     const int usual_mtu = RTE_MIN((int)dev_info.max_mtu, RTE_ETHER_MTU);
     const uint64_t jumbo_queue = (uint64_t)JUMBO_POOL_SIZE * (JUMBO_ROOM + 512);
     const int is_long = frame_size - 18 - (g_filter.vlan_id >= 0 ? 4 : 0) > RTE_ETHER_MTU;
-    while (is_long && num_queues > 1 && !enough_memory(jumbo_queue * num_queues)) num_queues--;
+    while (is_long && num_queues > 1 && !enough_memory(jumbo_queue * num_queues, 50)) num_queues--;
     if (num_queues == 1) rss_hf = 0;
     if (num_queues != asked)
         fprintf(stderr, "rx-queues=%d clamped to %d\n", asked, num_queues);
@@ -430,17 +481,21 @@ int main(int argc, char **argv)
     struct rte_mempool *mp = NULL;
     uint16_t queue_size = RX_QUEUE_SIZE;
     const int is_short = frame_size > 0 && !is_long && g_linux_mtu <= usual_mtu;
-    for (int size = LONG_QUEUE_SIZE; is_short && !mp && size > RX_QUEUE_SIZE; size /= 2) {
+    const int shortest = g_shared ? RX_QUEUE_SIZE : 2 * RX_QUEUE_SIZE;
+    for (int size = LONG_QUEUE_SIZE; is_short && !mp && size >= shortest; size /= 2) {
         unsigned int buffers = (unsigned int)(size + MORE_BUFFERS) * num_queues;
-        if (!enough_memory((uint64_t)buffers * SHORT_BUFFER)) continue;
+        uint64_t bytes = (uint64_t)buffers * SHORT_BUFFER;
+        if (g_shared) bytes += (uint64_t)size * num_queues * SMALL_FRAME * SHARED_COPIES;
+        if (!enough_memory(bytes, g_shared ? 60 : 50)) continue;
         mp = rte_pktmbuf_pool_create("rxmbuf_short", buffers, MBUF_CACHE_SIZE,
                                      0, RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
         queue_size = mp ? (uint16_t)size : RX_QUEUE_SIZE;
     }
+    if (g_shared && !mp) return with_own_buffers(first_argv);
     if (mp) {
         mtu = second_mtu = usual_mtu;
     } else if (mtu > usual_mtu) {
-        if (enough_memory(jumbo_queue * num_queues))
+        if (enough_memory(jumbo_queue * num_queues, 50))
             mp = rte_pktmbuf_pool_create(
                 "rxmbuf_jumbo", JUMBO_POOL_SIZE * num_queues, MBUF_CACHE_SIZE,
                 0, JUMBO_ROOM + RTE_PKTMBUF_HEADROOM, rte_socket_id());
@@ -471,7 +526,7 @@ int main(int argc, char **argv)
     }
     if (rc < 0) {
         put_mtu_back(dev_info.if_index);
-        return 1;
+        return g_shared ? with_own_buffers(first_argv) : 1;
     }
     if (mtu <= RTE_ETHER_MTU && !is_short)
         fprintf(stderr, "frames above 1518 bytes are not counted\n");

@@ -161,3 +161,37 @@ def test_a_long_queue_is_no_longer_than_the_card_allows():
     run = receive(FLOWS, dict(card="intel"), frame_size=64).stop(after=0.6)
     assert run.rc == 0 and run.summary["rx_pkts"] == 200, run.err
     assert [line for line in run.log if line.startswith("rx queue size=")] == ["rx queue size=4096"]
+
+
+NVIDIA = dict(driver="mlx5_core")
+SHARED = "mprq_en=1,rxqs_min_mprq=1,mprq_log_stride_num=8,mprq_log_stride_size=8"
+
+
+@pytest.mark.parametrize("card, size, shared", (
+    (NVIDIA, 64, True), (NVIDIA, 256, True), (NVIDIA, 257, False), (NVIDIA, None, False),
+    (dict(driver="bnxt_en"), 64, False), ({}, 64, False)))
+def test_small_packets_share_a_buffer_on_nvidia_cards(card, size, shared):
+    """With a buffer for each packet a 400G card took 140 of 230 Mpps."""
+    run = receive(FLOWS, card, queues=2, **({"frame_size": size} if size else {})).stop(after=0.8)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200, run.err
+    asked = [line.partition(",")[2] for line in run.log if line.startswith("card ")]
+    assert asked == ([SHARED if shared else ""] if card else [])
+    assert "starting again" not in run.err
+
+
+@pytest.mark.parametrize("card, queues, size", (
+    (dict(memory_mb=1070), 16, 8192), (dict(memory_mb=1070), 4, 16384), (dict(memory_mb=600), 16, 4096)))
+def test_shared_buffers_leave_memory_for_the_sender(card, queues, size):
+    run = receive(FLOWS, {**NVIDIA, **card}, queues=queues, frame_size=64).stop(after=1.5)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200, run.err
+    assert f"rx queue size={size}" in run.log and "starting again" not in run.err
+
+
+@pytest.mark.parametrize("card, queues", (
+    (dict(no_sharing=1), 2), (dict(linux_mtu=9000), 2), (dict(memory_mb=200), 8)))
+def test_it_starts_again_when_the_card_can_not_share_them(card, queues):
+    run = receive(FLOWS, {**NVIDIA, **card}, queues=queues, frame_size=64).stop(after=1.5)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200, run.err
+    assert run.err.count("starting again with a buffer for each packet") == 1
+    assert f"card {dpdk_workers.PCI}" in run.log                # as it was asked for
+    assert run.log[-1] == f"cleanup linux_mtu={card.get('linux_mtu', 1500)}"
