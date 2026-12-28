@@ -2119,6 +2119,13 @@ class TrafficGeneratorClient(
             removed = int(data.get("removed") or 0)
             failed = int(data.get("failed") or 0)
 
+            # The reload keeps a device that has changes to apply. These are
+            # gone from the server, and still stood there as "Running".
+            gone = {one.get("device_id") for one in data.get("results") or []
+                    if one.get("status_code") == 200} - {None}
+            for rows in self.all_devices.values():
+                rows[:] = [row for row in rows if row.get("device_id") not in gone]
+
             # Refresh the Devices tab so the operator sees the empty state.
             # v0.5.424 (audit stream-LL2): the pre-fix slot called ONLY
             # `reload_devices_from_server()`, which only refreshes the

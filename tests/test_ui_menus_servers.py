@@ -78,3 +78,21 @@ tick(0, False); del BOXES[:]; w.remove_selected_server(); say(none=BOXES)
     assert out["box"][0] == "question" and out["url"] in out["box"][2]
     assert out["left"] == [0]
     assert [b[1] for b in out["none"]] == ["No Selection"]
+
+
+def test_clear_all_devices_takes_those_with_changes_too():
+    """One with changes to apply stayed in the table, as "Running"."""
+    out = run_client(HELP + """
+def row(name, **more): return {"Device Name": name, "device_id": name, "Status": "Running", **more}
+w.all_devices.update({"TG 0 - ens1f0np0": [row("one"), row("two", _needs_apply=True), row("three", _needs_apply=True),
+                                           row("new", _is_new=True, _needs_apply=True)]})
+answers = SERVERS[0].answers
+answers["/api/devices/clear_all"] = {"total": 3, "removed": 2, "failed": 1, "results": [
+    {"device_id": "one", "status_code": 200}, {"device_id": "two", "status_code": 200},
+    {"device_id": "three", "status_code": 500}]}
+answers["/api/device/database/devices"] = {"count": 1, "devices": [{"device_id": "three", "device_name": "three"}]}
+QInputDialog.getText = staticmethod(lambda *_a, **_k: ("CLEAR", True))
+tick(0); w.clear_all_devices_on_server(); wait(lambda: BOXES); pump(.5)
+say(left=sorted(d["Device Name"] for rows in w.all_devices.values() for d in rows), box=BOXES[-1][1])
+""")
+    assert out["left"] == ["new", "three"] and out["box"] == "Partial cleanup"
