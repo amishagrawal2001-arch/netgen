@@ -5943,6 +5943,11 @@ def _get_ensure_lock(device_id: str) -> threading.Lock:
         return lock
 
 
+def being_set_up(device_id: str) -> bool:
+    """Whether ensure_dhcp_services() works on this device at the moment"""
+    return _get_ensure_lock(device_id).locked()
+
+
 def ensure_dhcp_services(
     device_db,
     device_id: str,

@@ -38,3 +38,30 @@ def test_stop_gives_the_lease_back(ran):
          "-lf", "/var/lib/dhcp/dhclient-vlan7-ipv4.leases", "vlan7"],
         ["dhclient", "-6", "-r", "-pf", "/run/dhclient-vlan7-ipv6.pid",
          "-lf", "/var/lib/dhcp/dhcp6c-vlan7.leases", "vlan7"]]
+
+
+@pytest.mark.parametrize("when", ["at_the_look", "after_the_look", "never"])
+def test_the_monitor_leaves_alone_what_apply_starts(monkeypatch, when):
+    """It started the client a second time, just after it had its address."""
+    from utils import dhcp_monitor
+    lock, restarted = dhcp._get_ensure_lock("d9"), []
+    monitor = dhcp_monitor.DHCPClientMonitor(SimpleNamespace(
+        update_device=lambda *a: None, add_state_transition=lambda *a, **kw: None))
+    monkeypatch.setattr(monitor, "_get_dhcp_devices", lambda: [
+        {"device_id": "d9", "interface": "ens1", "dhcp_mode": "client", "dhcp_config": {"mode": "client"}}])
+    monkeypatch.setattr(dhcp_monitor, "ensure_dhcp_services",
+                        lambda _db, device_id, *a, **kw: restarted.append(device_id) or {})
+
+    def looks(*_a):
+        if when == "after_the_look":
+            lock.acquire()
+        return {"dhcp_state": "Stopped", "dhcp_running": False}
+    monkeypatch.setattr(dhcp, "get_dhcp_client_snapshot", looks)
+    if when == "at_the_look":
+        lock.acquire()
+    try:
+        monitor._check_clients()
+    finally:
+        if lock.locked():
+            lock.release()
+    assert restarted == (["d9"] if when == "never" else [])

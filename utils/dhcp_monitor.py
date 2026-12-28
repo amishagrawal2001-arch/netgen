@@ -663,6 +663,11 @@ class DHCPClientMonitor:
             if self._manual_override_active(device):
                 continue
 
+            # Apply starts it at the moment: it looked "Stopped" and was
+            # started a second time, just after it had got its address.
+            if dhcp_utils.being_set_up(device_id):
+                continue
+
             dhcp_config = device.get("dhcp_config") or {}
             if isinstance(dhcp_config, str):
                 try:
@@ -793,7 +798,7 @@ class DHCPClientMonitor:
                         )
                         continue
 
-                    needs_restart = True
+                    needs_restart = not dhcp_utils.being_set_up(device_id)
                     if needs_restart:
                         # v0.5.217 (audit fix H): backoff gate.
                         if self._backoff_gate(device_id):
