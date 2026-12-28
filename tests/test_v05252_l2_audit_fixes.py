@@ -260,7 +260,7 @@ def test_run_periodic_schedules_next_tick_off_last_tick():
     # New logic tracks next_tick_at = last_tick + interval instead
     # of doing a plain post-send wait.
     assert "next_tick_at = time.time()" in body
-    assert "next_tick_at += interval_s" in body
+    assert "next_tick_at += _every" in body
     assert "_residual = next_tick_at - time.time()" in body
 
 

@@ -206,5 +206,5 @@ def test_the_statistics_say_how_many_cores_send(api, rate, cores, shown):   # no
     api.lab.card("ngt0", "0000:01:00.0")
     code, said = api.start(flow_tracking_enabled=False, stream_rate_type=rate, frame_size=64, **cores)
     assert code == 200, said
-    assert api.row()["dpdk_tx_cores"] == shown
+    assert api.row()["dpdk_tx_cores"] == shown and api.row()["one_flow"] is True
     api.stop()

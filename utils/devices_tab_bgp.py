@@ -13,8 +13,9 @@ from PyQt5.QtGui import QIcon
 import requests
 import logging
 
+from utils.bgp import normalize_neighbor_ip
 from utils.device_db_snapshot import FRESH_SEC, PENDING
-from utils.devices_tab_background import in_background, wait_for_turn
+from utils.devices_tab_background import in_background, side_by_side, tell, wait_for_turn
 from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
 from utils.pending_apply import applied as edits_applied, edited, edits
 from utils.qthread_keepalive import keep
@@ -136,6 +137,45 @@ def list_removed_families(device, protocol, config, removed=()):
     if not config[REMOVED_FAMILIES]:
         del config[REMOVED_FAMILIES]
     return config
+
+
+def with_route_pools(tab, table, go_on):
+    """go_on(pools), when the servers of the chosen rows said which route
+    pools they have: a client that was started anew knows none of them, and
+    not those of other clients. A pool that is known here stays as it is here."""
+    if getattr(tab, "_asking_for_pools", False):
+        return
+    devices = [tab._device_of_row(row, table) for row in {item.row() for item in table.selectedItems()}]
+    servers = sorted({tab._get_server_url_from_interface(device.get("Interface", ""), device)
+                      for device in devices if isinstance(device, dict)} - {None, ""})
+
+    def ask(url):
+        from widgets.add_bgp_route_dialog import pools_of_server
+        try:
+            return pools_of_server(url), ""
+        except Exception as exc:
+            return [], request_error_reason(exc)
+
+    def answered(answers, _error):
+        tab._asking_for_pools = False
+        window = tab.main_window
+        window.bgp_route_pools = pools = getattr(window, "bgp_route_pools", None) or []
+        for found, _problem in answers or []:
+            known = {pool.get("name") for pool in pools}
+            pools.extend(pool for pool in found if pool["name"] not in known)
+        problems = "; ".join(dict.fromkeys(problem for _found, problem in answers or [] if problem))
+        if pools:
+            if problems:
+                tell(tab, f"The route pools of the server could not be fetched: {problems}.")
+            return lambda: go_on(pools)
+        return lambda: QMessageBox.warning(
+            tab, "No Route Pools",
+            f"The route pools could not be fetched from the server: {problems}." if problems else
+            "No route pools have been defined.\n\n"
+            "Please use 🗂️ 'Manage Route Pools' button (in Devices tab) to create pools first.")
+
+    tab._asking_for_pools = True
+    in_background(tab, lambda: side_by_side(ask, servers), answered, doing="Fetching the route pools from the server…")
 
 
 def attached_pools(config):
@@ -615,6 +655,44 @@ def say_marked_for_removal(tab, protocol, name):
         f"to finish removing it, or add {protocol} to the device again.")
 
 
+def _find_neighbor(row, neighbor_ip):
+    """(what the server said about this neighbor or None, all of the device)"""
+    neighbors = row.get("bgp_neighbors")
+    if isinstance(neighbors, str):
+        try:
+            neighbors = json.loads(neighbors)
+        except ValueError:
+            neighbors = None
+    wanted = normalize_neighbor_ip(neighbor_ip)
+    return next((neighbor for neighbor in neighbors or ()
+                 if normalize_neighbor_ip(neighbor.get("neighbor_ip")) == wanted), None), neighbors
+
+
+def _state_of_neighbor(row, neighbor_ip):
+    """The state of one BGP neighbor from the server's row of the device. An
+    older server only knows one state for all neighbors of an address family:
+    with several, each was shown as "Established" when one of them was."""
+    neighbor, neighbors = _find_neighbor(row, neighbor_ip)
+    if neighbor:
+        return neighbor.get("state") or "Unknown"
+    if neighbors:
+        return "Idle"                       # the server lists others, not this one
+    family = "ipv6" if ":" in neighbor_ip else "ipv4"
+    if row.get(f"bgp_{family}_established"):
+        return "Established"
+    state = row.get(f"bgp_{family}_state", "Unknown")
+    return state if state != "Unknown" else "Idle"
+
+
+def _same_network(address, mask, other):
+    try:
+        network = ipaddress.ip_interface(f"{str(address).split('/')[0]}/{mask}").network
+        return ipaddress.ip_address(other.split("%")[0]) in network or ipaddress.ip_address(
+            other.split("%")[0]).is_link_local
+    except ValueError:
+        return True                         # not known: no advice about a gateway
+
+
 class BGPHandler:
     """Handler class for BGP-related functionality in DevicesTab."""
     
@@ -952,6 +1030,23 @@ class BGPHandler:
 
 
 
+    def _routes_item(self, device_id, neighbor_ip, state):
+        """The cell with the routes of a session. It was "0" for every one,
+        also when the neighbor had sent some."""
+        found, row = self.parent.device_db_snapshot.lookup(device_id)
+        neighbor = _find_neighbor(row, neighbor_ip)[0] if found != PENDING and row else None
+        received, sent = ((neighbor or {}).get(f"prefixes_{way}") for way in ("received", "sent"))
+        if state != "Established":
+            item = QTableWidgetItem("0")
+        elif received is None:              # an older server does not say
+            item = QTableWidgetItem("")
+            item.setToolTip("This server does not tell how many routes there are.")
+        else:
+            item = QTableWidgetItem(f"{received} in / {sent or 0} out")
+            item.setToolTip(f"{received} routes accepted from {neighbor_ip}, {sent or 0} sent to it.")
+        item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+        return item
+
     def _get_single_bgp_neighbor_state(self, device_id, neighbor_ip, device_info=None):
         """Helper function to get BGP state for a single neighbor (used in parallel execution)."""
         try:
@@ -962,66 +1057,32 @@ class BGPHandler:
 
 
     def _get_bgp_neighbor_state_from_database(self, device_id, neighbor_ip, device_info=None):
-        """Get BGP neighbor state from database instead of direct server check"""
+        """The state of this neighbor, as the server saw it last."""
         try:
-            # First check if device is started (ARP is successful)
-            if device_info:
-                gateway = device_info.get("Gateway", "")
-                device_ip = device_info.get("IPv4", "")
-                
-                # If no device IP configured, device is not configured
-                if not device_ip:
-                    return "Device Not Configured"
-                
-                # If no gateway configured, show BGP status but indicate connectivity issue
-                if not gateway:
-                        return "Gateway Not Configured"
-            
-            snap_state, device_data = self.parent.device_db_snapshot.lookup(device_id)
-            if snap_state == PENDING:
+            found, row = self.parent.device_db_snapshot.lookup(device_id)
+            if found == PENDING:
                 return "Checking"
-
-            try:
-                if device_data is not None:
-                    # Check if device is running
-                    device_status = device_data.get('status', 'Unknown')
-                    if device_status != 'Running':
-                        return "Device Not Started"
-                    
-                    # Get BGP status from database
-                    bgp_ipv4_established = device_data.get('bgp_ipv4_established', False)
-                    bgp_ipv6_established = device_data.get('bgp_ipv6_established', False)
-                    bgp_ipv4_state = device_data.get('bgp_ipv4_state', 'Unknown')
-                    bgp_ipv6_state = device_data.get('bgp_ipv6_state', 'Unknown')
-                    last_bgp_check = device_data.get('last_bgp_check', '')
-                    
-                    # Debug logging for BGP status (reduced to prevent UI spam)
-                    # print(f"[BGP STATUS DEBUG] Device {device_id}, Neighbor {neighbor_ip}")
-                    
-                    # Determine if this is IPv4 or IPv6 neighbor
-                    is_ipv6 = ':' in neighbor_ip
-                    
-                    if is_ipv6:
-                        # IPv6 neighbor
-                        if bgp_ipv6_established:
-                            result_status = "Established"
-                        else:
-                            result_status = bgp_ipv6_state if bgp_ipv6_state != 'Unknown' else "Idle"
-                    else:
-                        # IPv4 neighbor
-                        if bgp_ipv4_established:
-                            result_status = "Established"
-                        else:
-                            result_status = bgp_ipv4_state if bgp_ipv4_state != 'Unknown' else "Idle"
-                    
-                    # print(f"[BGP STATUS DEBUG] Returning status: {result_status}")
-                    return result_status
-                else:
-                    return "Unknown"
-            except Exception:
-                # Don't print debug errors to reduce spam
+            if row is None:
                 return "Unknown"
-                
+            if row.get("status", "Unknown") != "Running":
+                return "Device Not Started"
+            state = _state_of_neighbor(row, neighbor_ip)
+            if state == "Established" or not device_info:
+                return state
+            # The address family of the neighbor counts: a device with IPv6
+            # only was "Device Not Configured", also when its BGP was up.
+            family = "IPv6" if ":" in neighbor_ip else "IPv4"
+            address = device_info.get(family) or row.get(
+                "dhcp_lease_ip6" if family == "IPv6" else "dhcp_lease_ip")
+            if not address:
+                return "Device Not Configured" if state in ("Idle", "Unknown") else state
+            gateway = device_info.get(f"{family} Gateway") or (
+                family == "IPv4" and device_info.get("Gateway")) or row.get(
+                "dhcp_lease_gateway6" if family == "IPv6" else "dhcp_lease_gateway")
+            mask = device_info.get(f"{family.lower()}_mask") or ("64" if family == "IPv6" else "24")
+            if not gateway and not _same_network(address, mask, neighbor_ip):
+                return "Gateway Not Configured"
+            return state
         except Exception as e:
             logger.debug(f"[DEBUG] Error getting BGP state for {neighbor_ip}: {e}")
             return "Unknown"
@@ -1330,7 +1391,8 @@ class BGPHandler:
                                 self.parent.bgp_table.setItem(row, 7, QTableWidgetItem(bgp_state))
                                 
                                 # Routes (column 8)
-                                self.parent.bgp_table.setItem(row, 8, QTableWidgetItem("0"))
+                                self.parent.bgp_table.setItem(row, 8, self._routes_item(
+                                    device.get("device_id"), ipv4_ip, bgp_state))
                                 
                                 # Route Pools (column 9) - show attached pool names
                                 route_pools = bgp_config.get("route_pools", {}).get(ipv4_ip, [])
@@ -1402,7 +1464,8 @@ class BGPHandler:
                                 self.parent.bgp_table.setItem(row, 7, QTableWidgetItem(bgp_state))
                                 
                                 # Routes (column 8)
-                                self.parent.bgp_table.setItem(row, 8, QTableWidgetItem("0"))
+                                self.parent.bgp_table.setItem(row, 8, self._routes_item(
+                                    device.get("device_id"), ipv6_ip, bgp_state))
                                 
                                 # Route Pools (column 9) - show attached pool names
                                 route_pools = bgp_config.get("route_pools", {}).get(ipv6_ip, [])
@@ -1582,18 +1645,12 @@ class BGPHandler:
                 QMessageBox.warning(self.parent, "No BGP Neighbors", "No BGP neighbors are configured. Please add BGP neighbors first.")
                 return
         
-        # Get available route pools
-        if not hasattr(self.parent.main_window, 'bgp_route_pools'):
-            self.parent.main_window.bgp_route_pools = []
-        
-        available_pools = self.parent.main_window.bgp_route_pools
-        
-        if not available_pools:
-            QMessageBox.warning(self.parent, "No Route Pools", 
-                              "No route pools have been defined.\n\n"
-                              "Please use 🗂️ 'Manage Route Pools' button (in Devices tab) to create pools first.")
-            return
-        
+        with_route_pools(self.parent, self.parent.bgp_table, self._attach_route_pools)
+
+    def _attach_route_pools(self, available_pools):
+        """The dialog, for the rows that are chosen now."""
+        selected_items = self.parent.bgp_table.selectedItems()
+
         # Collect all selected BGP neighbors
         selected_neighbors = []
         processed_devices = set()

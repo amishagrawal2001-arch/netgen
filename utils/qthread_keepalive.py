@@ -28,6 +28,11 @@ finished more than ``_TRIM_AGE_S`` ago — long past the teardown window,
 so their deletion is safe — and hands the C++ destruction to Qt via
 ``deleteLater()``.
 
+A worker also stays until the window knows of its end. What it sent before
+that waits in the window's queue, and PyQt reads such an answer with the help
+of the worker's class: with a window that was held up for longer than
+``_TRIM_AGE_S`` the client ended with a segmentation fault.
+
 Usage
 -----
     from utils.qthread_keepalive import keep
@@ -68,9 +73,12 @@ def keep(worker):
     # Dedup by identity — cheap because the list is bounded by the trim.
     for w in _KEEP:
         if w is worker:
+            if getattr(w, "_ended_at", None):
+                w._ended_at.clear()     # it starts once more
             return worker
     try:
         worker._kept_at = _time.monotonic()
+        worker._ended_at = _listen_for_its_end(worker)
     except Exception:
         # Exotic worker that doesn't allow attribute set — still keep it,
         # it just won't be eligible for the age-based trim (we treat
@@ -81,6 +89,19 @@ def keep(worker):
     if len(_KEEP) > _TRIM_THRESHOLD:
         _trim()
     return worker
+
+
+def _listen_for_its_end(worker):
+    """A list that gets the time at which the window heard of the worker's end:
+    that comes after all that the worker sent. None for a worker of a thread
+    without a loop of events, which would never hear of it."""
+    from PyQt5.QtCore import QCoreApplication
+    app = QCoreApplication.instance()
+    if app is None or worker.thread() != app.thread():
+        return None
+    heard = []      # not the worker itself: the connection would keep it alive
+    worker.finished.connect(lambda: heard.append(_time.monotonic()))
+    return heard
 
 
 _INSTALLED = False
@@ -170,8 +191,12 @@ def _trim():
             survivors.append(w)
             continue
 
-        kept_at = getattr(w, "_kept_at", now)
-        if (not running) and (now - kept_at > _TRIM_AGE_S):
+        ended_at = getattr(w, "_ended_at", None)
+        if ended_at is None:
+            since = getattr(w, "_kept_at", now)
+        else:
+            since = ended_at[-1] if ended_at else now
+        if (not running) and (now - since > _TRIM_AGE_S):
             # Safe to stop tracking — DON'T deleteLater (see docstring).
             # Dropping our ref lets the object die naturally once every
             # other owner has also released it.

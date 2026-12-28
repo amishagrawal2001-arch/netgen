@@ -1157,3 +1157,12 @@ def test_cli(monkeypatch, capsys, argv, want):
     else:
         assert want[2].items() <= body.items()
         assert ("iface" in body) != ("ifaces" in body)
+
+
+def test_the_servers_own_tunnel_is_no_neighbor(monkeypatch):
+    monkeypatch.setattr(P.socket, "gethostname", lambda: "tgen-1")
+    one = {"chassis_id": "02:00:00:00:00:01", "port_id": "x", "sys_name": "tgen-1.lab"}
+    lldp = {"veth5010": [one], "eth1": [one], "eth2": [dict(one, sys_name="leaf-1")]}
+    ports = [{"iface": "eth1", "card": True, "mac": ""}, {"iface": "veth5010", "card": False, "mac": ""}]
+    # Two cards of one server on one cable are worth a line.
+    assert [p["iface"] for p in P.describe([], [], lldp, ports)["peers"]] == ["eth1", "eth2"]

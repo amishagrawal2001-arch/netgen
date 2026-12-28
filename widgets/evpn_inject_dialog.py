@@ -29,13 +29,14 @@ from urllib.parse import urlparse
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
-    QDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+    QDialog, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QMessageBox, QPushButton, QSpinBox, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from traffic_client.dpdk_menu_actions import _DpdkApiWorker, short_error
 from utils.server_errors import body_reason
+from utils.wide_form import WideForm
 
 
 class EvpnInjectDialog(QDialog):
@@ -133,7 +134,7 @@ class EvpnInjectDialog(QDialog):
         page_layout = QVBoxLayout(page)
         page_layout.setContentsMargins(0, 8, 0, 0)
 
-        form = QFormLayout()
+        form = WideForm()
         form.setLabelAlignment(Qt.AlignRight)
 
         self.iface_field = QLineEdit(default_iface)
@@ -207,7 +208,7 @@ class EvpnInjectDialog(QDialog):
         page_layout = QVBoxLayout(page)
         page_layout.setContentsMargins(0, 8, 0, 0)
 
-        form = QFormLayout()
+        form = WideForm()
         form.setLabelAlignment(Qt.AlignRight)
 
         self.dev_field = QLineEdit("eth0")

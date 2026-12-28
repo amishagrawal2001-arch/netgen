@@ -1,9 +1,10 @@
 #devices_tab.py#
 
+from PyQt5 import sip
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QTableWidget, QLabel, QHBoxLayout,
     QPushButton, QTableWidgetItem, QGroupBox, QTextEdit, QSplitter,
-    QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QTreeWidget,
+    QDialog, QDialogButtonBox, QLineEdit, QTreeWidget,
     QStackedWidget, QComboBox, QCheckBox,QMessageBox,QWidget, QVBoxLayout, QTableWidget, QLabel, QHBoxLayout,
     QPushButton, QTableWidgetItem, QMessageBox, QInputDialog,QSpinBox,QApplication,
     QTabWidget, QListWidget, QListWidgetItem, QGridLayout, QSlider, QFrame,
@@ -39,6 +40,7 @@ from utils.table_look import LINE_HEIGHT, BesideTabs, set_table_look
 from utils.server_errors import (
     answer_warnings, applied_line, protocol_errors, request_error_reason, response_reason,
 )
+from utils.wide_form import WideForm
 from .add_device_dialog import AddDeviceDialog
 from .l2_emulation_tab import no_server_text
 from .port_picker import PastePortDialog, known_ports, port_key, show_port_too, tg_of
@@ -912,7 +914,7 @@ class BgpRouteManagementDialog(QDialog):
         
         # Route Configuration Group
         config_group = QGroupBox("Route Configuration")
-        config_layout = QFormLayout(config_group)
+        config_layout = WideForm(config_group)
         
         # Prefixes
         self.prefixes_input = QTextEdit()
@@ -951,7 +953,7 @@ class BgpRouteManagementDialog(QDialog):
         
         # Quick Generation Group
         quick_group = QGroupBox("Quick Route Generation")
-        quick_layout = QFormLayout(quick_group)
+        quick_layout = WideForm(quick_group)
         
         self.base_prefix_input = QLineEdit("10.0.0.0/8")
         quick_layout.addRow("Base Prefix:", self.base_prefix_input)
@@ -1216,7 +1218,7 @@ class BgpRouteManagementDialog(QDialog):
 
     def init_device_name(self):
         widget = QWidget()
-        layout = QFormLayout(widget)
+        layout = WideForm(widget)
         self.device_name_input.setPlaceholderText("e.g., Device1")
         layout.addRow("Device Name:", self.device_name_input)
         self.stack.addWidget(widget)
@@ -1259,7 +1261,7 @@ class BgpRouteManagementDialog(QDialog):
         from PyQt5.QtCore import QRegExp
 
         widget = QWidget()
-        layout = QFormLayout(widget)
+        layout = WideForm(widget)
 
         self.iface_input = QLineEdit()
         self.iface_input.setText(self.default_iface)
@@ -1330,7 +1332,7 @@ class BgpRouteManagementDialog(QDialog):
 
     def build_ospf_config_page(self):
         widget = QWidget()
-        layout = QFormLayout(widget)
+        layout = WideForm(widget)
 
         self.area_id_input = QLineEdit("0.0.0.0")
         self.graceful_restart_checkbox = QCheckBox("Enable Graceful Restart")
@@ -1342,7 +1344,7 @@ class BgpRouteManagementDialog(QDialog):
 
     def build_bgp_config_page(self):
         widget = QWidget()
-        layout = QFormLayout(widget)
+        layout = WideForm(widget)
 
         self.bgp_mode_combo = QComboBox()
         self.bgp_mode_combo.addItems(["eBGP", "iBGP"])
@@ -1914,7 +1916,7 @@ class DevicesTab(QWidget):
         layout.addWidget(self.devices_table)
         
         # Configure column widths - make Status column smaller and ensure proper alignment
-        self.devices_table.setColumnWidth(self.COL["Status"], 80)  # Smaller width for Status column
+        self.devices_table.setColumnWidth(self.COL["Status"], 110)  # an icon and "Starting..."
         self.devices_table.setColumnWidth(self.COL["Device Name"], 150)
         self.devices_table.setColumnWidth(self.COL["IPv4"], 120)
         self.devices_table.setColumnWidth(self.COL["IPv6"], 150)
@@ -3969,9 +3971,15 @@ class DevicesTab(QWidget):
     def _safe_update_isis_table(self):
         """Safely update ISIS table (for parallel execution)."""
         return self.isis_handler._safe_update_isis_table()
+    # The server's words for the ARP of a device. Alone, "Failed" looked as if
+    # its Apply had failed.
+    ARP_SAYS = {"Failed": "ARP failed: the gateway or another neighbor does not answer",
+                "Unknown": "ARP is not checked yet"}
+
     def set_status_icon(self, row: int, resolved: bool, status_text: str = None, device_status: str = None):
         """Put a colored dot icon in the 'Status' column based on device status and ARP resolution."""
         col = self.COL["Status"]
+        status_text = self.ARP_SAYS.get(status_text, status_text)
         
         # Create item with icon only, no text
         item = QTableWidgetItem("")  # Empty text, icon only
@@ -4141,8 +4149,19 @@ class DevicesTab(QWidget):
         logger.debug(f"No server URL found - main_window.server_url: {getattr(self.main_window, 'server_url', None)}")
         if not silent:
             QMessageBox.critical(self, "No Server Selected",
-                                 "Please select a server before starting/stopping devices.")
+                                 "Select a server in the list on the left first.")
         return None
+
+    def get_server_urls(self):
+        """All servers that are selected in the tree, also by one of their
+        ports. Without a tree the one of get_server_url()."""
+        tree = getattr(self.main_window, "server_tree", None)
+        if tree is not None and sip.isdeleted(tree):
+            return []                       # the window is gone, a timer was still running
+        items = tree.selectedItems() if tree is not None else []
+        urls = dict.fromkeys((item.parent() or item).text(1) for item in items)
+        urls = [url for url in urls if url.startswith(("http://", "https://"))]
+        return urls or list(filter(None, [self.get_server_url(silent=True)]))
 
     def _get_server_url_from_interface(self, iface_label, device_info=None):
         """Derive the server URL from an interface label or device_info (e.g., 'TG 0 - Port: • ens4np0')."""
@@ -4628,6 +4647,9 @@ class DevicesTab(QWidget):
                             # In-flight edit — keep even if not seen
                             # on server yet.
                             _kept.append(_dev)
+                            if (_did not in merged_seen_ids and _dev.get("Status") == "Running"
+                                    and _dev.get("_applied_at", 0) < answered[str(extract_tg(_iface))]):
+                                _dev["Status"] = "Stopped"      # it is not on the server
                             continue
                         if _dev.get("_applied_at", 0) >= answered[str(extract_tg(_iface))]:
                             # Added by an Apply that the answer does not know yet.
@@ -6953,24 +6975,17 @@ class DevicesTab(QWidget):
         # choice + link the two failure modes for observability.
         _gw_warnings = []
         if ipv4 and not ipv4_gateway:
-            _gw_warnings.append(
-                f"• IPv4 address {ipv4!r} has NO gateway"
-            )
+            _gw_warnings.append(f"IPv4 address {ipv4}")
         if ipv6 and not ipv6_gateway:
-            _gw_warnings.append(
-                f"• IPv6 address {ipv6!r} has NO gateway"
-            )
-        if _gw_warnings:
+            _gw_warnings.append(f"IPv6 address {ipv6}")
+        # Its clients are in its own network.
+        if _gw_warnings and str((dhcp_config or {}).get("mode")).lower() != "server":
             _proceed = QMessageBox.question(
                 self, "Confirm empty gateway",
-                "You're about to Apply a device with:\n\n"
-                + "\n".join(_gw_warnings)
-                + "\n\nProceed anyway?\n\n"
-                "The device row will be saved WITHOUT a gateway.\n"
-                "Its ARP status may show amber ⚠ in the Devices tab\n"
-                "until a routing protocol (BGP/OSPF/ISIS) establishes\n"
-                "a peer (v0.5.376 falls back to that peer's address\n"
-                "as the ARP target).",
+                "No gateway is entered for:\n\n" + "\n".join(_gw_warnings)
+                + "\n\nWithout one the device reaches only its own network, and its "
+                "status stays orange until BGP, OSPF or IS-IS has found a neighbor."
+                "\n\nAdd the device without a gateway?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
@@ -8370,24 +8385,21 @@ class DevicesTab(QWidget):
         # on device1 — an existing device with populated fields
         # gets Edit-clicked, a checkbox toggle mid-session clears
         # the gateway silently, and Save persists the emptied row.
+        # So it asks when a gateway goes, not again for one without any.
         _gw_warnings = []
         if ipv4 and not ipv4_gateway:
-            _gw_warnings.append(
-                f"• IPv4 address {ipv4!r} has NO gateway"
-            )
+            if device_info.get("IPv4 Gateway"):
+                _gw_warnings.append(f"{device_info['IPv4 Gateway']} for {ipv4}")
         if ipv6 and not ipv6_gateway:
-            _gw_warnings.append(
-                f"• IPv6 address {ipv6!r} has NO gateway"
-            )
+            if device_info.get("IPv6 Gateway"):
+                _gw_warnings.append(f"{device_info['IPv6 Gateway']} for {ipv6}")
         if _gw_warnings:
             _proceed = QMessageBox.question(
                 self, "Confirm empty gateway on Edit",
-                "You're about to Save this device with:\n\n"
-                + "\n".join(_gw_warnings)
-                + "\n\nProceed anyway?\n\n"
-                "Existing gateway values in the DB will be OVERWRITTEN\n"
-                "with empty strings. ARP status may show amber ⚠ until\n"
-                "v0.5.376's peer-derived fallback kicks in.",
+                "The gateway field is empty now. It was:\n\n" + "\n".join(_gw_warnings)
+                + "\n\nWithout a gateway the device reaches only its own network, and its "
+                "status stays orange until BGP, OSPF or IS-IS has found a neighbor."
+                "\n\nSave the device without it?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
@@ -8513,7 +8525,7 @@ class DevicesTab(QWidget):
                 # The dialog knows neither route pools nor these: it answers
                 # its defaults.
                 isis_config = {**stored_isis, **isis_config,
-                               **{k: stored_isis[k] for k in ("level", "metric", "hello_multiplier")
+                               **{k: stored_isis[k] for k in ("level", "metric", "hello_multiplier", "network_type")
                                   if k in stored_isis}}
             # One label, and no old copy of the config: left here, the next
             # Apply would send IS-IS again and the server would not remove it.
@@ -9956,6 +9968,9 @@ class DevicesTab(QWidget):
         
         # Open dialog with server URL
         dialog = ManageRoutePoolsDialog(self, existing_pools=existing_pools, server_url=server_url)
+        # With several servers selected it is the first one: say which.
+        from widgets.l2_emulation_tab import server_name
+        dialog.setWindowTitle(f"{dialog.windowTitle()} – {server_name(self.main_window, server_url)}")
         if dialog.exec_() != dialog.Accepted:
             return
         
@@ -9967,6 +9982,8 @@ class DevicesTab(QWidget):
         
         pool_count = len(self.main_window.bgp_route_pools)
         logger.info(f"Saved {pool_count} route pool(s)")
+        if not pool_count:      # all deleted, and said so
+            return
         QMessageBox.information(self, "Route Pools Saved", 
                               f"Saved {pool_count} route pool(s).\n\n"
                               f"Use 📍 'Attach Route Pools' to assign pools to devices.")
@@ -10018,7 +10035,8 @@ class DevicesTab(QWidget):
         is in flight.
         """
         import requests
-        from PyQt5.QtCore import QThread, QEventLoop
+        from PyQt5.QtCore import QThread
+        from utils.wait_for_worker import run_and_wait
 
         device_name = device_info.get("Device Name", "Unknown")
         device_id = device_info.get("device_id", "")
@@ -10046,12 +10064,8 @@ class DevicesTab(QWidget):
                     self.error = exc
 
         url = f"{server_url}/api/device/database/devices/{device_id}"
-        loop = QEventLoop()
         worker = _ArpGetWorker(url)
-        worker.finished.connect(loop.quit)
-        worker.start()
-        loop.exec_()
-        worker.wait()
+        run_and_wait(worker)
 
         # Adapt back to a fake-Response-style local: existing code below
         # uses `response.status_code` and `response.json()`. If the
@@ -10121,7 +10135,7 @@ class DevicesTab(QWidget):
                 return False, arp_status or "ARP pending"
             else:
                 logger.debug(f"Failed to get device data: {response.status_code}")
-                return False, "Database error"
+                return False, self._why_no_device_status(response.status_code)
         except requests.exceptions.Timeout as e:
             logger.debug(f"Timeout getting ARP status from database: {e}")
             return False, "Server timeout - may be overloaded"
@@ -10131,6 +10145,13 @@ class DevicesTab(QWidget):
         except Exception as e:
             logger.debug(f"Error getting ARP status from database: {e}")
             return False, f"Database error: {str(e)}"
+
+    @staticmethod
+    def _why_no_device_status(code):
+        """It said "Database error" for a device that was never applied."""
+        if code == 404:
+            return "Not on the server: select it and click Apply"
+        return f"The server did not say the status (HTTP {code})"
 
     def _check_individual_arp_resolution(self, device_info):
         """Check ARP resolution for individual IPs from database instead of direct server check."""
@@ -10250,7 +10271,7 @@ class DevicesTab(QWidget):
                 logger.debug(f"Failed to get device data: {response.status_code}")
                 return {
                     "overall_resolved": False,
-                    "overall_status": "Database error",
+                    "overall_status": self._why_no_device_status(response.status_code),
                     "ipv4_resolved": False,
                     "ipv6_resolved": False,
                     "gateway_resolved": False,
@@ -10779,25 +10800,32 @@ class DevicesTab(QWidget):
                         _force_retry_candidates.append((_row, _dev_info, _details))
                 except Exception as _scan_exc:
                     logger.debug(f"[FORCE APPLY] scan failed: {_scan_exc}")
+            # v0.5.432: a Yes is for this one Apply. It stayed with the device,
+            # so each later Apply removed whatever was in its place, unasked.
+            for _, _dev_info in worker.devices_to_apply if worker else []:
+                _dev_info.pop("_force_apply", None)
             if _force_retry_candidates:
                 _peer_lines = []
+                _same = {"duplicate_ipv4_address": "IPv4 address", "duplicate_ipv6_address": "IPv6 address",
+                         "duplicate_loopback_ipv4": "IPv4 loopback", "duplicate_loopback_ipv6": "IPv6 loopback"}
                 for _r, _d, _det in _force_retry_candidates:
                     _peer = _det.get("conflicting_device_name") or _det.get("conflicting_device_id") or "?"
                     _peer_lines.append(
-                        f"  • {_d.get('Device Name') or '?'} — conflicts with stale peer '{_peer}'"
-                    )
+                        f"  • {_d.get('Device Name') or '?'}: " + (
+                            f"'{_peer}' is on the same interface and VLAN. Force Apply removes it, "
+                            "with everything that runs of it."
+                            if _det.get("code") == "duplicate_iface_vlan" else
+                            f"'{_peer}' has the same {_same.get(_det.get('code'), 'address')}. "
+                            "It stays, and both then use it."))
                 _msg = (
-                    f"{len(_force_retry_candidates)} device(s) failed to apply because a "
-                    f"stale peer row still occupies the same (interface, VLAN) tuple:\n\n"
+                    "Not applied, because the server has other devices that this client does not show:\n\n"
                     + "\n".join(_peer_lines) + "\n\n"
-                    "Force Apply will purge the stale peer row(s) from the server DB "
-                    "and re-Apply the failed device(s). Use this when the peer device "
-                    "was already removed from the UI but the DB row survived a failed "
-                    "cleanup (e.g. a Remove that timed out mid-way).\n\n"
-                    "Continue?"
+                    "Someone else may be using them, or an earlier Remove did not finish. "
+                    "To look at them first, answer No and press F5 in the Devices tab.\n\n"
+                    "Apply anyway?"
                 )
                 _reply = QMessageBox.question(
-                    self, "Force Apply — purge stale peers?",
+                    self, "Force Apply?",
                     _msg,
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.No,
@@ -10901,9 +10929,21 @@ class DevicesTab(QWidget):
         return [f"❌ {d.get('Device Name', 'Unknown')}: {d.pop('_isis_not_removed')}"
                 for d in devices if d.get("_isis_not_removed")]
 
+    def _show_macs_in_use(self, devices):
+        """The server says which MAC address a device really has: some network
+        cards accept no other than their own."""
+        blocked = self.devices_table.blockSignals(True)
+        for row in range(self.devices_table.rowCount()):
+            device, cell = self._device_of_row(row), self.devices_table.item(row, self.COL["MAC Address"])
+            mac = device.get("MAC Address") if any(device is one for one in devices) else None
+            if cell and mac and cell.text() != mac:
+                cell.setText(mac)
+        self.devices_table.blockSignals(blocked)
+
     def _show_apply_warnings(self, devices):
         """What the server warned of for devices that were applied, e.g. a
         route pool it does not know. It used to go to the log only."""
+        self._show_macs_in_use(devices)
         lines = [f"⚠️ {d.get('Device Name', 'Unknown')}: " + "; ".join(
                      str(w.get("message", w) if isinstance(w, dict) else w) for w in d["_apply_warnings"])
                  for d in devices if d.get("_apply_warnings") and not d.get("_apply_error")]
@@ -11739,7 +11779,7 @@ class DevicesTab(QWidget):
                 status_item.setIcon(self.orange_dot)
                 # Keep current text (might be "Starting..." or "Running")
                 # Only update tooltip
-                status_item.setToolTip(f"ARP failed: {arp_status}")
+                status_item.setToolTip(self.ARP_SAYS.get(arp_status, f"ARP failed: {arp_status}"))
                 
         except Exception as e:
             logger.error(f"Error updating status icon for row {row}: {e}")
@@ -12354,7 +12394,7 @@ class _BulkEditDialog(QDialog):
         layout.addWidget(header)
 
         # ── Field grid ────────────────────────────────────────────────
-        form = QFormLayout()
+        form = WideForm()
         form.setLabelAlignment(Qt.AlignRight)
 
         self._fields = {}  # key → (enable_checkbox, start_lineedit, step_spin)

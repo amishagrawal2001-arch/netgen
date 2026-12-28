@@ -9,6 +9,7 @@ from PyQt5.QtGui import QIntValidator, QRegExpValidator
 from PyQt5.QtCore import Qt
 
 from utils.address_increment import can_be_an_address, increment_ipv4, increment_ipv6
+from utils.wide_form import WideForm
 from widgets.scroll_body import scroll_body
 
 logger = logging.getLogger(__name__)
@@ -101,7 +102,7 @@ class AddBgpDialog(QDialog):
 
         # BGP Timer Configuration
         self.timer_group = QGroupBox("BGP Timer Configuration")
-        self.timer_layout = QFormLayout(self.timer_group)
+        self.timer_layout = WideForm(self.timer_group)
         self.timer_layout.setLabelAlignment(Qt.AlignRight)
         self.timer_layout.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         
@@ -123,7 +124,7 @@ class AddBgpDialog(QDialog):
 
         # IPv4 BGP Configuration
         self.ipv4_bgp_group = QGroupBox("IPv4 BGP Configuration")
-        self.ipv4_bgp_layout = QFormLayout(self.ipv4_bgp_group)
+        self.ipv4_bgp_layout = WideForm(self.ipv4_bgp_group)
         self.ipv4_bgp_layout.setLabelAlignment(Qt.AlignRight)
         self.ipv4_bgp_layout.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         
@@ -162,7 +163,7 @@ class AddBgpDialog(QDialog):
 
         # IPv6 BGP Configuration
         self.ipv6_bgp_group = QGroupBox("IPv6 BGP Configuration")
-        self.ipv6_bgp_layout = QFormLayout(self.ipv6_bgp_group)
+        self.ipv6_bgp_layout = WideForm(self.ipv6_bgp_group)
         self.ipv6_bgp_layout.setLabelAlignment(Qt.AlignRight)
         self.ipv6_bgp_layout.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         

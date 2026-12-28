@@ -6,13 +6,14 @@ import requests
 
 logger = logging.getLogger(__name__)
 from PyQt5.QtWidgets import QMessageBox
-from PyQt5.QtCore import QTimer, QSize, Qt, QThread, QEventLoop
+from PyQt5.QtCore import QTimer, QSize, Qt, QThread
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QTableWidgetItem
 from utils.qicon_loader import r_icon
 from traffic_client.start_notes import StartNotes
-from utils.stream_ports import for_server, split_port
+from utils.stream_ports import counted_elsewhere, for_server, split_port
+from utils.wait_for_worker import run_and_wait
 
 
 def _normalize_interface(text: str) -> str:
@@ -72,6 +73,15 @@ def _restarted_in(resp):
         return [e for e in resp.json().get("restarted_streams") or [] if isinstance(e, dict)]
     except Exception:       # an older server, or no JSON
         return []
+
+
+def _started_in(resp) -> set:
+    """The ids of the streams that the server has started."""
+    try:
+        return {row.get("stream_id") for row in resp.json()["started_streams"]
+                if not row.get("error")}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return set()
 
 
 def _split_refused(resp, streams: list) -> tuple:
@@ -245,13 +255,24 @@ class TrafficGenClientStreamLogic:
         _streams_in_flight() set in start_stream / stop_stream and by
         button.setDisabled() on the Start/Stop-ALL toggle.
         """
-        url = f"{server_url}/api/traffic/{action}"
-        loop = QEventLoop()
+        sent = self._take_edits(
+            s.get("stream_id") for some in payload["streams"].values() for s in some
+        ) if action == "start" else set()
+        try:
+            resp = self._post_async(f"{server_url}/api/traffic/{action}", payload, timeout)
+            sent -= _started_in(resp)
+        finally:
+            if sent:
+                self._give_back_edits(sent)
+        # 409: some streams were refused, others have been restarted.
+        if action in ("stop", "restart") and (resp.ok or resp.status_code == 409):
+            self.count_ended_runs(server_url, resp)
+        return resp
+
+    def _post_async(self, url, payload, timeout):
+        """See _post_traffic_async()"""
         worker = _TrafficPostWorker(url, payload, timeout)
-        worker.finished.connect(loop.quit)
-        worker.start()
-        loop.exec_()
-        worker.wait()  # ensure thread is fully done before reading attrs
+        run_and_wait(worker)
         resp = worker.response
         err = worker.error
         # Permanent keepalive instead of an immediate deleteLater. On
@@ -265,9 +286,6 @@ class TrafficGenClientStreamLogic:
             self._keepalive_worker(worker)
         if err is not None:
             raise err
-        # 409: some streams were refused, others have been restarted.
-        if action in ("stop", "restart") and (resp.ok or resp.status_code == 409):
-            self.count_ended_runs(server_url, resp)
         return resp
 
     def _get_async(self, url, timeout=5):
@@ -282,12 +300,8 @@ class TrafficGenClientStreamLogic:
         a TG is unreachable: previously the sync GET timed out on the
         UI thread for ~5s, freezing the app before the dialog opened.
         """
-        loop = QEventLoop()
         worker = _HttpGetWorker(url, timeout)
-        worker.finished.connect(loop.quit)
-        worker.start()
-        loop.exec_()
-        worker.wait()
+        run_and_wait(worker)
         resp = worker.response
         err = worker.error
         # Permanent keepalive — see _post_traffic_async / _keepalive_worker.
@@ -429,10 +443,40 @@ class TrafficGenClientStreamLogic:
             logger.debug(f"[START] {server_url} does not say how DPDK is: {why}")
         return lacks_dpdk(get_cached_dpdk_status(server_url, ttl_s=120))
 
-    def _for_server(self, stream, port):
+    def _receiver_there(self, port):
+        """How the server that sends has this port of another one count: with
+        a ticket for it. Or why it can't."""
+        tg, name = split_port(port)
+        server = next((one for one in self.server_interfaces or ()
+                       if str(one.get("tg_id")) == tg and one.get("address")), None)
+        if server is None:
+            return {"not_counted": f"TG {tg} is not in the list of servers"}
+        url = server["address"].rstrip("/")
+        try:
+            answer = self._post_async(f"{url}/api/receive/ticket", {}, timeout=5)
+        except requests.RequestException as why:
+            logger.warning(f"[START] no ticket from {url}: {why}")
+            return {"not_counted": f"TG {tg} does not answer"}
+        try:
+            said = answer.json()
+            return {"url": url, "ticket": said["ticket"], "at": said.get("at"),
+                    "interface": name, "name": f"TG {tg}"}
+        except (ValueError, KeyError, TypeError):
+            logger.warning(f"[START] no ticket from {url}: HTTP {answer.status_code}")
+            return {"not_counted": f"TG {tg} runs an older netgen that can't count for another "
+                                   "server. Upgrade it" if answer.status_code in (404, 405) else
+                                   f"TG {tg} refuses it (HTTP {answer.status_code})"}
+
+    def _for_server(self, stream, port, receivers=None):
         """The stream as the server gets it: with the path of its PCAP file
-        there. The stream itself keeps the user's file, for the next start."""
-        path, sent = self._pcap_there(stream), for_server(stream, port)
+        there. The stream itself keeps the user's file, for the next start.
+        ``receivers``: {port of another server: how it counts}, for all
+        streams of one request."""
+        there, receivers = counted_elsewhere(stream, port), {} if receivers is None else receivers
+        if there and there not in receivers:
+            receivers[there] = self._receiver_there(there)
+        path = self._pcap_there(stream)
+        sent = for_server(stream, port, receivers.get(there))
         return dict(sent, pcap_stream=dict(_pcap_of(stream), pcap_file_path=path)) if path else sent
 
     def _count_from_zero(self, started):
@@ -951,7 +995,8 @@ class TrafficGenClientStreamLogic:
             if server_url in cancelled_servers:
                 continue
             try:
-                payload = {"streams": {p: [self._for_server(s, p) for (s, _) in items]
+                receivers = {}
+                payload = {"streams": {p: [self._for_server(s, p, receivers) for (s, _) in items]
                                        for p, items in per_port.items()}}
                 # Debug: Log what streams are being sent
                 for port_label, stream_list in payload.get("streams", {}).items():
@@ -2051,7 +2096,8 @@ class TrafficGenClientStreamLogic:
             # --- Send to servers & update UI ---
             for server_url, per_port in server_payload_map.items():
                 try:
-                    payload = {"streams": {p: [self._for_server(s, p) for (s, _) in items]
+                    receivers = {}
+                    payload = {"streams": {p: [self._for_server(s, p, receivers) for (s, _) in items]
                                            for p, items in per_port.items()}}
                     # v0.5.413 (audit stream-diag): trace the send
                     # + response boundary so a successful start
@@ -2253,7 +2299,8 @@ class TrafficGenClientStreamLogic:
         notes.show()        # it asks the servers, and Stop must work meanwhile
 
     def apply_stream(self):
-        """Apply changes and restart only running streams, including inline-edited values.
+        """Apply changes and restart the running streams that were edited (all
+           of them when none was), including inline-edited values.
            Also normalize & send tx_rate and tx_duration for each restarted stream."""
         # Session save removed - only save on explicit user action (Save Session menu or Apply button)
 
@@ -2452,22 +2499,21 @@ class TrafficGenClientStreamLogic:
             else:
                 logger.warning(f"[INLINE EDIT] Could not find stream '{stream_name}' in port '{port_key}' to sync inline edits")
 
-        # 🚀 Apply changes to ALL streams (not just running ones)
-        # For running streams: restart them on the server
-        # For stopped streams: just update the config locally (will be used when started)
+        # Running streams with edits are restarted, and all of them when there
+        # are no edits. It is enough that a stopped one has them here.
+        edited = self._take_edits()
         not_sent = set()  # edited streams of the servers that are away
         for server in getattr(self, "server_interfaces", []):
             server_addr = server.get("address")
             tg_id = server.get("tg_id")
             if not server.get("online"):
-                dirty = getattr(self, "_dirty_stream_ids", ())
-                edited = [s for label, streams in self.streams.items() for s in streams
-                          if str(label).split(" - ", 1)[0].strip() == f"TG {tg_id}"
-                          and s.get("stream_id") in dirty]
-                if edited:
-                    not_sent.update(s["stream_id"] for s in edited)
+                away = [s for label, streams in self.streams.items() for s in streams
+                        if str(label).split(" - ", 1)[0].strip() == f"TG {tg_id}"
+                        and s.get("stream_id") in edited]
+                if away:
+                    not_sent.update(s["stream_id"] for s in away)
                     names = [s.get("name") or s.get("protocol_selection", {}).get("name", "")
-                             for s in edited]
+                             for s in away]
                     self._apply_errors.append(
                         f"TG {tg_id} is offline, the changes were not sent: "
                         f"{_some(names)}. Click Apply again when it is back.")
@@ -2532,6 +2578,8 @@ class TrafficGenClientStreamLogic:
                     is_currently_enabled = s.get("enabled", ps.get("enabled", False))
                     is_running = s.get("status") == "running"
                     
+                    if is_running and is_currently_enabled and edited and s["stream_id"] not in edited:
+                        continue
                     if is_running and is_currently_enabled:
                         # Stream is running AND enabled - restart it with new config
                         # Ensure enabled flag is consistent
@@ -2658,10 +2706,12 @@ class TrafficGenClientStreamLogic:
                             if not s.get("interface"):
                                 s["interface"] = interface_name
                         
+                        receivers = {}
                         resp = self._post_traffic_async(
                             server_addr, "restart",
                             {"port": port_label,
-                             "streams": [self._for_server(s, port_label) for s in running_streams]},
+                             "streams": [self._for_server(s, port_label, receivers)
+                                         for s in running_streams]},
                             # To connect, and for the answer: the server first
                             # ends them all, which may take as long as Stop,
                             # and then starts one after another.
@@ -2765,10 +2815,8 @@ class TrafficGenClientStreamLogic:
                 if stopped_streams:
                     logger.info(f"Applied changes to {len(stopped_streams)} stopped stream(s) on {port_label} (will take effect when started)")
 
-        # The in-memory edits have been pushed to the servers that are online;
-        # drop these from the "unapplied edits" of the Apply button.
-        if hasattr(self, "clear_dirty_streams"):
-            self.clear_dirty_streams(keep=not_sent)
+        # Those that a server did not get stay "unapplied edits".
+        self._give_back_edits(not_sent & edited)
 
         # 🔁 Refresh GUI - this will show all streams with their updated configurations
         self.update_stream_table()
@@ -2877,12 +2925,8 @@ class TrafficGenClientStreamLogic:
             return None
 
         upload_url = f"{server_url}/api/pcap/upload"
-        loop = QEventLoop()
         worker = _PcapUploadWorker(upload_url, local_path, timeout)
-        worker.finished.connect(loop.quit)
-        worker.start()
-        loop.exec_()
-        worker.wait()
+        run_and_wait(worker)
         response = worker.response
         err = worker.error
         # Permanent keepalive — see _post_traffic_async / _keepalive_worker.
@@ -2936,12 +2980,8 @@ class TrafficGenClientStreamLogic:
         if not pids:
             return {}
         url = f"{server_url.rstrip('/')}/api/streams/orphans/reap"
-        loop = QEventLoop()
         worker = _TrafficPostWorker(url, {"pids": list(pids)}, 8)
-        worker.finished.connect(loop.quit)
-        worker.start()
-        loop.exec_()
-        worker.wait()
+        run_and_wait(worker)
         if hasattr(self, "_keepalive_worker"):
             self._keepalive_worker(worker)
         resp = worker.response

@@ -71,5 +71,12 @@ def interface_of_device(device):
 
 def own_name(name, device):
     """`name`, from the settings of the device, or the second name of its
-    VLAN: the client writes ``vlan30`` there whatever card it is on."""
-    return second_vlan_name(device.get("vlan"), device.get("interface")) or name
+    VLAN: the client writes ``vlan30`` there whatever card it is on.
+
+    Without a name in the settings it is the card. A device with a VLAN is
+    not there: its DHCP server was started again on the card itself."""
+    vlan, card = str(device.get("vlan") or "0").strip(), _card(device.get("interface"))
+    second = second_vlan_name(vlan, card)
+    if second or vlan == "0" or not card:
+        return second or name
+    return f"vlan{vlan}" if _card(name) in ("", card) else name

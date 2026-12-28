@@ -257,9 +257,14 @@ static int tx_loop(void *arg){
     /* A worker that is later than this (it had no CPU) leaves out the missed
      * packets. Made up for, they would be a burst at line rate. */
     const uint64_t max_late = RTE_MAX(tsc_hz / 200, cycles_per_burst);
+    /* What it still makes up for goes out at 4/3 of the rate. When Linux held all
+     * cores for half a millisecond, they sent it at once: faster than a card can
+     * take small packets, and the loss looked like one of the receiver. */
+    const uint64_t least_gap = cycles_per_burst - cycles_per_burst / 4;
 
     /* The workers take turns, else a slow stream comes in groups of tx_cores. */
     uint64_t next_tsc = rte_get_timer_cycles() + cycles_per_burst / c->workers * queue_id;
+    uint64_t not_before = next_tsc;
     uint64_t seq = 0;
     uint64_t left = c->limit;
     uint64_t local_sent = 0, local_dropped = 0;
@@ -268,8 +273,9 @@ static int tx_loop(void *arg){
         /* Pacing — only if a target pps was set (pps=0 means line-rate flood) */
         if (cycles_per_burst > 0){
             uint64_t now = rte_get_timer_cycles();
-            while (now < next_tsc && keep_running){
-                uint64_t us = ((next_tsc - now) * 1000000ULL) / tsc_hz;
+            const uint64_t due = RTE_MAX(next_tsc, not_before);
+            while (now < due && keep_running){
+                uint64_t us = ((due - now) * 1000000ULL) / tsc_hz;
                 if (us == 0) break;
                 /* In steps: Stop must not wait for the next packet. A slow stream
                  * needs no whole core; the last millisecond is waited out exactly. */
@@ -279,6 +285,7 @@ static int tx_loop(void *arg){
             }
             if (!keep_running) break;
             if (now > next_tsc + max_late) next_tsc = now;
+            not_before = RTE_MAX(now, due) + least_gap;
         }
 
         struct rte_mbuf *pkts[1024];

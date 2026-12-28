@@ -193,6 +193,8 @@ class FakeFrr:
         if line == "exit":
             self._node = "config"
             return True, ""
+        if w[0] == "lsp-gen-interval" and len(w) == 2 and w[1].isdigit():
+            return True, ""
         if w[0] == "is-type":
             self.routers[self._cur]["is-type"] = w[1]
             return True, ""
@@ -1094,6 +1096,23 @@ def test_start_without_config_uses_stored_config(rig):
     assert rig.toggle("stop").status_code == 200
     assert rig.toggle("start", {}).status_code == 200
     assert rig.frr.isis_state() == configured
+
+
+def test_the_network_type_is_the_chosen_one(rig):
+    """It was always point-to-point: no adjacency with a router on a LAN."""
+    def types():
+        return [line for line in rig.frr.interfaces["interface ngt0"]["isis"]["leaves"] if "network" in line]
+    rig.add_device()
+    rig.configure()
+    point_to_point = types()
+    assert point_to_point
+    rig.configure(network_type="broadcast")
+    assert not types() and rig.row()["isis_config"]["network_type"] == "broadcast"
+    assert rig.toggle("stop").status_code == 200
+    assert rig.toggle("start", {}).status_code == 200
+    assert not types()
+    rig.configure(network_type="point-to-point")
+    assert types() == point_to_point
 
 
 @pytest.mark.parametrize("deleted", [False, True], ids=["delete-failed", "deleted"])
@@ -2945,6 +2964,8 @@ def test_device_start_names_a_protocol_it_could_not_restore(rig, quiet_host):
 def test_device_start_names_bgp_and_ospf_too(rig, quiet_host, container, bgp, ospf, errors):
     """Both answer False when FRR refuses; it was taken for a success."""
     import docker.errors
+    from utils.ospf import pop_ospf_error
+    pop_ospf_error()        # of an earlier test: the real function does it, not the one below
     rig.add_device(bgp_config=_bgp_config(), ospf_config={"area_id": "0.0.0.0"})
     rig.configure()
     if container == "created":

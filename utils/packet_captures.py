@@ -2,6 +2,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -19,8 +20,11 @@ class _Capture:
         self.ended = ""     # why it ended, when nobody stopped it
         self.said = []      # what tcpdump wrote
         self._listens = threading.Event()
+        # It would give the file to its own user, which our service has no right
+        # to do: "Couldn't change ownership of savefile", with 4.99.6.
+        stay = ["-Z", "root"] if sys.platform.startswith("linux") else []
         self.proc = subprocess.Popen(
-            ["tcpdump", "-i", port, "-w", path], stdin=subprocess.DEVNULL,
+            ["tcpdump", *stay, "-i", port, "-w", path], stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()

@@ -33,6 +33,7 @@ from typing import Optional
 from utils import install_log, server_login, server_probe, server_release
 from utils.qthread_keepalive import keep as _keep_thread
 from utils.server_errors import response_reason
+from utils.wide_form import WideForm
 from widgets.install_check_dialog import CANCEL, DPDK_ONLY, InstallCheckDialog
 from widgets.install_log_view import InstallLogView, InstallLogWindow
 from widgets.scroll_body import wheel_scrolls
@@ -1280,6 +1281,11 @@ class SshInstallWorker(QThread):
                 why = re.sub(r" (?=The version before\b)", "\n\n",
                              self.results.server_reason, count=1)
                 self.failure_reason = f"netgen was not installed on {self.host}.\n\n{why}"
+            elif 128 < rc < 160:
+                # Killed. The errors in the log are then not the reason.
+                self.failure_reason = (
+                    f"The install on {self.host} was stopped on the server before "
+                    f"it was done (signal {rc - 128}). To try again, click Install.")
             self.status.emit(f"Install failed (rc={rc})")
             self.finished_ok.emit(False)
 
@@ -2404,7 +2410,7 @@ class InstallServerDialog(QDialog):
         self._up_scroll.setWidget(w)
         w.setAutoFillBackground(False)
         self._up_scroll.viewport().setAutoFillBackground(False)
-        form = QFormLayout(w)
+        form = WideForm(w)
         form.setContentsMargins(0, 0, 0, 0)
 
         # Server URL — editable combobox seeded from ~/.netgen/chassis_history.json
@@ -2494,7 +2500,7 @@ class InstallServerDialog(QDialog):
         # reclaims its vertical space; just disabling children would
         # leave the dialog the same height.
         ssh_form_wrap = QWidget()
-        ssh_layout = QFormLayout(ssh_form_wrap)
+        ssh_layout = WideForm(ssh_form_wrap)
         ssh_layout.setContentsMargins(0, 4, 0, 0)
         ssh_layout.setSpacing(4)
 
@@ -2854,7 +2860,7 @@ class InstallServerDialog(QDialog):
                         "  • A wheel (ostg_trafficgen-*.whl) for routine "
                         "upgrades — pip will install it on the target.\n"
                         "  • A server tarball "
-                        "(netgen-server-*-linux-*.tar.gz) for v0.5.0+ "
+                        "(netgen-server-*-linux-*.tar.gz) for "
                         "fresh installs — extracts into /opt/netgen-server.\n\n"
                         "Both are attached to each GitHub release."
                     )
@@ -3125,7 +3131,7 @@ class InstallServerDialog(QDialog):
         scroll.setFrameShape(scroll.NoFrame)
         w = QWidget()
         scroll.setWidget(w)
-        form = QFormLayout(w)
+        form = WideForm(w)
         # v0.5.185: without explicit spacing the form inherits the
         # style default (0-6px on some platforms), which is what
         # caused the Wheel / Installer row overlap in the screenshot.
@@ -3245,7 +3251,7 @@ class InstallServerDialog(QDialog):
         # hidden rows in the outer form would each leave a gap behind.
         outer_form = form
         self._pkg_file_box = QWidget()
-        form = QFormLayout(self._pkg_file_box)
+        form = WideForm(self._pkg_file_box)
         form.setContentsMargins(0, 0, 0, 0)
         form.setVerticalSpacing(outer_form.verticalSpacing())
         form.setHorizontalSpacing(outer_form.horizontalSpacing())

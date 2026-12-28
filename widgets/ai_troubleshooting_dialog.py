@@ -4,7 +4,7 @@ Provides UI for AI-powered network troubleshooting
 """
 
 from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
+    QDialog, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QTextEdit, QPushButton, QComboBox,
     QCheckBox, QGroupBox, QScrollArea, QWidget, QMessageBox,
     QProgressBar, QSplitter
@@ -15,6 +15,7 @@ import requests
 import json
 import logging
 
+from utils.wide_form import WideForm
 from widgets.ai_worker import drop, failure, refusal, server_of
 
 logger = logging.getLogger(__name__)
@@ -85,7 +86,7 @@ class AITroubleshootingDialog(QDialog):
         
         # Device selection
         device_group = QGroupBox("Device Information")
-        device_layout = QFormLayout()
+        device_layout = WideForm()
         
         self.device_id_input = QLineEdit()
         self.device_id_input.setPlaceholderText("Enter device ID or select from list")
@@ -124,7 +125,7 @@ class AITroubleshootingDialog(QDialog):
         
         # Symptoms
         symptoms_group = QGroupBox("Symptoms")
-        symptoms_layout = QFormLayout()
+        symptoms_layout = WideForm()
         
         self.interface_down = QCheckBox("Interface is down")
         self.link_down = QCheckBox("Link is down")

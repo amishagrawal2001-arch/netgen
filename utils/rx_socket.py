@@ -24,6 +24,7 @@ LESS_ROOM = ((32, ROOM), (128, 2 << 20), (float("inf"), 512 << 10))
 AT_ONCE = 1000              # packets, then it looks whether it has to stop
 _SO_RCVBUFFORCE = 33        # root may pass the limit net.core.rmem_max
 _SOL_PACKET, _PACKET_STATISTICS = 263, 6
+_PCAP_D_IN, _PACKET_IGNORE_OUTGOING = 1, 23
 
 _here = threading.local()   # .room: for the socket that this thread opens
 _open = set()               # the ids of the open sockets
@@ -76,6 +77,20 @@ def _let_libpcap_have_room():
         return plain(handle)
     activate.has_room = True
     pcap.pcap_activate = activate
+
+
+def _only_what_comes_in(handle):
+    """Leave out what this server sends on the port: the resets with which a
+    device answers a TCP stream were counted as its packets. Not with "inbound"
+    in the filter: libpcap itself looks at the first packets, and there that is
+    never true, so the first 100 of each stream were missing."""
+    from scapy.libs import winpcapy as pcap
+    try:
+        set_direction = pcap._lib.pcap_setdirection
+        set_direction.argtypes, set_direction.restype = [ctypes.c_void_p, ctypes.c_int], ctypes.c_int
+        return set_direction(ctypes.cast(handle, ctypes.c_void_p), _PCAP_D_IN) == 0
+    except (AttributeError, OSError):
+        return False
 
 
 def _reader(handle):
@@ -134,8 +149,13 @@ def roomy_socket(opened):
             finally:
                 _here.room = 0
             if hasattr(self, "pcap_fd"):
+                _only_what_comes_in(self.pcap_fd.pcap)
                 self.next_one = _reader(self.pcap_fd.pcap)
             else:
+                try:
+                    self.ins.setsockopt(_SOL_PACKET, _PACKET_IGNORE_OUTGOING, 1)
+                except OSError:
+                    pass                # Linux before 4.20
                 for option in (_SO_RCVBUFFORCE, socket.SO_RCVBUF):
                     try:
                         self.ins.setsockopt(socket.SOL_SOCKET, option, room)

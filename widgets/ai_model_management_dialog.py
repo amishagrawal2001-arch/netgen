@@ -4,7 +4,7 @@ UI for managing AI model versions, updates, and rollbacks
 """
 
 from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
+    QDialog, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QTextEdit, QTableWidget,
     QTableWidgetItem, QMessageBox, QGroupBox, QProgressBar,
     QComboBox, QHeaderView
@@ -15,6 +15,7 @@ import requests
 import json
 import logging
 
+from utils.wide_form import WideForm
 from widgets.ai_worker import NO_SERVER, drop, failure, refusal, server_of
 
 logger = logging.getLogger(__name__)
@@ -136,7 +137,7 @@ class AIModelManagementDialog(QDialog):
         
         # Current Model Info
         current_group = QGroupBox("Current Model")
-        current_layout = QFormLayout()
+        current_layout = WideForm()
         
         self.current_version_label = QLabel("Loading...")
         self.current_training_cases_label = QLabel("Loading...")

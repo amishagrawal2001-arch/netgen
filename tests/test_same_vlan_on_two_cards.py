@@ -8,6 +8,7 @@ first one into its own table, and ran on the wrong card.
 import importlib
 import ipaddress
 import subprocess
+import threading
 import types
 
 import pytest
@@ -144,6 +145,8 @@ def lab(tmp_path, monkeypatch):
                             "    inet", "\n    inet"))
     monkeypatch.setattr("time.sleep", lambda *_a: None)
     monkeypatch.setattr(srv, "device_db", db)
+    monkeypatch.setattr("utils.host_state.FILE", str(tmp_path / "host-state.json"))
+    monkeypatch.setattr("utils.host_state.FORWARDING", str(tmp_path / "forwarding-{}"))
     monkeypatch.setattr(device_database, "DeviceDatabase", type(
         "Database", (type(db),), {"__new__": lambda *_a, **_k: db}))
     monkeypatch.setattr(srv, "_configure_routing_protocols", lambda **_kw: {})
@@ -200,6 +203,74 @@ def test_each_device_gets_the_vlan_of_its_own_card(lab):
         scripts = [c for c in container.ran if f"ip address {OWN[device_id]}/24" in c]
         assert scripts and all(f"interface {name}\n" in c for c in scripts)
         assert not [c for c in container.ran if f"interface {other}\n" in c]
+
+
+@pytest.mark.parametrize("when", (
+    "link add link ens2f0",         # both find that there is no vlan30 yet
+    "addr add 192.0.2.1"))          # the row of the first one is not written yet
+def test_two_devices_at_once_get_their_own_vlan(lab, monkeypatch, when):
+    """The client applies all chosen devices side by side. The second one got
+    "File exists", and then its MAC went onto the VLAN of the first one."""
+    run, second = lab.kernel.run, []
+
+    def both(cmd, *a, **kw):
+        if when in " ".join(map(str, cmd)) and not second:
+            second.append(threading.Thread(target=apply, args=(lab, D2)))
+            second[0].start()
+            second[0].join(.5)      # it waits for the first one, or is through
+        return run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", both)
+    apply(lab, D1)
+    second[0].join(20)
+    join_threads()
+    is_right(lab)
+    assert not lab.srv._VLANS_IN_APPLY
+
+
+def test_the_vlan_of_another_card_is_never_taken(lab, monkeypatch):
+    """Its own one could not be made: it went on with the other device's."""
+    apply(lab, D1)
+    before, run = dict(lab.kernel.links[FIRST]), lab.kernel.run
+
+    def slow(cmd, *a, **kw):
+        if " ".join(map(str, cmd)) == f"ip link show {FIRST}":
+            raise subprocess.TimeoutExpired(cmd, 5)
+        return run(cmd, *a, **kw)
+    monkeypatch.setattr(subprocess, "run", slow)
+    answer = lab.srv.app.test_client().post("/api/device/apply", json=body(D2))
+    assert answer.status_code == 400
+    assert answer.get_json()["error"] == (
+        "VLAN 30 could not be created on ens3f0: the server did not answer in time.")
+    assert lab.kernel.links[FIRST] == before and SECOND not in lab.kernel.links
+
+
+@pytest.mark.parametrize("receiver", [True, False])
+def test_a_vlan_that_the_card_has_under_another_name(lab, monkeypatch, tmp_path, receiver):
+    """"Applied with Warnings: Cannot find device vlan30", and nothing worked."""
+    import multithreaded_traffic_gen as gen
+    lab.kernel.run(["ip", "link", "add", "link", "ens2f0", "name", "ens2f0.30", "type", "vlan", "id", "30"])
+    (tmp_path / "config").write_text("VLAN Dev name    | VLAN ID\nens2f0.30       | 30  | ens2f0\n")
+    monkeypatch.setattr(gen, "_VLAN_CONFIG", str(tmp_path / "config"))
+    if receiver:
+        (tmp_path / "ens2f0.30").mkdir()
+        (tmp_path / "ens2f0.30" / "ifalias").write_text("netgen receiver\n")
+    monkeypatch.setattr(gen, "_NET", str(tmp_path))
+    answer = lab.srv.app.test_client().post("/api/device/apply", json=body(D1))
+    assert answer.status_code == 400
+    assert answer.get_json()["error"] == "VLAN 30 could not be created on ens2f0: " + (
+        "a running stream is received on that VLAN. Stop the stream and apply again." if receiver else
+        "the server has it already as ens2f0.30. Choose another VLAN, or remove that one on the server.")
+    assert FIRST not in lab.kernel.links and "ens2f0.30" in lab.kernel.links
+
+
+def test_the_vlan_of_a_receiver_is_not_offered_as_a_port(lab, monkeypatch):
+    """The user could put a device on it, and it goes with the stream."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(lab.srv.psutil, "net_if_stats", lambda: {
+        name: SimpleNamespace(isup=True, mtu=1500, speed=100) for name in ("ens2f0", "ens2f0.30", "ens2f0.40")})
+    monkeypatch.setattr(lab.srv, "is_receiver_vlan", lambda name: name == "ens2f0.30")
+    shown = lab.srv.app.test_client().get("/api/interfaces").get_json()
+    assert {"ens2f0", "ens2f0.40"} <= {one["name"] for one in shown} and "ens2f0.30" not in str(shown)
 
 
 @pytest.mark.parametrize("again", [D1, D2])
@@ -288,6 +359,50 @@ def test_start_sets_the_table_of_the_second_device_up_again(lab):
     lab.kernel.run(["ip", "link", "del", f"vrf-{D2}"])
     post(lab, "/api/device/start", body(D2))
     is_right(lab)
+
+
+def test_start_sets_the_addresses_of_a_vlan(lab):
+    """It said "Cannot find device vlan30@ens2f0" and went on without them."""
+    apply(lab, D1, D2)
+    for name in (FIRST, SECOND):
+        lab.kernel.links[name]["addresses"].clear()
+    lab.kernel.commands.clear()
+    for device_id in (D1, D2):
+        post(lab, "/api/device/start", body(device_id, ipv6="2001:db8::7", ipv6_mask="64"))
+    assert [lab.kernel.links[name]["addresses"] for name in (FIRST, SECOND)] == [
+        [f"{OWN[D1]}/24", "2001:db8::7/64"], [f"{OWN[D2]}/24", "2001:db8::7/64"]]
+    assert not [c for c in lab.kernel.commands if f"{FIRST}@" in c or f"{SECOND}@" in c]
+    # A device that runs keeps its sessions: nothing is taken away first.
+    assert not [c for c in lab.kernel.commands if "addr del" in c]
+
+
+def test_start_makes_the_vlan_again_after_a_reboot(lab):
+    """Only Apply made one. Start said "started", and nothing worked."""
+    apply(lab, D1, mac_address="02:00:00:00:00:0A", mtu="1400")
+    apply(lab, D2)
+    for name in (FIRST, SECOND, f"vrf-{D1}", f"vrf-{D2}"):
+        lab.kernel.links.pop(name, None)
+    lab.kernel.commands.clear()
+    # The cards get their VLANs in another order this time.
+    post(lab, "/api/device/start", body(D2))
+    post(lab, "/api/device/start", body(D1))
+    second = "vlan30-ens2f0"
+    assert {name: link["below"] for name, link in lab.kernel.links.items() if link["below"]} == {
+        FIRST: "ens3f0", second: "ens2f0"}
+    assert lab.kernel.vrfs() == {FIRST: f"vrf-{D2}", second: f"vrf-{D1}"}
+    assert lab.kernel.links[second]["addresses"] == [f"{OWN[D1]}/24"]
+    assert f"ip link set {second} address 02:00:00:00:00:0a" in lab.kernel.commands
+    assert f"ip link set {second} mtu 1400" in lab.kernel.commands
+
+
+def test_start_says_why_there_is_no_vlan(lab):
+    apply(lab, D1)
+    lab.db.update_device_status(D1, "Stopped")
+    del lab.kernel.links[FIRST], lab.kernel.links["ens2f0"]     # the card was taken out
+    answer = lab.srv.app.test_client().post("/api/device/start", json=body(D1))
+    assert (answer.status_code, answer.get_json()["error"]) == (
+        400, "VLAN 30 could not be created on ens2f0: Cannot find device 'ens2f0'.")
+    assert lab.db.get_device(D1)["status"] == "Stopped"
 
 
 @pytest.mark.parametrize("path", ["stop", "remove", "start"])

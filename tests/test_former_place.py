@@ -503,16 +503,19 @@ def test_a_refused_move_leaves_the_vlan_that_another_device_took(lab, monkeypatc
     """FRR hangs for 8 seconds, and a device without an address comes to the
     same VLAN meanwhile, or to that of its own card."""
     apply(lab)
+    name = {"ens2f0": "vlan40"}.get(card, f"vlan40-{card}")
     def refuse(*_a):
         monkeypatch.setattr(lab.srv, "_bgp_drop_neighbors", lambda *_a: None)
         apply(lab, D2, **{**KINDS[kind], "interface": card, "vlan": "40", "ipv4": ""})
-        assert lab.kernel.links["vlan40"]["below"] == card
+        assert lab.kernel.links[name]["below"] == card
+        assert lab.kernel.links["vlan40"]["below"] == "ens2f0"      # still that of the first one
         return {"error": "FRR did not answer"}, 500
     monkeypatch.setattr(lab.srv, "_bgp_drop_neighbors", refuse)
     answer = lab.srv.app.test_client().post("/api/device/apply", json=body(
         D1, vlan="40", bgp_config={**body(D1)["bgp_config"], "bgp_neighbor_ipv4": "203.0.113.2"}))
     assert (answer.status_code, answer.get_json()) == (500, {"error": "FRR did not answer"})
-    assert lab.kernel.links["vlan40"]["below"] == card and str(lab.db.get_device(D2)["vlan"]) == "40"
+    assert lab.kernel.links[name]["below"] == card and str(lab.db.get_device(D2)["vlan"]) == "40"
+    assert name == "vlan40" or "vlan40" not in lab.kernel.links
 
 
 def test_a_new_vlan_stays_when_the_devices_are_unknown(lab):

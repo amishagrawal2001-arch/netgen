@@ -59,13 +59,16 @@ def rx_of(stream, tx):
 
 
 def loss_of(tx, rx, wanted=True):
-    """What the user reads about the loss of such a stream. A server counts
-    only on its own ports, and a card does not get back what it sends."""
+    """What the user reads about the loss of such a stream. A card does not
+    get back what it sends."""
     if rx == SAME or same_port(rx, tx):
         return "not measured"
-    if split_port(rx)[0] != split_port(tx)[0]:
-        return "other server"
     return "measured" if wanted else "not measured"
+
+
+def on_other_server(tx, rx):
+    """Whether another server has the RX port"""
+    return rx != SAME and split_port(rx)[0] != split_port(tx)[0]
 
 
 def why_no_loss(tx, rx, stream=None):
@@ -75,10 +78,8 @@ def why_no_loss(tx, rx, stream=None):
     if stream and (stream.get("engine") or (
             stream.get("protocol_selection") or {}).get("engine")) == "rdma":
         return "Loss is not measured: RDMA sends a test of its own."
-    return {"not measured": "Loss is not measured: the stream has no RX port. "
-                            "Choose one in Edit.",
-            "other server": "Loss is not measured: the RX port is on another server, "
-                            "and a server counts only on its own ports."}.get(loss_of(tx, rx), "")
+    return ("Loss is not measured: the stream has no RX port. Choose one in Edit."
+            if loss_of(tx, rx) == "not measured" else "")
 
 
 def _wants_loss(stream):
@@ -87,16 +88,26 @@ def _wants_loss(stream):
     return bool(stream.get("flow_tracking_enabled") or selection.get("flow_tracking_enabled"))
 
 
-def for_server(stream, tx):
+def counted_elsewhere(stream, tx):
+    """The RX port of a stream that another server has to count, or None"""
+    rx = rx_of(stream, tx)
+    return rx if on_other_server(tx, rx) and _wants_loss(stream) and not why_no_loss(
+        tx, rx, stream) else None
+
+
+def for_server(stream, tx, there=None):
     """The stream as its server gets it. Where no loss can be measured it must
     not count: it would report everything as lost. The stream itself keeps
-    what the user chose."""
+    what the user chose. ``there``: how that server has the RX port of another
+    one count the stream, see far_rx. An older server leaves it out."""
     rx = rx_of(stream, tx)
-    if loss_of(tx, rx) == "measured" or rx == SAME and not _wants_loss(stream):
+    if not on_other_server(tx, rx) and (rx != SAME or not _wants_loss(stream)):
         return stream
     sent = dict(stream, protocol_selection=dict(stream.get("protocol_selection") or {}))
     _store(sent, "rx_port", SAME)
     _store(sent, "flow_tracking_enabled", False)
+    if there and counted_elsewhere(stream, tx):
+        sent["rx_elsewhere"] = there
     return sent
 
 

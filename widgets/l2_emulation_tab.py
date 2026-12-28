@@ -45,6 +45,7 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.table_look import add_line, set_table_look
+from utils.wide_form import WideForm
 from widgets.empty_state_overlay import EmptyStateOverlay
 
 
@@ -997,7 +998,7 @@ class _L2ConfigDialog(QDialog):
         )
         _outer.addWidget(_snug(_warn))
         _form_holder = QWidget()
-        f = QFormLayout(_form_holder)
+        f = WideForm(_form_holder)
         _outer.addWidget(_form_holder)
         # v0.5.269 (L2-C7): default blank → server derives System MAC
         # from the egress interface. Same MAC-flap prevention pattern
@@ -1041,25 +1042,29 @@ class _L2ConfigDialog(QDialog):
         f.addRow("Port Number:", self._lacp_port_number)
         f.addRow("State:", self._lacp_state)
         f.addRow("Timing:", self._lacp_fast)
+        self._lacp_join = QCheckBox("Join the LAG of the partner")
+        self._lacp_join.setChecked(True)
+        self._lacp_join.setToolTip(
+            "In sync, Collecting and Distributing follow the partner, so that "
+            "a switch takes the port into its LAG. Without it only the flags "
+            "above are sent."
+        )
+        f.addRow("Partner:", self._lacp_join)
         return w
 
     def _build_lldp_panel(self) -> QWidget:
         w = QGroupBox("LLDP parameters")
-        f = QFormLayout(w)
-        # v0.5.268 (L2-B3 + L2-B4): default Chassis ID + System
-        # Name to the CLIENT hostname so two netgen boxes on the
-        # same broadcast domain don't both advertise "netgen-host"
-        # / "netgen" and fold together on neighbor switches.
-        import socket as _socket
-        try:
-            _client_host = _socket.gethostname() or "netgen-host"
-        except Exception:
-            _client_host = "netgen-host"
-        self._lldp_chassis_id = QLineEdit(_client_host)
+        f = WideForm(w)
+        # v0.5.268 (L2-B3 + L2-B4): two netgen boxes on the same broadcast
+        # domain must not both be "netgen-host": a switch folds them into
+        # one neighbor. v0.5.432: nor the name of this computer, which was
+        # the same for all servers. Blank: each server's own name.
+        self._lldp_chassis_id = QLineEdit()
+        self._lldp_chassis_id.setPlaceholderText("the server's own name")
         self._lldp_chassis_id.setToolTip(
             "LLDP Chassis ID TLV — locally unique per host. Two "
             "netgen boxes with the same value fold into one neighbor "
-            "entry on the switch. Defaults to the client hostname."
+            "entry on the switch. Blank: the name of the server."
         )
 
         # v0.5.268 (L2-B2): default Port ID to the current Interface
@@ -1098,11 +1103,11 @@ class _L2ConfigDialog(QDialog):
         self._sync_port_id = _sync_port_id_from_iface
         _sync_port_id_from_iface()
 
-        self._lldp_system_name = QLineEdit(_client_host)
+        self._lldp_system_name = QLineEdit()
+        self._lldp_system_name.setPlaceholderText("the server's own name")
         self._lldp_system_name.setToolTip(
             "LLDP System Name TLV — displayed by neighbor switches "
-            "as the remote system name. Defaults to the client "
-            "hostname; override for lab identity strings."
+            "as the remote system name. Blank: the name of the server."
         )
         self._lldp_system_description = QLineEdit("Netgen L2 emulator")
         self._lldp_ttl = QSpinBox()
@@ -1143,7 +1148,7 @@ class _L2ConfigDialog(QDialog):
 
     def _build_vrrp_panel(self) -> QWidget:
         w = QGroupBox("VRRP parameters")
-        f = QFormLayout(w)
+        f = WideForm(w)
         self._vrrp_version = QComboBox()
         self._vrrp_version.addItem("v3", 3)
         self._vrrp_version.addItem("v2 (IPv4 only)", 2)
@@ -1282,7 +1287,7 @@ class _L2ConfigDialog(QDialog):
         )
         _outer.addWidget(_snug(_note))
         _form_holder = QWidget()
-        f = QFormLayout(_form_holder)
+        f = WideForm(_form_holder)
         _outer.addWidget(_form_holder)
         self._igmp_version = QComboBox()
         self._igmp_version.addItem("v1 (RFC 1112)", 1)
@@ -1358,7 +1363,7 @@ class _L2ConfigDialog(QDialog):
         )
         _outer.addWidget(_snug(_note))
         _form_holder = QWidget()
-        f = QFormLayout(_form_holder)
+        f = WideForm(_form_holder)
         _outer.addWidget(_form_holder)
         self._pim_hold_time = QSpinBox()
         self._pim_hold_time.setRange(0, 65535)
@@ -1403,7 +1408,7 @@ class _L2ConfigDialog(QDialog):
 
     def _build_bfd_panel(self) -> QWidget:
         w = QGroupBox("BFD parameters (RFC 5880 single-hop async)")
-        f = QFormLayout(w)
+        f = WideForm(w)
 
         # State combo — most useful day-1 control. Up = peer thinks
         # we're alive (default). Down = simulate us going down. Init/
@@ -1415,8 +1420,9 @@ class _L2ConfigDialog(QDialog):
         self._bfd_state.addItem("Init (2)",       2)
         self._bfd_state.addItem("AdminDown (0)",  0)
         self._bfd_state.setToolTip(
-            "BFD session state we declare in each control packet. Up = "
-            "peer sees us as alive; Down = simulate us going down."
+            "Up: the session comes up together with the peer. Down: "
+            "simulate us going down. With a Your Discriminator other than "
+            "0 the state is sent as it is, whatever the peer says."
         )
 
         # v0.5.269 (L2-C2/C3/C5): blank defaults → server auto-derives
@@ -1626,6 +1632,7 @@ class _L2ConfigDialog(QDialog):
                 "port_priority": self._lacp_port_priority.value(),
                 "port_number": self._lacp_port_number.value(),
                 "state": self._lacp_state.value(),
+                "join": self._lacp_join.isChecked(),
                 "fast": self._lacp_fast.isChecked(),
             })
         elif proto == "lldp":
@@ -1642,9 +1649,10 @@ class _L2ConfigDialog(QDialog):
                     _reject(f"Source MAC: {err}")
                     return
             body.update({
-                "chassis_id": self._lldp_chassis_id.text().strip(),
+                # None: the server takes its own name
+                "chassis_id": self._lldp_chassis_id.text().strip() or None,
                 "port_id": self._lldp_port_id.text().strip(),
-                "system_name": self._lldp_system_name.text().strip(),
+                "system_name": self._lldp_system_name.text().strip() or None,
                 "system_description": self._lldp_system_description.text().strip(),
                 "ttl_s": self._lldp_ttl.value(),
                 "interval_s": self._lldp_interval.value(),
@@ -2598,10 +2606,15 @@ class L2EmulationTab(QWidget):
             sid = str(s.get("session_id", ""))
             link = links.get(sid) or {}
             mine = [by_id[i] for i in link.get("peers") or () if i in by_id]
-            mine.sort(key=lambda p: bool(p.get("lost")))
+            # First one that is there, with an address of our own kind: a router
+            # talks PIM over IPv4 and IPv6.
+            v6 = ":" in str((s.get("config") or {}).get("src_ip") or "")
+            mine.sort(key=lambda p: (bool(p.get("lost")), (
+                ":" in str(p.get("address") or "")) != v6))
             taken.update(p["id"] for p in mine)
             rows.append({"key": f"s:{sid}", "sid": sid, "session": s,
-                         "peers": mine, "sees_us": link.get("sees_us")})
+                         "peers": mine, "sees_us": link.get("sees_us"),
+                         "note": link.get("note")})
         rows += [{"key": f"p:{i}", "sid": "", "session": None, "peers": [p],
                   "sees_us": None}
                  for i, p in by_id.items() if i not in taken]
@@ -2855,11 +2868,19 @@ class L2EmulationTab(QWidget):
                 state += f" · this server's {p['own_port']}"
             if p.get("lost"):
                 color = "#94a3b8" if session is None else "#dc2626"
+                if session is not None and p.get("protocol") == "vrrp":
+                    # Only the master of a group talks, and that is us now.
+                    state = (f"Silent for {self._fmt_uptime(p.get('age_s'))}, "
+                             "this session is master")
+                    color = "#166534"
             elif row["sees_us"] is True:
                 state += " · sees us"
                 color = "#166534"
             elif row["sees_us"] is False:
                 state += " · doesn't see us yet"
+                color = "#b45309"
+            if row.get("note") and not p.get("lost"):
+                state += f" · {row['note']}"
                 color = "#b45309"
             heard = [q.get("frames") for q in peers
                      if q.get("frames") is not None]
@@ -2881,6 +2902,10 @@ class L2EmulationTab(QWidget):
                 state, color = f"Gone, heard {ago} ago", "#b45309"
                 gone = tip = (f"{html.escape(str(name))} sent "
                               f"{html.escape(proto)} until {ago} ago.")
+                if proto == "VRRP":     # as above, two minutes later
+                    state = f"Silent for {ago}, this session is master"
+                    color = "#166534"
+                    gone = tip = gone + " A backup router is silent."
             for f in self._peers_cache.get("ports") or ():
                 if f.get("iface") == iface and (f.get("error")
                                                 or f.get("busy")):
@@ -3484,6 +3509,10 @@ class L2EmulationTab(QWidget):
         and `stop all` (single body-less request).
         """
         from PyQt5.QtCore import QThread, pyqtSignal
+        from utils.server_errors import request_error_reason, response_reason
+        names = {r["sid"]: f"{str(r['session'].get('protocol') or '').upper()} on "
+                           f"{r['session'].get('iface') or 'its port'}"
+                 for r in self._rows if r["sid"] and r["session"]}
 
         class _L2StopWorker(QThread):
             done = pyqtSignal(int, list)  # (ok_count, errors_list)
@@ -3507,9 +3536,9 @@ class L2EmulationTab(QWidget):
                         if r.status_code == 200:
                             _ok = int((r.json() or {}).get("count", 1))
                         else:
-                            _errs.append(f"HTTP {r.status_code}: {r.text[:200]}")
+                            _errs.append(response_reason(r))
                     except Exception as exc:
-                        _errs.append(f"stop-all: {exc}")
+                        _errs.append(request_error_reason(exc))
                 else:
                     for sid in self._sids:
                         try:
@@ -3518,14 +3547,14 @@ class L2EmulationTab(QWidget):
                                 json={"session_id": sid},
                                 headers=self._headers, timeout=5,
                             )
-                            if r.status_code == 200 and (r.json() or {}).get("stopped"):
+                            # "stopped" is false when it had ended before,
+                            # as with a second click on Stop.
+                            if r.status_code == 200:
                                 _ok += 1
                             else:
-                                _errs.append(
-                                    f"{sid}: HTTP {r.status_code} / {r.text[:120]}"
-                                )
+                                _errs.append(f"{names.get(sid, sid)}: {response_reason(r)}")
                         except Exception as exc:
-                            _errs.append(f"{sid}: {exc}")
+                            _errs.append(f"{names.get(sid, sid)}: {request_error_reason(exc)}")
                 self.done.emit(_ok, _errs)
 
         _w = _L2StopWorker(url, sids, all_flag, self._auth_headers())
@@ -3542,7 +3571,8 @@ class L2EmulationTab(QWidget):
             except (ValueError, AttributeError):
                 pass
             if errors:
-                _msg = f"{ok_count} stopped; {len(errors)} failed:\n" + "\n".join(errors[:6])
+                _msg = "\n".join([f"{len(errors)} could not be stopped"
+                                  + (f", {ok_count} stopped:" if ok_count else ":"), *errors[:6]])
                 if len(errors) > 6:
                     _msg += f"\n… and {len(errors) - 6} more"
                 QMessageBox.warning(self, "Stop L2 sessions", _msg)

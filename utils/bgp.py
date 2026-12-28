@@ -17,6 +17,12 @@ from utils.vxlan import keep_the_peers
 BGP_INSTANCES = {}
 BGP_ROUTES = {}  # Store advertised routes per device
 
+# Seconds until bgpd tries a neighbor again. FRR waits 120: a session whose
+# first attempt came a moment before the neighbor answered, as over IPv6 on a
+# new VLAN, was up two minutes later than the other one (measured: 112 s, and
+# 6 s with this).
+CONNECT_RETRY = 10
+
 # v0.5.403 (audit bgp T4): monotonic route-map name counter to prevent
 # collisions when two advertises land within the same second.
 import itertools as _itertools
@@ -289,6 +295,7 @@ def start_bgp(device_id, iface, config, device_name=None):
     hold_time = config.get("hold_time", "90")
     cmd += [
         "-c", f"  neighbor {neighbor} timers {keepalive} {hold_time}",
+        "-c", f"  neighbor {neighbor} timers connect {CONNECT_RETRY}",
     ]
 
     # Configure address-family based on protocol
@@ -385,6 +392,7 @@ def start_dual_stack_bgp(device_id, iface, config):
         "-c", f"  neighbor {neighbor_ipv4} remote-as {remote_asn}",
         "-c", f"  neighbor {neighbor_ipv4} update-source {update_source_ipv4}",
         "-c", f"  neighbor {neighbor_ipv4} timers {keepalive} {hold_time}",
+        "-c", f"  neighbor {neighbor_ipv4} timers connect {CONNECT_RETRY}",
     ]
     
     # Configure IPv6 neighbor
@@ -392,6 +400,7 @@ def start_dual_stack_bgp(device_id, iface, config):
         "-c", f"  neighbor {neighbor_ipv6} remote-as {remote_asn}",
         "-c", f"  neighbor {neighbor_ipv6} update-source {update_source_ipv6}",
         "-c", f"  neighbor {neighbor_ipv6} timers {keepalive} {hold_time}",
+        "-c", f"  neighbor {neighbor_ipv6} timers connect {CONNECT_RETRY}",
     ]
 
     # Configure IPv4 address-family
@@ -2092,6 +2101,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                     f"neighbor {_nbr} remote-as {neighbor_as}",
                     f"neighbor {_nbr} update-source {update_source_ipv4}",
                     f"neighbor {_nbr} timers {keepalive} {hold_time}",
+                    f"neighbor {_nbr} timers connect {CONNECT_RETRY}",
                 ])
         
         # Configure IPv6 BGP if enabled
@@ -2128,6 +2138,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                     f"neighbor {_nbr} remote-as {neighbor_as}",
                     f"neighbor {_nbr} update-source {update_source_ipv6}",
                     f"neighbor {_nbr} timers {keepalive} {hold_time}",
+                    f"neighbor {_nbr} timers connect {CONNECT_RETRY}",
                 ])
         
         # Check if any BGP neighbors were configured

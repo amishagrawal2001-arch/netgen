@@ -5,11 +5,12 @@ import ipaddress
 import json
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Optional, Any
 from urllib.parse import quote
 
 import requests
-from PyQt5.QtCore import Qt, QSize, QTimer
+from PyQt5.QtCore import QEvent, QObject, Qt, QSize, QTimer
 from PyQt5.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -33,9 +34,11 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.devices_tab_background import in_background, tell
+from utils.local_time import local_time
 from utils.qthread_keepalive import keep
 from utils.server_errors import request_error_reason, response_reason
 from utils.table_look import set_table_look
+from utils.wide_form import WideForm
 
 
 # v0.5.231 (audit U monitor-6): plain-English disambiguation for
@@ -130,7 +133,7 @@ class DHCPPoolDialog(QDialog):
 
         layout = QVBoxLayout(self)
 
-        form = QFormLayout()
+        form = WideForm()
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
 
         self.pool_name_edit = QLineEdit(self.defaults.get("name", ""))
@@ -185,8 +188,9 @@ class DHCPPoolDialog(QDialog):
             "Optional. Relay's IP on the SERVER's segment (e.g. 172.16.30.10)."
         )
         self.relay_return_hop_edit.setToolTip(
-            "For DHCP-relay setups only. Leave blank for direct-attached "
-            "clients (default). See CHANGELOG v0.5.245 for the mechanics."
+            "Only for clients behind a DHCP relay: the relay's address in the network "
+            "of this server.\nThe answers go there. Leave it empty for clients in the "
+            "same network."
         )
         form.addRow("Relay Return-Hop:", self.relay_return_hop_edit)
 
@@ -1009,11 +1013,28 @@ class AttachDHCPPoolsDialog(QDialog):
         super().accept()
 
 
+class _WhenShown(QObject):
+    """Calls ``then`` each time the widget comes into view."""
+
+    def __init__(self, widget, then):
+        super().__init__(widget)
+        self._then = then
+        widget.installEventFilter(self)
+
+    def eventFilter(self, _widget, event):
+        if event.type() == QEvent.Show:
+            QTimer.singleShot(0, self._then)
+        return False
+
+
 class DHCPHandler:
     """Handler class for DHCP-focused UI interactions."""
 
     def __init__(self, parent_tab):
         self.parent = parent_tab
+        self._dhcp_servers_asked = []
+        self._dhcp_refresh_again = False
+        self._dhcp_answers = {}         # {server: its devices}
 
     def setup_dhcp_subtab(self):
         """Initialise the DHCP subtabs with table and controls."""
@@ -1068,6 +1089,10 @@ class DHCPHandler:
 
         # Section header removed — tab name + table columns are enough.
         set_table_look(self.parent.dhcp_table)
+        for name, width in (("Device", 140), ("Interface", 130), ("VLAN", 60), ("Mode", 80),
+                            ("Pools", 280), ("State", 130), ("Lease IP", 180), ("Gateway", 130),
+                            ("Last Check", 160)):
+            self.parent.dhcp_table.setColumnWidth(self.parent.DHCP_COL[name], width)
         layout.addWidget(self.parent.dhcp_table)
 
         # v0.2.88: empty-state placeholder.
@@ -1275,6 +1300,9 @@ class DHCPHandler:
 
         # Kick off an initial status refresh once the UI finishes rendering
         QTimer.singleShot(200, self.refresh_dhcp_status)
+        # At that time no server is selected, and later nobody asked: the tab
+        # was empty until Refresh was clicked.
+        _WhenShown(self.parent.dhcp_subtab, self.refresh_dhcp_status)
 
     def refresh_dhcp_status(self, user_initiated: bool = False):
         """Fetch DHCP status from server and update table.
@@ -1318,40 +1346,58 @@ class DHCPHandler:
         guard against "QThread: Destroyed while thread is still
         running" on PyQt5 5.15.11 + Python 3.14.
         """
-        server_url = self.parent.get_server_url(silent=True)
-        if not server_url:
+        server_urls = self.parent.get_server_urls()
+        if not server_urls:
             logging.debug("[DHCP UI] No server URL configured")
             return
 
         # v0.5.250: coalesce — skip if a refresh is already in flight.
         if getattr(self, "_dhcp_refresh_in_flight", False):
+            # Another selection since then is asked when this one is done.
+            self._dhcp_refresh_again = server_urls != self._dhcp_servers_asked
             logging.debug(
                 "[DHCP UI] refresh already in flight — skipping this "
                 "trigger (user_initiated=%s)", user_initiated,
             )
             return
         self._dhcp_refresh_in_flight = True
+        self._dhcp_refresh_again = False
+        self._dhcp_servers_asked = server_urls
 
         from PyQt5.QtCore import QThread, pyqtSignal
         from PyQt5.QtWidgets import QProgressDialog
 
         class RefreshDHCPWorker(QThread):
-            # emits: (devices_list, error_string) — error empty on OK.
-            finished = pyqtSignal(list, str)
+            # emits: ({server: its devices}, error_string) — error empty on OK.
+            finished = pyqtSignal(dict, str)
 
-            def __init__(self, url):
+            def __init__(self, urls):
                 super().__init__()
-                self.url = url
+                self.urls = urls
                 self._should_stop = False
 
             def stop(self):
                 self._should_stop = True
 
             def run(self):
+                # At once: one that is away must not hold up the others.
+                with ThreadPoolExecutor(max_workers=min(8, len(self.urls))) as pool:
+                    answers = list(pool.map(self._ask, self.urls))
+                if self._should_stop:
+                    self.finished.emit({}, "cancelled")
+                    return
+                failed = [f"{url.split('://')[-1]}: {err}" if len(self.urls) > 1 else err
+                          for url, (_devices, err) in zip(self.urls, answers) if err]
+                self.finished.emit(
+                    {url: devices for url, (devices, err) in zip(self.urls, answers) if not err},
+                    "; ".join(failed))
+
+            def _ask(self, url):
+                """(devices, error) of one server."""
                 # Step 1 — server-side force-check (non-fatal).
                 try:
                     fc = requests.post(
-                        f"{self.url}/api/dhcp/monitor/force-check",
+                        f"{url}/api/dhcp/monitor/force-check",
                         timeout=15,
                     )
                     if fc.status_code == 200:
@@ -1367,13 +1413,12 @@ class DHCPHandler:
                     )
 
                 if self._should_stop:
-                    self.finished.emit([], "cancelled")
-                    return
+                    return [], "cancelled"
 
                 # Step 2 — read (now-fresh) status from server.
                 try:
                     response = requests.get(
-                        f"{self.url}/api/device/dhcp/status", timeout=5,
+                        f"{url}/api/device/dhcp/status", timeout=5,
                     )
                     if response.status_code != 200:
                         err = (
@@ -1383,16 +1428,13 @@ class DHCPHandler:
                         logging.warning(
                             f"[DHCP UI] Failed to fetch status: {err}"
                         )
-                        self.finished.emit([], err)
-                        return
-                    payload = response.json()
-                    devices = payload.get("devices", []) or []
-                    self.finished.emit(devices, "")
+                        return [], err
+                    return response.json().get("devices", []) or [], ""
                 except Exception as exc:
                     logging.error(
                         f"[DHCP UI] Exception refreshing DHCP status: {exc}"
                     )
-                    self.finished.emit([], str(exc))
+                    return [], str(exc)
 
         # v0.5.250: only pop the modal for a user-clicked Refresh.
         # Auto-triggered refreshes (post-Apply/Attach/Restart) run
@@ -1407,7 +1449,7 @@ class DHCPHandler:
             progress.setMinimumDuration(0)
             progress.show()
 
-        worker = RefreshDHCPWorker(server_url)
+        worker = RefreshDHCPWorker(server_urls)
         keep(worker)
 
         def _on_cancel():
@@ -1419,10 +1461,12 @@ class DHCPHandler:
         if progress is not None:
             progress.canceled.connect(_on_cancel)
 
-        def _on_finished(devices, err):
+        def _on_finished(answers, err):
             # v0.5.250: always drop the guard so the next trigger
             # can fire — even when the worker failed.
             self._dhcp_refresh_in_flight = False
+            if self._dhcp_refresh_again:
+                QTimer.singleShot(0, self.refresh_dhcp_status)
             if progress is not None:
                 try:
                     progress.close()
@@ -1450,9 +1494,14 @@ class DHCPHandler:
                                 _bar.showMessage(_msg, 5000)
                 except Exception:
                     pass
+            if err == "cancelled" or not answers:
                 return
-            if err == "cancelled":
-                return
+            # One that did not answer keeps its rows of before.
+            self._dhcp_answers = {
+                url: answers.get(url, self._dhcp_answers.get(url, []))
+                for url in server_urls}
+            devices = [dict(entry, asked_server=url)
+                       for url, rows in self._dhcp_answers.items() for entry in rows]
 
             # v0.5.219 (audit fix C5): defer the table populate to
             # the next event-loop tick so it runs AFTER the QThread's
@@ -1463,7 +1512,7 @@ class DHCPHandler:
             # (Refresh, Attach, Apply).
             def _do_populate():
                 try:
-                    self._populate_dhcp_table(devices, server_url)
+                    self._populate_dhcp_table(devices, server_urls[0])
                 except Exception as exc:
                     logging.error(
                         f"[DHCP UI] Failed to populate DHCP table: {exc}"
@@ -1488,7 +1537,8 @@ class DHCPHandler:
         ]
 
     def _populate_dhcp_table(self, rows: List[Dict], server_url: Optional[str] = None):
-        """Populate the DHCP table with rows of the server `server_url`."""
+        """Populate the DHCP table. A row is of the server `server_url` when it
+        does not say which one was asked for it."""
         table = self.parent.dhcp_table
         table.setRowCount(0)
 
@@ -1596,14 +1646,14 @@ class DHCPHandler:
                 else:
                     _gw_display = ""
                 self._set_item(row, "Gateway", _gw_display)
-            self._set_item(row, "Last Check", str(entry.get("last_check") or ""))
+            self._set_item(row, "Last Check", local_time(entry.get("last_check")))
 
             metadata = {
                 "device_id": entry.get("device_id"),
                 "mode": (entry.get("mode") or "").lower(),
                 "entry": entry,
                 # Another one can be selected later
-                "server_url": server_url,
+                "server_url": entry.get("asked_server") or server_url,
             }
             for column_index in range(table.columnCount()):
                 item = table.item(row, column_index)
@@ -1778,6 +1828,9 @@ class DHCPHandler:
             return
 
         dialog = ManageDHCPPoolsDialog(self.parent, server_url)
+        # With several servers selected it is the first one: say which.
+        from widgets.l2_emulation_tab import server_name
+        dialog.setWindowTitle(f"{dialog.windowTitle()} – {server_name(self.parent.main_window, server_url)}")
         dialog.exec_()
 
     def restart_dhcp_service(self):

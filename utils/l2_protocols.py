@@ -108,8 +108,26 @@ def _iface_primary_ipv4(iface: str) -> Optional[str]:
     return None
 
 
+def _vlan_port(iface: str, vlan_id: int) -> Optional[str]:
+    """The server's own port for this VLAN on `iface`, when a device has one."""
+    import json
+    import subprocess
+    try:
+        links = json.loads(subprocess.run(
+            ["ip", "-j", "-d", "link", "show", "type", "vlan"],
+            capture_output=True, text=True, timeout=3).stdout or "[]")
+        return next((one["ifname"] for one in links if one.get("link") == iface and (
+            (one.get("linkinfo") or {}).get("info_data") or {}).get("id") == int(vlan_id)), None)
+    except Exception as exc:
+        logger.debug(f"[L2] VLAN ports of {iface}: {exc}")
+        return None
+
+
 def _resolve_dst_mac(iface: str, dst_ip: str,
-                     probe_timeout_s: float = 2.0) -> Optional[str]:
+                     probe_timeout_s: float = 2.0, *,
+                     vlan_id: Optional[int] = None,
+                     outer_vlan_id: Optional[int] = None,
+                     src_ip: str = "") -> Optional[str]:
     """Resolve the peer's MAC for `dst_ip`, first consulting the
     kernel's ARP cache (`ip neigh get`) and falling back to a scapy
     ARP probe on `iface`. Returns lowercase colon MAC or None.
@@ -123,11 +141,13 @@ def _resolve_dst_mac(iface: str, dst_ip: str,
     """
     if not dst_ip:
         return None
-    # Kernel ARP cache first — cheap, no wire traffic.
+    # Kernel ARP cache first — cheap, no wire traffic. A neighbor in a VLAN
+    # is known on the port of that VLAN; asked untagged, nobody answered.
     try:
         import subprocess
+        known_on = (_vlan_port(iface, vlan_id) if vlan_id and not outer_vlan_id else iface) or iface
         out = subprocess.run(
-            ["ip", "neigh", "get", str(dst_ip), "dev", iface],
+            ["ip", "neigh", "get", str(dst_ip), "dev", known_on],
             capture_output=True, text=True, timeout=1.5,
         )
         # Output format: "10.0.0.2 dev eth0 lladdr aa:bb:cc:dd:ee:ff REACHABLE"
@@ -140,9 +160,13 @@ def _resolve_dst_mac(iface: str, dst_ip: str,
     # lab hosts should always have the neighbor in cache from the
     # first-connection PING the operator runs).
     try:
-        from scapy.all import Ether, ARP, srp
+        from scapy.all import ARP, srp
+        own = _iface_mac(iface)
         ans, _ = srp(
-            Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=str(dst_ip)),
+            _l2_hdr(own or "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff", 0x0806,
+                    vlan_id, 0, outer_vlan_id, 0)
+            / ARP(pdst=str(dst_ip), **({"psrc": src_ip} if src_ip else {}),
+                  **({"hwsrc": own} if own else {})),
             iface=iface, timeout=probe_timeout_s, verbose=False,
         )
         for _, rcv in ans:
@@ -193,6 +217,11 @@ class _Session:
     thread: Optional[threading.Thread] = None
     stop_evt: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    # An emulation that answers its peer (utils/l2_answers.py): what it answers,
+    # the bell for "send now", and what ends the listening.
+    answer: Any = None
+    wake: threading.Event = field(default_factory=threading.Event)
+    unfollow: Any = None
 
     def snapshot(self) -> Dict[str, Any]:
         with self.lock:
@@ -211,6 +240,7 @@ class _Session:
                 "iface": self.iface,
                 "config": dict(self.config),
                 "running": running,
+                "state": self.answer.text() if self.answer and running else None,
                 "counters": self.counters.snapshot(),
             }
 
@@ -266,6 +296,8 @@ def stop_session(session_id: str) -> Optional[Dict[str, Any]]:
     if not sess:
         return None
     sess.stop_evt.set()
+    if getattr(sess, "answer", None):
+        sess.wake.set()
     _clean_exit = True
     if sess.thread:
         sess.thread.join(timeout=3.0)
@@ -361,6 +393,7 @@ def _run_periodic(sess: _Session, frame_factory, interval_s: float,
     # off `next_tick_at = last_tick_at + interval_s` and wait only
     # the residual (min 0). If we're behind (sendp took longer than
     # interval), fire immediately without waiting.
+    _between = False
     next_tick_at = time.time()
     while not sess.stop_evt.is_set():
         if deadline is not None and time.time() >= deadline:
@@ -386,19 +419,51 @@ def _run_periodic(sess: _Session, frame_factory, interval_s: float,
             with sess.lock:
                 sess.counters.frames_failed += 1
                 sess.counters.last_error = f"{type(exc).__name__}: {exc}"
-        next_tick_at += interval_s
+        _every = sess.answer.every(interval_s) if sess.answer else interval_s
+        if _between:                    # an answer; the next one has its time
+            _between = False
+            next_tick_at = min(next_tick_at, time.time() + _every)
+        else:
+            next_tick_at += _every
         _residual = next_tick_at - time.time()
         if _residual > 0:
-            if sess.stop_evt.wait(_residual):
+            _said = _pause(sess, _residual)
+            if _said == "stop":
                 break
+            _between = _said == "answer"
         else:
             # Behind schedule (sendp took longer than interval).
             # Skip the wait entirely so we don't fall further behind;
             # re-anchor next_tick_at to now so drift doesn't compound
             # across many slow cycles.
             next_tick_at = time.time()
+    if sess.unfollow is not None:
+        sess.unfollow()
     with sess.lock:
         sess.counters.stopped_at = time.time()
+
+
+def _pause(sess: _Session, seconds: float) -> str:
+    """Wait for the next frame: "stop", "answer" for one in between, or ""."""
+    if sess.answer is None:
+        return "stop" if sess.stop_evt.wait(seconds) else ""
+    if not sess.wake.wait(seconds):
+        return ""
+    sess.wake.clear()
+    return "stop" if sess.stop_evt.is_set() else "answer"
+
+
+def _answer_peer(sess: _Session, key: tuple, heard=None) -> None:
+    """Listen for the peer of this session, and send at once what it needs."""
+    from utils import l2_peers
+
+    def call(peer):
+        if heard is not None:
+            heard(peer)
+        if sess.answer.heard(peer):
+            sess.wake.set()
+    # The listener runs on the ports of all sessions (l2_routes starts it).
+    sess.unfollow = l2_peers.FINDER.table.follow(key, call)
 
 
 def _register_and_start(sess: _Session, frame_factory, interval_s, duration_s):
@@ -494,8 +559,14 @@ def start_lacp(
     outer_vlan_id: Optional[int] = None,  # 802.1ad outer (S-VLAN); None/0 = single-tagged
     outer_vlan_pcp: int = 0,              # outer priority (0-7); QinQ only
     duration_s: Optional[float] = None,
+    join: bool = True,   # go in sync and up together with the partner
 ) -> str:
     """Spawn an LACPDU emitter. Returns session_id.
+
+    Each frame names the partner that was heard on the port: a switch takes
+    a port into a LAG only when it finds itself there. With `join` the bits
+    In sync, Collecting and Distributing follow the partner; without it, and
+    for bits that `state` has, they are what the caller chose.
 
     `fast=True` uses the 1-second cadence (LACP_Short_Timeout); default
     is 30s (LACP_Long_Timeout). State bits per IEEE 802.1AX-2014
@@ -536,13 +607,19 @@ def start_lacp(
         "port_number": int(port_number),
         "state": eff_state,
         "fast": bool(fast),
+        "join": bool(join),
         "vlan_id": vlan_id, "vlan_pcp": int(vlan_pcp),
         "outer_vlan_id": outer_vlan_id, "outer_vlan_pcp": int(outer_vlan_pcp),
         "duration_s": duration_s,
     }
     sess = _Session(session_id=sid, protocol="lacp", iface=iface, config=config)
+    from utils.l2_answers import LacpAnswer
+    from utils.l2_peers import follow_key
+    sess.answer = LacpAnswer(eff_system_mac, port_number, eff_state, bool(join))
+    _answer_peer(sess, follow_key(iface, "lacp"))
 
     def _factory():
+        partner, now = sess.answer.now()
         from scapy.contrib.lacp import SlowProtocol, LACP
         # Slow Protocols dest MAC + ethertype (0x8809) + subtype
         # v0.5.269: use eff_system_mac (iface-derived) + eff_state
@@ -560,7 +637,13 @@ def start_lacp(
                 actor_key=key,
                 actor_port_priority=port_priority,
                 actor_port_number=port_number,
-                actor_state=eff_state,
+                actor_state=now,
+                partner_system_priority=partner["system_priority"],
+                partner_system=partner["system"],
+                partner_key=partner["key"],
+                partner_port_priority=partner["port_priority"],
+                partner_port_number=partner["port"],
+                partner_state=partner["state"],
             )
         )
 
@@ -582,12 +665,21 @@ def start_lacp(
 # database for cable-trace tests.
 
 
+def _own_name() -> str:
+    """The name that this server shows in LLDP."""
+    import socket
+    try:
+        return socket.gethostname().split(".")[0] or "netgen-host"
+    except OSError:
+        return "netgen-host"
+
+
 def start_lldp(
     iface: str,
     *,
-    chassis_id: str = "netgen-host",
+    chassis_id: str = "",   # blank -> the name of this server
     port_id: str = "",   # blank -> the name of the port
-    system_name: str = "netgen",
+    system_name: Optional[str] = None,   # None -> the name of this server
     system_description: str = "Netgen L2 emulator",
     ttl_s: int = 120,
     interval_s: float = 30.0,
@@ -608,6 +700,8 @@ def start_lldp(
         _iface_mac(iface) or "00:11:22:33:44:02"
     )
     port_id = (port_id or "").strip() or iface
+    chassis_id = (chassis_id or "").strip() or _own_name()
+    system_name = _own_name() if system_name is None else system_name
     sid = str(uuid.uuid4())
     config = {
         "chassis_id": chassis_id, "port_id": port_id,
@@ -1125,8 +1219,9 @@ def start_bfd(
     """Spawn a BFD control-packet emitter (RFC 5880 async mode).
 
     Defaults to State=Up, detect_mult=3, 1 Hz, dst_udp_port=3784
-    (single-hop), TTL=255. Override state=1 (Down) to simulate a peer
-    going down; tweak intervals for sub-second BFD (e.g. interval_s=0.1
+    (single-hop), TTL=255. "Up" goes Down, Init, Up together with the
+    peer (utils/l2_answers.py) and Down again without it. Override
+    state=1 (Down) to simulate a peer going down; tweak intervals for sub-second BFD (e.g. interval_s=0.1
     + desired_min_tx_us=100000).
 
     v0.5.269 (L2-C2/C3/C5): auto-derive addressing when the caller
@@ -1162,7 +1257,9 @@ def start_bfd(
     eff_dst_mac = (dst_mac or "").strip().lower()
     _arp_fail_diag: Optional[str] = None
     if not eff_dst_mac:
-        eff_dst_mac = _resolve_dst_mac(iface, dst_ip) or "00:11:22:33:44:07"
+        eff_dst_mac = _resolve_dst_mac(
+            iface, dst_ip, vlan_id=vlan_id, outer_vlan_id=outer_vlan_id,
+            src_ip=eff_src_ip) or "00:11:22:33:44:07"
         if eff_dst_mac == "00:11:22:33:44:07":
             _arp_fail_diag = (
                 f"ARP resolve for {dst_ip} on {iface} failed at "
@@ -1192,7 +1289,7 @@ def start_bfd(
     }
     sess = _Session(session_id=sid, protocol="bfd", iface=iface, config=config)
 
-    # Pre-compute the BFD payload once — fixed across the session.
+    # The BFD payload:
     # Byte 0: Version (top 3 bits, =3) | Diag (bottom 5 bits).
     # Byte 1: State (top 2 bits) | Flags (bottom 6 bits — P/F/C/A/D/M).
     #         No flags by default (no Poll handshake, no auth).
@@ -1209,20 +1306,40 @@ def start_bfd(
     # ("If the version number is not correct (1), the packet MUST be
     # discarded") dropped every BFD frame we emitted. Emitter climbed
     # frames_sent but no BFD session ever came Up.
-    ver_diag = (1 << 5) | (int(diag) & 0x1f)
-    state_flags = (int(state) & 0x3) << 6
-    bfd_payload = struct.pack(
-        ">BBBBIIIII",
-        ver_diag,
-        state_flags,
-        int(detect_mult) & 0xff,
-        24,
-        int(my_discriminator) & 0xffffffff,
-        int(your_discriminator) & 0xffffffff,
-        int(desired_min_tx_us) & 0xffffffff,
-        int(required_min_rx_us) & 0xffffffff,
-        int(required_min_echo_rx_us) & 0xffffffff,
-    )
+    def _payload(state, diag, yours, final=False):
+        ver_diag = (1 << 5) | (int(diag) & 0x1f)
+        state_flags = (int(state) & 0x3) << 6 | (0x10 if final else 0)
+        return struct.pack(
+            ">BBBBIIIII",
+            ver_diag,
+            state_flags,
+            int(detect_mult) & 0xff,
+            24,
+            int(my_discriminator) & 0xffffffff,
+            int(yours) & 0xffffffff,
+            int(desired_min_tx_us) & 0xffffffff,
+            int(required_min_rx_us) & 0xffffffff,
+            int(required_min_echo_rx_us) & 0xffffffff,
+        )
+
+    # "Up" is reached together with the peer: it has to ignore an Up that does
+    # not name its discriminator. Every other state, and a discriminator that
+    # was typed in, is sent as chosen.
+    _macs = [eff_dst_mac]
+    if int(state) == 3 and not int(your_discriminator):
+        from utils.l2_answers import BfdAnswer
+        from utils.l2_peers import follow_key
+
+        def _heard(peer):
+            if _arp_fail_diag and _macs[0] != peer["mac"]:
+                _macs[0] = peer["mac"]      # nobody answered ARP, but it talks to us
+                with sess.lock:
+                    sess.config["dst_mac"] = peer["mac"]
+                    if sess.counters.last_error == _arp_fail_diag:
+                        sess.counters.last_error = None
+        sess.answer = BfdAnswer(my_discriminator, required_min_rx_us,
+                                desired_min_tx_us=desired_min_tx_us)
+        _answer_peer(sess, follow_key(iface, "bfd", dst_ip, eff_src_ip, vlan_id, outer_vlan_id), _heard)
 
     # v0.5.269 (L2-C8): RFC 5881 §4 requires the src UDP port to be
     # "unique" per session-pair. Hardcoded 49152 collided when two
@@ -1240,8 +1357,13 @@ def start_bfd(
         # An ephemeral source port keeps the path through any stateful
         # NAT/conntrack stable for the session lifetime.
         # v0.5.269: use auto-derived src_mac / dst_mac / src_ip.
+        if sess.answer is None:
+            bfd_payload = _payload(state, diag, your_discriminator)
+        else:
+            _state, _why, _theirs, _final = sess.answer.now()
+            bfd_payload = _payload(_state, int(diag) or _why, _theirs, _final)
         return (
-            _l2_hdr(eff_src_mac, eff_dst_mac, 0x0800,
+            _l2_hdr(eff_src_mac, _macs[0], 0x0800,
                     vlan_id, vlan_pcp,
                     outer_vlan_id, outer_vlan_pcp)
             / IP(src=eff_src_ip, dst=dst_ip, ttl=255)
@@ -1260,7 +1382,8 @@ def start_bfd(
     # + restarts.
     if _arp_fail_diag:
         with sess.lock:
-            sess.counters.last_error = _arp_fail_diag
+            if _macs[0] == eff_dst_mac:     # else the peer was heard meanwhile
+                sess.counters.last_error = _arp_fail_diag
     logger.info(
         f"[L2] BFD started session={sid} iface={iface} "
         f"state={state} my_disc=0x{int(my_discriminator):08x} "
@@ -1453,7 +1576,7 @@ def _scale_kwargs_bfd(base: Dict[str, Any], n: int, iface: str) -> Dict[str, Any
 # What the factories take when a request leaves these out. Only a number that
 # is there can count on; without them every session was the same one.
 _SCALE_DEFAULTS: Dict[str, Dict[str, Any]] = {
-    "lldp": {"chassis_id": "netgen-host", "system_name": "netgen"},
+    "lldp": {"chassis_id": _own_name(), "system_name": _own_name()},
     "lacp": {"port_number": 1},
     "vrrp": {"vrid": 1, "virtual_ips": ["192.168.1.254"]},
     "igmp": {"group": "239.1.1.1"},
@@ -1909,6 +2032,8 @@ def _bfd_preview(b, vlan_id, vlan_pcp, outer_vlan_id, outer_vlan_pcp):
     # v0.5.252 (audit L2-1): version=1 per RFC 5880 §4.1 — same bug
     # as start_bfd's live emitter above; preview must match wire.
     ver_diag = (1 << 5) | (diag & 0x1f)
+    if state == 3 and not your_disc:
+        state = 1                       # start_bfd begins with Down
     sta_flags = (state & 0x3) << 6
     payload = struct.pack(
         "!BBBBII III",

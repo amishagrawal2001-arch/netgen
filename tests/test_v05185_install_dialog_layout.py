@@ -120,3 +120,25 @@ print('OK')
     assert proc.returncode == 0, \
         f"subprocess crashed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
     assert "OK" in proc.stdout, proc.stdout
+
+
+def test_the_fields_of_the_upgrade_tab_take_the_whole_width():
+    """On macOS a form leaves its fields small: of the wheel only the end
+    "7-py3-none-any.whl" could be read. Offscreen they grow in any case, so
+    the setting itself is what is checked here."""
+    script = r"""
+import os, sys
+os.environ['QT_QPA_PLATFORM'] = 'offscreen'
+sys.path.insert(0, %r)
+from PyQt5.QtWidgets import QApplication, QFormLayout
+app = QApplication(sys.argv)
+from widgets.install_server_dialog import InstallServerDialog
+dlg = InstallServerDialog(default_server_url='http://x:5050')
+forms = dlg.tabs.widget(0).findChildren(QFormLayout)
+assert len(forms) == 2, forms
+for form in forms:
+    assert form.fieldGrowthPolicy() == QFormLayout.AllNonFixedFieldsGrow
+print('OK')
+""" % str(REPO)
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr[-1500:]

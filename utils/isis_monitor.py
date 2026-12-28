@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from threading import Thread, Event
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from utils import isis_own_vlan
+
 logger = logging.getLogger(__name__)
 
 # v0.5.264 (audit ISIS-F2 + ISIS-F3): sibling of v0.5.262 ARP fixes.
@@ -28,6 +30,7 @@ _LAST_ISIS_STATE_LOGGED_LOCK = threading.Lock()
 # device is removed. Same pattern as ARP/BGP/OSPF/DHCP.
 def on_device_deleted(device_id: str) -> None:
     """Drop per-device caches. Called by remove_device."""
+    isis_own_vlan.forget(device_id)
     try:
         with _LAST_ISIS_STATE_LOGGED_LOCK:
             _LAST_ISIS_STATE_LOGGED.pop(device_id, None)
@@ -275,6 +278,7 @@ class ISISMonitor:
             container_name = frr_manager._get_container_name(device_id, device_name)
             
             # Check if container exists
+            container = None
             try:
                 container = frr_manager.client.containers.get(container_name)
                 if container.status != "running":
@@ -313,13 +317,26 @@ class ISISMonitor:
             
             # Get ISIS status from FRR
             isis_status = get_isis_status(device_id, device_name, container_name)
-            
+            self._look_after_link(container, device_id, device_data, isis_status)
+
             # Update database
             self._update_device_isis_status(device_id, isis_status)
             
         except Exception as e:
             logger.error(f"[ISIS MONITOR] Error checking ISIS status for device {device_id}: {e}")
     
+    def _look_after_link(self, container, device_id: str, device_data: Any, isis_status: Dict[str, Any]):
+        """v0.5.432: see utils/isis_own_vlan.py."""
+        if container is None:
+            return
+        from .isis import reopen_isis_link, resolve_isis_interface
+        try:
+            interface = resolve_isis_interface({}, device_data)
+            isis_own_vlan.look_after(container, device_id, interface, interface in isis_status.get("stuck_on", ()),
+                                     lambda: reopen_isis_link(container, device_id, interface))
+        except Exception as e:
+            logger.warning(f"[ISIS MONITOR] Could not look after the IS-IS link of device {device_id}: {e}")
+
     def _update_device_isis_status(self, device_id: str, isis_status: Dict[str, Any]):
         """Update ISIS status in database for a device.
 

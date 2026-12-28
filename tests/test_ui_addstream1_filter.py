@@ -194,4 +194,4 @@ def test_the_receiver_of_a_dpdk_stream_keeps_its_ports():
     config = {**STREAM, **stream("UDP", {})}
     config["protocol_data"] = {**config["protocol_data"], "udp": {}}
     selector = gen._build_rx_selector_for_stream(config, force_udp=True, dpdk_hint=True)
-    assert (selector["sport"], selector["dport"]) == (1234, 4791)
+    assert (selector["sport"], selector["dport"]) == (1234, 5001)

@@ -143,11 +143,12 @@ def test_isis_configure_no_permit_20_catchall():
 
 
 def test_isis_configure_wipes_before_rebuild():
+    # v0.5.432: not the route-maps, isisd crashed over that. See
+    # tests/test_route_pools_in_frr.py.
     body = _slice("configure_isis_route_advertisement")
     assert '"no ip prefix-list PL-ISIS-EXPORT"' in body
-    assert '"no route-map RM-ISIS-EXPORT"' in body
     assert '"no ipv6 prefix-list PL-ISIS6-EXPORT"' in body
-    assert '"no route-map RM-ISIS6-EXPORT"' in body
+    assert '"no route-map RM-ISIS' not in body
 
 
 def test_isis_configure_still_has_permit_10_match():

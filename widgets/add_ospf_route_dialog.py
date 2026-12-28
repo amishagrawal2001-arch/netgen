@@ -9,11 +9,12 @@ import requests
 from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QTableWidget, 
                              QTableWidgetItem, QPushButton, QLabel, QMessageBox,
                              QHeaderView, QCheckBox, QComboBox, QLineEdit, 
-                             QFormLayout, QGroupBox, QDialogButtonBox, QWidget,
+                             QGroupBox, QDialogButtonBox, QWidget,
                              QTabWidget, QTextEdit, QSpinBox, QFrame)
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt5.QtGui import QFont, QColor, QPalette
 from typing import Dict, List, Any, Optional
+from utils.wide_form import WideForm
 
 class ManageOspfRoutePoolsDialog(QDialog):
     """Dialog for managing OSPF route pools."""
@@ -43,7 +44,7 @@ class ManageOspfRoutePoolsDialog(QDialog):
         
         # OSPF Configuration Info
         config_group = QGroupBox("OSPF Configuration")
-        config_layout = QFormLayout(config_group)
+        config_layout = WideForm(config_group)
         
         area_id = self.ospf_config.get("area_id", "0.0.0.0")
         router_id = self.ospf_config.get("router_id", "Auto-assigned")
@@ -303,7 +304,7 @@ class AttachOspfRoutePoolsDialog(QDialog):
         
         # OSPF Configuration Info
         config_group = QGroupBox("OSPF Configuration")
-        config_layout = QFormLayout(config_group)
+        config_layout = WideForm(config_group)
         
         area_id = self.ospf_config.get("area_id", "0.0.0.0")
         router_id = self.ospf_config.get("router_id", "Auto-assigned")

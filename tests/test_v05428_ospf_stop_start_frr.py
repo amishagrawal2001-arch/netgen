@@ -264,6 +264,25 @@ def test_stop_and_start_are_repeatable(rig):
     assert rig.frr.refusals() == []
 
 
+def test_stop_tells_the_neighbors_and_ospfd_survives(rig):
+    """v0.5.432: ospfd crashed at a Stop after route pools were advertised. And
+    the neighbors lose the routes at once only while OSPF is on the interface."""
+    add_pools(rig, p4="198.51.100.0/24")
+    assert rig.configure(only("IPv4", **FULL, route_pools={"IPv4": ["p4"]})).status_code == 200
+    join_threads()
+    assert rig.frr.timers == {V4}                # ospfd would crash at "no router ospf"
+    area = next(line for line in rig.frr.ifaces["ngt0"] if line.startswith("ip ospf area "))
+    del rig.frr.sessions[:]
+    assert rig.toggle("stop").status_code == 200
+    sent = rig.frr.sent()
+    order = [sent.index(line) for line in (
+        "route-map NETGEN-NONE deny 10", V4, "default-information originate always route-map NETGEN-NONE",
+        "no default-information originate", f"no {V4}", "no route-map NETGEN-NONE",
+        f"no {area}")]
+    assert order == sorted(order) and rig.frr.timers == set() and rig.frr.refusals() == []
+    assert "NETGEN-NONE" not in rig.frr.running_config()
+
+
 def _status(rig):
     row = rig.row()
     return {k: v for k, v in row.items() if "ospf" in k or k == "status"}
@@ -347,6 +366,16 @@ def test_start_restores_every_setting(rig, sent):
         "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "ospf_config": sent})
     assert resp.status_code == 200, resp.get_json()
     assert rig.frr.running_config() == before
+
+
+def test_an_apply_without_a_change_leaves_ospfv3_up(rig, monkeypatch):
+    """ospf6d resets all adjacencies for a router ID, also for the one it has."""
+    before = configured(rig, **FULL)
+    lines, session = [], rig.frr.session
+    monkeypatch.setattr(rig.frr, "session", lambda more: lines.extend(more) or session(more))
+    configured(rig, **FULL)
+    assert rig.frr.running_config() == before
+    assert not [line for line in lines if "ospf6 router-id" in line]
 
 
 def test_start_after_a_container_restart(rig):

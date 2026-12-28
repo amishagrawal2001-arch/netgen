@@ -12,6 +12,7 @@ Multithreaded traffic generator with optional DPDK/tx_worker backend.
 """
 
 import copy
+import errno
 import functools
 import hashlib
 import re
@@ -30,10 +31,10 @@ from utils.helpers import is_interface_up
 from utils.rocev2 import address_in_gid, generate_rocev2_packet, rocev2_values
 from utils.uec import generate_uec_rocev2_packet, uec_payload
 from utils.generic import (
-    _apply_frame_size, build_generic_packet, get_packet_config, next_frame_size)
+    _apply_frame_size, build_generic_packet, get_packet_config, mean_frame_size, next_frame_size)
 from utils.rdma_perf import start_ibperf_server
 from utils.rdma_perf import perf_stats
-from utils import pcap
+from utils import pcap, udp_ports
 from utils.udp import payload_pattern
 from scapy.layers.inet import UDP
 from scapy.layers.inet6 import IPv6
@@ -293,13 +294,16 @@ class StreamTracker:
                     return s.get("tx_count", 0)
             return 0
 
-    def get_stream_stats(self):
+    def get_stream_stats(self, only=None):
+        """Of all streams, or of the one with this id."""
         numbers = {}
         with self.lock:
             seen = {}
             out = []
             for s in self.active_streams:
                 sid = s.get("stream_id")
+                if only is not None and sid != only:
+                    continue
                 if sid in seen:
                     # Sent on two ports, with the same numbers.
                     numbers.pop(sid, None)
@@ -322,6 +326,8 @@ class StreamTracker:
                     item["runtime_engine"] = s["runtime_engine"]
                 if s.get("runtime_fallback_reason"):
                     item["runtime_fallback_reason"] = s["runtime_fallback_reason"]
+                if s.get("worker_rate") is not None:    # what tx_worker sends now
+                    item["tx_rate"] = s["worker_rate"]
                 if s["interface"] in perf_stats:
                     item.update({
                         "ibperf_rate": perf_stats[s["interface"]]["rate"],
@@ -646,7 +652,7 @@ def _write_mark(pkt, sig: bytes, short: bytes, pattern: bytes = b""):
         return pkt
     load = bytes(last.load)
     start = _start_of(pattern, load) if pattern else len(load.rstrip(b"\0"))
-    if load[2:4] == b"\xff\xff" and UDP in pkt and pkt[UDP].dport == 4791:
+    if load[2:4] == b"\xff\xff" and UDP in pkt and pkt[UDP].dport == udp_ports.RDMA:
         start = max(start, 12)      # a RoCEv2 header can end with zeros
     room = len(load) - start
     if len(sig) > room >= len(short):
@@ -763,7 +769,7 @@ def _marked_for_others(stream_id, l4, dport):
     own = stream_id.encode()[:8]
     if len(own) == 8:
         header = {"tcp": "((tcp[12] & 0xf0) >> 2)"}.get(l4, "8")
-        for start in [header] + (["20"] if l4 == "udp" and dport == 4791 else []):
+        for start in [header] + (["20"] if l4 == "udp" and dport == udp_ports.RDMA else []):
             terms.append(
                 f"(ip[2:2] >= 20 + {start} + 46 and {l4}[{start}] = 0x5b "
                 f"and ({l4}[{start}+37] = 0x23 or {l4}[{start}+37] = 0x2f) "
@@ -1096,13 +1102,8 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
                 return False
             ps, pd = int(pkt[TCP].sport), int(pkt[TCP].dport)
             ssel, dsel = sel.get("sport"), sel.get("dport")
-            if ssel is None and dsel is None:
-                return True
-            if sel.get("direction", "either") == "either":
-                fwd_ok = ((ssel is None or ps == ssel) and (dsel is None or pd == dsel))
-                rev_ok = ((ssel is None or pd == ssel) and (dsel is None or ps == dsel))
-                return fwd_ok or rev_ok
-            return ((ssel is None or ps == ssel) and (dsel is None or pd == dsel))
+            # Not the other way round: without a mark that is an answer.
+            return (ssel is None or ps == ssel) and (dsel is None or pd == dsel)
         elif l4 == "icmp":
             return ICMP in pkt or ICMPv6EchoRequest in pkt
         if ARP in pkt:
@@ -1479,6 +1480,10 @@ def on_stream_stopped(interface, stream_id, reason="manual"):
             _stop_evt.set()
         except Exception as _e:
             logging.debug(f"[STREAM-STOP] stop_event.set() raised: {_e}")
+    stream["all_sent"] = True       # it still waits for the last packets to come
+    _far = getattr(stream.get("numbers"), "is_far", False)     # another server counts
+    if _far:
+        stream["numbers"].sent_all.set()
 
     if flow_tracking_enabled and rx_interface != interface:
         # v0.5.380 (audit stream-gen T5): coordinate RX drain via
@@ -1503,7 +1508,8 @@ def on_stream_stopped(interface, stream_id, reason="manual"):
                 f"RX drain wait (event) for stream '{stream_name}' "
                 f"on {rx_interface}"
             )
-            _got = _drained_evt.wait(timeout=5.0)
+            _most = 10.0 if _far else 5.0
+            _got = _drained_evt.wait(timeout=_most)
             if _got:
                 logging.info(
                     f"RX drain complete for stream '{stream_name}' "
@@ -1511,7 +1517,7 @@ def on_stream_stopped(interface, stream_id, reason="manual"):
                 )
             else:
                 logging.warning(
-                    f"RX drain timeout (5s) for stream '{stream_name}' "
+                    f"RX drain timeout ({_most:.0f}s) for stream '{stream_name}' "
                     f"on {rx_interface} — tail packets may be lost. "
                     f"Sniffer thread may be wedged."
                 )
@@ -1536,8 +1542,7 @@ def calculate_interval(rate_type, stream_data, default_size=64):
     Robustly resolves rate from stream_rate_control, top-level, protocol_selection, or tx_rate.
     Accepts 'Packets Per Second (PPS)', 'Bit Rate', 'Bit Rate (bps)', 'Bit Rate (Mbps)', 'Load (%)', 'Line Rate'.
     
-    Note: For Random/IMIX frame types, rate calculations use the fixed frame_size value.
-    Actual bit rates may vary due to variable frame sizes.
+    A rate in bits of frames of several sizes (Random, IMIX) goes by their average.
     """
     try:
         rate_control = stream_data.get("stream_rate_control", {}) or {}
@@ -1556,6 +1561,11 @@ def calculate_interval(rate_type, stream_data, default_size=64):
                 except Exception:
                     continue
             return default
+
+        def _rated_size():
+            if (ps.get("frame_type") or stream_data.get("frame_type")) in ("Random", "IMIX"):
+                return mean_frame_size(stream_data)
+            return pick_int(stream_data.get("frame_size"), ps.get("frame_size"), default=default_size)
 
         rt = (rate_type or "").strip()
         if rt == "Bit Rate":
@@ -1582,7 +1592,7 @@ def calculate_interval(rate_type, stream_data, default_size=64):
                 tx_rate.get("bps") if rt == "Bit Rate (bps)" else tx_rate.get("mbps"),
                 default=0
             )
-            frame_size = pick_int(stream_data.get("frame_size"), ps.get("frame_size"), default=default_size)
+            frame_size = _rated_size()
             bytes_per_packet = max(frame_size + 20, 1)
             bit_rate_bps = br * 1_000_000 if rt == "Bit Rate (Mbps)" else br
             pps = int(bit_rate_bps / (bytes_per_packet * 8))
@@ -1617,11 +1627,7 @@ def calculate_interval(rate_type, stream_data, default_size=64):
                         _speed_mbps = _v
             except Exception:
                 pass
-            _frame_size = pick_int(
-                stream_data.get("frame_size"),
-                ps.get("frame_size"),
-                default=default_size,
-            )
+            _frame_size = _rated_size()
             if _speed_mbps <= 0:
                 # The window says the same beside the rate.
                 _speed_mbps = 1000
@@ -1705,6 +1711,49 @@ _VLAN_SUBIF_LOCK = threading.Lock()
 _VLAN_SUBIF_EXISTING: set = set()
 
 
+_VLAN_CONFIG = "/proc/net/vlan/config"
+_NET = "/sys/class/net"
+# v0.5.432: the mark on a port that the receiver made. What is above is lost
+# with a restart of the server. The port then counted as the operator's: it
+# stayed for good, and no device could have that VLAN on that card.
+_RECEIVER_ALIAS = "netgen receiver"
+
+
+def is_receiver_vlan(name: str) -> bool:
+    try:
+        with open(f"{_NET}/{name}/ifalias") as alias:
+            return alias.read().strip() == _RECEIVER_ALIAS
+    except OSError:
+        return False
+
+
+def remove_left_receiver_vlans() -> list:
+    """At the start of the server, when nothing is received yet."""
+    import os, subprocess
+    try:
+        left = [name for name in sorted(os.listdir(_NET)) if is_receiver_vlan(name)]
+    except OSError:
+        return []
+    for name in left:
+        subprocess.run(["ip", "link", "delete", name], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    return left
+
+
+def _vlan_port_of(card: str, vlan_id: int) -> str | None:
+    """The port that Linux has already for this VLAN of a card, by any name.
+    A device has one, and Linux allows no second one."""
+    try:
+        with open(_VLAN_CONFIG) as config:
+            for line in config:
+                name, *more = (part.strip() for part in line.split("|"))
+                if more == [str(int(vlan_id)), card]:
+                    return name
+    except OSError:
+        pass        # no VLAN at all
+    return None
+
+
 def _ensure_vlan_rx_visible(rx_iface: str, vlan_id: int) -> str | None:
     """
     For drivers that drop VLAN-tagged frames unless the VLAN is configured, create
@@ -1719,7 +1768,7 @@ def _ensure_vlan_rx_visible(rx_iface: str, vlan_id: int) -> str | None:
     import subprocess, os
     if vlan_id is None:
         return None
-    sub = f"{rx_iface}.{int(vlan_id)}"
+    sub = _vlan_port_of(rx_iface, vlan_id) or f"{rx_iface}.{int(vlan_id)}"
     try:
         # If it already exists, just bring it up.
         # v0.5.265 (audit F5): remember pre-existing subif on first
@@ -1727,7 +1776,13 @@ def _ensure_vlan_rx_visible(rx_iface: str, vlan_id: int) -> str | None:
         rc = subprocess.run(["ip", "link", "show", sub], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         already_existed = rc.returncode == 0
         if not already_existed:
-            subprocess.run(["ip", "link", "add", "link", rx_iface, "name", sub, "type", "vlan", "id", str(int(vlan_id))],
+            made = subprocess.run(["ip", "link", "add", "link", rx_iface, "name", sub, "type", "vlan", "id", str(int(vlan_id))],
+                                  check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if made.returncode:
+                logging.warning(f"[RX] no port for VLAN {vlan_id} of {rx_iface}, so the receiver "
+                                f"looks at {rx_iface} itself: {(made.stderr or '').strip()}")
+                return None
+            subprocess.run(["ip", "link", "set", "dev", sub, "alias", _RECEIVER_ALIAS],
                            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["ip", "link", "set", sub, "up"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         with _VLAN_SUBIF_LOCK:
@@ -1740,7 +1795,7 @@ def _ensure_vlan_rx_visible(rx_iface: str, vlan_id: int) -> str | None:
             # WILL see rc=0 from `ip link show` (because we created
             # it on the first ensure), and that must NOT be
             # interpreted as "operator owns it".
-            if already_existed and _first_sight:
+            if already_existed and _first_sight and not is_receiver_vlan(sub):
                 _VLAN_SUBIF_EXISTING.add(sub)
         logging.debug(f"[VLAN-subif] {sub} refcount={new_count} after ensure (first_sight={_first_sight}, pre-existing={already_existed})")
         return sub
@@ -1982,7 +2037,7 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
     # The window keeps the fields of all protocols, so take those of the one
     # that is sent.
     if kind in ("rocev2", "uec") and not dpdk_hint:
-        sport, dport = None, 4791       # whatever the UDP fields say
+        sport, dport = None, udp_ports.RDMA     # whatever the UDP fields say
     else:
         name, ports_pd = ("tcp", tcp_pd) if l4 == "tcp" else ("udp", udp_pd)
         sport = _pick_int(ports_pd.get(f"{name}_source_port"),
@@ -1993,7 +2048,7 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
                           stream_data.get(f"{name}_dport")) or None
         # For DPDK hint we ensure a narrow tuple
         if dpdk_hint:
-            sport, dport = sport or 1234, dport or 4791
+            sport, dport = sport or udp_ports.SOURCE, dport or udp_ports.DESTINATION
         if ports_pd.get(f"{name}_increment_source_port") or "--src-port-count" in counts:
             sport = None
         if ports_pd.get(f"{name}_increment_destination_port") or "--dst-port-count" in counts:
@@ -2044,6 +2099,18 @@ class _Batch(list, Gen):
                 return
             yield frame
             self.sent += 1
+
+
+def _why_not_sent(error, interface):
+    """In words, for the one who looks at the stream."""
+    number = getattr(error, "errno", None)
+    if number == errno.EMSGSIZE:
+        mtu = pcap.mtu_of(interface)
+        return (f"Frames larger than the MTU of {interface}{f' ({mtu})' if mtu else ''} are not sent. "
+                "Choose smaller frames, or raise its MTU: right-click the port in the server list.")
+    if number in (errno.ENETDOWN, errno.ENODEV, errno.ENXIO):
+        return f"Nothing is sent: {interface} is {'down' if number == errno.ENETDOWN else 'not there'}."
+    return f"{interface} did not take all frames: {error}"
 
 
 # How _dpdk_backend.run_stream() ends when tx_worker could not even begin.
@@ -2223,7 +2290,7 @@ def generate_packets(stream_data, interface, stop_event):
 
     # ---- RX sniffer (if enabled) ----
     # This is the ONLY place where RX sniffer should be started (with proper selector)
-    if flow_tracking_enabled:
+    if flow_tracking_enabled and not getattr(_row.get("numbers"), "is_far", False):
         if is_interface_up(rx_interface):
             # Build a tolerant selector; enable DPDK hints only if TX
             # backend WILL actually be DPDK. v0.5.122: not when only the
@@ -2581,9 +2648,18 @@ def generate_packets(stream_data, interface, stop_event):
         return waited
 
     line = None
+    trouble = ""        # why frames did not go out, as last told
+
+    def _send_failed(kind, error):
+        nonlocal trouble
+        why = _why_not_sent(error, interface)
+        if why != trouble:
+            trouble = why
+            logging.warning(f"[{kind}] send failed for '{stream_name}': {error}. {why}")
+            stream_tracker.set_stream_field(interface, stream_id, "last_error", why)
 
     def _send_batch(to_send):
-        nonlocal sent_numbers, line
+        nonlocal sent_numbers, line, trouble
         if _wait_for_receiver() and (stop_event.is_set() or _duration_expired()):
             return
         to_send = _Batch(to_send, stop_event)
@@ -2605,6 +2681,10 @@ def generate_packets(stream_data, interface, stop_event):
                 sent_numbers += to_send.sent
             stream_tracker.update_tx_by_id(interface, stream_id, count=to_send.sent)
             _count_duration_sent(to_send.sent)
+        # The port is back. Of frames of several sizes the large ones still fail.
+        if trouble and to_send.sent and "MTU" not in trouble:
+            trouble = ""
+            stream_tracker.set_stream_field(interface, stream_id, "last_error", "")
 
     # v0.5.428 (streams bug 6, review follow-up): the Generic and UEC
     # loops schedule the next batch one interval after the previous
@@ -2743,7 +2823,7 @@ def generate_packets(stream_data, interface, stop_event):
 
                 _send_batch(to_send)
             except Exception as e:
-                logging.warning(f"[RoCEv2] send failed: {e}")
+                _send_failed("RoCEv2", e)
 
             if _maybe_stop_on_max():
                 return
@@ -2857,7 +2937,7 @@ def generate_packets(stream_data, interface, stop_event):
 
                 _send_batch(to_send)
             except Exception as e:
-                logging.warning(f"[UEC] send failed: {e}")
+                _send_failed("UEC", e)
 
             if _maybe_stop_on_max():
                 return
@@ -2898,7 +2978,7 @@ def generate_packets(stream_data, interface, stop_event):
                 to_send = _clamp_to_duration(to_send)
                 _send_batch(to_send)
             except Exception as e:
-                logging.warning(f"[ARP] send failed: {e}")
+                _send_failed("ARP", e)
 
             if _maybe_stop_on_max():
                 return
@@ -3000,7 +3080,7 @@ def generate_packets(stream_data, interface, stop_event):
             to_send = _clamp_to_duration(to_send)
             _send_batch(to_send)
         except Exception as e:
-            logging.warning(f"[Generic] send failed: {e}")
+            _send_failed("Generic", e)
 
         if _maybe_stop_on_max():
             return

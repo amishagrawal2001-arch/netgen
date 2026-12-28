@@ -14,6 +14,7 @@ from dpdk_workers import receive, udp_frame  # noqa: E402
 pytestmark = pytest.mark.skipif(not dpdk_workers.COMPILER, reason="no C compiler here")
 FLOWS = [udp_frame(64, src_port=port) for port in range(1000, 1200)]
 LONG = [udp_frame(size) for size in (64, 1518, 1600, 2048, 2049, 9000, 9230)] * 10
+NVIDIA, FAST = dict(driver="mlx5_core"), 131_000_000
 
 
 def configured(run):
@@ -69,6 +70,21 @@ def test_not_when_somebody_else_has_changed_it():
     assert run.log[-1] == "cleanup linux_mtu=1500"
 
 
+@pytest.mark.parametrize("more", ({}, NVIDIA))
+@pytest.mark.parametrize("vlan", (9000, 4000, 1500))
+def test_a_card_and_its_vlans_keep_a_large_mtu(more, vlan):
+    """The stream has short frames only. The MTU went to 1500 meanwhile: other
+    streams could not send, and Linux left the VLANs with that for good."""
+    run = receive(FLOWS, dict(linux_mtu=9000, vlan_mtu=vlan, **more), queues=2, frame_size=64,
+                  rate_pps=FAST).stop(after=0.8)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200 and "again" not in run.err, run.err
+    assert "rx queue size=16384" in run.log
+    back = ["linux sets mtu 9000 of ens1"] + [f"linux sets mtu {vlan} of vlan7"] * (vlan > 1500)
+    at = run.log.index(back[0])
+    assert run.log[at - 1] == "start" and run.log[at:at + len(back)] == back
+    assert run.log[-2:] == [f"vlan mtu={vlan}", "cleanup linux_mtu=9000"]
+
+
 @pytest.mark.parametrize("card, long_ones", (
     (dict(max_mtu=1500), 0), (dict(keeps_mtu=1), 0), (dict(keeps_mtu=1, old_mlx5=1), 0),
     (dict(keeps_mtu=1, linux_mtu=9000), 4), (dict(card="intel", max_mtu=1500), 0),
@@ -102,12 +118,60 @@ def test_a_stop_cleans_up_and_gives_the_last_count(sig):
     assert run.log[-3:] == ["set_mtu 1500", "close", "cleanup linux_mtu=1500"]
 
 
-def test_the_filter_counts_its_own_packets():
-    frames = [udp_frame(64), udp_frame(64, dst_port=5), udp_frame(9000, vlan=7), udp_frame(64, vlan=8)] * 10
-    runs = [receive(frames, vlan=7), receive(frames, dst_port=5)]
-    for run in runs:
-        summary = run.stop(after=0.6).summary
-        assert (summary["rx_pkts"], summary["matched_pkts"]) == (40, 10)
+MIXED = [udp_frame(64), udp_frame(64, dst_port=5), udp_frame(9000, vlan=7), udp_frame(64, vlan=8)] * 10
+
+
+@pytest.mark.parametrize("card", (dict(card="bnxt"), dict(no_isolate=1), dict(no_rules=1)))
+def test_the_filter_counts_its_own_packets(card):
+    for run in [receive(MIXED, card, vlan=7), receive(MIXED, card, dst_port=5)]:
+        summary = run.stop(after=0.9).summary
+        assert (summary["rx_pkts"], summary["matched_pkts"]) == (40, 10), run.err
+        assert "promiscuous" in run.log
+        if "card" not in card:
+            assert "takes all packets of the port\n" in run.err
+        assert run.err.count("starting again with all packets of the port") == ("no_rules" in card)
+        assert run.log[-1] == "cleanup linux_mtu=1500"
+
+
+@pytest.mark.parametrize("queues", (1, 4))
+@pytest.mark.parametrize("options, count, rules", (
+    ({"vlan": 7}, 10, ["priority=2 vlan=7 proto=-1"]),
+    ({"vlan": 7, "l4": "udp"}, 10, ["priority=2 vlan=7 proto=17"]),
+    ({"dst_port": 5}, 10, ["priority=2 vlan=-1 proto=17", "priority=2 vlan=-1 proto=6"]),
+    ({"dst_port": 5, "l4": "udp", "src_ip": "10.0.0.1"}, 10, ["priority=2 vlan=-1 proto=17"]),
+    ({"dst_port": 5, "src_port": 9, "l4": "udp"}, 0, ["priority=1 vlan=-1 proto=17"]),
+    ({"dst_port": 5, "l4": "tcp"}, 0, ["priority=2 vlan=-1 proto=6"]),
+    ({"src_ip": "10.0.0.1", "l4": "udp"}, 40, ["priority=3 vlan=-1 proto=17"]),
+    ({"src_ip": "10.0.0.1", "l4": "icmp"}, 0, ["priority=3 vlan=-1 proto=1"]),
+    ({"dst_ip": "10.0.0.9"}, 0, ["priority=3 vlan=-1 proto=-1"])))
+def test_linux_keeps_the_other_packets_of_a_card_that_it_shares(options, count, rules, queues):
+    """It took all packets of the port. The devices there lost their sessions,
+    and a stream that Scapy counts looked lost."""
+    run = receive(MIXED, queues=queues, **options).stop(after=0.6)
+    assert run.rc == 0 and "takes only its own packets\n" in run.err
+    assert (run.summary["rx_pkts"], run.summary["matched_pkts"]) == (count, count)
+    assert [line[5:] for line in run.log if line.startswith("rule ")] == rules
+    assert f"for linux={40 - count}" in run.log and "promiscuous" not in run.log
+    assert run.log[-1] == "cleanup linux_mtu=1500"
+
+
+def test_a_card_with_fewer_priorities_takes_the_rule_too():
+    run = receive(MIXED, dict(priorities=1), dst_port=5, l4="udp").stop(after=0.6)
+    assert run.summary["matched_pkts"] == 10 and "rule priority=0 vlan=-1 proto=17" in run.log, run.err
+
+
+@pytest.mark.parametrize("card, options", (
+    (dict(no_isolate=1), {"dst_port": 5}), (dict(no_rules=1), {"dst_port": 5}), ({}, {})))
+def test_it_ends_rather_than_cut_the_server_off(card, options):
+    """The server is reached over this card. Nobody could even stop the stream."""
+    run = receive(MIXED, card, only_ours=None, **options).end()
+    assert run.rc == 1 and "failed: this card gives DPDK all packets or none, and Linux needs it" in run.err
+    assert "promiscuous" not in run.log and run.log[-1] == "cleanup linux_mtu=1500"
+
+
+def test_a_card_that_only_dpdk_has_needs_no_rule():
+    run = receive(MIXED, dict(card="bnxt"), only_ours=None, dst_port=5).stop(after=0.6)
+    assert run.summary["matched_pkts"] == 10 and not [line for line in run.log if line.startswith("rule ")]
 
 
 def test_it_says_when_the_port_can_receive():
@@ -132,7 +196,68 @@ def test_a_port_without_a_link_says_so_every_second():
     (9000, None, 2, 70), (1600, 7, 2, 70), (1522, 7, 6, 20), (64, None, 6, 20)))
 def test_long_frames_get_fewer_queues_when_there_is_little_memory(size, vlan, queues, counted):
     """None of them was counted, and the stream had 100 % loss."""
-    run = receive(LONG, dict(memory_mb=300), queues=6, frame_size=size,
+    run = receive(LONG, dict(memory_mb=300, no_isolate=1), queues=6, frame_size=size,
                   **({"vlan": vlan} if vlan else {})).stop(after=1.2)
     assert configured(run)[0].startswith(f"configure rxq={queues} ")
     assert run.summary["rx_pkts"] == counted, run.err
+
+
+@pytest.mark.parametrize("memory_mb, queues, size", (
+    (300, 1, 16384), (300, 2, 16384), (300, 4, 8192), (300, 8, 4096), (1024, 16, 8192)))
+def test_a_stream_of_short_frames_gets_a_queue_that_lasts_longer(memory_mb, queues, size):
+    """Linux now and then holds all cores for half a millisecond. At 8 Mpps the
+    queue was full by then, and RFC 2544 took that for the limit."""
+    run = receive(FLOWS, dict(memory_mb=memory_mb), queues=queues, frame_size=64).stop(after=1.2)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200, run.err
+    assert f"rx queue size={size}" in run.log
+    assert "frames above" not in run.err
+
+
+@pytest.mark.parametrize("card, options", (
+    ({}, {}), ({}, {"frame_size": 9000}), ({}, {"frame_size": 1519}), (dict(linux_mtu=9000), {})))
+def test_the_queue_stays_as_it_is_when_long_frames_may_come(card, options):
+    run = receive(LONG, card, **options).stop(after=0.6)
+    assert "rx queue size=4096" in run.log and run.summary["rx_pkts"] == 70, run.err
+
+
+def test_a_long_queue_is_no_longer_than_the_card_allows():
+    run = receive(FLOWS, dict(card="intel"), frame_size=64).stop(after=0.6)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200, run.err
+    assert [line for line in run.log if line.startswith("rx queue size=")] == ["rx queue size=4096"]
+
+
+SHARED = "mprq_en=1,rxqs_min_mprq=1,mprq_log_stride_num=8,mprq_log_stride_size=8"
+
+
+@pytest.mark.parametrize("card, size, rate, shared", (
+    (NVIDIA, 64, FAST, True), (NVIDIA, 256, FAST, True), (NVIDIA, 257, FAST, False), (NVIDIA, None, FAST, False),
+    (NVIDIA, 128, 90_000_000, False), (NVIDIA, 64, None, False),
+    (dict(driver="bnxt_en"), 64, FAST, False), ({}, 64, FAST, False)))
+def test_small_packets_share_a_buffer_on_nvidia_cards(card, size, rate, shared):
+    """With a buffer for each packet a 400G card took 140 of 230 Mpps. But when
+    they share one the card drops some now and then: at 90 Mpps in each of 14
+    runs, and in none of 14 with a buffer for each."""
+    options = {**({"frame_size": size} if size else {}), **({"rate_pps": rate} if rate else {})}
+    run = receive(FLOWS, card, queues=2, **options).stop(after=0.8)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200, run.err
+    asked = [line.partition(",")[2] for line in run.log if line.startswith("card ")]
+    assert asked == ([SHARED if shared else ""] if card else [])
+    assert "starting again" not in run.err
+
+
+@pytest.mark.parametrize("card, queues, size", (
+    (dict(memory_mb=1070), 16, 8192), (dict(memory_mb=1070), 4, 16384), (dict(memory_mb=600), 16, 4096)))
+def test_shared_buffers_leave_memory_for_the_sender(card, queues, size):
+    run = receive(FLOWS, {**NVIDIA, **card}, queues=queues, frame_size=64, rate_pps=FAST).stop(after=1.5)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200, run.err
+    assert f"rx queue size={size}" in run.log and "starting again" not in run.err
+
+
+@pytest.mark.parametrize("card, queues", (
+    (dict(no_sharing=1), 2), (dict(no_sharing=1, linux_mtu=9000), 2), (dict(memory_mb=200), 8)))
+def test_it_starts_again_when_the_card_can_not_share_them(card, queues):
+    run = receive(FLOWS, {**NVIDIA, **card}, queues=queues, frame_size=64, rate_pps=FAST).stop(after=1.5)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200, run.err
+    assert run.err.count("starting again with a buffer for each packet") == 1
+    assert f"card {dpdk_workers.PCI}" in run.log                # as it was asked for
+    assert run.log[-1] == f"cleanup linux_mtu={card.get('linux_mtu', 1500)}"

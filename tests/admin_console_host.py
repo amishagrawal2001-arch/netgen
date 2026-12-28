@@ -133,6 +133,13 @@ class Host:
         elif text == "ip -o addr show":
             out = "".join(f"2: {card}    inet {addr} brd x scope global\n"
                           for addr, card in self.addresses.items())
+        elif text.startswith("ip link set dev ") and cmd[5] == "mtu":
+            (self.net / cmd[4] / "mtu").write_text(cmd[6] + "\n")
+            out = ""
+        elif text.startswith("ip addr add "):
+            assert (self.net / cmd[5]).is_dir()
+            self.addresses[cmd[3]] = cmd[5]
+            out = ""
         else:
             raise AssertionError(f"unexpected command: {text}")
         return SimpleNamespace(returncode=0, stdout=out, stderr="")

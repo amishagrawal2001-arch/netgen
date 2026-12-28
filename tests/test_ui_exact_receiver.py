@@ -112,6 +112,7 @@ def running(monkeypatch):
 def test_there_is_room_for_the_packets_of_seconds(running, monkeypatch, limit):
     monkeypatch.setattr(Socket, "limit", limit)
     asked = running().socket.asked
+    assert asked.pop(0) == (rx_socket._PACKET_IGNORE_OUTGOING, 1)
     assert asked == ([(rx_socket._SO_RCVBUFFORCE, 8 << 20)]
                      + [(socket.SO_RCVBUF, 8 << 20)] * bool(limit))
 
@@ -148,6 +149,25 @@ def test_libpcap_gets_room_before_it_opens_and_only_for_the_receiver(monkeypatch
     Pcap("of the packet capture")
     assert done == [("mine", 8 << 20), "mine", "of the packet capture"]
     assert opened == [one]
+
+
+def test_libpcap_leaves_out_what_the_server_sends(monkeypatch):
+    """The resets of a device were counted as packets of the TCP stream. With
+    "inbound" in the filter the first 100 packets of each stream were missing."""
+    asked = []
+
+    def set_direction(handle, way):
+        asked.append((handle.value, way))
+        return 0
+    pcap = types.ModuleType("scapy.libs.winpcapy")
+    monkeypatch.setitem(sys.modules, "scapy.libs.winpcapy", pcap)
+    import scapy.libs
+    monkeypatch.setattr(scapy.libs, "winpcapy", pcap, raising=False)
+    handle = ctypes.pointer(ctypes.c_int())
+    assert not rx_socket._only_what_comes_in(handle)        # an old libpcap
+    pcap._lib = types.SimpleNamespace(pcap_setdirection=set_direction)
+    assert rx_socket._only_what_comes_in(handle)
+    assert asked == [(ctypes.addressof(handle.contents), 1)]
 
 
 def test_hundreds_of_receivers_do_not_take_all_memory(running, monkeypatch):

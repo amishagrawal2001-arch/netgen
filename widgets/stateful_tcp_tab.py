@@ -35,7 +35,7 @@ from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetrics
 from PyQt5.QtWidgets import (
     QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
-    QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
+    QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFrame,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
     QPushButton, QRadioButton, QSizePolicy, QSpinBox, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
@@ -52,6 +52,7 @@ from PyQt5.QtWidgets import (
 #     loading, or broken?).
 from utils.table_look import add_line, set_table_look
 from utils.table_sort_state import capture_sort_state, restore_sort_state
+from utils.wide_form import WideForm
 from widgets.l2_emulation_tab import (
     FilterOverlay, StatusLine, _FitScroll, _FitStack,
     _JsonPostWorker as _JsonStartWorker, _WheelScrolls, ask_again,
@@ -216,10 +217,8 @@ class _StatefulTcpConfigDialog(QDialog):
     def __init__(self, parent=None, server: str = ""):
         super().__init__(parent)
         self.setWindowTitle("Start stateful-TCP session")
-        # v0.5.353 (audit ui-cramp): _cli_vrf placeholder is 82 chars
-        # ("optional — Linux VRF / iface (no-op on macOS, falls
-        # back to default routing table)"). At 560px the tail is
-        # clipped. Bump so the longest field fits.
+        # v0.5.353 (audit ui-cramp): at 560px the longest placeholders
+        # were clipped.
         self.setMinimumWidth(760)
         self._payload: Optional[Dict[str, Any]] = None
         self._fitted = 0                # the height that _fit() gave
@@ -270,7 +269,7 @@ class _StatefulTcpConfigDialog(QDialog):
 
         # ── Common settings ──────────────────────────────────────────
         common_box = QGroupBox("Common")
-        common_form = QFormLayout(common_box)
+        common_form = WideForm(common_box)
         common_form.setLabelAlignment(Qt.AlignRight)
 
         self._proto_combo = QComboBox()
@@ -322,7 +321,7 @@ class _StatefulTcpConfigDialog(QDialog):
 
     def _build_client_panel(self) -> QWidget:
         w = QWidget()
-        form = QFormLayout(w)
+        form = WideForm(w)
         form.setLabelAlignment(Qt.AlignRight)
         form.setContentsMargins(0, 4, 0, 4)
 
@@ -342,8 +341,7 @@ class _StatefulTcpConfigDialog(QDialog):
 
         self._cli_vrf = QLineEdit()
         self._cli_vrf.setPlaceholderText(
-            "optional — Linux VRF / iface (no-op on macOS, falls back to "
-            "default routing table)"
+            "optional — that of the source IP when empty"
         )
         form.addRow("VRF:", self._cli_vrf)
 
@@ -398,7 +396,7 @@ class _StatefulTcpConfigDialog(QDialog):
 
     def _build_server_panel(self) -> QWidget:
         w = QWidget()
-        form = QFormLayout(w)
+        form = WideForm(w)
         form.setLabelAlignment(Qt.AlignRight)
         form.setContentsMargins(0, 4, 0, 4)
 
@@ -412,7 +410,7 @@ class _StatefulTcpConfigDialog(QDialog):
         form.addRow("Listen port:", self._srv_listen_port)
 
         self._srv_vrf = QLineEdit()
-        self._srv_vrf.setPlaceholderText("optional — Linux VRF / iface")
+        self._srv_vrf.setPlaceholderText("optional — that of the listen IP when empty")
         form.addRow("VRF:", self._srv_vrf)
 
         self._srv_mode = QComboBox()
@@ -437,7 +435,7 @@ class _StatefulTcpConfigDialog(QDialog):
 
     def _build_tls_group(self) -> QGroupBox:
         box = QGroupBox("TLS")
-        form = QFormLayout(box)
+        form = WideForm(box)
         form.setLabelAlignment(Qt.AlignRight)
 
         # NOTE on visibility: every row hides BOTH its label and its
@@ -468,7 +466,7 @@ class _StatefulTcpConfigDialog(QDialog):
         # Server-side TLS fields ----
         cert_row = QHBoxLayout()
         self._tls_cert = QLineEdit()
-        self._tls_cert.setPlaceholderText("/path/on/the/server/cert.pem  (required for server TLS)")
+        self._tls_cert.setPlaceholderText("/path/on/the/server/cert.pem  (empty: the server makes one)")
         cert_browse = QPushButton("Browse…")
         cert_browse.clicked.connect(
             lambda: self._browse_file(self._tls_cert, "Choose cert PEM")
@@ -481,7 +479,7 @@ class _StatefulTcpConfigDialog(QDialog):
 
         key_row = QHBoxLayout()
         self._tls_key = QLineEdit()
-        self._tls_key.setPlaceholderText("/path/on/the/server/key.pem  (required for server TLS)")
+        self._tls_key.setPlaceholderText("/path/on/the/server/key.pem  (empty: the server makes one)")
         key_browse = QPushButton("Browse…")
         key_browse.clicked.connect(
             lambda: self._browse_file(self._tls_key, "Choose key PEM")
@@ -641,10 +639,11 @@ class _StatefulTcpConfigDialog(QDialog):
             if tls:
                 cert = self._tls_cert.text().strip()
                 key = self._tls_key.text().strip()
-                if not cert or not key:
+                if bool(cert) != bool(key):
                     _reject(
-                        "Server TLS requires both a cert PEM and a key PEM "
-                        "path, as they are on the server."
+                        "Give both the certificate and its key, as they are "
+                        "on the server, or neither: the server then makes a "
+                        "certificate of its own."
                     )
                     return
                 # NOTE: we deliberately do NOT os.path.isfile() the

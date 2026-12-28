@@ -4,7 +4,8 @@ import copy
 import pytest
 
 from utils.stream_ports import (
-    NO_MAC, PAIRS, SAME, first_mac, forget_port_macs, free_name, free_names,
+    NO_MAC, PAIRS, SAME, counted_elsewhere, first_mac, for_server, forget_port_macs,
+    free_name, free_names,
     loss_of, mac_in, macs_of, names_on, partners, port_of, rx_of, same_port,
     stream_key, streams_for_ports)
 
@@ -64,7 +65,7 @@ def test_the_rx_port_of_a_stream():
     assert rx_of({"rx_port": "TG 1 - Port: ens1f0"}, A) == FAR
     assert rx_of({"rx_port": "ens2f0"}, A) == B
     assert [loss_of(A, rx) for rx in (SAME, A, B, FAR)] == [
-        "not measured", "not measured", "measured", "other server"]
+        "not measured", "not measured", "measured", "measured"]
     assert loss_of(A, B, wanted=False) == "not measured"
 
 
@@ -91,12 +92,32 @@ def test_without_an_rx_port_the_destination_is_never_the_sender():
     assert [s["rx_port"] for _, s in streams] == [SAME] * 2
 
 
-def test_loss_is_measured_only_where_a_server_can_count():
+def test_loss_is_measured_also_from_another_server():
     streams = made([A, FAR], B)
     for key in ("top", "protocol_selection"):
         assert [(s if key == "top" else s[key])["flow_tracking_enabled"]
-                for _, s in streams] == [True, False]
+                for _, s in streams] == [True, True]
     assert [s["rx_port"] for _, s in streams] == ["TG 0 - Port: ens2f0"] * 2
+
+
+def test_the_server_that_sends_gets_told_who_counts():
+    """An older server leaves out what it doesn't know. It must not look for
+    the port of another server on itself: all would be lost."""
+    (_, near), = made([A], B)
+    (_, far), = made([A], FAR)
+    there = {"url": "http://192.0.2.2:5050", "ticket": "t", "interface": "ens1f0"}
+    assert for_server(near, A, there) is near
+    sent = for_server(far, A, there)
+    assert sent["rx_elsewhere"] == there
+    assert "rx_elsewhere" not in for_server(far, A)
+    assert sent["rx_port"] == SAME
+    assert not sent["flow_tracking_enabled"] and not sent["protocol_selection"]["flow_tracking_enabled"]
+    assert far["flow_tracking_enabled"] and far["rx_port"] == "TG 1 - Port: ens1f0", "as the user chose it"
+    for more in ({"flow_tracking_enabled": False, "protocol_selection": {}}, {"engine": "rdma"},
+                 {"pcap_stream": {"pcap_enabled": True, "pcap_file_path": "/a.pcap"}}):
+        assert counted_elsewhere(dict(far, **more), A) is None
+        assert "rx_elsewhere" not in for_server(dict(far, **more), A, there)
+    assert counted_elsewhere(far, A) == FAR and counted_elsewhere(near, A) is None
 
 
 def test_the_second_of_a_pair_sends_the_way_back():

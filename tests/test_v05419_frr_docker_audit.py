@@ -117,10 +117,6 @@ def test_gg2_configure_bgp_uses_the_helper():
 # ─── GG3: shell-injection-prone verify block gone ───
 
 
-def test_gg3_marker_present():
-    assert "v0.5.419 (audit stream-GG3)" in _read("utils/frr_docker.py")
-
-
 def test_gg3_verify_grep_block_deleted():
     """The pre-fix block had `grep -q '{loopback_ipv4}/32'` inside
     `bash -c` with f-string interpolation of unvalidated input. The

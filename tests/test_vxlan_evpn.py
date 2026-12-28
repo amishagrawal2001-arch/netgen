@@ -651,10 +651,10 @@ def test_the_mac_tells_whose_the_bridge_is(host, monkeypatch):
     """It has it from the start: one that was left without it, when an Apply
     was interrupted, was the server's from then on."""
     make(host, PLAIN, **host.where)
-    assert f"ip link add name br5000 address {vxlan._bridge_mac(5000)} type bridge" in ran(host)
+    assert f"ip link add name br5000 address {vxlan._bridge_mac(5000, 'c')} type bridge" in ran(host)
     monkeypatch.setattr(vxlan.subprocess, "run", lambda *_a, **_k: SimpleNamespace(
         stdout="7: br5000: <UP> mtu 1450\n    link/ether aa:bb:00:13:88:01 brd ff:ff:ff:ff:ff:ff\n"))
-    assert vxlan._mac_of("br5000") == vxlan._bridge_mac(5000) == OURS_MAC
+    assert vxlan._mac_of("br5000") == OURS_MAC and vxlan._bridge_mac(5000, "c").startswith("aa:bb:")
 
 
 @pytest.mark.parametrize("state", ["exited", None])
@@ -696,7 +696,7 @@ def test_a_vlan_that_an_older_version_took_gets_free(host, mac, address, given_b
         vxlan.tear_down_vxlan_interface("d1", TUNNEL, **host.where)
     else:
         make(host, TUNNEL, **host.where)
-        assert f"ip link set svi5000 addr {SVI_MAC}" in ran(host)
+        assert f"ip link set svi5000 addr {vxlan._bridge_mac(5000, 'c', 100)}" in ran(host)
     assert ("ip addr del 10.0.19.136/24 dev vlan100" in ran(host)) is given_back
     said = [line for lines in host.vtysh for line in lines]
     assert ("interface vlan100" in said) is given_back
@@ -1186,4 +1186,4 @@ def test_the_client_does_not_offer_the_svi_as_a_port(host, monkeypatch):
     monkeypatch.setattr(psutil, "net_if_addrs", dict)
     r = host.client.get("/api/interfaces", headers={"Authorization": f"Bearer {OPERATOR}"})
     names = {card["name"] for card in json.loads(r.data)}
-    assert "ens2f0" in names and not names & {"svi5000", "br5000", "vlan30"}
+    assert names == {"ens2f0", "br5000", "vx5000-35f9e0"}       # the tunnel is one, as before

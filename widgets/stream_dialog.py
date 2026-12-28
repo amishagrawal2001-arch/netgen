@@ -1,5 +1,6 @@
 # stream_dialog.py
 import copy
+import html
 import logging
 import os
 import uuid
@@ -27,6 +28,7 @@ from utils.stream_input import (
     validate_ipv4, validate_ipv6, validate_host,
     validate_frame_sizes, validate_hex_number, validate_labels,
 )
+from utils import udp_ports
 from utils.dpdk_tx_worker import dpdk_compatibility_check, dpdk_leaves_out
 from utils.rdma_stream_engine import PERFTEST_PORT, peer_command, split_peer
 from utils.pcap import as_recorded, settings_of, why_no_file
@@ -41,7 +43,7 @@ from utils.stream_ports import (
 from widgets.add_device_dialog import AddDeviceDialog
 from widgets.count_and_step import CountAndStep
 from widgets.l2_emulation_tab import StatusLine
-from widgets.port_picker import HINT_STYLE, NOT_COUNTED, PortBox, PortField, Ports
+from widgets.port_picker import HINT_STYLE, PortBox, PortField, Ports
 from widgets.scroll_body import in_scroll_area
 
 MOST_IN_A_ROW = 65536       # addresses, ports or queue pairs of one stream that counts
@@ -279,8 +281,9 @@ worker floods uncapped) but the achievable flood is bounded by
 nowhere near line rate. Surprising and wrong.</p>
 
 <p><b>What the launcher does at start-up</b>, only when
-the <i>Rate</i> is <b>Line Rate</b> AND <i>TX cores</i> is <b>Automatic</b>
-(the stream has no <code>dpdk_tx_cores</code>):</p>
+<i>TX cores</i> is <b>Automatic</b> (the stream has no
+<code>dpdk_tx_cores</code>). At another rate than <b>Line Rate</b> it counts
+with that rate and adds half of it, because a core sends less on some cards:</p>
 
 <ol>
   <li>Read <code>/sys/class/net/&lt;iface&gt;/speed</code>
@@ -298,8 +301,6 @@ the <i>Rate</i> is <b>Line Rate</b> AND <i>TX cores</i> is <b>Automatic</b>
   </li>
   <li>Round the result up to the next supported step
       (<code>1 / 2 / 4 / 8 / 12 / 16</code>; cap at 16).</li>
-  <li>Use the result <i>only if it's higher</i> than what's already configured
-      — auto-pick never decreases your value.</li>
 </ol>
 
 <p><b>Auto-pick by frame size on a 400G link</b>:</p>
@@ -1132,8 +1133,8 @@ where noted; sensible defaults are applied):</p>
       <td><span class="dpdk">DPDK only.</span> Use <code>tx_worker</code> backend.
           Requires <code>L4 == "UDP"</code>.</td></tr>
   <tr><td class="dpdk"><code>dpdk_tx_cores</code></td><td>int</td>
-      <td><span class="dpdk">DPDK only.</span> 1–16. Default 1. With Line Rate
-          + default 1, the launcher auto-bumps based on link speed.</td></tr>
+      <td><span class="dpdk">DPDK only.</span> 1–32. Without it,
+          the server uses as many as the rate needs, up to 16.</td></tr>
   <tr><td class="dpdk"><code>enable_timestamps</code></td><td>bool</td>
       <td><span class="dpdk">DPDK + UDP only.</span> Embeds a 16-byte NLAT
           header at the start of each UDP payload for one-way latency
@@ -1253,7 +1254,7 @@ For ICMP / TCP, leave DPDK off.
           "ipv4": { "ipv4_source": "10.0.0.1",
                     "ipv4_destination": "10.0.0.2" },
           "udp":  { "udp_source_port": "1234",
-                    "udp_destination_port": "4791" }
+                    "udp_destination_port": "5001" }
         }
       }]
     }
@@ -1359,7 +1360,7 @@ the right number of TX queues (12 for 400G@1500B). To pin manually, add
           "ipv4": { "ipv4_source": "10.0.0.1",
                     "ipv4_destination": "10.0.0.2" },
           "udp":  { "udp_source_port": "1234",
-                    "udp_destination_port": "4791" }
+                    "udp_destination_port": "5001" }
         }
       }]
     }
@@ -1715,7 +1716,7 @@ min/avg/p50/p99/max latency over a rolling sample window.</p>
 <pre>{
   "ok": true,
   "iface": "enp181s0f1np1",
-  "udp_port": 4791,
+  "udp_port": 5001,
   "samples_seen": 1502341,
   "samples_decoded": 1502340,
   "samples_skipped": 1,
@@ -1732,7 +1733,7 @@ min/avg/p50/p99/max latency over a rolling sample window.</p>
   <tr><td><code>iface</code></td>
       <td>Required. The RX-side interface to sniff.</td></tr>
   <tr><td><code>udp_port</code></td>
-      <td>Optional. UDP destination port to filter. Default 4791.</td></tr>
+      <td>Optional. UDP destination port to filter. Default 5001.</td></tr>
 </table>
 
 <p>The sampler is started lazily on first query for an iface. It ends when
@@ -3236,16 +3237,12 @@ populates real iface MACs on open. No clicks required for the
 common path. Real saved MACs from older streams are not
 overwritten — per-field gate.</p>
 
-<h3>Smart rx_engine default <span class="ver new">0.5.114</span></h3>
-<p>New endpoint
-<code>GET /api/interfaces/&lt;iface&gt;/rx_engine_advice</code>
-detects bifurcated Mellanox kernel-bound NICs (mlx5_core driver
-+ infiniband devnode present) and recommends <code>scapy</code> for
-RX. The dialog defaults the rx_engine combo to whatever the
-server recommends; an override surfaces a warning chip with the
-reason. Red chip explicitly when overriding the bifurcated-
-Mellanox recommendation — that's the override that costs hours
-when missed.
+<h3>What counts a DPDK stream <span class="ver new">0.5.432</span></h3>
+<p>On a card of NVIDIA, DPDK counts what DPDK sends, up to the speed of
+the card. It takes only the packets of the stream: the devices on that
+port, their protocols and the streams that Scapy counts there go on.
+Where the server recommends Scapy, a yellow line says why when you
+choose DPDK. For the latency choose Scapy.
 <span class="where">Where: stream dialog → Engine tab.</span></p>
 
 <h3>RX-engine telemetry + edit-save fix <span class="ver new">0.5.110</span>
@@ -5979,10 +5976,8 @@ class AddStreamDialog(QDialog):
             "DPDK: up to the speed of a fast card. The server needs rx_worker.")
         self._engine_hint = self._hint()
         grid.addWidget(self._engine_hint, 1, 1, 1, 4)
-        # v0.5.114: warning chip rendered when rx_engine override
-        # contradicts the server's recommended value. Filled in
-        # by _refresh_rx_engine_advice() — populated lazily on
-        # first rx_engine combo change or on dialog open.
+        # v0.5.114: a yellow line when DPDK shall count where the
+        # server recommends Scapy, see _refresh_rx_engine_advice().
         self._rx_engine_advice_label = QLabel("")
         self._rx_engine_advice_label.setTextFormat(Qt.RichText)
         self._rx_engine_advice_label.setWordWrap(True)
@@ -6049,15 +6044,16 @@ class AddStreamDialog(QDialog):
         # TX Cores (multi-queue inside one tx_worker process)
         self.dpdk_tx_cores_combo = QComboBox()
         self.dpdk_tx_cores_combo.addItem("Automatic")
-        for n in (1, 2, 4, 8, 12, 16):
+        for n in (1, 2, 4, 8, 12, 16, 24, 32):
             self.dpdk_tx_cores_combo.addItem(str(n), n)
         tip = ("How many CPU cores send this stream, each with a queue of its own on the card.\n"
-               "Automatic: at Line Rate as many as the port needs, up to 16, and 1 at other rates.\n\n"
+               "Automatic: as many as the rate needs, up to 16.\n\n"
                "Measured on a Mellanox CX-7 (100G):\n"
                "  • 1 core: 4.5 Mpps (64 bytes) or 49 Gbps (1500 bytes)\n"
                "  • 2 cores: 9.1 Mpps or 100 Gbps\n"
                "  • 4 cores: 18 Mpps or 200 Gbps\n"
-               "  • 8 cores: 36 Mpps or 385 Gbps")
+               "  • 8 cores: 36 Mpps or 385 Gbps\n"
+               "At 400G with 64 bytes: 16 cores 232 Mpps, 24 cores 252, and more cores add nothing.")
         self.dpdk_tx_cores_combo.setToolTip(tip)
         self.dpdk_tx_cores_recommend_btn = QPushButton("Recommend")
         self.dpdk_tx_cores_recommend_btn.setToolTip(
@@ -6085,7 +6081,7 @@ class AddStreamDialog(QDialog):
             "(minimum, average, p50, p99 and maximum). One server must send and receive: the\n"
             "clocks of two servers can't be compared.\n"
             "Needs frames of at least 60 bytes.")
-        self.enable_timestamps_checkbox.toggled.connect(self._refresh_latency_hint)
+        self.enable_timestamps_checkbox.toggled.connect(self._refresh_rx_engine_advice)
         grid.addWidget(self.enable_timestamps_checkbox, 2, 1, 1, 4)
         self._latency_hint = self._hint()
         self._latency_hint.setText(
@@ -6315,8 +6311,11 @@ class AddStreamDialog(QDialog):
                                + " Without a flag, SYN is sent." * (not tcp["tcp_flags"]))
         source, destination = (str(udp[f"udp_{end}_port"]).strip().lstrip("0")
                                for end in ("source", "destination"))
-        self._udp_hint.setText("" if source and destination else
-                               f"0: DPDK sends {source or 1234} > {destination or 4791}.")
+        self._udp_hint.setText(" ".join(filter(None, (
+            "" if source and destination else
+            f"0: DPDK sends {source or udp_ports.SOURCE} > {destination or udp_ports.DESTINATION}.",
+            destination == str(udp_ports.RDMA) and
+            f"An RX card with RDMA keeps packets to port {destination} to itself: they would look lost."))))
 
     def _rate(self):
         """(rate type, its value, frame size), None for a value that is wrong.
@@ -6609,8 +6608,10 @@ class AddStreamDialog(QDialog):
         for buttons in self._choices.values():
             next(iter(buttons.values())).setChecked(True)
         for button, tip in (
-                (self.l4_rocev2, "RDMA over Ethernet, in UDP to port 4791."),
-                (self.l4_uec, "Ultra Ethernet, in UDP to port 4791."),
+                (self.l4_rocev2, "RDMA over Ethernet, in UDP to port 4791. An RX card with RDMA keeps\n"
+                                 "these packets to itself, so their loss can't be measured there."),
+                (self.l4_uec, "Ultra Ethernet, in UDP to port 4791. An RX card with RDMA keeps\n"
+                              "these packets to itself, so their loss can't be measured there."),
                 (self.payload_none, "The bytes after the headers are 00."),
                 (self.payload_pattern, "Repeated to the frame size. With Measure loss the first bytes "
                                        "carry the mark.")):
@@ -6834,15 +6835,12 @@ class AddStreamDialog(QDialog):
                                  taken, self._mac_of)
 
     def _fill_rx_ports(self, current):
-        """All ports but those that send: the sending servers first, then the
-        others, where nothing is counted."""
+        """All ports but those that send: those of the sending servers first."""
         ports, home = self.chosen_ports(), {split_port(one)[0] for one in self.chosen_ports()}
         servers = []
         for tg, name, its_ports in sorted(self._ports.servers, key=lambda one: one[0] not in home):
-            far = [NOT_COUNTED] if home and tg not in home else []
             servers.append((tg, name, [
-                (port, ", ".join(filter(None, [state] + far)), icon)
-                for port, state, icon in its_ports
+                (port, state, icon) for port, state, icon in its_ports
                 if port != "lo" and f"TG {tg} - {port}" not in ports]))
         several = len(ports) > 1 and not self.editing
         if current == PAIRS and not several:
@@ -6905,8 +6903,6 @@ class AddStreamDialog(QDialog):
             return why_no_loss("", "", {"pcap_stream": {"pcap_enabled": True}})
         if len(ports) != 1:
             return ""
-        if loss_of(ports[0], rx) == "other server":
-            return "A server counts only on its own ports."
         to_it = is_of_ports(self._collect_mac_pd(), "destination", [rx], self._mac_of)
         return (f"Sent to the MAC of {split_port(rx)[1]}. Through a router, type the router's MAC."
                 if to_it and self._mac_of(rx) else "")
@@ -9027,42 +9023,29 @@ class AddStreamDialog(QDialog):
             advice = self._fetch_rx_engine_advice(port, on_ready=self._refresh_rx_engine_advice)
         recommended = (advice or {}).get("recommended")
         if not self._rx_engine_chosen:
-            current = "dpdk" if sends and recommended == "dpdk" else "scapy"
+            # The latency is read from packets that Linux gets.
+            current = "dpdk" if sends and recommended == "dpdk" and not \
+                self.enable_timestamps_checkbox.isChecked() else "scapy"
             quiet = self.rx_engine_combo.blockSignals(True)
             self.rx_engine_combo.setCurrentIndex(self.rx_engine_combo.findData(current))
             self.rx_engine_combo.blockSignals(quiet)
         self._refresh_latency_hint()
-        if recommended in (None, current):
+        # Scapy works everywhere. Who chooses it needs no advice.
+        if current != "dpdk" or recommended in (None, "dpdk"):
             self._rx_engine_advice_label.hide()
             return
-        # Operator overrode the recommendation. Show why the
-        # server thinks the other engine is right.
         reason = advice.get("reason") or ""
-        if advice.get("bifurcated_mellanox") and current == "dpdk":
-            # The big warning — operator picked the broken combo.
-            self._rx_engine_advice_label.setText(
-                "<b>RX engine override on Mellanox bifurcated NIC.</b> "
-                "rx_worker grabs the chip queue via DPDK PMD and "
-                "leaves the kernel blind, often dropping all RX "
-                "counters to 0. Use <b>Scapy</b> on this NIC until "
-                "rte_flow rules land in rx_worker."
-            )
-            self._rx_engine_advice_label.setStyleSheet(
-                "QLabel { background: #fee2e2; border: 1px solid "
-                "#ef4444; border-radius: 4px; padding: 4px 8px; "
-                "color: #991b1b; font-size: 11px; }"
-            )
-        else:
-            # Generic mismatch — yellow chip.
-            self._rx_engine_advice_label.setText(
-                f"Server recommends <b>{recommended}</b> for this "
-                f"interface. {reason}"
-            )
-            self._rx_engine_advice_label.setStyleSheet(
-                "QLabel { background: #fef3c7; border: 1px solid "
-                "#f59e0b; border-radius: 4px; padding: 4px 8px; "
-                "color: #92400e; font-size: 11px; }"
-            )
+        if "rte_flow" in reason:
+            # A server of before 0.5.432 said that DPDK does not count there.
+            reason = ("DPDK counts on this card, but while it does, the devices on this port "
+                      "and Scapy get no packets. A newer netgen on that server leaves them theirs.")
+        self._rx_engine_advice_label.setText(
+            f"The server recommends <b>Scapy</b> for this port. {html.escape(reason)}")
+        self._rx_engine_advice_label.setStyleSheet(
+            "QLabel { background: #fef3c7; border: 1px solid "
+            "#f59e0b; border-radius: 4px; padding: 4px 8px; "
+            "color: #92400e; font-size: 11px; }"
+        )
         self._rx_engine_advice_label.show()
 
     def _refresh_mac_mismatch_warning(self):

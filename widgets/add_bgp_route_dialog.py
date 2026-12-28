@@ -4,7 +4,7 @@ import logging
 import requests
 from urllib.parse import quote
 
-from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
+from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
                              QLineEdit, QSpinBox, QGroupBox, QPushButton,
                              QDialogButtonBox, QTableWidget, QTableWidgetItem,
                              QMessageBox, QHeaderView, QLabel, QCheckBox, QListWidget,
@@ -12,9 +12,27 @@ from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 
 from utils.devices_tab_background import in_background, tell
+from utils.route_pool_networks import networks_of_pool
 from utils.server_errors import request_error_reason, response_reason
+from utils.wide_form import WideForm
 
 logger = logging.getLogger(__name__)
+
+
+def pools_of_server(url):
+    """The route pools that a server has, as this client keeps them."""
+    response = requests.get(f"{url}/api/bgp/pools", timeout=10)
+    if response.status_code != 200:
+        raise ValueError(response_reason(response))
+    return [{
+        'name': pool.get('name', ''),
+        'subnet': pool.get('subnet', ''),
+        'address_family': pool.get('address_family', 'ipv4'),
+        'count': pool.get('count', 0),
+        'first_host': pool.get('first_host', ''),
+        'last_host': pool.get('last_host', ''),
+        'increment_type': pool.get('increment_type') or 'host'
+    } for pool in response.json().get('pools', [])]
 
 
 class DatabaseSaveWorker(QThread):
@@ -122,6 +140,7 @@ class ManageRoutePoolsDialog(QDialog):
         self.server_url = server_url or "http://localhost:5051"
         self.save_worker = None
         self._closed = False
+        self._deleted = False       # a pool, in this window
         self.finished.connect(lambda _result: setattr(self, "_closed", True))
         
         # Main layout
@@ -136,7 +155,7 @@ class ManageRoutePoolsDialog(QDialog):
         
         # Input form group
         input_group = QGroupBox("Create New Route Pool")
-        input_layout = QFormLayout(input_group)
+        input_layout = WideForm(input_group)
         
         # Pool name
         self.pool_name_input = QLineEdit()
@@ -166,7 +185,7 @@ class ManageRoutePoolsDialog(QDialog):
         increment_layout.addWidget(self.host_increment_checkbox)
         
         self.network_increment_checkbox = QCheckBox("Increment Network Addresses")
-        self.network_increment_checkbox.setToolTip("Generate multiple subnets by incrementing network addresses based on route count")
+        self.network_increment_checkbox.setToolTip("This network and those right after it: 198.51.100.0/28, 198.51.100.16/28, …")
         self.network_increment_checkbox.setChecked(True)  # Default to network increment
         self.network_increment_checkbox.toggled.connect(self.on_network_increment_toggled)
         increment_layout.addWidget(self.network_increment_checkbox)
@@ -596,6 +615,7 @@ class ManageRoutePoolsDialog(QDialog):
             # In place: the main window can have the same list
             gone = [name for (_, name), problem in zip(pools, answers) if not problem]
             self.route_pools[:] = [pool for pool in self.route_pools if pool["name"] not in gone]
+            self._deleted = self._deleted or bool(gone)
 
         def answered(answers, _error):
             forget(answers)
@@ -659,36 +679,19 @@ class ManageRoutePoolsDialog(QDialog):
     
     def load_pools_from_database(self):
         """Fetch the pools that the server has."""
-        url = f"{self.server_url}/api/bgp/pools"
-
-        def ask():
-            response = requests.get(url, timeout=10)
-            if response.status_code != 200:
-                raise ValueError(response_reason(response))
-            return response.json().get('pools', [])
-
-        def answered(pools_data, error):
+        def answered(pools, error):
             self._asking("")
             if error is not None:
                 self.state_label.setText(
                     f"The route pools could not be fetched: {request_error_reason(error)}. "
                     "Close this window and open it again to try once more.")
                 return
-            # Convert database format to dialog format
-            self.route_pools[:] = [{
-                'name': pool.get('name', ''),
-                'subnet': pool.get('subnet', ''),
-                'address_family': pool.get('address_family', 'ipv4'),
-                'count': pool.get('count', 0),
-                'first_host': pool.get('first_host', ''),
-                'last_host': pool.get('last_host', ''),
-                'increment_type': pool.get('increment_type') or 'host'
-            } for pool in pools_data]
+            self.route_pools[:] = pools
             self.populate_pools_table()
             logger.info(f"Loaded {len(self.route_pools)} pools from database")
 
         self._asking("Fetching the route pools from the server…")
-        in_background(self, ask, answered)
+        in_background(self, lambda: pools_of_server(self.server_url), answered)
     
     def save_both_local_and_database(self):
         """Save route pools both locally and to database."""
@@ -701,7 +704,10 @@ class ManageRoutePoolsDialog(QDialog):
                 return
         
         if not self.route_pools:
-            QMessageBox.information(self, "No Pools", "No route pools to save.")
+            if self._deleted:       # the server did that already
+                self.accept()
+            else:
+                QMessageBox.information(self, "No Pools", "No route pools to save.")
             return
         
         # Create progress dialog
@@ -805,61 +811,8 @@ class ManageRoutePoolsDialog(QDialog):
                 last_host = generated_routes[-1].split('/')[0] if generated_routes else ""
                 
             elif self.network_increment_checkbox.isChecked():
-                # Network increment: Generate multiple subnets based on route count
-                base_addr = base_network.network_address
-                prefix_len = base_network.prefixlen
-                
-                for i in range(route_count):
-                    if address_family == "ipv4":
-                        # For IPv4, increment by step_size in the appropriate octet
-                        if prefix_len <= 24:  # /24 or larger network
-                            # Increment the third octet
-                            addr_parts = str(base_addr).split('.')
-                            third_octet = int(addr_parts[2]) + (i * step_size)
-                            if third_octet > 255:
-                                break
-                            addr_parts[2] = str(third_octet)
-                            new_addr = ipaddress.IPv4Address('.'.join(addr_parts))
-                        else:
-                            # For smaller networks, increment the second octet
-                            addr_parts = str(base_addr).split('.')
-                            second_octet = int(addr_parts[1]) + (i * step_size)
-                            if second_octet > 255:
-                                break
-                            addr_parts[1] = str(second_octet)
-                            new_addr = ipaddress.IPv4Address('.'.join(addr_parts))
-                    else:
-                        # For IPv6, increment the network portion correctly
-                        # Use a more direct approach for network increment
-                        if prefix_len <= 64:
-                            # For /64 and larger networks, increment by 2^64 (one /64 subnet)
-                            # This will increment the network portion correctly
-                            subnet_size = 2 ** 64
-                            new_addr = base_addr + (i * step_size * subnet_size)
-                        elif prefix_len <= 80:
-                            # For /80, increment by 2^48 (one /80 subnet)
-                            subnet_size = 2 ** 48
-                            new_addr = base_addr + (i * step_size * subnet_size)
-                        elif prefix_len <= 120:
-                            # For /120, increment by 2^8 (256 addresses)
-                            subnet_size = 2 ** 8
-                            new_addr = base_addr + (i * step_size * subnet_size)
-                        else:
-                            # For very small networks, use minimal increment
-                            new_addr = base_addr + (i * step_size)
-                        
-                        # Check if we're still within a reasonable range
-                        if prefix_len <= 64:
-                            # For /64 and larger, limit to reasonable number of routes
-                            if i >= route_count:  # Stop when we've generated the requested number
-                                break
-                        else:
-                            # For smaller networks, check against broadcast address
-                            if new_addr >= base_network.broadcast_address:
-                                break
-                    
-                    route = f"{new_addr}/{prefix_len}"
-                    generated_routes.append(route)
+                # Network increment: this network and those right after it
+                generated_routes = networks_of_pool(base_network, route_count)
                 
                 # Update route count to actual generated routes
                 actual_count = len(generated_routes)

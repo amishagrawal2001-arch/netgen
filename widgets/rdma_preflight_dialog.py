@@ -68,6 +68,15 @@ _HEADERS = ("Endpoint", "HCA", "Iface", "Port state", "Test CIDR", "Notes",
 _CIDR, _NOTE = _HEADERS.index("Test CIDR"), _HEADERS.index("Notes")
 
 
+# What RoCE v2 can need for its headers, as Linux counts them.
+ROCE_4096_MTU = 4096 + 96
+
+
+def roce_mtu(mtu: int) -> int:
+    """The bytes that one RDMA packet carries on a card with this MTU."""
+    return next((size for size in (4096, 2048, 1024, 512) if size + 96 <= mtu), 256)
+
+
 class RdmaPreflightDialog(Tinted):
     """Checks the cards of a test and can give them test addresses.
 
@@ -351,15 +360,40 @@ class RdmaPreflightDialog(Tinted):
                                  "Such a pair can fail. Give both cards Test CIDRs of one "
                                  "network, or test the pair alone."))
         said += [("warn", text) for text in self._gid_problems()]
+        said += [("warn", text) for text in self._different_mtus()]
         if not said:
             said.append(("good", "<b>Pre-flight OK.</b> The ports are active, each side has "
                                  "an address and a RoCE v2 GID, and perftest is installed. "
                                  "perftest should start cleanly."))
+        said += [("good", text) for text in self._small_mtus()]
         if len(self._probes) < len(self._endpoints) and any(
                 len(self._rows_of(card)) > 1 for card in self._probes):
             said.append(("good", "The same card is used for both ends: this measures the "
                                  "card, not the cable."))
         return said
+
+    def _different_mtus(self) -> List[str]:
+        """Pairs where one card sends what the other one may not take."""
+        said = []
+        for pair in self._pairs:
+            one, other = (self._probes.get(card) or {} for card in pair)
+            if one.get("mtu") and other.get("mtu") and one["mtu"] != other["mtu"] \
+                    and not self._is_infiniband(one):
+                said.append(f"<b>Different MTU:</b> {escape(pair[0][1])} has {one['mtu']}, "
+                            f"{escape(pair[1][1])} has {other['mtu']}. The larger packets of "
+                            "one side can get lost. Set the same MTU on both.")
+        return list(dict.fromkeys(said))
+
+    def _small_mtus(self) -> List[str]:
+        """The largest RDMA packets need a larger MTU than the usual 1500."""
+        cards: Dict[int, List[str]] = {}
+        for card, probe in self._probes.items():
+            if 0 < (probe.get("mtu") or 0) < ROCE_4096_MTU and not self._is_infiniband(probe):
+                cards.setdefault(probe["mtu"], []).append(card[1])
+        return [f"The MTU of {escape(', '.join(dict.fromkeys(names)))} is {mtu}: one RDMA packet "
+                f"carries {roce_mtu(mtu)} B there, and 4096 B with an MTU of 9000. For the full "
+                "rate of a fast card set 9000 on both cards and on the switch ports."
+                for mtu, names in cards.items()]
 
     @staticmethod
     def _is_infiniband(probe: Dict[str, Any]) -> bool:

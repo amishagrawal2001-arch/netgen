@@ -29,7 +29,6 @@ import ipaddress
 import json
 import logging
 import math
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
@@ -49,6 +48,7 @@ from PyQt5.QtWidgets import (
     QTextEdit, QScrollArea,
 )
 
+from utils.local_time import local_time
 from widgets.l2_emulation_tab import (
     StatusLine, chosen_server, fetch_problem, no_server_text, server_name,
 )
@@ -256,17 +256,6 @@ def _address(text: Any) -> str:
         return str(ipaddress.ip_address(text))
     except ValueError:
         return text
-
-
-def _local_time(text: Any) -> str:
-    """The server writes UTC; the user reads the time of his computer."""
-    try:
-        at = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
-    except ValueError:
-        return str(text or "")
-    if at.tzinfo is None:
-        at = at.replace(tzinfo=timezone.utc)
-    return at.astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _is_state_up(value: Any) -> bool:
@@ -847,7 +836,7 @@ class _PropertyPanel(QWidget):
                 return
             lines = []
             for r in rows[:10]:
-                ts = _local_time(r.get("timestamp"))
+                ts = local_time(r.get("timestamp"))
                 proto = (r.get("protocol") or "").upper()
                 state = r.get("state") or ""
                 lines.append(

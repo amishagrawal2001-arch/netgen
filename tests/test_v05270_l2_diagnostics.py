@@ -35,7 +35,7 @@ def test_lacp_panel_uses_vbox_wrapper_for_banner():
     body = DLG[idx:end]
     assert "_outer = QVBoxLayout(w)" in body
     assert "_form_holder = QWidget()" in body
-    assert "f = QFormLayout(_form_holder)" in body
+    assert "f = WideForm(_form_holder)" in body
 
 
 # --- L2-D2: IGMP snooping-behavior banner -----------------------
@@ -96,7 +96,7 @@ def test_bfd_last_error_seeded_before_return():
     assert "_arp_fail_diag: Optional[str] = None" in body
     # The seed happens inside `if _arp_fail_diag:` after
     # _register_and_start (so the counters object exists).
-    seed_idx = body.find("if _arp_fail_diag:")
+    seed_idx = body.find("if _arp_fail_diag:", body.find("_register_and_start(sess"))
     register_idx = body.find("_register_and_start(sess, _factory")
     return_idx = body.rfind("return sid")
     assert 0 < register_idx < seed_idx < return_idx, (

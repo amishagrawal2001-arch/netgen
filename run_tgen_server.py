@@ -25,9 +25,14 @@ from collections import Counter, defaultdict
 import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
 from multithreaded_traffic_gen import (
-    _build_rx_selector_for_stream, generate_packets, on_stream_stopped,
+    _vlan_port_of,
+    is_receiver_vlan,
+    StreamTracker, _build_rx_selector_for_stream, generate_packets, on_stream_stopped,
     start_rx_counter, stream_tracker)
+from utils import udp_ports
+from utils.at_once import compare, or_the_last
 from utils.device_manager import DeviceManager
+from utils.generic import mean_frame_size
 from utils.helpers import increment_ip, increment_ipv6, increment_mac, is_interface_up
 from utils.device_database import DeviceDatabase
 from utils.stream_database import StreamDatabase
@@ -36,7 +41,7 @@ from utils.arp_monitor import ARPStatusMonitor
 from utils.dhcp import _iface_parent, ensure_dhcp_services, stop_dhcp_services
 from utils.dpdk_bind_safety import DPDK_DRIVERS, script_errors
 from utils import container_exec, docker_outage, vxlan as vxlan_utils
-from utils import admin_status
+from utils import admin_status, card_mac, host_state
 from utils import host_packages as _host_packages
 from utils import systemd_scope as _systemd_scope
 from utils import hugepages as _hugepages
@@ -196,6 +201,10 @@ def _collect_used_lcores() -> set[int]:
 
 _PHY_CTRS_CACHE: dict[str, tuple[float, dict[str, int]]] = {}
 _PHY_CTRS_TTL_S = 0.5
+_IONIC_PHY_CTRS = {
+    "frames_rx_ok": "rx_packets_phy", "frames_tx_ok": "tx_packets_phy",
+    "octets_rx_ok": "rx_bytes_phy", "octets_tx_ok": "tx_bytes_phy",
+}
 
 
 def _mellanox_phy_counters(iface: str) -> dict[str, int] | None:
@@ -207,6 +216,10 @@ def _mellanox_phy_counters(iface: str) -> dict[str, int] | None:
     counters are at the PHY layer — they see ALL traffic regardless
     of who's driving the queues, which is what makes them right for
     measuring DPDK bps where the kernel netdev path is blind.
+
+    v0.5.432: AMD Pensando (ionic) has them under other names. Linux's own
+    counters of such a card can stay at 0 all the time. The card refreshes
+    these every 5 seconds, said as ``refresh_seconds``.
 
     Cached briefly (~500 ms) so calls from `/api/interfaces` don't
     fork an ethtool per iface per request when the GUI polls every
@@ -234,6 +247,9 @@ def _mellanox_phy_counters(iface: str) -> dict[str, int] | None:
             continue
         k, _, v = line.partition(":")
         k = k.strip()
+        if k in _IONIC_PHY_CTRS:
+            k = _IONIC_PHY_CTRS[k]
+            out["refresh_seconds"] = 5
         if k not in (
             "rx_packets_phy", "tx_packets_phy",
             "rx_bytes_phy", "tx_bytes_phy",
@@ -247,6 +263,20 @@ def _mellanox_phy_counters(iface: str) -> dict[str, int] | None:
         return None
     _PHY_CTRS_CACHE[iface] = (now, out)
     return out
+
+
+def _why_no_vlan(card, vlan, error):
+    """Linux has one VLAN of a number on a card, whatever its name is. It only
+    said "VLAN device already exists"."""
+    try:
+        there = _vlan_port_of(card, vlan)
+    except (TypeError, ValueError):
+        there = None
+    if not there:
+        return error
+    if is_receiver_vlan(there):
+        return "a running stream is received on that VLAN. Stop the stream and apply again"
+    return f"the server has it already as {there}. Choose another VLAN, or remove that one on the server"
 
 
 def _strict_true(value):
@@ -518,7 +548,8 @@ def _bgp_router_clause(asn, device_id=None):
 #
 # Set the token on the server side via systemd EnvironmentFile or a
 # launch-script export. The client picks it up the same way.
-_AUTH_EXEMPT_PREFIXES = ("/admin", "/api/health")
+# (The routes of far_rx.PATH take a ticket instead: see _with_ticket().)
+_AUTH_EXEMPT_PREFIXES = ("/admin", "/api/health", "/api/receive/by-ticket/")
 
 # v0.5.370 (audit health-version-drift-lie): snapshot the on-disk
 # package version at process-start time. importlib.metadata reads
@@ -868,12 +899,47 @@ def _notes_of(row):
     not the one that was asked for, and why its programs don't work."""
     from utils.dpdk_rx_manager import registry as _rx_registry
     notes = {key: row[key] for key in
-             ("runtime_engine", "runtime_fallback_reason", "rdma_result")
+             ("runtime_engine", "runtime_fallback_reason", "rdma_result", "loss_not_measured")
              if row.get(key)}
     troubles = [row.get("last_error"), _rx_registry().trouble_for(row["stream_id"])]
+    far = _far_of(row)
+    if far and far.trouble:
+        troubles.append(f"Its loss is not known: {far.trouble}.")
+        notes["loss_not_known"] = far.trouble
+    if far and far.last.get("trouble"):
+        troubles.append(f"The receiver on {far.name}: {far.last['trouble']}")
     if any(troubles):
         notes["last_error"] = "\n".join(filter(None, troubles))
+    card = far.last.get("rx_card") if far else _since_start_on_card(row["stream_id"])
+    if card:
+        notes["rx_card"] = card
     return notes
+
+
+# {stream id: CardCounts} of the port that receives it
+_card_counts = {}
+
+
+def _look_at_card(stream_id, interface, stream):
+    from utils.card_counts import CardCounts
+    _card_counts[stream_id] = CardCounts(interface, udp_ports.goes_to_rdma(stream))
+
+
+def _since_start_on_card(stream_id):
+    from utils.dpdk_bind_safety import pci_of_iface
+    from utils.dpdk_rx_manager import registry as _rx_registry
+    counts = _card_counts.get(stream_id)
+    said = counts.since() if counts else None
+    card = pci_of_iface(counts.interface) if said else None
+    if card and _rx_registry().on_card(card):
+        said.pop("linux")       # DPDK takes the packets
+    return said
+
+
+def _far_of(row):
+    """What counts a stream that another server receives, or None"""
+    numbers = (row or {}).get("numbers")
+    return numbers if getattr(numbers, "is_far", False) else None
 
 
 # The same for streams that have ended: {stream id: notes}
@@ -889,11 +955,14 @@ def _keep_last_counts(row):
         _end_notes[row["stream_id"]] = notes
     else:
         _end_notes.pop(row["stream_id"], None)
+    _card_counts.pop(row["stream_id"], None)
     counted = _maybe_stop_dpdk_rx_for_stream(stream_id=row["stream_id"])
     rx_count, rx_engine = _received(
         row.get("rx_count", 0), counted, died=not (counted or {}).get("final"))
     numbers = row.get("numbers")
-    left_out = missed_in(counted) if rx_engine == "dpdk" else \
+    if _far_of(row):
+        rx_engine = numbers.engine
+    left_out = missed_in(counted) if counted and rx_engine == "dpdk" else \
         numbers.not_seen() if numbers else 0
     stream_db.set_last_counts(
         row["stream_id"], row.get("tx_count", 0), rx_count, rx_engine,
@@ -1161,6 +1230,21 @@ def _management_card_refusal(action, interface=None, pci=None):
     }
 
 
+def _server_is_reached_over(interface, pci):
+    """Why DPDK must leave Linux its packets on this card, or None. True when
+    that can't be told."""
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, ifaces_for_pci, main_name, protected_iface)
+    try:
+        names = sorted(set(ifaces_for_pci(pci)) | ({main_name(interface) or interface} if interface else set()))
+        management = _management_ifaces()
+    except SafetyCheckError as exc:
+        logging.warning(f"[DPDK-RX] is the server reached over {interface or pci}? {exc}")
+        return True
+    hit = protected_iface(names, management)
+    return f"this server is reached over {hit}" if hit else None
+
+
 def _device_card_refusal(card, vlan, device_id):
     """Why a device must not go onto this card, or None.
 
@@ -1269,7 +1353,7 @@ def _streams_on_card(names, pci=None):
     """
     names = {str(n).strip() for n in names if n}
     ids, known, leftover = set(), set(), []
-    for row in stream_tracker.get_stream_stats() or []:
+    for row in (stream_tracker.get_stream_stats() or []) + far_receivers.tracker.get_stream_stats():
         known.add(row.get("stream_id"))
         cards = {str(row.get(k) or "").split(" - ")[-1].split(":")[-1].strip()
                  for k in ("interface", "rx_interface")}
@@ -1516,20 +1600,61 @@ _SET_UP_WAIT = 5
 def _not_set_up_again(pci, had):
     """What of `had` is not on the card. Linux itself puts back what is in the
     network settings of the server, soon after it has the card."""
-    from utils.dpdk_bind_safety import card_use, ifaces_for_pci, other_mtu
     latest = time.monotonic() + _SET_UP_WAIT
     while had:
-        try:
-            names = ifaces_for_pci(pci)
-            now = card_use(names) + other_mtu(names)
-            missing = [what for what in had if what not in now]
-        except Exception as exc:
-            logging.warning(f"[DPDK BIND] use of {pci} not readable: {exc}")
-            missing = had
+        missing = _not_on_card(pci, had)
         if not missing or time.monotonic() >= latest:
             return missing
         time.sleep(0.5)
     return []
+
+
+def _not_on_card(pci, had):
+    from utils.dpdk_bind_safety import card_use, ifaces_for_pci, other_mtu
+    try:
+        names = ifaces_for_pci(pci)
+        now = card_use(names) + other_mtu(names)
+    except Exception as exc:
+        logging.warning(f"[DPDK BIND] use of {pci} not readable: {exc}")
+        return had
+    return [what for what in had if what not in now]
+
+
+def _set_up_again(pci, had):
+    """(what netgen put back on the card, what of `had` is still not there).
+
+    What is not in the network settings of the server was set by hand, and
+    nobody else puts it back: the MTU and the addresses. Not an address that
+    is in use elsewhere now, and not the one of a device: that has its own
+    Start."""
+    from utils.dpdk_bind_safety import ifaces_for_pci
+    missing = _not_set_up_again(pci, had)
+    if not missing:
+        return [], []
+    try:
+        (name,) = ifaces_for_pci(pci)
+        taken = subprocess.run(["ip", "-o", "addr", "show"], capture_output=True,
+                               text=True, timeout=5, check=True).stdout.split()
+        taken = {word.split("/")[0] for word in taken} | {
+            str(device.get(key) or "").split("/")[0]
+            for device in device_db.get_all_devices(limit=None, strict=True)
+            for key in ("ipv4_address", "ipv6_address")}
+        # IPv6 needs its MTU first.
+        for what in sorted(missing, key=lambda one: not one.startswith("MTU ")):
+            kind, _, value = what.partition(" ")
+            if kind == "MTU" and value.isdigit():
+                cmd = ["ip", "link", "set", "dev", name, "mtu", value]
+            elif kind == "address" and " " not in value and value.split("/")[0] not in taken:
+                cmd = ["ip", "addr", "add", value, "dev", name]
+            else:
+                continue
+            done = subprocess.run(_maybe_sudo(cmd), capture_output=True, text=True, timeout=5)
+            if done.returncode:
+                logging.warning(f"[DPDK BIND] {what} not put back on {name}: {done.stderr}")
+    except Exception as exc:
+        logging.warning(f"[DPDK BIND] {pci} not set up again: {exc}")
+    left = _not_on_card(pci, missing)
+    return [what for what in missing if what not in left], left
 
 
 def _remember_link_speed(pci, name, mbps):
@@ -1582,7 +1707,7 @@ def _cards_with_dpdk():
                 "name": names[0], "status": "DPDK", "dpdk": True, "pci": pci,
                 "operstate": "unknown", "mtu": 0, "speed": 0,
                 "ip_addresses": [], "mac_address": "", "tx": 0, "rx": 0,
-                "sent_bytes": 0, "received_bytes": 0, "errors": 0,
+                "sent_bytes": 0, "received_bytes": 0, "errors": 0, "counters_refresh_seconds": 0,
             })
     return rows
 
@@ -1637,6 +1762,7 @@ def _engine_or_refusal(stream_data, interface, stream_name):
         why = _why_not_built(stream_data, interface)
     if not why:
         return engine, None
+    _far_receivers.pop(stream_data.get("stream_id"), None)
     logging.warning(f"Stream '{stream_name}' not started on {interface}: {why}")
     return None, {"stream_id": stream_data.get("stream_id"),
                   "stream_name": stream_name, "interface": interface, "error": why}
@@ -1661,12 +1787,17 @@ def _called_from_page():
 
 def _running_work():
     """{"streams": n, "devices": n}; None where it could not be read. With the
-    names of RDMA tests in "rdma_tests" when some run."""
+    names of RDMA tests in "rdma_tests" when some run, and in "received" how
+    many of the streams another server sends."""
     out = {"streams": None, "devices": None}
     try:
         tests = _rdma_tests()
-        out["streams"] = len(tests.keys() | {
-            row.get("stream_id") for row in stream_tracker.get_stream_stats() or []})
+        own = tests.keys() | {
+            row.get("stream_id") for row in stream_tracker.get_stream_stats() or []}
+        received = far_receivers.ids() - own
+        out["streams"] = len(own) + len(received)
+        if received:
+            out["received"] = len(received)
         if tests:
             out["rdma_tests"] = sorted(set(tests.values()))
     except Exception as exc:
@@ -1687,12 +1818,20 @@ def _running_work_refusal(work, device_text):
     parts = []
     if streams is None:
         parts.append("The server could not check whether streams are running.")
-    elif streams:
+    received = work.get("received") or 0
+    own = (streams or 0) - received
+    if own:
         parts.append(
-            f"This stops {_count(streams, 'running stream')}"
+            f"This stops {_count(own, 'running stream')}"
             f"{_named(work.get('rdma_tests') or ())}. "
-            f"{'It does' if streams == 1 else 'They do'} not start again "
-            f"by {'itself' if streams == 1 else 'themselves'}.")
+            f"{'It does' if own == 1 else 'They do'} not start again "
+            f"by {'itself' if own == 1 else 'themselves'}.")
+    if received:
+        parts.append(
+            f"{_count(received, 'stream')} that another server sends "
+            f"{'is' if received == 1 else 'are'} counted here. "
+            f"{'It runs' if received == 1 else 'They run'} on, but nobody "
+            f"counts what comes any more.")
     if devices:
         parts.append(f"{_count(devices, 'running device')} {device_text}.")
     if not parts:
@@ -2255,9 +2394,11 @@ except Exception:
 
 
 def _maybe_start_dpdk_rx_for_stream(
-    *, stream_id: str, rx_interface: str, stream_data: dict,
+    *, stream_id: str, rx_interface: str, stream_data: dict, sent_by: Optional[str] = None,
 ) -> dict:
-    """Best-effort rx_worker spawn for a stream whose rx_engine is
+    """``sent_by``: the engine of another server that sends this stream.
+
+    Best-effort rx_worker spawn for a stream whose rx_engine is
     "dpdk". Failure is non-fatal — TX proceeds, Scapy RX fallback
     kicks in, stats won't show DPDK accuracy but everything else
     works.
@@ -2291,6 +2432,7 @@ def _maybe_start_dpdk_rx_for_stream(
         _compute_line_pps, _frame_size, _iface_to_bdf, _resolve_target_pps,
         card_of_dpdk, give_back_cores, resolve_actual_tx_cores, resolve_engine,
         take_cores, unknown_card, why_not_on_port)
+    from utils.dpdk_rx_worker import shares_the_card
     from utils.vlan_helpers import resolve_tx_vlan_id
     pci_bdf = (stream_data.get("rx_pci_bdf") or "").strip().lower()
     if not pci_bdf:
@@ -2322,6 +2464,10 @@ def _maybe_start_dpdk_rx_for_stream(
 
     no = why_not_on_port(rx_interface) if not stream_data.get("rx_pci_bdf") else None
     no = no or _why_dpdk_cannot_count(stream_data)
+    reached = None if no else _server_is_reached_over(rx_interface, pci_bdf)
+    if isinstance(reached, str) and not shares_the_card():
+        no = (f"{reached}, and the DPDK programs here are old: they would take all of its "
+              f"packets. Press Rebuild DPDK in the admin console")
     if no:
         logging.warning(f"[DPDK-RX] no rx_worker for stream {stream_id}: {no}")
         return {"requested": True, "actual": "scapy", "reason": no, "pid": None}
@@ -2333,7 +2479,8 @@ def _maybe_start_dpdk_rx_for_stream(
     stream_data = {**stream_data, "protocol_data": {
         name: part for name, part in fields.items() if isinstance(part, dict)
     } if isinstance(fields, dict) else {}}
-    engine, _ = resolve_engine(stream_data, stream_data.get("interface"))
+    far = sent_by is not None
+    engine = sent_by if far else resolve_engine(stream_data, stream_data.get("interface"))[0]
     by_dpdk = engine == "dpdk"
     wanted = _build_rx_selector_for_stream(
         stream_data, force_udp=by_dpdk, dpdk_hint=by_dpdk)
@@ -2374,9 +2521,7 @@ def _maybe_start_dpdk_rx_for_stream(
         # override down if they don't want the full fleet.
         if pps == 0 and not by_dpdk:
             return 1            # Scapy sends it, that is slow
-        if pps == 0:            # Line Rate: that of the link, if it is known
-            for port in (stream_data.get("interface"), rx_interface):
-                pps = pps or _compute_line_pps(port, _frame_size(stream_data))
+        pps = pps or _expected_pps()
         if pps == 0 or pps >= 30_000_000:
             # v0.5.133: count concurrent DPDK streams BEFORE this
             # one. Pre-v0.5.133 a 2nd stream's tx_worker EAL would
@@ -2391,7 +2536,7 @@ def _maybe_start_dpdk_rx_for_stream(
         near, others = _cores_for_pci(pci_bdf)
         if near or others:
             free = len({*near, *others} - taken) - 1
-            if by_dpdk:
+            if by_dpdk and not far:
                 try:
                     free -= 1 + resolve_actual_tx_cores(
                         stream_data, stream_data.get("interface"))[0]
@@ -2399,6 +2544,25 @@ def _maybe_start_dpdk_rx_for_stream(
                     pass        # a rate that can't be used: it will not start
             queues = max(1, min(queues, free))
         return queues
+    try:
+        # v0.5.253 (audit DPDK-2): pass iface + frame_size so the
+        # Load-% rate mode scales off the real link speed. Under-
+        # provisioning RX queues from a 120x-too-low pps estimate
+        # was the second-order symptom of the load-% baseline bug.
+        _fs = _frame_size(stream_data)
+        _tgt_pps = int(_resolve_target_pps(
+            stream_data, iface=stream_data.get("interface") or rx_interface,
+            frame_size=_fs) or 0)
+    except Exception:
+        _tgt_pps = 0
+
+    def _expected_pps() -> int:
+        """Line Rate is that of the link, if it is known."""
+        pps = _tgt_pps
+        if not pps and by_dpdk:
+            for port in (stream_data.get("interface"), rx_interface):
+                pps = pps or _compute_line_pps(port, _frame_size(stream_data))
+        return pps
     explicit_rxq = stream_data.get("rx_queues")
     explicit_lcores = stream_data.get("rx_lcores")
     if explicit_rxq is not None:
@@ -2407,17 +2571,6 @@ def _maybe_start_dpdk_rx_for_stream(
         except (TypeError, ValueError):
             auto_rx_queues = 1
     else:
-        try:
-            # v0.5.253 (audit DPDK-2): pass iface + frame_size so the
-            # Load-% rate mode scales off the real link speed. Under-
-            # provisioning RX queues from a 120x-too-low pps estimate
-            # was the second-order symptom of the load-% baseline bug.
-            _fs = _frame_size(stream_data)
-            _tgt_pps = int(_resolve_target_pps(
-                stream_data, iface=stream_data.get("interface") or rx_interface,
-                frame_size=_fs) or 0)
-        except Exception:
-            _tgt_pps = 0
         auto_rx_queues = None
 
     # v0.5.134: skip lcores already pinned by other rx_workers and
@@ -2446,6 +2599,9 @@ def _maybe_start_dpdk_rx_for_stream(
         src_ip=wanted["src_ip"],
         dst_ip=wanted["dst_ip"],
         frame_size=_longest_frame(stream_data),
+        rate_pps=_expected_pps(),
+        l4=wanted["l4"],
+        only_ours=bool(reached),
     )
 
     try:
@@ -2469,7 +2625,7 @@ def _maybe_start_dpdk_rx_for_stream(
             _reg = _rx_registry()
             _handle = _reg._handles.get(stream_id)
             if _handle is not None:
-                _sends_from = card_of_dpdk(stream_data.get("interface"))
+                _sends_from = None if far else card_of_dpdk(stream_data.get("interface"))
                 _handle.wait_until_ready(
                     link_within=1.0 if by_dpdk and _sends_from else 5.0)
             if _handle is not None and _handle.misses_long_frames():
@@ -2571,6 +2727,8 @@ def _why_dpdk_cannot_count(stream_data: dict) -> Optional[str]:
 def _receiver_in_answer(result: dict, outcome: Optional[dict]) -> None:
     """Which receiver counts a stream, for the answer to Start and Restart."""
     outcome = outcome or {}
+    if outcome.get("not_counted"):
+        result["loss_not_measured"] = outcome["not_counted"]
     result["rx_engine_requested"] = "dpdk" if outcome.get("requested") else "scapy"
     result["rx_engine_actual"] = outcome.get("actual") or "scapy"
     if outcome.get("reason"):
@@ -2762,10 +2920,7 @@ def stream_stats():
             if not isinstance(stream_data, dict):
                 stream_data = {}
             protocol_selection = stream_data.get("protocol_selection", {}) or {}
-            frame_size = (protocol_selection.get("frame_size") or 
-                         stream_data.get("frame_size") or 
-                         stream.get("frame_size") or 
-                         64)
+            frame_size = mean_frame_size({"frame_size": stream.get("frame_size"), **stream_data})
             # The count of an RDMA stream is messages of this size.
             is_rdma = should_use_rdma(stream_data)
             rdma = stream_data.get("rdma") or {}
@@ -2783,9 +2938,10 @@ def stream_stats():
                 or protocol_selection.get("dpdk_enable")
                 or str(stream_data.get("engine") or "").strip().lower() == "dpdk"
             )
-            dpdk_tx_cores = 1
+            dpdk_tx_cores, one_flow = 1, False
             if dpdk_enable:
-                from utils.dpdk_tx_worker import resolve_actual_tx_cores
+                from utils.dpdk_tx_worker import _resolve_count_flags, resolve_actual_tx_cores
+                one_flow = not _resolve_count_flags(stream_data)
                 try:        # the stream does not say it when it is automatic
                     dpdk_tx_cores, _ = resolve_actual_tx_cores(
                         stream_data, stream.get("interface"))
@@ -2900,6 +3056,7 @@ def stream_stats():
                 # Engine surface (so the client can render a multi-queue badge)
                 "dpdk_enable": dpdk_enable,
                 "dpdk_tx_cores": dpdk_tx_cores,
+                "one_flow": one_flow,
                 # One-way latency timestamping flag — see ts_enabled above.
                 "enable_timestamps": ts_enabled,
                 # Add internal fields for debugging
@@ -2976,6 +3133,22 @@ def stream_stats():
         for s in active_streams:
             row = stream_tracker.find_stream_by_id(s["interface"], s["stream_id"])
             s.update(_notes_of(row) if row else _end_notes.get(s["stream_id"], {}))
+            far = _far_of(row)
+            if far:
+                s["rx_engine"] = far.engine
+            if s["status"] == "Running" and s.get("rx_engine") == "dpdk" and row:
+                compared = or_the_last(
+                    compare(row.get("sent_when"), far.came_when if far else
+                            _rx_registry().came_when(s["stream_id"]), far.clock.unsure or 0 if far else 0),
+                    row.get("compared"), row.get("sent_when"), time.time())
+                stream_tracker.set_stream_field(s["interface"], s["stream_id"], "compared", compared)
+                s["at_once"] = compared[1]
+                # From here it is that of the moments at which we asked there.
+                if far and not far.trouble and far.last.get("rx_rate") is not None and not row.get("all_sent"):
+                    s["rx_rate"] = far.last["rx_rate"]
+            # It still runs until the card is closed and the last packets came.
+            if row and row.get("all_sent") and s["tx_count"] >= row["tx_count"]:
+                s.update(all_sent=True, tx_rate=0.0)
 
         # v0.5.114: switch-cap detector. When the stream's
         # TX is firing but the RX iface's kernel counter is
@@ -2997,7 +3170,9 @@ def stream_stats():
                 # don't false-positive when legitimate test
                 # configurations have low expected RX (e.g.
                 # one-way blast).
-                if tx_rate < 100 or rx_iface in ("", None):
+                # A stream without an RX port has its own port there: a card does
+                # not get back what it sends.
+                if tx_rate < 100 or rx_iface in ("", None, s.get("interface")):
                     continue
                 # The DPDK receiver has not counted yet, or a program has a
                 # problem of its own, which the user is told instead.
@@ -3032,6 +3207,12 @@ def stream_stats():
                         "reason": "flow_tracking_disabled",
                     }
                     continue
+                from utils.card_counts import explain
+                on_card = explain(s.get("rx_card"), rx_iface, s["tx_count"] or 0, s["rx_count"] or 0)
+                if on_card:         # it is not the wire
+                    s["wire_delivery_warning"] = {
+                        "tx_rate": tx_rate, "rx_rate": rx_rate, "summary": on_card, "reason": "card"}
+                    continue
                 # TX is firing and RX is essentially zero.
                 # Hint at the most likely causes ordered by
                 # what we actually saw in the srv06 saga.
@@ -3045,8 +3226,7 @@ def stream_stats():
                         f"{(1 - rx_rate / tx_rate) * 100:.0f}% "
                         f"of frames. Likely causes: "
                         f"(1) switch storm-control / pps cap "
-                        f"(common at line-rate, "
-                        f"verified ~650kpps on srv06's QFX); "
+                        f"(common at line-rate); "
                         f"(2) source MAC is synthetic — see "
                         f"'Use port MAC' in the dialog; "
                         f"(3) destination MAC doesn't match "
@@ -3181,7 +3361,7 @@ def api_streams_orphans():
         from utils.dpdk_orphans import find_orphans, find_orphans_for_bdf
         known = {s.get("stream_id")
                  for s in stream_tracker.get_stream_stats()
-                 if s.get("stream_id")}
+                 if s.get("stream_id")} | far_receivers.ids()
         bdf_filter = request.args.get("bdf")
         if bdf_filter:
             orphans = find_orphans_for_bdf(bdf_filter, known)
@@ -3295,7 +3475,8 @@ def api_streams_orphans_reap():
 @require_role("operator")
 def restart_stream():
     data = request.json
-    logging.info(f"[RESTART REQUEST] Payload received: {data}")
+    from utils.far_rx import without_tickets
+    logging.info(f"[RESTART REQUEST] Payload received: {without_tickets(data)}")
 
     port = data.get("port")
     streams = data.get("streams", [])
@@ -3345,8 +3526,8 @@ def restart_stream():
         stream_id = stream_data["stream_id"]
         # 🚀 Restart using updated data
         rx_interface = stream_data["rx_interface"]
-        receiver = _maybe_start_dpdk_rx_for_stream(     # the one it had has ended with it
-            stream_id=stream_id, rx_interface=rx_interface, stream_data=stream_data)
+        receiver = _start_receiver(     # the one it had has ended with it
+            stream_data, rx_interface, engines[stream_id])
         result = launch_single_stream(stream_data, interface)
         _receiver_in_answer(result, receiver)
         if result.get("status") == "started":
@@ -3455,6 +3636,9 @@ def launch_single_stream(stream_data, interface):
             _launch_key,
         )
     finally:
+        far = _far_receivers.pop(stream_id, None)
+        if far is not None:
+            far.give_up()
         with _launch_reservations_lock:
             _launch_reservations.discard(_launch_key)
 
@@ -3471,13 +3655,13 @@ def _save_stream_counts():
         rx_count, _engine = _received(
             stream.get("rx_count", 0), _rx_registry().latest_for(stream_id),
             died=_rx_registry().has_died(stream_id))
-        # Update counts - rates will be calculated by database based on time delta
+        # The database works out the rates that nobody has told, from the counts.
         try:
             stream_db.update_stream_statistics(
                 stream_id=stream_id,
                 tx_count=stream.get("tx_count", 0),
                 rx_count=rx_count,
-                tx_rate=None,  # Let database calculate rate based on time delta
+                tx_rate=stream.get("tx_rate"),
                 rx_rate=None
             )
         except Exception as db_error:
@@ -3496,6 +3680,33 @@ def _save_stream_counts():
         logging.debug(f"[STREAM POLL] Error checking stopped streams: {check_error}")
 
 
+# {stream id: FarReceiver}, from the request until the stream is launched
+_far_receivers = {}
+
+
+def _start_receiver(stream_data, rx_interface, engine):
+    """What counts a stream, before it is sent: its outcome for the answer."""
+    from utils.far_rx import NotCounted
+    stream_id = stream_data["stream_id"]
+    far = _far_receivers.get(stream_id)
+    _card_counts.pop(stream_id, None)
+    if stream_data.get("loss_not_measured"):
+        return {"not_counted": stream_data["loss_not_measured"]}
+    if far is None:
+        if stream_data.get("flow_tracking_enabled"):
+            _look_at_card(stream_id, rx_interface, stream_data)
+        return _maybe_start_dpdk_rx_for_stream(
+            stream_id=stream_id, rx_interface=rx_interface, stream_data=stream_data)
+    try:
+        return far.start(stream_data, engine["actual_engine"])
+    except NotCounted as exc:
+        # It is sent all the same, as one whose loss is not measured.
+        logging.warning(f"[FAR RX] nobody counts {stream_id}: {exc}")
+        _far_receivers.pop(stream_id, None)
+        stream_data.update(loss_not_measured=str(exc), flow_tracking_enabled=False)
+        return {"not_counted": str(exc)}
+
+
 def _rx_interface_of(stream_data, interface):
     # Normalize rx_port - handle "Same as TX Port" and various formats
     rx_port = stream_data.get("rx_port") or interface
@@ -3505,6 +3716,144 @@ def _rx_interface_of(stream_data, interface):
     return rx_port.split("Port:")[-1].strip() or rx_port.strip()
 
 
+def _count_for_other_server(stream_id, interface, stream, sent_by, tracker, stop):
+    """Count a stream that another server sends to a port of this one. See
+    far_rx.Receivers."""
+    from utils.far_rx import NotCounted
+    by_dpdk = sent_by == "dpdk"
+    stream = {**stream, "interface": interface, "rx_interface": interface, "flow_tracking_enabled": True}
+    stream.pop("rx_pci_bdf", None)      # of a card of the sender
+    _look_at_card(stream_id, interface, stream)
+    outcome = _maybe_start_dpdk_rx_for_stream(
+        stream_id=stream_id, rx_interface=interface, stream_data=stream, sent_by=sent_by)
+    if is_interface_up(interface):
+        start_rx_counter(interface, stream.get("name") or stream_id, stream_id, tracker, stop,
+                         selector=_build_rx_selector_for_stream(
+                             stream, force_udp=by_dpdk, dpdk_hint=by_dpdk))
+    elif outcome.get("actual") != "dpdk":
+        raise NotCounted(outcome.get("reason") or (
+            f"{interface} is down there" if interface in psutil.net_if_stats() else
+            f"Linux has no port {interface} there"))
+    return outcome
+
+
+def _counts_for_other_server(row, tracker):
+    """What the sending server gets to know of such a stream."""
+    from utils.dpdk_rx_manager import registry as _rx_registry
+    from utils.dpdk_rx_worker import missed_in
+    stream_id, ended = row["stream_id"], "last" in row
+    registry = _rx_registry()
+    seen = next(iter(tracker.get_stream_stats(only=stream_id)), {})
+    counted = row.get("last") if ended else registry.latest_for(stream_id)
+    died = not (counted or {}).get("final") if ended else registry.has_died(stream_id)
+    count, engine = _received(seen.get("rx_count", 0), counted, died)
+    said = {"rx_count": count, "rx_engine": engine, "trouble": registry.trouble_for(stream_id),
+            "rx_card": _since_start_on_card(stream_id)}
+    if ended:
+        _card_counts.pop(stream_id, None)
+    if engine == "dpdk":
+        return {**said, "rx_left_out": missed_in(counted), "rx_rate": registry.rate_for(stream_id),
+                "came_when": registry.came_when(stream_id), "now": time.time()}
+    if ended or not registry.counts_for(stream_id):
+        said.update({key: seen.get(key) for key in ("seq_expected", "seq_missing", "rx_left_out")})
+    return said
+
+
+def _end_count_for_other_server(row):
+    return _maybe_stop_dpdk_rx_for_stream(stream_id=row["stream_id"])
+
+
+def _new_far_receivers():
+    from utils.far_rx import Receivers
+    return Receivers(StreamTracker(), _count_for_other_server, _end_count_for_other_server,
+                     _counts_for_other_server)
+
+
+far_receivers = _new_far_receivers()
+
+
+@app.route("/api/receive/ticket", methods=["POST"])
+@require_role("operator")
+def api_receive_ticket():
+    """For a client whose stream comes from another server: with the ticket
+    that one can have it counted here, and nothing else. The other server may
+    know this one by another name than the client, so "at" is the address
+    that the client has reached."""
+    _caller, own = _this_connection()
+    port = request.environ.get("SERVER_PORT")
+    at = f"[{own}]:{port}" if ":" in (own or "") else f"{own}:{port}"
+    return jsonify({"ticket": far_receivers.ticket(), "at": at if own and port else None})
+
+
+def _with_ticket(fn):
+    """Instead of a login. The caller is another server, which has none here."""
+    from functools import wraps
+
+    @wraps(fn)
+    def _wrapped():
+        from utils.far_rx import TICKET, NotCounted
+        ticket = request.headers.get(TICKET)
+        if not far_receivers.knows(ticket):
+            return jsonify({"code": "UNKNOWN_TICKET",
+                            "error": "netgen was restarted on the receiving server, and it does "
+                                     "not count this stream any more. Start the stream again"}), 403
+        try:
+            said = fn(ticket)
+        except NotCounted as exc:
+            return jsonify({"error": str(exc)}), 409
+        except Exception as exc:
+            logging.exception(f"[FAR RX] {request.path} failed")
+            return jsonify({"error": f"The receiving server had a problem: {exc}"}), 500
+        if said is None:
+            return jsonify({"error": "The receiving server does not count this stream any more. "
+                                     "Start the stream again"}), 404
+        return jsonify(said)
+    return _wrapped
+
+
+@app.route("/api/receive/by-ticket/start", methods=["POST"])
+@_with_ticket
+def api_receive_start(ticket):
+    from utils.far_rx import NotCounted
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    stream, interface = body.get("stream"), body.get("interface")
+    if not (isinstance(stream, dict) and isinstance(interface, str) and interface
+            and isinstance(stream.get("stream_id"), str) and stream["stream_id"]):
+        raise NotCounted("The sending server did not say which stream to count")
+    from utils.dpdk_tx_worker import _iface_to_bdf
+    if interface not in psutil.net_if_stats() and not _iface_to_bdf(interface):
+        raise NotCounted(f"There is no port {interface}")
+    return far_receivers.start(
+        ticket, stream, interface, "dpdk" if body.get("sent_by") == "dpdk" else "scapy")
+
+
+class _QuietCounts(logging.Filter):
+    """The web server writes a line for each request. This one comes once a
+    second for each stream."""
+    def filter(self, record):
+        line = record.getMessage()
+        return "/api/receive/by-ticket/counts" not in line or '" 200 ' not in line
+
+
+logging.getLogger("werkzeug").addFilter(_QuietCounts())
+
+
+@app.route("/api/receive/by-ticket/counts", methods=["GET"])
+@_with_ticket
+def api_receive_counts(ticket):
+    dropped, queues = (request.args.get(name, type=int) for name in ("dropped", "queues"))
+    return far_receivers.counts(ticket, request.args.get("stream_id"),
+                                None if dropped is None else (dropped, queues or 0))
+
+
+@app.route("/api/receive/by-ticket/stop", methods=["POST"])
+@_with_ticket
+def api_receive_stop(ticket):
+    body = request.get_json(silent=True)
+    return far_receivers.stop(ticket, (body if isinstance(body, dict) else {}).get("stream_id"))
+
+
 def _set_receiver(stream_data, interface):
     """Set where a stream is received. A port that receives its own packets
     counts nothing, so loss is not measured there, nor for RDMA or a PCAP file,
@@ -3512,7 +3861,24 @@ def _set_receiver(stream_data, interface):
     the stream cannot start: loss is measured on a port that is not on this
     server."""
     from utils import pcap
+    from utils.far_rx import FarReceiver, NotCounted
     from utils.rdma_stream_engine import should_use_rdma
+    stream_id, there = stream_data.get("stream_id"), stream_data.pop("rx_elsewhere", None)
+    _far_receivers.pop(stream_id, None)
+    stream_data.pop("loss_not_measured", None)
+    if (isinstance(there, dict) and not should_use_rdma(stream_data)
+            and not pcap.settings_of(stream_data)):
+        try:
+            far = FarReceiver(stream_id, there)
+        except NotCounted as exc:       # it is sent all the same
+            stream_data.update(loss_not_measured=str(exc), flow_tracking_enabled=False,
+                               rx_interface=interface)
+            return None
+        _far_receivers[stream_id] = far
+        # Not only the port: this server can have one of the same name.
+        stream_data["rx_port"] = stream_data["rx_interface"] = far.label
+        stream_data["flow_tracking_enabled"] = True
+        return None
     rx_interface = stream_data["rx_interface"] = _rx_interface_of(stream_data, interface)
     stream_data["flow_tracking_enabled"] = (
         bool(stream_data.get("flow_tracking_enabled")) and rx_interface != interface
@@ -3607,18 +3973,12 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
 
     # Don't start RX sniffer here - it will be started in generate_packets() with proper selector
     # This prevents duplicate sniffers and ensures proper packet matching
-    if flow_tracking and not is_interface_up(rx_interface):
+    if flow_tracking and stream_id not in _far_receivers and not is_interface_up(rx_interface):
         logging.warning(f"⚠️ RX interface '{rx_interface}' is DOWN, flow tracking may not work.")
 
     # Extract frame_size from stream_data for tracking
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
-    frame_size = (protocol_selection.get("frame_size") or 
-                 stream_data.get("frame_size") or 
-                 64)
-    try:
-        frame_size = int(frame_size)
-    except (ValueError, TypeError):
-        frame_size = 64
+    frame_size = mean_frame_size(stream_data)
     
     stream_tracker.add_stream({
         "interface": interface,
@@ -3631,6 +3991,13 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
         "frame_size": frame_size,  # Store frame_size for statistics
         "card": card_of_dpdk(interface),    # no other stream can use it
     })
+    if stream_data.get("loss_not_measured"):
+        stream_tracker.set_stream_field(
+            interface, stream_id, "loss_not_measured", stream_data["loss_not_measured"])
+    far = _far_receivers.pop(stream_id, None)
+    if far is not None:
+        stream_tracker.attach_numbers(stream_id, far)
+        far.follow(stream_tracker, interface, stop_event)
     # After the row is there: the thread uses it, and a short stream has ended
     # at once. Track the Future so we can wait for thread completion.
     future = executor.submit(generate_packets, stream_data, interface, stop_event)
@@ -3660,7 +4027,8 @@ def start_traffic():
     if not data:
         return jsonify({"error": "Invalid JSON payload"}), 400
 
-    logging.info(f"📥 Incoming traffic start request: {data}")
+    from utils.far_rx import without_tickets
+    logging.info(f"📥 Incoming traffic start request: {without_tickets(data)}")
     streams = data.get("streams", {})
     if not streams:
         return jsonify({"error": "No streams provided"}), 400
@@ -3730,7 +4098,7 @@ def start_traffic():
                              f"{fallback_reason}")
             if engine.get("tx_cores_auto_picked"):
                 logging.info(
-                    f"[DPDK] '{stream_name}' Line Rate auto-picked "
+                    f"[DPDK] '{stream_name}' auto-picked "
                     f"tx_cores={engine['actual_tx_cores']} on {interface_name}"
                 )
 
@@ -3821,11 +4189,8 @@ def start_traffic():
             # rx_engine="dpdk" + a kernel-bound iface saw zero RX
             # counters with no UI signal that the spawn was even
             # attempted (the srv06 saga repeatedly hit this).
-            _rx_outcome = _maybe_start_dpdk_rx_for_stream(
-                stream_id=stream_id,
-                rx_interface=rx_interface,
-                stream_data=stream_data,
-            )
+            _rx_outcome = _start_receiver(stream_data, rx_interface, engine)
+            flow_tracking = stream_data["flow_tracking_enabled"]
 
             # v0.5.261 (audit latency-8): NLAT timestamp emission is
             # DPDK-only — `resources/dpdk/tx_worker/tx_worker.c`
@@ -4076,7 +4441,7 @@ def stop_traffic():
                 rows = stream_tracker.find_streams_by_name(interface, stream_name)
         _tell_to_end(rows)
         found.append(rows)
-    give_up_at = time.monotonic() + 8.0     # the client waits 15 s for the answer
+    give_up_at = time.monotonic() + 10.0    # the client waits 15 s for the answer
 
     for entry, rows in zip(stop_list, found):
         interface = entry.get("interface")
@@ -4647,6 +5012,64 @@ def _other_devices(device_id):
     return [row for row in device_db.get_all_devices(limit=None, strict=True) if row.get("device_id") != device_id]
 
 
+def _end_replaced_device(row):
+    """Force Apply: the device that has the place goes, with its containers,
+    routing table, tunnel and addresses. The VLAN stays, the new device gets
+    it. (No goodbye to its DHCP server, which can be out of reach.)
+
+    Returns {container that is still there: why}. A step that fails does not
+    keep the others from being done."""
+    from utils.dhcp import _get_dhcp_container, _stop_dhcp_container
+    from utils.docker_outage import docker_reason
+    from utils.frr_docker import stop_frr_container
+    device_id, left = row.get("device_id"), {}
+    if not device_id:
+        return left
+    vxlan_utils.tear_down_the_tunnels_of(row)
+    for mode in ("client", "server"):
+        if not _stop_dhcp_container(device_id, mode=mode, remove=True):
+            there = _get_dhcp_container(device_id, mode=mode)
+            if there is not None:
+                left[there.name] = "see the server log"
+    said = {}
+    done = stop_frr_container(device_id, row.get("device_name"), remove=True, report=said)
+    if not (done and (said.get("container_removed") or said.get("container_found") is False)):
+        left[said.get("container_name") or f"ostg-frr-{device_id}"] = (
+            docker_reason(said["error"]) if said.get("error") else "see the server log")
+    card, vlan = host_state.card_of(row.get("interface")), str(row.get("vlan") or "0").strip()
+    interface = vlan_interface(vlan, card) if vlan not in ("", "0") else card
+    for address, mask in ((row.get("ipv4_address"), row.get("ipv4_mask") or "24"),
+                          (row.get("ipv6_address"), row.get("ipv6_mask") or "64")):
+        if address and interface:
+            try:
+                subprocess.run(["ip", "addr", "del", f"{str(address).split('/')[0]}/{mask}", "dev", interface],
+                               capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.SubprocessError) as exc:
+                logging.warning(f"[DEVICE APPLY] {address} of the replaced device stays on {interface}: {exc}")
+    return left
+
+
+def _note_card(card, device_id, stored):
+    """Before the device changes the card. No reason to stop an Apply. Returns
+    the addresses that the server itself loses with it."""
+    try:
+        return host_state.note_card(card, _other_devices(device_id),
+                                    again=bool(stored and host_state.is_on_card(stored, card)))
+    except Exception as exc:
+        logging.warning(f"[HOST STATE] the MAC, MTU and addresses of {card} were not noted: {exc}")
+        return []
+
+
+def _give_back_card(card, row):
+    """The card has its own MAC and MTU again after this device has left it.
+    Returns what stays and why."""
+    try:
+        return host_state.give_back_card(card, _other_devices(row.get("device_id")), row.get("mtu"))
+    except Exception as exc:
+        logging.warning(f"[HOST STATE] {card} was not given back: {exc}")
+        return [f"{card} keeps the MAC address and MTU of the device: {exc}"]
+
+
 def _addresses_in_use(others, now, tunnels):
     """{address: what needs it}, for one that the device no longer has.
     `tunnels`: its own."""
@@ -4728,6 +5151,24 @@ def _leave_former_place(device_id, row, now, tunnels):
     except Exception as exc:
         logging.error(f"[DEVICE APPLY] Cleaning up the former place of {device_id}", exc_info=True)
         return ran, [str(exc)]
+
+
+def _mac_refused(card, wanted, own):
+    """The warning of a Device Apply on a card that takes only its own MAC address."""
+    logging.warning(f"[DEVICE APPLY] {card} refuses the MAC {wanted}, the device gets {own}")
+    return {"code": "mac_refused",
+            "message": f"The network card {card} does not accept other MAC addresses, so the device uses the "
+                       f"card's own address {own} instead of {wanted.lower()}"}
+
+
+def _vxlan_not_received(card, config):
+    """The warning for a tunnel whose packets the card keeps from Linux, or None."""
+    ports = {tunnel.get("udp_port") for tunnel in (config["tunnels"] if "tunnels" in config else [config])}
+    if card_mac.driver_of(host_state.card_of(card)) not in card_mac.KEEPS_VXLAN or 4789 not in ports:
+        return None
+    return {"code": "vxlan_not_received",
+            "message": f"The network card {card} does not hand VXLAN packets on UDP port 4789 to the server, so "
+                       "nothing arrives through the tunnel. Use another UDP port at both ends, 8472 for example"}
 
 
 def _and_list(words):
@@ -4948,6 +5389,35 @@ def _make_lost_tunnels(device_id, device_name, container_name, frr_manager):
     return "; ".join(errors)
 
 
+def _vlan_for_start(vlan, card, row):
+    """The interface of a VLAN device that is started, and why there is none.
+
+    It is gone after a reboot of the server. Only Apply made one, and Start
+    went on without it. So it is made here too, with the MAC and the MTU that
+    the device had.
+    """
+    from utils import former_place
+    with _VLAN_NAME_LOCK:
+        name = vlan_interface(vlan, card)
+        if former_place.is_there(name) is not False:
+            return name, ""
+        steps = [["add", "link", card, "name", name, "type", "vlan", "id", str(vlan)]]
+        if row.get("mac_address") and not card_mac.takes_only_its_own(card):
+            steps.append(["set", name, "address", str(row["mac_address"]).lower()])
+        if str(row.get("mtu") or "").strip().isdigit():
+            steps.append(["set", name, "mtu", str(row["mtu"]).strip()])
+        for step in steps:
+            done = subprocess.run(["ip", "link", *step], capture_output=True, text=True, timeout=5)
+            if done.returncode:
+                error = str(done.stderr).strip().rstrip(".") or "see the server log"
+                logging.warning(f"[DEVICE START] ip link {' '.join(step)}: {error}")
+                if step[0] == "add":
+                    return name, (f"VLAN {vlan} could not be created on {card}: "
+                                  f"{_why_no_vlan(card, vlan, error)}")
+        logging.info(f"[DEVICE START] Made {name} on {card} again: it was gone")
+        return name, ""
+
+
 def _start_failed(device_id, former_status):
     """v0.5.428: a Device Start that failed left the device "Starting"."""
     try:
@@ -5030,12 +5500,16 @@ def start_device():
 
         # Light start: enable interface and configure IP addresses if provided
         result = {"device_id": device_id, "device": device_name, "interface": iface_normalized}
-        # CRITICAL: For VLAN interfaces, use format vlan{vlan}@{interface} to avoid conflicts
-        if vlan and vlan != "0":
-            iface_name = f"{vlan_interface(vlan, iface_normalized)}@{iface_normalized}"
-        else:
-            iface_name = iface_normalized
-        
+        # The name that Linux knows. With "@card" behind it, no command here
+        # found the interface.
+        iface_name = iface_normalized
+        if vlan and vlan != "0" and iface_normalized:
+            iface_name, no_vlan = _vlan_for_start(vlan, iface_normalized, _row)
+            if no_vlan:
+                logging.error(f"[DEVICE START] {device_name} ({device_id}): {no_vlan}")
+                _start_failed(device_id, former_status)
+                return jsonify({"error": f"{no_vlan}."}), 400
+
         # CRITICAL: Validate interface name when VLAN is not used
         if not iface_name:
             error_msg = "Interface name is required when VLAN is not specified"
@@ -5152,13 +5626,9 @@ def start_device():
         # Step 3: Configure IPv6 address if provided
         if ipv6:
             try:
-                # Remove existing IPv6 address if any
-                subprocess.run(["ip", "addr", "del", f"{ipv6}/{ipv6_mask}", "dev", iface_name], 
-                             capture_output=True, text=True, timeout=5)
-                
-                # Add new IPv6 address
+                # Not "del" and "add", as for IPv4.
                 ipv6_result = subprocess.run([
-                    "ip", "addr", "add", f"{ipv6}/{ipv6_mask}", "dev", iface_name
+                    "ip", "addr", "replace", f"{ipv6}/{ipv6_mask}", "dev", iface_name
                 ], capture_output=True, text=True, timeout=5)
                 
                 if ipv6_result.returncode == 0:
@@ -6008,10 +6478,10 @@ def device_isis_start():
                         "configure terminal",
                         f"interface {iface}",
                     ]
-                    from utils.isis import isis_families, isis_family_lines
+                    from utils.isis import isis_families, isis_family_lines, isis_network_line
                     here_lines += isis_family_lines(isis_config, device, *isis_families(isis_config, device))
                     here_lines.extend([
-                        " isis network point-to-point",
+                        isis_network_line(isis_config),
                         "exit",
                         "end",
                         "write",
@@ -6758,6 +7228,13 @@ import threading as _threading
 _APPLY_LOCKS: Dict[str, _threading.Lock] = {}
 _APPLY_LOCKS_META_LOCK = _threading.Lock()
 
+# Two devices at once, each with VLAN 30 of its own card: both were to be
+# ``vlan30``, and the second one changed the interface of the first one, or
+# took it for a leftover. The row of a new device is written at the end of its
+# Apply: until then its VLAN is noted here, {id of the request: VLAN}.
+_VLAN_NAME_LOCK = _threading.Lock()
+_VLANS_IN_APPLY: Dict[int, str] = {}
+
 
 def _get_apply_lock(device_id: str) -> _threading.Lock:
     """Get (or lazily create) the per-device Apply lock."""
@@ -7093,6 +7570,7 @@ def apply_device():
         # peer row(s) first, then continue with the apply. Logged
         # loudly so an accidental force still leaves an audit trail.
         _force_apply = bool(data.get("force") or data.get("force_apply"))
+        replaced_left = {}
         try:
             from utils.device_database import DeviceDatabase
             _vlan_norm = str(vlan or "0").strip() or "0"
@@ -7122,9 +7600,8 @@ def apply_device():
                     f"is already in use by device '{_peer_name}'. "
                     f"To run multiple devices on the same physical interface, "
                     f"give each device a different VLAN tag. "
-                    f"If '{_peer_name}' is stale (removed from the UI but the "
-                    f"DB row survived a failed cleanup), re-Apply with "
-                    f"force=true to purge the stale row and continue."
+                    f"If '{_peer_name}' is not needed any more, Force Apply "
+                    f"(force=true in the API) removes it and puts this device there."
                 )
                 logging.warning(f"[DEVICE APPLY] Rejected duplicate (iface, vlan): {_msg}")
                 # v0.5.242: extra fields let the client render a
@@ -7151,13 +7628,16 @@ def apply_device():
                     if not _stale_id:
                         continue
                     try:
-                        # Best-effort DB row delete — the container
-                        # /interface cleanup is not attempted here
-                        # (it hangs on unreachable DHCP servers per
-                        # v0.5.241 root cause; we only need the DB
-                        # slot free). If the operator wants full
-                        # cleanup they should still use Remove.
-                        vxlan_utils.tear_down_the_tunnels_of(DeviceDatabase().get_device(_stale_id) or {})
+                        # v0.5.432: with what still runs of it. Only its
+                        # row went, so its FRR went on with the same
+                        # address and router-id as the new device, and
+                        # nothing on the server knew it any more.
+                        _stale_row = DeviceDatabase().get_device(_stale_id) or {}
+                        try:
+                            replaced_left.update(_end_replaced_device(_stale_row))
+                        except Exception as _end_exc:   # the place is free all the same
+                            logging.exception(f"[DEVICE APPLY] force=true: {_stale_id} was not ended")
+                            replaced_left[f"ostg-frr-{_stale_id}"] = str(_end_exc)
                         _rem = DeviceDatabase().remove_device(_stale_id)
                         logging.warning(
                             "[DEVICE APPLY] force=true: DB delete for stale "
@@ -7409,7 +7889,11 @@ def apply_device():
             logging.error(f"[DEVICE APPLY] {error_msg}")
             return jsonify({"error": error_msg}), 400
         
-        apply_warnings = []
+        apply_warnings = [{
+            "code": "replaced_device_left",
+            "message": f"The container {container} of the replaced device could not be removed ({why}) and can "
+                       f"disturb this one. Remove it on the server: docker rm -f {container}",
+        } for container, why in replaced_left.items()]
         # v0.5.428: IS-IS unticked in Edit Device. Before a stopped container
         # is replaced below (vtysh may not answer yet in a new one) and before
         # the row changes: its dhcp_mode names the container.
@@ -7444,7 +7928,9 @@ def apply_device():
         # Step 1: Create VLAN interface if needed
         vlan_error = new_vlan = ""
         if vlan and vlan != "0":
+            _VLAN_NAME_LOCK.acquire()
             try:
+                _VLANS_IN_APPLY[id(data)] = str(vlan)
                 # CRITICAL: Use normalized interface name for VLAN creation
                 if not interface_normalized:
                     error_msg = "Interface name is required for VLAN creation"
@@ -7474,7 +7960,7 @@ def apply_device():
                         _any_claim = any(
                             str(d.get("vlan") or "0") == str(vlan)
                             for d in (device_db.get_all_devices() or [])
-                        )
+                        ) or list(_VLANS_IN_APPLY.values()).count(str(vlan)) > 1
                     except Exception:
                         _any_claim = True
                     if not _any_claim:
@@ -7626,9 +8112,20 @@ def apply_device():
                 result["vlan_created"] = False
                 vlan_error = ("the server did not answer in time" if isinstance(e, subprocess.TimeoutExpired)
                               else str(e) or "see the server log")
+            finally:
+                _VLAN_NAME_LOCK.release()
 
-        if moves and vlan_error and not former_place.is_there(iface_name_for_commands):
-            return _stays_where_it_was(f"VLAN {vlan} could not be created on {interface_normalized}: {vlan_error}")
+        # Never go on with the VLAN of another card: that is another device's.
+        # And not without one: "Applied", but every step after it failed.
+        if vlan_error and (
+                former_place.is_there(iface_name_for_commands) is False
+                or _iface_parent(iface_name_for_commands) not in (None, "", interface_normalized)):
+            reason = (f"VLAN {vlan} could not be created on {interface_normalized}: "
+                      f"{_why_no_vlan(interface_normalized, vlan, vlan_error)}")
+            if moves:
+                return _stays_where_it_was(reason)
+            logging.error(f"[DEVICE APPLY] {device_name} ({device_id}): {reason}")
+            return jsonify({"error": f"{reason}."}), 400
 
         # v0.5.428: neighbors the device no longer has. FRR kept them, and
         # once the row is written no later Apply knows about them either.
@@ -7692,6 +8189,10 @@ def apply_device():
         if _stored_row:
             container_ran, _left = _leave_former_place(
                 device_id, _stored_row, place_now, vxlan_utils.tunnels_of(vxlan_config))
+            _was_on = host_state.card_of(_stored_row.get("interface"))
+            if host_state.is_on_card(_stored_row, _was_on) and (
+                    place_now.is_vlan or place_now.card != _was_on):
+                _left = [*_left, *_give_back_card(_was_on, _stored_row)]
             if _left:
                 apply_warnings.append({
                     "code": "former_place_left",
@@ -7731,6 +8232,23 @@ def apply_device():
         # get their MAC set here (iface_name_for_commands falls
         # back to the raw parent iface when vlan is 0/omitted, per
         # the existing branch above).
+        on_the_card = not vlan or vlan == "0"
+        if on_the_card:
+            # It gets its own MAC, MTU and addresses back when the device goes.
+            _own = _note_card(interface_normalized, device_id, _stored_row)
+            if _own:
+                apply_warnings.append({
+                    "code": "own_address_off",
+                    "message": f"The server itself had {', '.join(_own)} on {interface_normalized} and can't use "
+                               "that while the device is there. It comes back when the device leaves the card"})
+        mac_refused_before = ""
+        if mac_address and card_mac.takes_only_its_own(interface_normalized):
+            mac_wanted, mac_address = mac_address, host_state.own_mac(interface_normalized) or mac_address
+            if mac_address != mac_wanted.lower():
+                result["mac_address"] = mac_address
+                apply_warnings.append(_mac_refused(interface_normalized, mac_wanted, mac_address))
+        elif mac_address:
+            mac_refused_before = card_mac.last_refusal(interface_normalized, mac_address)
         if mac_address:
             # Basic sanity: xx:xx:xx:xx:xx:xx pattern. Junk MACs
             # would fail `ip link set address` with a cryptic
@@ -7792,6 +8310,14 @@ def apply_device():
                     else:
                         logging.warning(f"[DEVICE APPLY] Failed to set MTU on {iface_name_for_commands}: {mtu_result.stderr}")
                         result["mtu_configured"] = False
+                        card_mtu = host_state.link(interface_normalized).get("mtu")
+                        apply_warnings.append({
+                            "code": "mtu_not_set",
+                            "message": f"The MTU {mtu_value} could not be set: " + (
+                                f"the card {interface_normalized} has the MTU {card_mtu}, and a VLAN on it "
+                                "can't have more" if not on_the_card and str(card_mtu or "").isdigit()
+                                and int(card_mtu) < int(mtu_value)
+                                else (mtu_result.stderr or "").strip() or "see the server log")})
                 else:
                     logging.warning(f"[DEVICE APPLY] Invalid MTU value: {mtu_value}")
                     result["mtu_configured"] = False
@@ -7812,6 +8338,24 @@ def apply_device():
         except Exception as e:
             logging.warning(f"[DEVICE APPLY] Error bringing up interface {iface_name}: {e}")
             result["interface_up"] = False
+
+        # v0.5.432: some cards take only their own MAC address. Linux sets
+        # another one all the same, on the card itself also when it says
+        # "not permitted", and then no answer reaches the device.
+        if mac_address and card_mac.refuses(
+                interface_normalized, mac_address, mac_refused_before):
+            own = host_state.own_mac(interface_normalized)
+            given = subprocess.run(["ip", "link", "set", iface_name_for_commands, "address", own],
+                                   capture_output=True, text=True, timeout=5) if own else None
+            if given is not None and given.returncode == 0:
+                apply_warnings.append(_mac_refused(interface_normalized, mac_address, own))
+                mac_address = result["mac_address"] = own
+                result["mac_configured"] = True
+                result.pop("mac_reason", None)
+            else:
+                result["mac_configured"] = False
+                result["mac_reason"] = (f"the card {interface_normalized} refuses {mac_address}, and its own "
+                                        f"address could not be set: {(given.stderr if given else '').strip()}")
 
         # Step 4: Configure IPv4 address
         if ipv4 and ipv4_mask:
@@ -8323,6 +8867,10 @@ def apply_device():
                 container_error, former_error)
             if _warning:
                 logging.error(f"[DEVICE APPLY] {device_name} ({device_id}): {_warning['message']}")
+                apply_warnings.append(_warning)
+            _warning = vxlan_enabled and _vxlan_not_received(interface_normalized, vxlan_config)
+            if _warning:
+                logging.warning(f"[DEVICE APPLY] {device_name} ({device_id}): {_warning['message']}")
                 apply_warnings.append(_warning)
         else:
             logging.info(f"[DEVICE APPLY] Skipping FRR container provisioning (protocol-less host configuration)")
@@ -8966,7 +9514,7 @@ def apply_device():
             try:
                 logging.info(f"[DHCP APPLY] Ensuring DHCP {dhcp_apply_mode} services for device {device_id} during apply on {iface_name}")
                 container_for_dhcp = None
-                # Try to get FRR container (for client mode, it will be used; for server mode, ensure_dhcp_services will ignore it)
+                # Try to get FRR container (ensure_dhcp_services gives DHCP one of its own)
                 try:
                     from utils.frr_docker import FRRDockerManager
                     _frr_manager = FRRDockerManager()
@@ -9057,6 +9605,7 @@ def apply_device():
         )
         return jsonify({"error": str(e)}), 500
     finally:
+        _VLANS_IN_APPLY.pop(id(data), None)
         # v0.5.231 (audit P server-12): always release the per-device
         # Apply lock, whether the body succeeded or exception'd.
         # Skipped when we never acquired one (empty device_id).
@@ -10414,6 +10963,12 @@ def remove_device():
                         f"{device_id}: {_vt_exc}"
                     )
 
+        # v0.5.432: a device without a VLAN gave the card its MAC and MTU.
+        card_left = []
+        _card = host_state.card_of((device_info or {}).get("interface"))
+        if db_removed and _card and host_state.is_on_card(device_info, _card):
+            card_left = _give_back_card(_card, device_info)
+
         # Return status with details
         _emit_event(
             "device_removed",
@@ -10450,6 +11005,8 @@ def remove_device():
         }
         if dhcp_remove_failures:
             _payload["dhcp_stop_failures"] = dhcp_remove_failures
+        if card_left:
+            _payload["card_left"] = card_left
         if vlan_teardown_report is not None:
             # v0.5.304: surface teardown result so operator debugging
             # a "still there" complaint can see whether we deleted
@@ -12346,66 +12903,10 @@ def generate_host_routes_from_pool(network, count):
         return []
 
 def generate_network_routes_from_pool(network, count):
-    """Generate network routes from a network pool using increment logic."""
+    """The networks of a pool with "network" increment."""
+    from utils.route_pool_networks import networks_of_pool
     try:
-        import ipaddress
-        
-        base_addr = network.network_address
-        prefix_len = network.prefixlen
-        generated_routes = []
-        
-        for i in range(count):
-            if network.version == 4:
-                # For IPv4, increment the network portion
-                if prefix_len <= 16:
-                    # For /16 and larger, increment by 2^8 (one octet)
-                    increment = 2 ** 8
-                    new_addr = base_addr + (i * increment)
-                elif prefix_len <= 24:
-                    # For /24, increment by 2^8 (one octet)
-                    increment = 2 ** 8
-                    new_addr = base_addr + (i * increment)
-                else:
-                    # For smaller networks, use minimal increment
-                    new_addr = base_addr + i
-                
-                # For IPv4, we need to be more careful about boundary checking
-                # For /24 networks, increment by 256 (2^8) to get 1.1.1.0/24 -> 1.1.2.0/24 -> 1.1.3.0/24
-                # Don't check against broadcast address as it's too restrictive for network increment
-                    
-            else:
-                # For IPv6, increment the network portion correctly
-                if prefix_len <= 64:
-                    # For /64 and larger networks, increment by 2^64 (one /64 subnet)
-                    subnet_size = 2 ** 64
-                    new_addr = base_addr + (i * subnet_size)
-                elif prefix_len <= 80:
-                    # For /80, increment by 2^48 (one /80 subnet)
-                    subnet_size = 2 ** 48
-                    new_addr = base_addr + (i * subnet_size)
-                elif prefix_len <= 120:
-                    # For /120, increment by 2^8 (256 addresses)
-                    subnet_size = 2 ** 8
-                    new_addr = base_addr + (i * subnet_size)
-                else:
-                    # For very small networks, use minimal increment
-                    new_addr = base_addr + i
-                
-                # Check if we're still within a reasonable range
-                if prefix_len <= 64:
-                    # For /64 and larger, limit to reasonable number of routes
-                    if i >= count:  # Stop when we've generated the requested number
-                        break
-                else:
-                    # For smaller networks, check against broadcast address
-                    if new_addr >= network.broadcast_address:
-                        break
-            
-            route = f"{new_addr}/{prefix_len}"
-            generated_routes.append(route)
-        
-        return generated_routes
-            
+        return networks_of_pool(network, count)
     except Exception as e:
         logging.error(f"[BGP ROUTE ADV] Error generating network routes: {e}")
         return []
@@ -13208,6 +13709,7 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
 
     keep_route_maps: for a caller that configures the neighbor's pools next,
     see utils.bgp.bgp_route_map_lines (v0.5.428)."""
+    held = contextlib.ExitStack()
     try:
         from utils.frr_docker import FRRDockerManager
 
@@ -13280,6 +13782,11 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         from utils.bgp import (
             bgp_redistribute_lines, bgp_static_routes_of_others, read_bgp_running_config,
         )
+        # v0.5.432: until the routes are gone, OSPF and IS-IS wait. They add
+        # their routes first and then the prefix-list that names them: in
+        # between those were nobody's, and this deleted them again.
+        from utils.ospf import _ospf_device_lock
+        held.enter_context(_ospf_device_lock(device_id))
         _router_clause = _bgp_router_clause(bgp_asn, device_id)
         _families = [] if is_ipv6_only else ["ipv4"]
         _families += [] if is_ipv4_only else ["ipv6"]
@@ -13481,6 +13988,8 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
     except Exception as e:
         _log_route_pool_failure("BGP ROUTE CLEANUP", device_name, e)
         return False
+    finally:
+        held.close()
 
 
 def configure_isis_route_advertisement(device_id, device_name, area_id, route_pools, all_pools, af_type="IPv4",
@@ -13534,16 +14043,12 @@ def configure_isis_route_advertisement(device_id, device_name, area_id, route_po
         # the OSPF fix — pre-fix `seq 5 permit 0.0.0.0/0 le 32`
         # wildcard + `route-map permit 20` catch-all together
         # made the per-pool filter a no-op.
-        if is_ipv6:
-            vtysh_commands.extend([
-                "no ipv6 prefix-list PL-ISIS6-EXPORT",
-                "no route-map RM-ISIS6-EXPORT",
-            ])
-        else:
-            vtysh_commands.extend([
-                "no ip prefix-list PL-ISIS-EXPORT",
-                "no route-map RM-ISIS-EXPORT",
-            ])
+        # v0.5.432: only the prefix-list. isisd keeps a pointer to the
+        # route-map, also after `no redistribute`: with the route-map
+        # deleted it crashed the second time that routes were announced
+        # (FRR 8.5.2), and came back without them. It is always the same.
+        vtysh_commands.append(
+            "no ipv6 prefix-list PL-ISIS6-EXPORT" if is_ipv6 else "no ip prefix-list PL-ISIS-EXPORT")
         
         # Generate and add static routes for each pool
         for pool_name in route_pools:
@@ -13621,11 +14126,13 @@ def configure_isis_route_advertisement(device_id, device_name, area_id, route_po
             f"router isis CORE{_vrf_suffix}",
         ])
 
-        # Add address-family specific redistribution based on AF type
-        if is_ipv6:
-            vtysh_commands.append(" redistribute ipv6 static level-2 route-map RM-ISIS6-EXPORT")
-        else:
-            vtysh_commands.append(" redistribute ipv4 static level-2 route-map RM-ISIS-EXPORT")
+        # Add address-family specific redistribution based on AF type.
+        # Off and on: isisd looks at the filter when a route comes in, and not
+        # again when the filter changes. Of a changed pool, only the routes that
+        # it had before were announced.
+        _redistribute = ("redistribute ipv6 static level-2 route-map RM-ISIS6-EXPORT" if is_ipv6
+                         else "redistribute ipv4 static level-2 route-map RM-ISIS-EXPORT")
+        vtysh_commands.extend([f" no {_redistribute}", f" {_redistribute}"])
 
         vtysh_commands.append("exit")
         
@@ -13722,18 +14229,13 @@ def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=No
                 logging.warning(f"[ISIS ROUTE CLEANUP] Failed to generate routes for pool {pool_name}: {e}")
                 continue
 
+        # v0.5.432: not the route-maps, see configure_isis_route_advertisement.
+        list_commands = []
         if not is_ipv6_only:
-            cleanup_commands.extend([
-                "no ip prefix-list PL-ISIS-EXPORT",
-                "no route-map RM-ISIS-EXPORT",
-            ])
-        
+            list_commands.append("no ip prefix-list PL-ISIS-EXPORT")
         if not is_ipv4_only:
-            cleanup_commands.extend([
-                "no ipv6 prefix-list PL-ISIS6-EXPORT",
-                "no route-map RM-ISIS6-EXPORT",
-            ])
-        
+            list_commands.append("no ipv6 prefix-list PL-ISIS6-EXPORT")
+
         # v0.5.211: VRF-scoped ISIS router (parity with the
         # configure path above). Removing redistribute from the
         # default-VRF `router isis CORE` was a no-op — the
@@ -13762,6 +14264,7 @@ def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=No
                 return False
             if wanted and not isis_request_outdated(device_id, request):
                 cleanup_commands.extend(router_commands)
+            cleanup_commands.extend(list_commands)
             # v0.5.428: only the routes IS-IS alone uses. Pre-fix an Apply of
             # IS-IS without route pools removed those of BGP and OSPF.
             try:
@@ -16037,6 +16540,7 @@ def reset_interface_with_vlans():
         # Step 2: Clean up physical interface IPs and reset MTU (if requested)
         if cleanup_physical:
             try:
+                _give_back_card(base_interface, {})
                 physical_result = subprocess.run(["ip", "addr", "show", base_interface],
                                                capture_output=True, text=True, timeout=10)
                 
@@ -17173,7 +17677,7 @@ def get_interfaces():
     """
     API endpoint to fetch dynamic network interfaces with traffic statistics.
     Excludes VLAN interfaces to prevent them from appearing as separate ports.
-    Also includes VXLAN bridges and interfaces from FRR containers.
+    Also includes the VXLAN tunnels of devices and their bridges.
     """
     interfaces = []
     try:
@@ -17192,12 +17696,16 @@ def get_interfaces():
             _real_ctrs = psutil.net_io_counters(pernic=True)
         except Exception:
             _real_ctrs = {}
-        for name, stats in psutil.net_if_stats().items():
+        all_ports = psutil.net_if_stats()
+        # The tunnels of devices: vx5000-9d751a and its bridge br5000. The FRR
+        # containers share the network of the server, so they are here, once.
+        # Each container was asked for them: a tunnel came once per container,
+        # and with many devices the answer took seconds.
+        tunnels = {name[2:].split('-')[0] for name in all_ports if re.match(r'^vx\d+-\w+$', name)}
+        for name, stats in all_ports.items():
             # Skip VLAN interfaces (vlan*), loopback (lo*), and other virtual interfaces
-            # Skip VXLAN-style bridges (br followed by numbers) on host - these come from containers
-            # Skip VXLAN interfaces (vx* followed by numbers and dashes) on host - these come from containers
-            is_vxlan_bridge = re.match(r'^br\d+$', name)  # Matches br5000, br5001, etc.
-            is_vxlan_interface = re.match(r'^(vx\d+-\w+|svi\d+)$', name)  # Matches vx5000-9d751a, svi5000, etc.
+            is_other_bridge = re.match(r'^br\d+$', name) and name[2:] not in tunnels
+            is_svi = re.match(r'^svi\d+$', name)
             
             if (name.startswith('vlan') or
                 (name.startswith('lo') and name != 'lo') or  # Skip lo* except 'lo' itself
@@ -17220,8 +17728,9 @@ def get_interfaces():
                 # would let the user accidentally pick a non-selectable
                 # interface.
                 name.startswith('vrf-') or
-                is_vxlan_bridge or  # Skip VXLAN bridges on host (they come from containers)
-                is_vxlan_interface):  # Skip VXLAN interfaces on host (they come from containers)
+                is_other_bridge or
+                is_svi or
+                "." in name and is_receiver_vlan(name)):  # There only while a stream is received
                 continue
                 
             is_up = stats.isup
@@ -17260,6 +17769,7 @@ def get_interfaces():
             # regardless of who's driving the queues. On srv06
             # tx_packets_phy = 140 BILLION vs kernel tx_packets =
             # 3 million. Use the higher value when both are present.
+            refresh_seconds = 0
             try:
                 phy = _mellanox_phy_counters(name)
                 if phy:
@@ -17271,6 +17781,7 @@ def get_interfaces():
                         rx = phy["rx_packets_phy"]
                     if phy.get("tx_packets_phy") and phy["tx_packets_phy"] > tx:
                         tx = phy["tx_packets_phy"]
+                    refresh_seconds = phy.get("refresh_seconds", 0)
             except Exception:
                 pass
 
@@ -17344,6 +17855,8 @@ def get_interfaces():
                 "sent_bytes": sent_bytes,
                 "received_bytes": received_bytes,
                 "errors": errors,
+                # How old tx and rx can be; 0: read as they are now
+                "counters_refresh_seconds": refresh_seconds,
             })
         
         known = {row["name"] for row in interfaces}
@@ -17352,118 +17865,6 @@ def get_interfaces():
                 known.add(row["name"])
                 interfaces.append(row)
 
-        # Also fetch interfaces from FRR containers (VXLAN bridges and VXLAN interfaces)
-        try:
-            import docker
-            docker_client = docker.from_env()
-            
-            # Get all running FRR containers (both ostg-frr-* and dhcp-frr-*)
-            all_containers = docker_client.containers.list(filters={"status": "running"})
-            frr_containers = [
-                c for c in all_containers 
-                if c.name.startswith("ostg-frr-") or c.name.startswith("dhcp-frr-")
-            ]
-            
-            for container in frr_containers:
-                try:
-                    # Get interfaces from container using ip link show
-                    result = container.exec_run(["ip", "link", "show"], user="root")
-                    if result.exit_code == 0:
-                        output = result.output.decode('utf-8')
-                        # Parse interface names from output
-                        import re
-                        # Match interface names (e.g., "123: br5000: <BROADCAST,MULTICAST,UP>")
-                        interface_pattern = r'^\d+:\s+([^:]+):\s+<([^>]+)>'
-                        vxlan_interfaces_found = []
-                        for line in output.split('\n'):
-                            match = re.match(interface_pattern, line.strip())
-                            if match:
-                                iface_name = match.group(1)
-                                iface_flags = match.group(2)
-                                
-                                # Only include VXLAN bridges (br*) and VXLAN interfaces (vx*)
-                                if iface_name.startswith('br') and not iface_name.startswith('br-'):
-                                    vxlan_interfaces_found.append(iface_name)
-                                    # VXLAN bridge
-                                    is_up = 'UP' in iface_flags or 'LOWER_UP' in iface_flags
-                                    
-                                    # Get IP address from container
-                                    ip_result = container.exec_run(
-                                        ["ip", "-4", "addr", "show", iface_name],
-                                        user="root"
-                                    )
-                                    ip_addresses = []
-                                    if ip_result.exit_code == 0:
-                                        ip_output = ip_result.output.decode('utf-8')
-                                        # Extract IP address
-                                        ip_match = re.search(r'inet\s+([^\s]+)', ip_output)
-                                        if ip_match:
-                                            ip_addresses.append(ip_match.group(1))
-                                    
-                                    # Get MTU
-                                    mtu_result = container.exec_run(
-                                        ["ip", "link", "show", iface_name],
-                                        user="root"
-                                    )
-                                    mtu = 1500  # Default
-                                    if mtu_result.exit_code == 0:
-                                        mtu_output = mtu_result.output.decode('utf-8')
-                                        mtu_match = re.search(r'mtu\s+(\d+)', mtu_output)
-                                        if mtu_match:
-                                            mtu = int(mtu_match.group(1))
-                                    
-                                    interfaces.append({
-                                        "name": iface_name,
-                                        "status": "up" if is_up else "down",
-                                        "mtu": mtu,
-                                        "speed": "Unknown",
-                                        "ip_addresses": ip_addresses,
-                                        "tx": 0,
-                                        "rx": 0,
-                                        "sent_bytes": 0,
-                                        "received_bytes": 0,
-                                        "errors": 0,
-                                        "container": container.name,  # Mark as container interface
-                                    })
-                                elif iface_name.startswith('vx'):
-                                    # VXLAN interface
-                                    vxlan_interfaces_found.append(iface_name)
-                                    is_up = 'UP' in iface_flags or 'LOWER_UP' in iface_flags
-                                    
-                                    # Get MTU
-                                    mtu_result = container.exec_run(
-                                        ["ip", "link", "show", iface_name],
-                                        user="root"
-                                    )
-                                    mtu = 1450  # Default for VXLAN
-                                    if mtu_result.exit_code == 0:
-                                        mtu_output = mtu_result.output.decode('utf-8')
-                                        mtu_match = re.search(r'mtu\s+(\d+)', mtu_output)
-                                        if mtu_match:
-                                            mtu = int(mtu_match.group(1))
-                                    
-                                    interfaces.append({
-                                        "name": iface_name,
-                                        "status": "up" if is_up else "down",
-                                        "mtu": mtu,
-                                        "speed": "Unknown",
-                                        "ip_addresses": [],
-                                        "tx": 0,
-                                        "rx": 0,
-                                        "sent_bytes": 0,
-                                        "received_bytes": 0,
-                                        "errors": 0,
-                                        "container": container.name,  # Mark as container interface
-                                    })
-                        
-                        if vxlan_interfaces_found:
-                            logging.debug(f"[INTERFACES] Found {len(vxlan_interfaces_found)} VXLAN interface(s) in container {container.name}: {', '.join(vxlan_interfaces_found)}")
-                except Exception as e:
-                    logging.warning(f"Error fetching interfaces from container {container.name}: {e}")
-                    continue
-        except Exception as e:
-            logging.warning(f"Error fetching interfaces from FRR containers: {e}")
-        
         return jsonify(interfaces)
     except Exception as e:
         logging.error(f"Error fetching interfaces: {e}")
@@ -17545,11 +17946,11 @@ def _dpdk_receiver_not_ready():
 @app.route("/api/interfaces/<iface_name>/rx_engine_advice", methods=["GET"])
 def get_interface_rx_engine_advice(iface_name):
     """v0.5.114: tell the client what rx_engine should default to
-    on this iface, and surface the reason. Closes the srv06 saga's
-    most painful detour — operator picks rx_engine=DPDK on a
-    Mellanox bifurcated kernel-bound NIC, rx_worker grabs the
-    chip queue + dies, kernel goes blind, stream stats show RX=0
-    forever even at line-rate ingress.
+    on this iface, and surface the reason. NVIDIA cards were told to
+    have Scapy count: with DPDK the count was 0 once. That came from
+    the sender's VLAN tag (fixed in v0.5.120), not from the receiver.
+    It counts there up to the speed of the card, and since it asks the
+    card for the packets of its stream only, Linux keeps the others.
 
     Response shape:
       {
@@ -17560,9 +17961,10 @@ def get_interface_rx_engine_advice(iface_name):
       }
 
     The dialog reads this on render and:
-      1. Defaults the rx_engine combo to `recommended`
-      2. Shows a yellow chip when the operator overrides the
-         recommendation, naming the reason.
+      1. Defaults the rx_engine combo to `recommended`, for a
+         stream that DPDK sends
+      2. Shows a yellow chip when DPDK shall count and Scapy is
+         recommended, naming the reason.
     """
     import re
     if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,15}", iface_name or ""):
@@ -17572,19 +17974,6 @@ def get_interface_rx_engine_advice(iface_name):
         bifurcated = is_mellanox_bifurcated_kernel(iface_name)
     except Exception:
         bifurcated = False
-    if bifurcated:
-        return jsonify({
-            "interface": iface_name,
-            "recommended": "scapy",
-            "reason": (
-                "Mellanox bifurcated kernel-bound NIC. rx_worker "
-                "would grab the chip's RX queue via DPDK PMD and "
-                "leave the kernel blind. Use Scapy until rte_flow "
-                "rules land in rx_worker (tracked for future "
-                "release)."
-            ),
-            "bifurcated_mellanox": True,
-        })
     not_ready = _dpdk_receiver_not_ready()
     if not_ready:
         return jsonify({
@@ -17592,6 +17981,22 @@ def get_interface_rx_engine_advice(iface_name):
             "recommended": "scapy",
             "reason": not_ready,
             "bifurcated_mellanox": False,
+        })
+    if bifurcated:
+        from utils.dpdk_rx_worker import shares_the_card
+        shares = shares_the_card()
+        return jsonify({
+            "interface": iface_name,
+            "recommended": "dpdk" if shares else "scapy",
+            "reason": (
+                "It counts as fast as this card receives, and Linux keeps "
+                "all other packets of the port." if shares else
+                "The DPDK programs there are old: while they count, the "
+                "devices on this port and Scapy get no packets. Press "
+                "Rebuild DPDK in the admin console of that server."
+            ),
+            # Older clients warn of DPDK then.
+            "bifurcated_mellanox": not shares,
         })
     return jsonify({
         "interface": iface_name,
@@ -17854,7 +18259,7 @@ def export_devices():
             "status", "arp_status", "arp_ipv4_resolved",
             "arp_ipv6_resolved", "arp_gateway_resolved", "last_arp_check",
             "bgp_established", "bgp_ipv4_established", "bgp_ipv6_established",
-            "bgp_ipv4_state", "bgp_ipv6_state", "last_bgp_check",
+            "bgp_ipv4_state", "bgp_ipv6_state", "bgp_neighbors", "last_bgp_check",
             "ospf_established", "ospf_state", "ospf_neighbors",
             "ospf_ipv4_running", "ospf_ipv6_running",
             "ospf_ipv4_established", "ospf_ipv6_established",
@@ -19630,6 +20035,12 @@ def update_bgp_route_pool(pool_name):
         return jsonify({"error": str(e)}), 500
 
 
+def _names_of_devices(rows):
+    """"r1, r2" for rows with a device_id: the numbers say nothing to a user."""
+    ids = dict.fromkeys(str(row.get("device_id")) for row in rows)
+    return ", ".join(sorted((device_db.get_device(one) or {}).get("device_name") or one for one in ids))
+
+
 @app.route("/api/bgp/pools/<pool_name>", methods=["DELETE"])
 @require_role("operator")  # v0.5.366 (audit route-auth-sweep)
 def delete_bgp_route_pool(pool_name):
@@ -19664,18 +20075,10 @@ def delete_bgp_route_pool(pool_name):
                 )
                 _in_use = []
             if _in_use:
-                _ids = list({str(r.get("device_id")) for r in _in_use})
                 return jsonify({
-                    "error": (
-                        f"BGP route pool '{pool_name}' is attached to "
-                        f"{len(_ids)} device(s): {', '.join(sorted(_ids))}. "
-                        f"Detach the pool from those devices first, "
-                        f"or re-issue DELETE with ?force=true to "
-                        f"remove the pool anyway (leaves orphaned "
-                        f"attachments in device_route_pools; next "
-                        f"Apply will hit the 'unknown pool' warning "
-                        f"and advertise nothing)."
-                    ),
+                    # ?force=true in the API removes it anyway
+                    "error": (f"Route pool '{pool_name}' is attached to {_names_of_devices(_in_use)}. "
+                              f"Detach it there and apply that first."),
                     "in_use_by": _in_use,
                 }), 409
 
@@ -19941,16 +20344,10 @@ def delete_dhcp_pool(pool_name):
                 )
                 _in_use = []
             if _in_use:
-                _ids = [str(r.get("device_id")) for r in _in_use]
                 return jsonify({
-                    "error": (
-                        f"DHCP pool '{pool_name}' is attached to "
-                        f"{len(_ids)} device(s): {', '.join(_ids)}. "
-                        f"Detach or delete those devices first, "
-                        f"or re-issue DELETE with ?force=true to "
-                        f"remove the pool anyway (leaves orphaned "
-                        f"attachments in device_dhcp_pools)."
-                    ),
+                    # ?force=true in the API removes it anyway
+                    "error": (f"DHCP pool '{pool_name}' is attached to {_names_of_devices(_in_use)}. "
+                              f"Detach it there and apply that first."),
                     "in_use_by": _in_use,
                 }), 409
 
@@ -20953,7 +21350,7 @@ def dpdk_bind():
             now = _get_driver_from_pci(pci)
             card = interface or pci
             lost = [] if now in _DPDK_KERNEL_DRIVERS else \
-                _not_set_up_again(pci, _was_on_card(pci))
+                _set_up_again(pci, _was_on_card(pci))[1]
             return jsonify({
                 "success": False,
                 "message": "The bind took longer than 30 seconds and was "
@@ -21032,7 +21429,8 @@ def dpdk_unbind():
     it: the kernel then chooses its driver. Answers 409 while streams use
     the card, while an install runs, or when the card is in use by Linux
     and is the management card. "success" is true when Linux has the card.
-    "had" is what was on it before the bind and is not on it now.
+    "set_up_again" is what netgen put back on it, "had" what else was on it
+    before the bind and is not on it now.
     """
     try:
         import subprocess
@@ -21189,11 +21587,13 @@ def dpdk_unbind():
                         "server.")),
             }), 200
         _admin_audit("unbind", card, force=force, rc="ok", pci=pci)
-        had = _not_set_up_again(
-            pci, _was_on_card(pci, forget=True)) if was_away else []
+        again, had = _set_up_again(
+            pci, _was_on_card(pci, forget=True)) if was_away else ([], [])
         return jsonify({
             **answer, "success": True, "reboot_needed": False, "had": had,
+            "set_up_again": again,
             "message": "Interface unbound from DPDK successfully" + (
+                f". Set up again: {_some(again)}" if again else "") + (
                 f". Not set up again: {_some(had)}." if had else ""),
         }), 200
 
@@ -26200,6 +26600,19 @@ def api_rdma_perftest_installed():
                         "version": None, "error": str(exc)}), 500
 
 
+def _reached_at(ipv6: bool) -> Optional[str]:
+    """The address of this server that the client has just called, None when
+    that is no use to another one (behind a proxy, or not of this family)."""
+    try:
+        address = ipaddress.ip_address(str(_this_connection()[1]).split("%")[0])
+    except ValueError:
+        return None
+    address = getattr(address, "ipv4_mapped", None) or address
+    if address.is_loopback or address.is_unspecified or address.is_link_local or (address.version == 6) != ipv6:
+        return None
+    return str(address)
+
+
 def _select_listen_addr_for(device: Optional[str], ib_port: Optional[int]) -> Optional[str]:
     """Best-effort: derive the IPv4 the perftest server should advertise
     to its peer. Walks /sys/class/net for an interface tied to the
@@ -26211,7 +26624,9 @@ def _select_listen_addr_for(device: Optional[str], ib_port: Optional[int]) -> Op
     """
     import socket
     if device:
-        from utils.rdma_perf import _list_net_ifaces
+        from utils.rdma_perf import _list_net_ifaces, vrf_of_card
+        if vrf_of_card(device):
+            return None     # only reached from there: `reached_at` is better
         for ifname in _list_net_ifaces(device):
             # First non-loopback IPv4 wins.
             try:
@@ -26275,7 +26690,7 @@ def api_rdma_perftest_start():
 
     Response on success:
       {status: "started", job_id, handshake_id,
-       listen_port, listen_addr (server only), cmd, tool, record}
+       listen_port, listen_addr and reached_at (server only), cmd, tool, record}
 
     Response on failure, also when perftest ended at once:
       400 {status: "error", error: "<operator-readable reason>"}
@@ -26390,6 +26805,7 @@ def api_rdma_perftest_start():
         **result,
         "handshake_id": pairing["handshake_id"],
         "listen_addr": listen_addr,
+        "reached_at": _reached_at(bool(opts.get("ipv6"))) if role == "server" else None,
         "record": pairing["record"],
     })
 
@@ -31069,7 +31485,7 @@ _RE_PCI_BDF = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9]$")
 def api_admin_dpdk_rx_start():
     """Spawn an rx_worker. Body:
       {"stream_id": "udp-test", "pci_bdf": "0000:2b:00.1",
-       "vlan": 100, "dst_port": 4791, "src_ip": "10.0.0.1",
+       "vlan": 100, "dst_port": 5001, "src_ip": "10.0.0.1",
        "duration_s": 60, "rx_queues": 1, "lcores": "0,1,2"}
 
     Required: stream_id, pci_bdf. All filter fields are optional;
@@ -31117,8 +31533,16 @@ def api_admin_dpdk_rx_start():
 
     try:
         from utils.dpdk_rx_manager import registry as _rx_registry
+        from utils.dpdk_rx_worker import shares_the_card
     except Exception as _e:
         return jsonify({"error": f"rx_manager import: {_e}"}), 500
+    reached = _server_is_reached_over(None, kwargs["pci_bdf"])
+    if isinstance(reached, str) and not (shares_the_card() and any(
+            kwargs[name] for name in ("vlan", "dst_port", "src_port", "src_ip", "dst_ip"))):
+        return jsonify({"error": (
+            f"DPDK would take all packets of the card, and {reached}. Give a filter, or "
+            f"use another card."), "code": "MANAGEMENT_CARD"}), 409
+    kwargs["only_ours"] = bool(reached)
     try:
         info = _rx_registry().start(**kwargs)
     except ValueError as _e:
@@ -31215,7 +31639,7 @@ def api_admin_dpdk_rx_probe():
         "duration_s": 10,             ← default 10, capped 1..120
         "expected_pps": 100000,       ← optional, drives the verdict
         "vlan": 100,                  ← optional filter dim
-        "dst_port": 4791,             ← optional
+        "dst_port": 5001,             ← optional
         "src_port": 1234,             ← optional
         "src_ip": "10.0.0.1",         ← optional
         "dst_ip": "10.0.0.2"          ← optional
@@ -31768,6 +32192,7 @@ def dpdk_recommend_tx_cores():
         headroom by recommending the next supported step (1/2/4/8/12/16).
       • If target_pps is 0 (line rate), we compute target as link_speed/frame.
     """
+    from utils.dpdk_tx_worker import _read_link_speed_mbps, core_reaches, cores_for
     try:
         iface = (request.args.get("iface") or "").strip()
         try:
@@ -31783,7 +32208,6 @@ def dpdk_recommend_tx_cores():
 
         link_mbps = 0
         if iface:
-            from utils.dpdk_tx_worker import _read_link_speed_mbps
             link_mbps = _read_link_speed_mbps(iface)
 
         # Line-rate target if user didn't specify pps
@@ -31794,26 +32218,10 @@ def dpdk_recommend_tx_cores():
         if target_pps <= 0:
             target_pps = line_pps or 100_000_000  # fallback if no link info
 
-        # Per-core ceiling estimate (calibrated, conservative).
-        # Small frames are CPU-bound; large frames are mempool/PCIe-bound and
-        # scale nearly the same per-core because frame builds dominate.
-        if frame_size <= 128:
-            per_core_pps = 4_500_000
-        elif frame_size <= 512:
-            per_core_pps = 4_300_000
-        else:
-            per_core_pps = 4_100_000
-
+        per_core_pps = core_reaches(frame_size)
         # Need this many cores in theory
         need = max(1, (target_pps + per_core_pps - 1) // per_core_pps)
-
-        # Round up to a supported step (1, 2, 4, 8, 12, 16)
-        steps = [1, 2, 4, 8, 12, 16]
-        recommended = steps[-1]
-        for s in steps:
-            if s >= need:
-                recommended = s
-                break
+        recommended = cores_for(target_pps, frame_size)
 
         # Format an explanation the UI can show as a tooltip
         if link_mbps > 0:
@@ -31889,10 +32297,36 @@ from utils.rfc2544 import _decide_step as _rfc2544_decide_step  # noqa: E402
 from utils.rfc2544 import _check_reachable as _rfc2544_check_reachable  # noqa: E402
 
 
+def _rfc2544_why_not(answer):
+    """Why a trial says nothing, from the answer to its start, or None."""
+    said = answer.json()
+    if not isinstance(said, dict):
+        return None
+    row = next(iter((said.get("started_streams") or []) + (said.get("refused_streams") or [])), {})
+    return row.get("error") or row.get("loss_not_measured") or said.get("error")
+
+
+# A trial is done again when the receiving server itself lost no more than this.
+_RFC2544_OWN_LOSS_PCT = 0.1
+
+
+def _rfc2544_tries(seconds):
+    """How often one rate is tried at most: long trials would take too long."""
+    return 3 if seconds <= 10 else 2
+
+
+def _rfc2544_lost_in_receiver(row):
+    """How many packets of a trial reached the receiver, which had no time or
+    no room for them."""
+    card = row.get("rx_card") or {}
+    return (row.get("rx_left_out") or 0) + (card.get("dropped") or 0) + (
+        0 if row.get("rx_engine") == "dpdk" else card.get("no_room") or 0)
+
+
 def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
                      target_loss_pct, resolution_pps, mac_src, mac_dst,
                      ip_src, ip_dst, dpdk_enable, dpdk_tx_cores,
-                     capture_latency=False):
+                     capture_latency=False, rx_elsewhere=None):
     """Binary-search the max no-drop rate at one frame size.
 
     Returns (max_no_drop_pps, attempts, diagnosis) where `attempts`
@@ -31900,7 +32334,9 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
     None on a normal converged run or a short tag like
     ``"tx_rate_limited"`` when the smart-search logic detected an
     early-bail condition (TX path can't reach the requested rate
-    — see _rfc2544_decide_step)."""
+    — see _rfc2544_decide_step), or ``"receiver_limited"``: a higher
+    rate failed because the receiver was too slow. ``rx_elsewhere``: how
+    another server counts, see far_rx."""
     import time as _t
     import uuid as _uuid
 
@@ -31934,6 +32370,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
     # got reported at line_pps - resolution_pps instead of line_pps
     # — non-compliant with the spec.
     first_probe = True
+    again = 0       # the rate of the next trial, when this one is repeated
     while hi_pps - lo_pps > resolution_pps:
         # Cooperative cancel check between iterations — /api/rfc2544/stop
         # flips this flag; we bail out cleanly without firing another
@@ -31943,7 +32380,11 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
                 logging.info("[RFC 2544] stop_requested honored — aborting search")
                 break
 
-        if first_probe:
+        why_again = ""
+        if again:
+            trying_pps, again = again, 0
+            why_again = " again: the receiving server itself lost a few packets"
+        elif first_probe:
             trying_pps = hi_pps
             first_probe = False
         else:
@@ -31955,7 +32396,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             _RFC2544_STATE["current_step"] = {
                 "frame_size": frame_size,
                 "trying_pps": trying_pps,
-                "phase": f"testing {trying_pps:,} pps for {duration_s}s",
+                "phase": f"testing {trying_pps:,} pps for {duration_s}s{why_again}",
             }
 
         stream_id = str(_uuid.uuid4())
@@ -31976,19 +32417,29 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
                 "mac":  {"mac_source_address": mac_src,
                          "mac_destination_address": mac_dst},
                 "ipv4": {"ipv4_source": ip_src, "ipv4_destination": ip_dst},
-                "udp":  {"udp_source_port": "1234", "udp_destination_port": "4791"},
+                "udp":  {"udp_source_port": str(udp_ports.SOURCE),
+                         "udp_destination_port": str(udp_ports.DESTINATION)},
             },
         }
         if dpdk_enable:
             stream_data["dpdk_enable"] = True
-            stream_data["dpdk_tx_cores"] = int(dpdk_tx_cores or 1)
+            # One flow goes to one core of the receiver, and that was the limit.
+            stream_data["src_port_count"] = 64
+            if dpdk_tx_cores:       # else as many as the rate needs
+                stream_data["dpdk_tx_cores"] = int(dpdk_tx_cores)
+            # Scapy counts far less than DPDK sends, and that was said to be
+            # the loss. The latency is read from packets that Linux gets.
+            if not capture_latency:
+                stream_data["rx_engine"] = "dpdk"
+        if rx_elsewhere:
+            stream_data["rx_elsewhere"] = rx_elsewhere
         # When the user asked for latency capture (RFC 2544 §26.2), embed
         # NLAT timestamps in the payload so the rx-side LatencySampler can
         # decode them. Each trial is measured for itself.
         sampler = None
         if capture_latency:
             stream_data["enable_timestamps"] = True
-            sampler = _get_or_start_latency_sampler(rx_iface or tx_iface)
+            sampler = _get_or_start_latency_sampler(rx_iface or tx_iface, udp_ports.DESTINATION)
             if sampler:
                 sampler.reset()
 
@@ -32002,19 +32453,33 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         # under-reported the true rate and could spuriously trigger
         # `tx_rate_limited`. Anchor a monotonic clock across the
         # start→stop window and hand THAT to `_decide_step`.
-        tx_window_start = _t.monotonic()
-        try:
-            own_calls.post(f"{base_url}/api/traffic/start",
-                           json={"streams": {f"Port:{tx_iface}": [stream_data]}},
-                           timeout=10)
+        try:        # it waits until a DPDK receiver counts
+            answer = own_calls.post(f"{base_url}/api/traffic/start",
+                                    json={"streams": {f"Port:{tx_iface}": [stream_data]}},
+                                    timeout=45)
+            why_not = _rfc2544_why_not(answer)
         except Exception as e:
-            logging.warning(f"[RFC 2544] start failed: {e}")
+            why_not = str(e)
+        tx_window_start = _t.monotonic()
 
         # Stash the active stream so /api/rfc2544/stop can halt it
         # mid-iteration rather than waiting the full duration_s out.
         with _RFC2544_LOCK:
             _RFC2544_STATE["active_stream_id"] = stream_id
             _RFC2544_STATE["active_tx_iface"] = tx_iface
+
+        def _read_stats_once():
+            try:
+                _r = own_calls.get(f"{base_url}/api/streams/stats",
+                                   params={"status": "all"}, timeout=10)
+                _streams = _r.json().get("active_streams", []) if _r.ok else []
+                _ours = next((s for s in _streams if s.get("stream_id") == stream_id), None)
+                if _ours is None:
+                    return 0, 0, {}
+                return int(_ours.get("tx_count") or 0), int(_ours.get("rx_count") or 0), _ours
+            except Exception as _e:
+                logging.debug(f"[RFC 2544] stats read failed: {_e}")
+                return 0, 0, {}
 
         # Wait for duration plus a small settle window, but check the
         # cancel flag in 0.5s slices so a /stop click takes effect
@@ -32026,7 +32491,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         # `last_good` (the search "upgrades" `last_good` to a value
         # the DUT never actually sustained for the full trial).
         slept = 0.0
-        target = duration_s + 1.5
+        target = 0 if why_not else duration_s + 1.5
         cancelled_mid_sleep = False
         while slept < target:
             _t.sleep(0.5)
@@ -32038,6 +32503,19 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
                     cancelled_mid_sleep = True
                     break
 
+        # A card can need seconds before it sends. The sender ends by itself
+        # after the whole time of the trial, so its rate is exact then.
+        has_ended = False
+        while not why_not and not cancelled_mid_sleep and slept < target + 15:
+            now = _read_stats_once()[2]
+            has_ended = bool(now.get("all_sent")) or str(now.get("status", "Running")).lower() != "running"
+            if has_ended:
+                break
+            _t.sleep(0.5)
+            slept += 0.5
+            with _RFC2544_LOCK:
+                cancelled_mid_sleep = bool(_RFC2544_STATE.get("stop_requested"))
+
         # Stop and read final counters
         try:
             own_calls.post(f"{base_url}/api/traffic/stop",
@@ -32046,8 +32524,10 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
                            timeout=15)
         except Exception as e:
             logging.warning(f"[RFC 2544] stop failed: {e}")
+        if why_not:
+            raise RuntimeError(why_not)
         tx_window_end = _t.monotonic()
-        actual_tx_window_s = max(0.001, tx_window_end - tx_window_start)
+        actual_tx_window_s = duration_s if has_ended else max(0.001, tx_window_end - tx_window_start)
 
         # v0.5.261 (audit RFC-6): pre-fix a single _t.sleep(0.5)
         # before reading stats. The DPDK rx_worker + Scapy stream
@@ -32057,26 +32537,15 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         # spurious loss. Instead poll every 250 ms and accept
         # when TWO consecutive samples' tx/rx deltas are < 0.1%,
         # capped at 3 s so a truly-dead stream doesn't wedge us.
-        def _read_stats_once():
-            try:
-                _r = own_calls.get(f"{base_url}/api/streams/stats",
-                                   params={"status": "all"}, timeout=10)
-                _streams = _r.json().get("active_streams", []) if _r.ok else []
-                _ours = next((s for s in _streams if s.get("stream_id") == stream_id), None)
-                if _ours is None:
-                    return 0, 0
-                return int(_ours.get("tx_count") or 0), int(_ours.get("rx_count") or 0)
-            except Exception as _e:
-                logging.debug(f"[RFC 2544] stats read failed: {_e}")
-                return 0, 0
-
         _prev_tx = _prev_rx = -1
         tx = rx = 0
         _wait_deadline = _t.monotonic() + 3.0
+        if rx_elsewhere:    # it says its last count when the stream has ended
+            _wait_deadline += 12.0
         while _t.monotonic() < _wait_deadline:
             _t.sleep(0.25)
-            _cur_tx, _cur_rx = _read_stats_once()
-            if _prev_tx >= 0:
+            _cur_tx, _cur_rx, _row = _read_stats_once()
+            if _prev_tx >= 0 and str(_row.get("status")).lower() != "running":
                 _tx_delta = abs(_cur_tx - _prev_tx)
                 _rx_delta = abs(_cur_rx - _prev_rx)
                 _tx_stable = _cur_tx == 0 or (_tx_delta / max(1, _cur_tx)) < 0.001
@@ -32095,10 +32564,22 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             _RFC2544_STATE["active_stream_id"] = None
             _RFC2544_STATE["active_tx_iface"] = None
 
+        if not tx and _row.get("last_error") and not cancelled_mid_sleep:
+            raise RuntimeError(_row["last_error"])
+
         loss_pct = ((tx - rx) / tx * 100.0) if tx > 0 else 100.0
         attempts.append({"pps": trying_pps, "tx": tx, "rx": rx, "loss_pct": loss_pct})
         if sampler:
             attempts[-1]["latency"] = sampler.stats()
+        if tx > rx and _rfc2544_lost_in_receiver(_row) * 2 >= tx - rx:
+            attempts[-1]["receiver_too_slow"] = True
+            # Few packets, lost in the server that measures: that says nothing
+            # about the network. One such moment ended the search far too low.
+            if (target_loss_pct < loss_pct <= target_loss_pct + _RFC2544_OWN_LOSS_PCT
+                    and not cancelled_mid_sleep
+                    and sum(one["pps"] == trying_pps for one in attempts) < _rfc2544_tries(duration_s)):
+                attempts[-1]["repeated"] = True
+                again = trying_pps
 
         # v0.4.0 live progress: expose the running attempts list +
         # iteration counter so the client's poll loop can render
@@ -32123,6 +32604,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             if diagnosis is None:
                 diagnosis = "cancelled"
             break
+        if again:
+            continue
 
         # v0.4.0 smart-search step. Replaces the naive
         #   if loss<=target: lo=trying else: hi=trying
@@ -32141,7 +32624,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             target_loss_pct=target_loss_pct,
             duration_s=actual_tx_window_s,
         )
-        if step_diag and diagnosis is None:
+        if step_diag and (diagnosis is None or step_diag == "sender_limited"):
             # First diagnosis sticks — operator sees the explanation
             # in the per-frame-size progress entry.
             diagnosis = step_diag
@@ -32154,6 +32637,11 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
     # the search actually failed to find any passing rate.
     if diagnosis == "tx_rate_limited" and last_good > 0:
         diagnosis = None
+    failed = [one for one in attempts
+              if one["loss_pct"] > target_loss_pct and not one.get("repeated")]
+    if failed and diagnosis is None and min(
+            failed, key=lambda one: one["pps"]).get("receiver_too_slow"):
+        diagnosis = "receiver_limited"
 
     return last_good, attempts, diagnosis
 
@@ -32181,21 +32669,12 @@ def _rfc2544_thread(params):
             # Refuse to start the search rather than fabricating a
             # baseline — the operator sees an explicit error and can
             # supply link_speed_mbps in the request body.
-            _sysfs_ok = False
-            try:
-                _v = int(open(f"/sys/class/net/{tx_iface}/speed").read().strip())
-                if _v > 0:
-                    link_mbps = _v
-                    _sysfs_ok = True
-            except Exception:
-                pass
-            if not _sysfs_ok:
+            from utils.dpdk_tx_worker import _read_link_speed_mbps
+            link_mbps = _read_link_speed_mbps(tx_iface)
+            if link_mbps <= 0:
                 raise RuntimeError(
-                    f"Could not determine link speed for {tx_iface} "
-                    f"(sysfs read failed or returned <= 0). Pass "
-                    f"`link_speed_mbps` in the request body — "
-                    f"defaulting to 100 G is misleading."
-                )
+                    f"The speed of {tx_iface} is not known, and the test needs it. "
+                    f"Usually the port has no link then: check its cable.")
 
         for fs in frame_sizes:
             # Stop between frame sizes if the user clicked Stop.
@@ -32218,6 +32697,7 @@ def _rfc2544_thread(params):
                 dpdk_enable=bool(params.get("dpdk_enable", True)),
                 dpdk_tx_cores=int(params.get("dpdk_tx_cores", 0) or 0),
                 capture_latency=capture_latency,
+                rx_elsewhere=params.get("rx_elsewhere"),
             )
             gbps = (max_pps * (fs + 20) * 8) / 1e9
             # The one-way latency (RFC 2544 §26.2) at the rate that was found.
@@ -32258,7 +32738,11 @@ def rfc2544_start():
 
     Body:
       tx_iface: str (required)
-      rx_iface: str (optional, defaults to tx_iface for loopback)
+      rx_iface: str (required, another port than tx_iface: a card does not
+        get back what it sends)
+      rx_elsewhere: dict (optional: rx_iface is a port of another server.
+        {"url", "at", "ticket", "interface", "name"}, with a ticket from its
+        /api/receive/ticket)
       frame_sizes: list[int] (optional, default RFC 2544 set)
       duration_per_step: int seconds (default 10)
       target_loss_pct: float (default 0.0 — strict no-loss)
@@ -32278,6 +32762,21 @@ def rfc2544_start():
             return jsonify({"ok": False, "error": "mac_src and mac_dst required"}), 400
         if not data.get("ip_src") or not data.get("ip_dst"):
             return jsonify({"ok": False, "error": "ip_src and ip_dst required"}), 400
+        there = data.get("rx_elsewhere")
+        if there is not None:
+            from utils.far_rx import FarReceiver, NotCounted
+            try:
+                FarReceiver("rfc2544", there if isinstance(there, dict) else {})
+            except NotCounted as exc:
+                return jsonify({"ok": False, "error": str(exc)}), 400
+            if data.get("capture_latency"):
+                return jsonify({"ok": False, "error": (
+                    "The latency can only be measured when both ports are on one server: "
+                    "two servers have two clocks.")}), 400
+        elif data.get("rx_iface") in (None, "", data["tx_iface"]):
+            return jsonify({"ok": False, "error": (
+                "rx_iface required: the port that receives. It has to be another one than the "
+                "one that sends, because a card does not get back what it sends.")}), 400
 
         # v0.5.257 (audit RFC-7): reject an explicit empty
         # frame_sizes list. Pre-fix `setdefault` only applied when
@@ -32358,7 +32857,8 @@ def rfc2544_start():
         _RFC2544_STATE["active_tx_iface"] = None
 
     threading.Thread(target=_rfc2544_thread, args=(params,), daemon=True).start()
-    return jsonify({"ok": True, "started_at": _RFC2544_STATE["started_at"]})
+    return jsonify({"ok": True, "started_at": _RFC2544_STATE["started_at"],
+                    "rx_elsewhere": bool(params.get("rx_elsewhere"))})
 
 
 @app.route("/api/rfc2544/stop", methods=["POST"])
@@ -32410,7 +32910,9 @@ def rfc2544_progress():
             "running":      _RFC2544_STATE["running"],
             "started_at":   _RFC2544_STATE["started_at"],
             "finished_at":  _RFC2544_STATE["finished_at"],
-            "params":       _RFC2544_STATE["params"],
+            # Not the ticket for another server
+            "params":       {name: value for name, value in (_RFC2544_STATE["params"] or {}).items()
+                             if name != "rx_elsewhere"} or None,
             "progress":     list(_RFC2544_STATE["progress"]),
             "current_step": _RFC2544_STATE["current_step"],
             "error":        _RFC2544_STATE["error"],
@@ -32696,7 +33198,7 @@ def _why_no_latency_sampler(iface):
     return _too_many_latency_samplers()
 
 
-def _get_or_start_latency_sampler(iface, udp_port=4791):
+def _get_or_start_latency_sampler(iface, udp_port=udp_ports.DESTINATION):
     """Return a running LatencySampler for the given iface + port.
     Starts one if none exists yet. Returns None if scapy/libpcap
     unavailable.
@@ -32740,7 +33242,7 @@ def latency_stats():
 
     Query params:
       iface     - network interface name (required)
-      udp_port  - UDP dst port to filter (default 4791)
+      udp_port  - UDP dst port to filter (default 5001)
 
     Response:
       {
@@ -32756,11 +33258,11 @@ def latency_stats():
     if not iface:
         return jsonify({"ok": False, "error": "iface required"}), 400
     try:
-        udp_port = int(request.args.get("udp_port") or 4791)
+        udp_port = int(request.args.get("udp_port") or udp_ports.DESTINATION)
     except Exception:
-        udp_port = 4791
+        udp_port = udp_ports.DESTINATION
     if not 0 < udp_port < 65536:
-        udp_port = 4791
+        udp_port = udp_ports.DESTINATION
 
     s = _latency_sampler_of((iface, udp_port))
     if s is None:
@@ -32937,6 +33439,48 @@ def interface_admin(iface):
     except Exception as exc:
         logger.error(f"[IFACE ADMIN] {iface} {state if 'state' in dir() else '?'}: {exc}")
         return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.route("/api/interfaces/<iface>/mtu", methods=["POST"])
+@require_role("admin")
+def interface_mtu(iface):
+    """Set the MTU of a port: {"mtu": 9000}. Linux keeps it until the server
+    restarts. Answers with the one that the port has now."""
+    data = request.get_json(silent=True) or {}
+    place = f"/sys/class/net/{iface}"
+    if "/" in iface or not os.path.isdir(place):
+        return jsonify({"ok": False, "code": "NO_PORT", "error": (
+            f"{iface} is no port of this server. A card that DPDK has is not "
+            f"there either: unbind it first.")}), 400
+    try:
+        mtu = int(str(data.get("mtu")).strip())
+    except ValueError:
+        return jsonify({"ok": False, "error": "The MTU has to be a number, such as 9000."}), 400
+    if _management_card_refusal("down", iface):
+        return jsonify({"ok": False, "code": "MANAGEMENT_CARD", "error": (
+            f"{iface} is the management card. With another MTU you could lose "
+            f"the connection to the server.")}), 409
+
+    def has():
+        with open(f"{place}/mtu") as file:
+            return int(file.read())
+    try:
+        before = has()
+        done = subprocess.run(
+            ["ip", "link", "set", "dev", iface, "mtu", str(mtu)],
+            capture_output=True, text=True, timeout=15)
+        now = has()
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return jsonify({"ok": False, "error": f"The MTU of {iface} was not changed: {exc}"}), 500
+    _admin_audit("iface_mtu", iface, rc="ok" if now == mtu else "fail", mtu=mtu, before=before)
+    if now != mtu:
+        least, most = host_state.mtu_limits(iface)
+        why = f"it takes {least} to {most}" if most and not least <= mtu <= most else (
+            done.stderr.strip().removeprefix("Error: ") or "Linux did not take it")
+        return jsonify({"ok": False, "mtu": now, "error": (
+            f"{iface} can't have an MTU of {mtu}: {why}. It stays at {now}.")}), 400
+    host_state.user_chose_mtu(iface, mtu)
+    return jsonify({"ok": True, "iface": iface, "mtu": now, "before": before})
 
 
 @app.route("/api/system/restart_service", methods=["POST"])
@@ -33309,6 +33853,15 @@ def main(argv=None):
             logging.info("[STARTUP CLEANUP] Orphan tx_worker sweep complete")
     except Exception as e:
         logging.warning(f"[STARTUP CLEANUP] Orphan tx_worker sweep failed: {e}")
+
+    # VLANs that a stream was received on when the server before this one ended.
+    try:
+        from multithreaded_traffic_gen import remove_left_receiver_vlans
+        _left = remove_left_receiver_vlans()
+        if _left:
+            logging.info(f"[STARTUP CLEANUP] Removed what a receiver left: {', '.join(_left)}")
+    except Exception as e:
+        logging.warning(f"[STARTUP CLEANUP] The VLANs of receivers were not removed: {e}")
 
     # v0.5.247 (audit U orphan-container-reap): sweep DHCP containers
     # whose device_id no longer exists in the DB. Pre-v0.5.241, hung

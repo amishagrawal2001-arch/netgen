@@ -183,3 +183,50 @@ say(text=text, colours=[look(head), look(beside)],
     assert out["text"] == ["TG ID/Interface", "Address", "Select"]
     assert out["cut"] == []
     assert out["colours"][0] == out["colours"][1]
+
+
+def test_the_tree_follows_the_ports_of_the_server():
+    """The tunnel of a device stayed in the tree when the device was gone, and
+    a new port only came with a refresh by hand."""
+    out = run(HELP + '''
+def names(n=0): return [tree.topLevelItem(n).child(i).text(0) for i in range(tree.topLevelItem(n).childCount())]
+def poll(ports, times=1):
+    SERVERS[0].answers["/api/interfaces"] = ports; pump(.3)      # the client asks by itself, too
+    for _ in range(times): w.show_port_states(server, ports)
+    return names()
+server = w.server_interfaces[0]; all_ports = cards(0); tree.topLevelItem(0).setExpanded(True)
+w.streams["TG 0 - Port: ens2f0np0"] = [{"stream_id": "s", "name": "s"}]; left("TG 0 - ens1f0np0")
+new = poll(all_ports[:1] + [port("br77"), port("br77"), {"name": "vrf-1", "status": "up"}] + all_ports[1:]); known = [p["name"] for p in server["interfaces"]]
+once = poll(all_ports); twice = poll(all_ports); after = [p["name"] for p in server["interfaces"]]
+away = poll([p for p in all_ports if p["name"] not in ("ens2f0np0", "ens3f0")], 3)
+rebuild(); built = names(); chosen = picked(); back = poll(all_ports)
+w.removed_interfaces.add("TG 0 - ens3f0"); rebuild(); removed = poll(all_ports)
+w.removed_interfaces.clear(); typed("ens1"); poll(all_ports + [port("br88"), port("ens1f9")]); filtered = shown()
+say(new=new, known=known, once=once, twice=twice, after=after, away=away, built=built, chosen=chosen, back=back,
+    removed=removed, filtered=filtered, other=names(1), open=tree.topLevelItem(0).isExpanded())
+''')
+    assert out["new"] == out["known"] == out["once"] == PORTS[:1] + ["br77"] + PORTS[1:]
+    assert out["twice"] == out["after"] == out["other"] == PORTS
+    assert sorted(out["away"]) == sorted(out["built"]) == PORTS[:3]     # a stream is on ens2f0np0
+    assert out["chosen"] == ["TG 0 - ens1f0np0"] and out["open"]
+    assert sorted(out["back"]) == PORTS and "ens3f0" not in out["removed"]
+    assert out["filtered"]["TG 0"][1] == ["ens1f0np0", "ens1f1np1", "ens1f9"]
+
+
+def test_old_errors_of_a_port_are_not_shown_as_new():
+    """A card counts since it was set up: 26 million errors stood beside 0
+    frames when the client had just been opened."""
+    out = run(HELP + '''
+S = w.statistics_table; name = "TG 0 - ens1f0np0"
+rows = [S.verticalHeaderItem(r).text() for r in range(S.rowCount())]; line = rows.index("Errors")
+def errors(n):
+    some = cards(0); some[0]["errors"] = n; SERVERS[0].answers["/api/interfaces"] = some; pump(.2)
+    w._pending_stats_data = {SERVERS[0].url: {"server": w.server_interfaces[0], "interfaces": some, "streams": []}}
+    w._on_stats_fetch_finished()
+    col = next(c for c in range(S.columnCount()) if S.horizontalHeaderItem(c).text() == name)
+    return S.item(line, col).text(), S.item(line, col).toolTip().splitlines()[-1]
+w._iface_baselines = {}
+say(first=errors(26320064), more=errors(26320069), restarted=errors(3), then=errors(4))
+''')
+    assert out["first"] == ["0", "The port counts 26,320,064 since it was set up."]
+    assert out["more"][0] == "5" and out["restarted"][0] == "0" and out["then"][0] == "1"

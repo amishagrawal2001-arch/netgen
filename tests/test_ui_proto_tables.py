@@ -157,3 +157,55 @@ d.reload_devices_from_server(quiet=True); say(quiet=len(BOXES))
 d.reload_devices_from_server(); say(asked=len(BOXES))
 ''', "")
     assert (out["quiet"], out["asked"]) == (0, 1)
+
+
+def test_edit_isis_takes_both_rows_of_a_device():
+    """They are one configuration: 'Please select only one ISIS configuration'."""
+    out = run_devices('''
+    from PyQt5.QtCore import QItemSelectionModel
+    import widgets.add_isis_dialog as _isis
+    OPENED = []
+    _isis.AddIsisDialog.exec_ = lambda box: OPENED.append(box.windowTitle()) or box.Rejected
+    t = d.isis_table
+
+    def edit_isis(*ids):
+        """The rows of these devices, then Edit."""
+        del OPENED[:], BOXES[:]
+        t.clearSelection()
+        for r in range(t.rowCount()):
+            if d._device_in_row(r, t) in ids:
+                t.selectionModel().select(t.model().index(r, 0), QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        d.isis_handler.prompt_edit_isis()
+        return [len(t.selectionModel().selectedRows()), len(OPENED), [box[2] for box in BOXES]]
+    d.update_isis_table()
+    say(one=edit_isis("a1"), two=edit_isis("a1", "a2"))
+    ''', '''
+    has(SERVERS[0], *[row(id, protocols=["IS-IS"], isis_config=ISIS) for id in ("a1", "a2")])
+    ''')
+    assert out["one"] == [2, 1, []]
+    assert out["two"] == [4, 0, ["Please select the IS-IS rows of one device to edit."]]
+
+
+def test_edit_ospf_asks_for_one_row():
+    """It edited the first of the selected rows and did not say so."""
+    out = run_devices('''
+    from PyQt5.QtCore import QItemSelectionModel
+    import widgets.add_ospf_dialog as _ospf
+    OPENED = []
+    _ospf.AddOspfDialog.exec_ = lambda box: OPENED.append(box.windowTitle()) or box.Rejected
+    t = d.ospf_table
+
+    def edit_ospf(*rows):
+        del OPENED[:], BOXES[:]
+        t.clearSelection()
+        for r in rows:
+            t.selectionModel().select(t.model().index(r, 0), QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        d.ospf_handler.prompt_edit_ospf()
+        return [len(OPENED), [box[2] for box in BOXES]]
+    d.update_ospf_table()
+    say(rows=t.rowCount(), one=edit_ospf(1), two=edit_ospf(0, 1), devices=edit_ospf(0, 2))
+    ''', '''
+    has(SERVERS[0], *[row(id, protocols=["OSPF"], ospf_config=OSPF) for id in ("a1", "a2")])
+    ''')
+    assert out["rows"] == 4 and out["one"] == [1, []]
+    assert out["two"] == out["devices"] == [0, ["Please select only one OSPF row to edit."]]

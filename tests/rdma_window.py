@@ -75,6 +75,7 @@ class Rdma(Server):
                     "rate": "", "ip_addresses": [], "rp_filter": None, "gids": []}
         return {"hca": name, "ib_port": port, "kernel_iface": c["iface"], "state": c["state"],
                 "link_layer": "Ethernet", "rate": c["rate"], "ip_addresses": list(c["ip"]),
+                **({"mtu": c["mtu"]} if c.get("mtu") else {}),
                 "gids": [{"index": i, "gid": g, "type": t, "ndev": c["iface"]} for i, g, t in c["gids"]]}
 
     def do_perftest_installed(self, _r):

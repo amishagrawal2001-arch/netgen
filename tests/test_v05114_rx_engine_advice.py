@@ -1,17 +1,14 @@
-"""v0.5.114: bifurcated-Mellanox detector + smart rx_engine
-default + /api/interfaces/<iface>/rx_engine_advice endpoint.
-
-Pins the srv06 saga's hard-won lesson into the code: on
-Mellanox bifurcated kernel-bound mode, rx_worker reliably
-grabs the chip queue and dies, leaving the kernel blind. The
-dialog should default rx_engine to Scapy on those NICs (and
-warn the operator when they override).
+"""v0.5.114: what the server recommends to count a stream with, in
+/api/interfaces/<iface>/rx_engine_advice, and what the stream dialog
+makes of it.
 """
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 from unittest.mock import patch, mock_open
+
+import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
@@ -64,21 +61,41 @@ def test_bifurcated_detector_false_when_no_infiniband_devnode():
         assert is_mellanox_bifurcated_kernel("ens2f0np0") is False
 
 
-def test_advice_endpoint_returns_scapy_on_bifurcated():
-    """Endpoint contract: bifurcated NIC → recommended=scapy
-    with bifurcated_mellanox=True and reason explaining why."""
+def _advice(shares, nvidia=True, receiver="/usr/local/bin/rx_worker", pages=1024):
     from run_tgen_server import app
     with patch(
-        "utils.nic_counters.is_mellanox_bifurcated_kernel",
-        return_value=True,
-    ):
+        "utils.nic_counters.is_mellanox_bifurcated_kernel", return_value=nvidia,
+    ), patch(
+        "utils.dpdk_rx_worker._resolve_rx_worker_bin", return_value=receiver,
+    ), patch(
+        "utils.dpdk_rx_worker.shares_the_card", return_value=shares,
+    ), patch("utils.hugepages.for_dpdk", return_value=(pages, "2 MB")):
         with app.test_client() as c:
             r = c.get("/api/interfaces/ens2f0np0/rx_engine_advice")
     assert r.status_code == 200
-    body = r.get_json()
-    assert body["recommended"] == "scapy"
-    assert body["bifurcated_mellanox"] is True
-    assert "Mellanox" in body["reason"]
+    return r.get_json()
+
+
+def test_dpdk_counts_on_cards_of_nvidia():
+    """Scapy was recommended there: DPDK "often" had a count of 0. That came
+    from the VLAN tag of the sender. At 400 Gbit/s Scapy shows 80 % loss, and
+    DPDK 0.01 %."""
+    body = _advice(shares=True)
+    assert body["recommended"] == "dpdk" and body["bifurcated_mellanox"] is False
+    assert "Linux keeps all other packets" in body["reason"]
+
+
+def test_not_with_an_old_program_that_takes_the_whole_port():
+    body = _advice(shares=False)
+    assert body["recommended"] == "scapy" and body["bifurcated_mellanox"] is True
+    assert "devices on this port and Scapy get no packets" in body["reason"]
+    assert "Rebuild DPDK" in body["reason"]
+
+
+def test_nor_without_dpdk():
+    """The card was the reason, also on a server without DPDK."""
+    assert "not installed" in _advice(shares=True, receiver=None)["reason"]
+    assert "huge pages" in _advice(shares=True, pages=0)["reason"]
 
 
 def _advice_on_normal_nic(receiver="/usr/local/bin/rx_worker", pages=1024):
@@ -168,6 +185,10 @@ def test_dialog_defaults_rx_engine_to_recommended_on_add(qapp, monkeypatch, asks
         assert d.rx_engine_combo.currentData() == "dpdk"
         assert [url[-33:] for url in asked if "rx_engine_advice" in url] == [
             "/interfaces/eth1/rx_engine_advice"]
+        d.enable_timestamps_checkbox.click()
+        assert d.rx_engine_combo.currentData() == "scapy", "DPDK measures no latency"
+        d.enable_timestamps_checkbox.click()
+        assert d.rx_engine_combo.currentData() == "dpdk"
         d.flow_tracking_checkbox.click()
         assert d.rx_engine_combo.currentData() == "scapy"
     finally:
@@ -208,12 +229,15 @@ def test_dialog_respects_explicit_rx_engine_on_edit(qapp, monkeypatch, asks_at_o
         d.deleteLater()
 
 
-def test_dialog_warning_chip_when_overriding_bifurcated_recommendation(
-    qapp, monkeypatch, asks_at_once,
+@pytest.mark.parametrize("reason, said", (
+    ("The DPDK programs there are old: ...", "The DPDK programs there are old: ..."),
+    ("Mellanox bifurcated kernel-bound NIC. Use Scapy until rte_flow rules land.",
+     "DPDK counts on this card, but while it does, the devices on this port")))
+def test_dialog_says_why_scapy_is_recommended_when_dpdk_shall_count(
+    qapp, monkeypatch, asks_at_once, reason, said,
 ):
-    """Operator on Mellanox bifurcated NIC sets rx_engine=DPDK
-    → server recommends scapy → red warning chip surfaces with
-    the bifurcated-Mellanox reason."""
+    """It warned in red that the count "often" drops to 0, for a card that
+    counts 400 Gbit/s with DPDK. An older server still gives such a reason."""
     from widgets.stream_dialog import AddStreamDialog
 
     def _fake_get(url, *a, **kw):
@@ -221,7 +245,7 @@ def test_dialog_warning_chip_when_overriding_bifurcated_recommendation(
             ok = True
             def json(self): return {
                 "recommended": "scapy",
-                "reason": "Mellanox bifurcated...",
+                "reason": reason,
                 "bifurcated_mellanox": True,
             }
         return _R()
@@ -247,6 +271,8 @@ def test_dialog_warning_chip_when_overriding_bifurcated_recommendation(
         d._refresh_rx_engine_advice()
         assert not d._rx_engine_advice_label.isHidden()
         text = d._rx_engine_advice_label.text()
-        assert "Mellanox bifurcated" in text or "chip queue" in text
+        assert "recommends <b>Scapy</b>" in text and said in text and "counters to 0" not in text
+        d.rx_engine_combo.setCurrentIndex(d.rx_engine_combo.findData("scapy"))
+        assert d._rx_engine_advice_label.isHidden()     # who chooses Scapy needs no advice
     finally:
         d.deleteLater()

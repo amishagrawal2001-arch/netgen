@@ -8,6 +8,7 @@ ephemeral ports, so they're safe in CI.
 Run with: pytest -v tests/test_stateful_tcp.py
 """
 
+import errno
 import os
 import socket
 import ssl
@@ -280,3 +281,52 @@ def test_read_tcp_info_returns_none_off_linux():
         assert stateful_tcp._read_tcp_info(s) is None
     finally:
         s.close()
+
+
+def _wait_for(what, seconds=5):
+    end = time.time() + seconds
+    while not what() and time.time() < end:
+        time.sleep(0.02)
+    return what()
+
+
+def test_tls_server_makes_its_own_certificate():
+    """Both files had to be on the server before a TLS test could run."""
+    port = _free_port()
+    srv_id = stateful_tcp.start_server(listen_port=port, listen_ip="127.0.0.1", tls=True)
+    try:
+        _wait_for(lambda: stateful_tcp.get_session(srv_id)["running"], 2)
+        cli_id = stateful_tcp.start_client(
+            dst_ip="127.0.0.1", dst_port=port, tls=True, duration_s=5, payload_bytes=64, interval_s=0.05)
+        assert _wait_for(lambda: stateful_tcp.get_session(cli_id)["counters"]["bytes_rx"])
+        stateful_tcp.stop_session(cli_id)
+    finally:
+        stateful_tcp.stop_session(srv_id)
+
+
+@pytest.mark.parametrize("files", [{"tls_cert": "/x/cert.pem"}, {"tls_key": "/x/key.pem"}])
+def test_tls_with_half_a_certificate(files):
+    with pytest.raises(ValueError, match="or neither"):
+        stateful_tcp.start_server(listen_port=_free_port(), listen_ip="127.0.0.1", tls=True, **files)
+
+
+def test_no_openssl_says_what_to_do(monkeypatch):
+    def none(*_a, **_k):
+        raise FileNotFoundError(2, "No such file or directory", "openssl")
+    monkeypatch.setattr(stateful_tcp.subprocess, "run", none)
+    with pytest.raises(ValueError, match="Give the paths of a certificate"):
+        stateful_tcp.start_server(listen_port=_free_port(), listen_ip="127.0.0.1", tls=True)
+
+
+def test_used_up_ports_are_waited_for(monkeypatch):
+    """After 28,232 short connections: thousands of failures with only
+    "Address already in use" as the reason."""
+    class NoPort(socket.socket):
+        def connect(self, _to):
+            raise OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address")
+    monkeypatch.setattr(stateful_tcp.socket, "socket", NoPort)
+    cli_id = stateful_tcp.start_client(dst_ip="127.0.0.1", dst_port=9, duration_s=0.8, payload_bytes=64)
+    assert _wait_for(lambda: not stateful_tcp.get_session(cli_id)["running"])
+    counters = stateful_tcp.get_session(cli_id)["counters"]
+    assert 1 <= counters["conns_failed"] <= 3
+    assert "keeps its port for 60 s" in counters["last_error"]

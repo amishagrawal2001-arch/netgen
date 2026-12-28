@@ -4,6 +4,7 @@ VXLAN lifecycle utilities for OSTG.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -280,10 +281,13 @@ def _way_out(config: Dict[str, Any]) -> str:
     return vlan_interface(own[1], card) if own and own[2] == card else card
 
 
-def _bridge_mac(vni: int) -> str:
-    # v0.5.259 (audit VXLAN-1): all 24 bits of the VNI. Without the top byte
-    # VNI 5000 and VNI 70536 had one MAC.
-    return f"aa:bb:{(vni >> 16) & 0xff:02x}:{(vni >> 8) & 0xff:02x}:{vni & 0xff:02x}:01"
+def _bridge_mac(vni: int, container_name: str, vlan_id: int = 0) -> str:
+    """The MAC of the bridge, or with a VLAN that of its SVI. The same one at
+    each Apply, and another one for each VNI and each device: it was made of
+    the VNI only, so both ends of a tunnel between two servers had the same
+    MAC, and each took the frames for the other one for its own."""
+    text = f"{container_name}/{vni}/{vlan_id}".encode()
+    return "aa:bb:" + hashlib.sha256(text).digest()[:4].hex(":")
 
 
 def _mac_of(name: str) -> str:
@@ -996,6 +1000,7 @@ def _device_vrf_args(container_name: str) -> list:
 
 
 def _svi_mac(vni: int, vlan_id: int) -> str:
+    """The MAC of an SVI before v0.5.432."""
     # v0.5.259 (audit VXLAN-2): XOR, a sum could be more than one byte.
     return f"aa:bb:cc:00:{(vni >> 8) & 0xff:02x}:{((vni & 0xff) ^ (vlan_id & 0xff)) & 0xff:02x}"
 
@@ -1339,7 +1344,7 @@ def _ensure_vxlan_in_container_iproute(
             # Create plain bridge (no VLAN filtering) by default for better compatibility
             # "File exists" errors are expected and can be ignored
             try:
-                _container_ip(frr_manager, container_name, ["ip", "link", "add", "name", bridge_name, "address", _bridge_mac(vni), "type", "bridge"])
+                _container_ip(frr_manager, container_name, ["ip", "link", "add", "name", bridge_name, "address", _bridge_mac(vni, container_name), "type", "bridge"])
                 logger.info("[VXLAN] ✅ Created new plain bridge %s (no VLAN filtering)", bridge_name)
             except Exception as create_exc:
                 create_exc_str = str(create_exc)
@@ -1505,7 +1510,7 @@ def _ensure_vxlan_in_container_iproute(
                     
                     # Set unique MAC address for VLAN subinterface (per FRR docs recommendation)
                     try:
-                        _container_ip(frr_manager, container_name, ["ip", "link", "set", vlan_svi_name, "addr", _svi_mac(vni, vlan_id)])
+                        _container_ip(frr_manager, container_name, ["ip", "link", "set", vlan_svi_name, "addr", _bridge_mac(vni, container_name, vlan_id)])
                         logger.debug("[VXLAN] Set the MAC address of %s", vlan_svi_name)
                     except Exception as mac_exc:
                         logger.debug("[VXLAN] Could not set VLAN subinterface MAC (non-critical): %s", mac_exc)

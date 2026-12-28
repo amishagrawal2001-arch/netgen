@@ -1,5 +1,5 @@
 from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
+    QDialog, QVBoxLayout, QHBoxLayout,
     QLineEdit, QComboBox, QGroupBox, QDialogButtonBox,
     QWidget, QMessageBox, QCheckBox, QSpinBox, QLabel, QSizePolicy
 )
@@ -8,6 +8,7 @@ from PyQt5.QtCore import Qt
 import ipaddress
 
 from utils.address_increment import increment_ipv4
+from utils.wide_form import WideForm
 
 
 class AddVxlanDialog(QDialog):
@@ -53,7 +54,7 @@ class AddVxlanDialog(QDialog):
         basic_row_layout.setSpacing(5)
         
         # Left column
-        basic_left_form = QFormLayout()
+        basic_left_form = WideForm()
         basic_left_form.setSpacing(4)
         basic_left_form.setLabelAlignment(Qt.AlignRight)
         
@@ -63,7 +64,7 @@ class AddVxlanDialog(QDialog):
         basic_left_form.addRow("VNI:", self.vni_input)
         
         # Right column
-        basic_right_form = QFormLayout()
+        basic_right_form = WideForm()
         basic_right_form.setSpacing(4)
         basic_right_form.setLabelAlignment(Qt.AlignRight)
         
@@ -89,7 +90,7 @@ class AddVxlanDialog(QDialog):
         endpoint_row_layout.setSpacing(10)
         
         # Left column
-        endpoint_left_form = QFormLayout()
+        endpoint_left_form = WideForm()
         endpoint_left_form.setSpacing(4)
         endpoint_left_form.setLabelAlignment(Qt.AlignRight)
         
@@ -99,7 +100,7 @@ class AddVxlanDialog(QDialog):
         endpoint_left_form.addRow("Local Endpoint:", self.local_endpoint_input)
         
         # Right column
-        endpoint_right_form = QFormLayout()
+        endpoint_right_form = WideForm()
         endpoint_right_form.setSpacing(4)
         endpoint_right_form.setLabelAlignment(Qt.AlignRight)
         
@@ -124,7 +125,7 @@ class AddVxlanDialog(QDialog):
         bridge_row_layout.setSpacing(10)
         
         # Left column
-        bridge_left_form = QFormLayout()
+        bridge_left_form = WideForm()
         bridge_left_form.setSpacing(4)
         bridge_left_form.setLabelAlignment(Qt.AlignRight)
         
@@ -134,7 +135,7 @@ class AddVxlanDialog(QDialog):
         bridge_left_form.addRow("VLAN ID (VLAN→VNI):", self.vlan_id_input)
         
         # Right column
-        bridge_right_form = QFormLayout()
+        bridge_right_form = WideForm()
         bridge_right_form.setSpacing(4)
         bridge_right_form.setLabelAlignment(Qt.AlignRight)
         
@@ -168,7 +169,7 @@ class AddVxlanDialog(QDialog):
         increment_columns_layout.setSpacing(20)
         
         # Left column
-        increment_left_layout = QFormLayout()
+        increment_left_layout = WideForm()
         increment_left_layout.setSpacing(4)
         increment_left_layout.setLabelAlignment(Qt.AlignRight)
         
@@ -189,7 +190,7 @@ class AddVxlanDialog(QDialog):
         increment_left_layout.addRow("VLAN ID Increment:", self.vlan_id_increment_combo)
         
         # Right column
-        increment_right_layout = QFormLayout()
+        increment_right_layout = WideForm()
         increment_right_layout.setSpacing(4)
         increment_right_layout.setLabelAlignment(Qt.AlignRight)
         

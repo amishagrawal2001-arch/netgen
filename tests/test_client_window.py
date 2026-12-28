@@ -146,6 +146,45 @@ def test_a_session_with_several_servers_shows_the_ports_of_each():
     assert out["online"] == [True, True, True]
 
 
+def test_two_servers_can_be_told_apart_in_a_narrow_list():
+    """With the names of the ports in view both were "lab-r...:5050"."""
+    out = run_client("""
+    t = w.server_tree; item = t.topLevelItem(0); said = {}
+    for name, address in (("usual", "http://lab-rack-07:5050"), ("other", "http://lab-rack-07:5051")):
+        item.setText(1, address); index = t.indexFromItem(item, 1)
+        for width in (300, 90):
+            option = QStyleOptionViewItem(); option.initFrom(t); option.widget = t
+            option.rect = QRect(0, 0, width, 28)
+            t.itemDelegateForColumn(1).initStyleOption(option, index)
+            said[name + str(width)] = option.text
+    say(**said, kept=item.text(1))
+    """)
+    assert out["usual300"] == "lab-rack-07:5050" and out["usual90"] == "lab-rack-07"
+    assert out["other300"] == out["other90"] == "lab-rack-07:5051"
+    assert out["kept"] == "http://lab-rack-07:5051"
+
+
+@pytest.mark.parametrize("from_the_menu", [False, True])
+def test_a_server_that_answers_slowly_shows_its_ports(from_the_menu):
+    """A busy server, or one behind a slow VPN, had no ports for minutes: each
+    request for them was given up after two seconds."""
+    out = run_client("""
+    t = w.server_tree; slow = Server()
+    def late(asked): time.sleep(3); return [port("eth7")]
+    slow.answers["/api/interfaces"] = late
+    def ports():
+        return [t.topLevelItem(i).child(j).text(0) for i in range(t.topLevelItemCount())
+                for j in range(t.topLevelItem(i).childCount())]
+    server = {"tg_id": 1, "address": slow.url, "online": True}
+    if FROM_THE_MENU: w.server_interfaces.append(server); w._fetch_interfaces_async(slow.url, server)
+    else: w.server_interfaces.append(server); w.update_server_tree()
+    end = time.monotonic() + 8
+    while time.monotonic() < end and "eth7" not in ports(): pump(.1)
+    say(ports=ports())
+    """.replace("FROM_THE_MENU", str(from_the_menu)))
+    assert "eth7" in out["ports"]
+
+
 def test_an_error_in_a_click_does_not_end_the_client():
     """PyQt aborts the program for it, and the work was gone."""
     out = run_client("""

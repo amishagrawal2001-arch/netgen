@@ -97,17 +97,23 @@ def _version(path):
     return path, about.st_mtime_ns, about.st_size
 
 
+def mtu_of(interface):
+    """0 when it can't be read"""
+    try:
+        with open(f"/sys/class/net/{interface}/mtu") as file:
+            return int(file.read())
+    except (OSError, ValueError):
+        return 0
+
+
 def check(pcap, interface):
     """Read the file before the stream starts. Raises ValueError with what is
     wrong, and returns the average length of its frames."""
     path = str(pcap.get("pcap_file_path") or "").strip()
     recording = Recording(path)
-    try:
-        with open(f"/sys/class/net/{interface}/mtu") as file:
-            most = int(file.read()) + 14
-    except (OSError, ValueError):
-        most = None
-    if most:
+    mtu = mtu_of(interface)
+    if mtu:
+        most = mtu + 14
         for number, frame in enumerate(recording.frames, 1):
             if len(frame) > most + 4 * (frame[12:14] in (b"\x81\x00", b"\x88\xa8")):
                 raise ValueError(

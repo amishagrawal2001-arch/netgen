@@ -96,7 +96,7 @@ def test_bfd_dst_mac_default_blank_and_arp_resolved():
     end = L2.find("\ndef ", idx + 1)
     body = L2[idx:end]
     assert 'dst_mac: str = "",' in body
-    assert "_resolve_dst_mac(iface, dst_ip)" in body
+    assert "iface, dst_ip, vlan_id=vlan_id, outer_vlan_id=outer_vlan_id" in body
     # Diagnostic surfaced when ARP resolve fails. v0.5.270 (L2-D4)
     # changed the wording to "ARP resolve … failed" and moved it
     # into _arp_fail_diag which is also seeded into
@@ -119,9 +119,9 @@ def test_bfd_factory_uses_effective_addressing():
     end = L2.find("\ndef ", idx + 1)
     body = L2[idx:end]
     # The factory line up:
-    #   _l2_hdr(eff_src_mac, eff_dst_mac, ...)
+    #   _l2_hdr(eff_src_mac, _macs[0], ...): eff_dst_mac, or the peer's
     #   IP(src=eff_src_ip, dst=dst_ip, ...)
-    assert "_l2_hdr(eff_src_mac, eff_dst_mac" in body
+    assert "_macs = [eff_dst_mac]" in body and "_l2_hdr(eff_src_mac, _macs[0]" in body
     assert "IP(src=eff_src_ip, dst=dst_ip" in body
 
 
@@ -168,8 +168,8 @@ def test_lacp_fast_ors_timeout_bit_into_state():
     # eff_state applies the fast → Timeout bit.
     assert "eff_state = int(state)" in body
     assert "eff_state |= 0x02" in body
-    # And the factory uses eff_state, not raw state.
-    assert "actor_state=eff_state" in body
+    # And what is sent starts from eff_state, not from the raw state.
+    assert "LacpAnswer(eff_system_mac, port_number, eff_state" in body
 
 
 def test_lacp_preview_state_mirrors_fast_bit():

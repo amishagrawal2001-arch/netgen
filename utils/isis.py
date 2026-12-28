@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from utils.docker_outage import docker_reason
 from utils.isis_net import validate_isis_net
 from utils.isis_net import compose_isis_net, is_short_area_form, system_id_from_net
+from utils.isis_own_vlan import is_vlan_interface, own_frames_only
 from utils.vlan_names import vlan_interface
 
 
@@ -771,6 +772,18 @@ def _isis_loopback_lines(isis_config: Dict[str, Any], device_data: Any) -> List[
     return ["interface lo", *lines, "exit"] if lines else []
 
 
+# FRR tells its neighbors about a change at most every 30 s: route pools that
+# were announced or withdrawn came that late.
+LSP_AT_ONCE = "lsp-gen-interval 2"
+
+
+def isis_network_line(isis_config: Dict[str, Any]) -> str:
+    """Point-to-point, as always, unless "broadcast" was chosen: a router whose
+    interface is a LAN ignores the hellos of a point-to-point one."""
+    return (" no isis network point-to-point" if isis_config.get("network_type") == "broadcast"
+            else " isis network point-to-point")
+
+
 def _isis_interface_timer_lines(
     isis_config: Dict[str, Any],
     *,
@@ -813,6 +826,86 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+_NEIGHBOR_LINES = tuple((re.compile(pattern), keys) for pattern, keys in (
+    (r"Interface: (\S+), Level: (\d+), State: ([^,]+)", ("interface", "level", "state")),
+    (r"Adjacency flaps: .*, Last: (\S+) ago", ("uptime",)),
+    (r"Circuit type: ([^,]+), Speaks: (.+)", ("circuit_type", "speaks")),
+    (r"SNPA: ([^,]+)", ("snpa",)),
+    (r"LAN Priority: (\d+)", ("priority",)),
+))
+_NEIGHBOR_ADDRESSES = {"Area Address(es):": "net", "IPv4 Address(es):": "ipv4_address",
+                       "IPv6 Address(es):": "ipv6_link_local",
+                       "Global IPv6 Address(es):": "ipv6_global"}
+
+
+def _neighbors_in_text(text: str) -> List[Dict[str, Any]]:
+    """All neighbors, from "show isis neighbor detail". Its JSON has only one of
+    each interface: FRR writes them over each other, also those of two levels.
+    A neighbor that has the same state on both levels is one neighbor here."""
+    found: List[Dict[str, Any]] = []
+    area = below = ""
+    for line in text.splitlines():
+        said = line.strip()
+        if line.startswith("Area "):
+            area = said[5:].rstrip(":")
+        elif not said:
+            below = ""
+        elif re.match(r" \S", line):
+            found.append({"state": "Down", "type": "ISIS", "interface": "", "area": area,
+                          "level": "", "net": "", "system_id": said, "priority": "64",
+                          "uptime": "", "circuit_type": "", "speaks": "", "snpa": "",
+                          "ipv4_address": "", "ipv6_link_local": "", "ipv6_global": ""})
+        elif not found:
+            continue
+        elif said in _NEIGHBOR_ADDRESSES:
+            below = _NEIGHBOR_ADDRESSES[said]
+        elif said.endswith(":"):
+            below = ""
+        elif below and line.startswith("      "):
+            found[-1][below] = found[-1][below] or said
+        else:
+            for pattern, keys in _NEIGHBOR_LINES:
+                match = pattern.match(said)
+                if match:
+                    found[-1].update(zip(keys, match.groups()))
+    neighbors: Dict[Any, Dict[str, Any]] = {}
+    for one in found:
+        one["state"] = "Up" if one["state"].strip() == "Up" else "Down"
+        one["level"] = _level_name(one["level"])
+        key = one["area"], one["system_id"], one["interface"], one["state"]
+        if key in neighbors and neighbors[key]["level"] != one["level"]:
+            neighbors[key]["level"] = "Level-1-2"
+        else:
+            neighbors[key] = one
+    return list(neighbors.values())
+
+
+def _level_name(number: Any) -> str:
+    """FRR counts Level 1 as 1 and Level 2 as 2, so 3 is both of them, which a
+    neighbor on a point-to-point link has. It was shown as "Level-3"."""
+    return "Level-1-2" if str(number) == "3" else f"Level-{number or 2}"
+
+
+# v0.5.432: a neighbor FRR 8.5 keeps on a point-to-point link although it is
+# down and says nothing; it takes no other one there.
+_STUCK_NEIGHBOR = re.compile(r"Interface: (\S+), Level: \S+, State: Down\s+Expiring")
+
+
+def reopen_isis_link(container: Any, device_id: str, interface: str) -> None:
+    """Take a point-to-point link down and up in isisd, so that it drops its
+    neighbor. Not when IS-IS has left the interface meanwhile."""
+    from utils.frr_docker import _exec_run_with_timeout
+    with _isis_device_lock(device_id):
+        config = _exec_run_with_timeout(container, "vtysh -c 'show running-config'", timeout_sec=5)
+        text = config.output.decode(errors="replace") if config is not None and config.exit_code == 0 else ""
+        block = re.search(rf"^interface {re.escape(interface)}(?: vrf \S+)?\n(.*?)^exit", text, re.M | re.S)
+        if not block or " isis network point-to-point" not in block.group(1):
+            return
+        _exec_run_with_timeout(container, [
+            "vtysh", "-c", "configure terminal", "-c", f"interface {interface}",
+            "-c", "no isis network point-to-point", "-c", "isis network point-to-point"], timeout_sec=10)
+
+
 def get_isis_status(device_id: str, device_name: str, container_id: str) -> Dict[str, Any]:
     """
     Get ISIS status from FRR container.
@@ -848,6 +941,7 @@ def get_isis_status(device_id: str, device_name: str, container_id: str) -> Dict
         neighbor_cmd = [
             "docker", "exec", container_id, "vtysh",
             "-c", f"sh isis{_scope_argv} nei det json",
+            "-c", f"sh isis{_scope_argv} nei det",
         ]
         neighbor_result = subprocess.run(
             neighbor_cmd, shell=False, capture_output=True, text=True, timeout=10,
@@ -909,9 +1003,13 @@ def get_isis_status(device_id: str, device_name: str, container_id: str) -> Dict
         # Parse ISIS neighbors
         if neighbor_result.returncode == 0 and neighbor_result.stdout.strip():
             try:
-                neighbor_data = json.loads(neighbor_result.stdout.strip())
-                
-                areas = neighbor_data.get("areas", [])
+                answer = neighbor_result.stdout.strip()
+                neighbor_data, end = json.JSONDecoder().raw_decode(answer)
+                isis_status["neighbors"] = _neighbors_in_text(answer[end:])
+                isis_status["stuck_on"] = _STUCK_NEIGHBOR.findall(answer[end:])
+
+                # The text has all of them.
+                areas = [] if isis_status["neighbors"] else neighbor_data.get("areas", [])
                 for area in areas:
                     circuits = area.get("circuits", [])
                     for circuit in circuits:
@@ -953,7 +1051,7 @@ def get_isis_status(device_id: str, device_name: str, container_id: str) -> Dict
                             "type": "ISIS",
                             "interface": interface_info.get("name", ""),
                             "area": area.get("area", ""),
-                            "level": f"Level-{circuit.get('level', 2)}",
+                            "level": _level_name(circuit.get("level")),
                             "net": interface_info.get("area-address", {}).get("isonet", ""),
                             "system_id": adj_info,
                             "priority": "64",  # Default priority
@@ -1225,7 +1323,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
             'hello_interval': hello_interval,
             'hello_multiplier': hello_multiplier,
             'metric': metric,
-            **{k: isis_config[k] for k in ("ipv4_enabled", "ipv6_enabled") if k in isis_config},
+            **{k: isis_config[k] for k in ("ipv4_enabled", "ipv6_enabled", "network_type") if k in isis_config},
         }
         # The client takes the row's config over, so a list that is
         # missing here would be missing in its next Apply.
@@ -1283,6 +1381,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
             # function via `_vrf_suffix` (FF2 fail-closed).
             f"router isis CORE{_vrf_suffix}",
             f"is-type {frr_level}",
+            LSP_AT_ONCE,
             *_stale_net_lines,
             f"net {area_id}",
             *_isis_no_redistribute_lines(isis_config, device_data),
@@ -1294,7 +1393,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         # Add IPv4 or IPv6 ISIS routing based on configured addresses
         vtysh_commands.extend(isis_family_lines(isis_config, device_data, enable_ipv4, enable_ipv6))
 
-        vtysh_commands.append(f" isis network point-to-point")
+        vtysh_commands.append(isis_network_line(isis_config))
         # v0.5.417 (audit stream-FF1): emit the per-interface timer
         # and metric lines the operator picked in the UI. Pre-fix
         # `hello_interval` / `hello_multiplier` / `metric` were saved
@@ -1326,7 +1425,8 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         
         # Use timeout wrapper to prevent hanging if container is not ready
         # Use longer timeout (30s) for full configuration execution (ISIS config can take time)
-        result = exec_run_with_timeout(["bash", "-c", exec_cmd], timeout_sec=30)
+        with own_frames_only(container, interface):
+            result = exec_run_with_timeout(["bash", "-c", exec_cmd], timeout_sec=30)
         if not result:
             logging.error(f"[ISIS CONFIGURE] Command timed out or failed (no result) - container may not be ready or command took too long")
             _note_isis_error("vtysh timed out")
@@ -1553,6 +1653,7 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
             "configure terminal",
             f"router isis CORE{_vrf_suffix}",
             f"is-type {frr_level}",
+            LSP_AT_ONCE,
             f"net {area_id}",
             *_isis_no_redistribute_lines(isis_config, device_data),
             "exit",
@@ -1561,7 +1662,7 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
             vtysh_commands.append(f"interface {iface}")
             # Add IPv4 or IPv6 based on configured addresses
             vtysh_commands.extend(isis_family_lines(isis_config, device_data, enable_ipv4, enable_ipv6))
-            vtysh_commands.append(" isis network point-to-point")
+            vtysh_commands.append(isis_network_line(isis_config))
             # v0.5.417 (audit stream-FF1): per-interface timer +
             # metric lines that used to be silently dropped.
             vtysh_commands.extend(_isis_interface_timer_lines(isis_config))
@@ -1576,7 +1677,9 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
 
         # Use Docker SDK exec with here-doc
         logger.info(f"[ISIS START] Using container SDK for {device_name} (container {container_name})")
-        result = container.exec_run(["bash", "-c", f"vtysh << 'EOF'\n{cmd_input}\nEOF" ])
+        untagged = next((i for i in interfaces_to_enable if not is_vlan_interface(i)), "")
+        with own_frames_only(container, untagged):
+            result = container.exec_run(["bash", "-c", f"vtysh << 'EOF'\n{cmd_input}\nEOF" ])
         exit_code = result.exit_code
         stdout = result.output.decode() if isinstance(result.output, (bytes, bytearray)) else str(result.output)
         logger.info(f"[ISIS START] exit_code={exit_code}")

@@ -1,8 +1,9 @@
-from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
+from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
                              QLineEdit, QComboBox, QCheckBox, QGroupBox, QDialogButtonBox,
                              QWidget, QMessageBox)
 from PyQt5.QtGui import QIntValidator
 import re
+from utils.wide_form import WideForm
 
 
 class AddIsisDialog(QDialog):
@@ -32,7 +33,7 @@ class AddIsisDialog(QDialog):
     def setup_isis_form(self):
         """Setup IS-IS configuration form."""
         form_widget = QWidget()
-        layout = QFormLayout(form_widget)
+        layout = WideForm(form_widget)
 
         # v0.5.207: Address Families group — parity with the OSPF
         # v0.5.205 fix. Pre-fix `get_values()` emitted no
@@ -96,9 +97,19 @@ class AddIsisDialog(QDialog):
             self.level_combo.setCurrentText(level_default)
         layout.addRow("Level:", self.level_combo)
 
+        # The neighbor's interface must be of the same type.
+        self.network_type_combo = QComboBox()
+        self.network_type_combo.addItem("Point-to-point", "point-to-point")
+        self.network_type_combo.addItem("Broadcast (LAN)", "broadcast")
+        self.network_type_combo.setCurrentIndex(max(0, self.network_type_combo.findData(
+            self.isis_config.get("network_type"))))
+        self.network_type_combo.setToolTip(
+            "As on the router's interface: with different types there is no adjacency.")
+        layout.addRow("Network Type:", self.network_type_combo)
+
         # Additional IS-IS options
         options_group = QGroupBox("Additional Options")
-        options_layout = QFormLayout(options_group)
+        options_layout = WideForm(options_group)
         
         # Hello interval
         hello_interval_default = self.isis_config.get("hello_interval", "10")
@@ -147,6 +158,7 @@ class AddIsisDialog(QDialog):
             "area_id": area_id,
             "system_id": system_id,
             "level": self.level_combo.currentText(),
+            "network_type": self.network_type_combo.currentData(),
             "hello_interval": self.hello_interval_input.text().strip(),
             "hello_multiplier": self.hello_multiplier_input.text().strip(),
             "metric": self.metric_input.text().strip(),

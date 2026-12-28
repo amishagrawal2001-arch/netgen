@@ -210,3 +210,97 @@ def test_helper_never_raises_into_caller():
             )
             assert isinstance(result, dict)
             assert "actual" in result
+
+
+def _start_on(monkeypatch, management, knows, stream=None):
+    """What rx_worker is started with on this card, and the outcome."""
+    import run_tgen_server as srv
+    fake_registry = MagicMock()
+    fake_registry.start.return_value = {"pid": 12345}
+    fake_registry._handles = {}
+    monkeypatch.setattr("utils.nic_counters.iface_to_pci_bdf", lambda _name: "0000:2b:00.0")
+    monkeypatch.setattr("utils.dpdk_rx_manager.registry", lambda: fake_registry)
+    monkeypatch.setattr("utils.dpdk_rx_worker.shares_the_card", lambda *_: knows)
+    monkeypatch.setattr("utils.dpdk_bind_safety.main_name", lambda name: name)
+    monkeypatch.setattr("utils.dpdk_bind_safety.ifaces_for_pci", lambda _pci: {"eth0"})
+    monkeypatch.setattr(srv, "_management_ifaces", management)
+    outcome = srv._maybe_start_dpdk_rx_for_stream(
+        stream_id="s1", rx_interface="eth0", stream_data={"rx_engine": "dpdk", **(stream or {})})
+    return outcome, (fake_registry.start.call_args or [None, None])[1]
+
+
+def _not_readable():
+    from utils.dpdk_bind_safety import SafetyCheckError
+    raise SafetyCheckError("no ip here")
+
+
+def test_the_card_that_the_server_is_reached_over_keeps_its_packets(monkeypatch):
+    """DPDK took all of them: nobody could reach the server while the stream
+    ran, also not to stop it."""
+    ours = {"eth0": "the server's default route goes over it"}
+    outcome, asked = _start_on(monkeypatch, lambda: ours, knows=True)
+    assert outcome["actual"] == "dpdk" and asked["only_ours"] is True
+    outcome, asked = _start_on(monkeypatch, lambda: ours, knows=False)
+    assert outcome["actual"] == "scapy" and asked is None
+    assert "this server is reached over eth0" in outcome["reason"]
+    assert "Rebuild DPDK" in outcome["reason"]
+
+
+def test_another_card_may_be_taken_as_a_whole(monkeypatch):
+    others = {"eno1": "the server's default route goes over it"}
+    for knows in (True, False):
+        outcome, asked = _start_on(monkeypatch, lambda: others, knows)
+        assert outcome["actual"] == "dpdk" and asked["only_ours"] is False
+
+
+def test_a_card_that_can_not_be_checked_is_not_taken_as_a_whole(monkeypatch):
+    outcome, asked = _start_on(monkeypatch, _not_readable, knows=True)
+    assert outcome["actual"] == "dpdk" and asked["only_ours"] is True
+
+
+def test_the_receiver_knows_the_protocol(monkeypatch):
+    """Else a stream takes the BGP session between the same addresses too."""
+    for l4, engine in (("UDP", "dpdk"), ("TCP", "scapy"), ("ICMP", "scapy")):
+        _outcome, asked = _start_on(monkeypatch, dict, True, {
+            "engine": engine, "protocol_selection": {"L3": "IPv4", "L4": l4}})
+        assert asked["l4"] == l4.lower()
+
+
+def test_what_the_program_is_started_with(monkeypatch):
+    """An older one would end at an option that it does not know."""
+    from utils import dpdk_rx_worker as rx
+    monkeypatch.setattr(rx, "_resolve_rx_worker_bin", lambda: "/bin/rx_worker")
+    for knows in (True, False):
+        monkeypatch.setattr(rx, "_file_has", lambda _path, option, knows=knows: knows and option == "only-ours")
+        said = {}
+        monkeypatch.setattr(rx.subprocess, "Popen", lambda cmd, **_kw: said.update(cmd=cmd) or MagicMock(
+            stdout=iter(()), stderr=iter(()), pid=1))
+        rx.start_rx_worker(stream_id="s", pci_bdf="0000:2b:00.0", l4="udp", only_ours=True)
+        assert (said["cmd"][-3:] == ["--l4", "udp", "--only-ours"]) is knows
+        assert ("--l4" in said["cmd"]) is knows
+
+
+def test_a_card_that_takes_no_rule_is_named():
+    from utils import dpdk_rx_worker as rx
+    handle = rx.RxHandle(proc=MagicMock(), stream_id="s", cmd=[], started_at=0.0)
+    handle.link_is_up = True
+    assert handle.trouble() is None
+    rx._notice(handle, "the card takes no rule for the stream: not supported")
+    assert "takes all packets of the RX port" in handle.trouble()
+
+
+def test_the_receiver_of_an_admin_spares_that_card(monkeypatch):
+    import run_tgen_server as srv
+    fake = MagicMock()
+    fake.start.return_value = {"pid": 5}
+    monkeypatch.setattr("utils.dpdk_rx_manager.registry", lambda: fake)
+    monkeypatch.setattr("utils.dpdk_bind_safety.ifaces_for_pci", lambda _pci: {"eth0"})
+    monkeypatch.setattr("utils.dpdk_bind_safety.main_name", lambda name: name)
+    monkeypatch.setattr(srv, "_management_ifaces", lambda: {"eth0": "your connection comes in over it"})
+    body = {"stream_id": "look", "pci_bdf": "0000:2b:00.0"}
+    with srv.app.test_client() as client:
+        for knows, more, code in ((True, {}, 409), (False, {"dst_port": 5}, 409), (True, {"dst_port": 5}, 200)):
+            monkeypatch.setattr("utils.dpdk_rx_worker.shares_the_card", lambda *_, knows=knows: knows)
+            said = client.post("/api/admin/dpdk/rx/start", json={**body, **more})
+            assert said.status_code == code, said.get_json()
+    assert fake.start.call_count == 1 and fake.start.call_args[1]["only_ours"] is True

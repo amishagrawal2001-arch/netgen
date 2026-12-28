@@ -27,6 +27,7 @@ from PyQt5.QtWidgets import (
 from utils.device_db_snapshot import FRESH_SEC
 from utils.devices_tab_background import in_background
 from utils.devices_tab_rows import device_key, keeps_view
+from utils.local_time import local_time
 from utils.pending_apply import applied
 from utils.qicon_loader import qicon
 from utils.server_errors import request_error_reason, response_reason
@@ -933,7 +934,7 @@ class VXLANHandler:
         remote_peers = vxlan_cfg.get("remote_peers", []) if isinstance(vxlan_cfg, dict) else []
         _set("Remote Endpoint(s)", ", ".join(remote_peers) if remote_peers else "")
         _set("UDP Port", str(vxlan_cfg.get("udp_port") or "4789") if isinstance(vxlan_cfg, dict) else "4789")
-        _set("Last Updated", device.get("vxlan_updated_at", ""))
+        _set("Last Updated", local_time(device.get("vxlan_updated_at")))
         _set("Last Error", device.get("vxlan_last_error", ""))
         
         # Store device_id, device_name, and VNI in all items for deletion

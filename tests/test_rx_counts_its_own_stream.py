@@ -151,3 +151,15 @@ def test_a_payload_that_only_looks_like_a_mark_counts_as_before(receiver):
         sniffer.gets(Ether(bytes(Ether() / IP(src="10.0.0.1", dst="11.0.0.2")
                                  / UDP(sport=4791, dport=4791) / payload)))
     assert count() == 6
+
+
+@pytest.mark.parametrize("answer", ["RA", "SA"])
+def test_the_answers_of_a_device_are_no_packets_of_the_stream(receiver, answer):
+    """A device with the address answers each TCP packet. 5,000 were sent, and
+    10,000 "received", so half of them could be lost and nobody saw it."""
+    from scapy.all import IPv6, TCP, Ether
+    sniffer, count = receiver("one", l4="tcp", src_ip6="2001:db8::1", dst_ip6="2001:db8::2",
+                              sport=40005, dport=50005, direction="either")
+    sniffer.gets(Ether() / IPv6(src="2001:db8::1", dst="2001:db8::2") / TCP(sport=40005, dport=50005))
+    sniffer.gets(Ether() / IPv6(src="2001:db8::2", dst="2001:db8::1") / TCP(sport=50005, dport=40005, flags=answer))
+    assert count() == 1

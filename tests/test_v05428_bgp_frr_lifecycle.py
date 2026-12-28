@@ -194,6 +194,9 @@ class FakeFrr:
         return NotImplemented
 
     def _in_config(self, line):
+        if line.startswith("router isis "):     # entered, and no more than that
+            self._node = "deaf"
+            return None
         m = re.fullmatch(r"(no )?router bgp (\d+)(?: vrf (\S+))?", line)
         if m:
             vrf = m.group(3) or ""

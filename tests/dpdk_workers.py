@@ -21,6 +21,8 @@ OPTIONS = {"--src-mac": "02:00:00:00:00:01", "--dst-mac": "02:00:00:00:00:02",
            "--src-ip": "10.0.0.1", "--dst-ip": "10.0.0.2", "--src-port": 1234,
            "--dst-port": 4791, "--size": 64, "--pps": 1000, "--stream-id": "one"}
 
+PCI = "0000:01:00.0"
+
 if sys.platform == "win32":
     COMPILER = None
 
@@ -40,7 +42,7 @@ def program(name, flags=("-O1", "-g", "-fsanitize=address,undefined", "-fno-sani
     command = [COMPILER, "-std=c11", "-Wall", "-Werror=implicit-function-declaration",
                "-Werror=unused-result", "-Werror=incompatible-pointer-types",
                "-Dioctl=standin_ioctl", "-Dif_indextoname=standin_if_indextoname",
-               '-DSYS_NODES="node"',
+               '-DSYS_NODES="node"', '-DSYS_PCI="pci"', '-DSYS_NET="net"',
                f"-I{folder}", f"-I{HERE / 'dpdk_standin'}", str(source),
                str(HERE / "dpdk_standin" / "standin.c"), "-lpthread", "-o", str(folder / name)]
     built = subprocess.run(command + list(flags), capture_output=True, text=True)
@@ -68,9 +70,17 @@ class Run:
             pages = self.folder / "node/node0/hugepages/hugepages-2048kB/free_hugepages"
             pages.parent.mkdir(parents=True)
             pages.write_text(f"{int(card['memory_mb'] / 2.1)}\n")
+        if "vlan_mtu" in card:
+            (self.folder / "net/ens1").mkdir(parents=True)
+            (self.folder / "net/ens1/upper_vlan7").symlink_to("../vlan7")
+        eal = ["-l", ",".join(str(n) for n in range(lcores))]
+        if "driver" in card:
+            (self.folder / "pci" / PCI).mkdir(parents=True)
+            (self.folder / "pci" / PCI / "driver").symlink_to(f"../../../bus/pci/drivers/{card['driver']}")
+            eal += ["-a", PCI]
         words = [str(w) for pair in options.items() for w in pair if w is not None]
         self.process = subprocess.Popen(
-            [binary or program(name), "-l", ",".join(str(n) for n in range(lcores)), "--", *words],
+            [binary or program(name), *eal, "--", *words],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=self.folder)
 
     def runs(self, seconds=0.0):

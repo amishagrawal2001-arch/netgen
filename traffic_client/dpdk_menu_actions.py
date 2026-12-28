@@ -2247,7 +2247,8 @@ If DPDK still fails:
 
         progress = self._make_dpdk_progress(
             "Unbinding from DPDK",
-            f"Releasing {interface_name or pci} on {server_address}...",
+            f"Releasing {interface.get('former_name') or interface_name or pci} "
+            f"on {server_address}...",
         )
         worker = _DpdkApiWorker(
             # The server stops after a minute and then says how the card is.
@@ -2257,8 +2258,10 @@ If DPDK still fails:
 
         def cb(data, err):
             progress.close()
+            # Linux has no name for a bound card; this is the one from before.
             self._handle_unbind_result(
-                interface_name, pci, kernel_driver, is_unbound, data, err
+                interface.get("former_name") or interface_name, pci, kernel_driver,
+                is_unbound, data, err
             )
 
         worker.done.connect(cb)
@@ -2295,11 +2298,12 @@ If DPDK still fails:
                         "Unbind it again. If that does not help, reboot the server."))
             elif result.get('success'):
                 driver = result.get('driver') or kernel_driver
-                had = result.get('had') or []
+                had, again = result.get('had') or [], result.get('set_up_again') or []
                 QMessageBox.information(
                     self, "Success",
                     f"{name} is back with Linux{f' (driver {driver})' if driver else ''}. "
                     f"It should appear in 'ip link show' now."
+                    + (f"\n\nIt has again: {', '.join(again)}." if again else "")
                     + (f"\n\nThis was on it before and is not set up again: "
                        f"{', '.join(had)}." if had else ""))
             else:

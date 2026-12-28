@@ -288,9 +288,12 @@ def build_generic_packet(stream_data, pkt_cfg, vlan_id,
     return pkt
 
 
-def next_frame_size(stream_data):
-    """The size of the next frame, with its FCS: always the same one, or by
-    chance (Random, IMIX)."""
+# (share, size) of an IMIX.
+IMIX = ((0.58, 64), (0.33, 576), (0.09, 1518))
+
+
+def _frame_sizes(stream_data):
+    """(frame type, size of all, smallest, largest)"""
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
     
     # Get frame type and size parameters - check both protocol_selection and top-level
@@ -327,7 +330,25 @@ def next_frame_size(stream_data):
     if frame_type == "Random" and frame_min > frame_max:
         logging.warning(f"[FRAME SIZE] frame_min ({frame_min}) > frame_max ({frame_max}), swapping values")
         frame_min, frame_max = frame_max, frame_min
-    
+    return frame_type, frame_size, frame_min, frame_max
+
+
+def mean_frame_size(stream_data):
+    """What the frames have on average, with their FCS. A rate in bits is
+    counted with it."""
+    frame_type, frame_size, frame_min, frame_max = _frame_sizes(stream_data)
+    if frame_type == "Random":
+        return round((frame_min + frame_max) / 2)
+    if frame_type == "IMIX":
+        return round(sum(share * size for share, size in IMIX))
+    return frame_size
+
+
+def next_frame_size(stream_data):
+    """The size of the next frame, with its FCS: always the same one, or by
+    chance (Random, IMIX)."""
+    frame_type, frame_size, frame_min, frame_max = _frame_sizes(stream_data)
+
     # v0.5.380 (audit stream-gen T3): use per-stream seeded RNG
     # when `random_seed` / `frame_random_seed` is set — see
     # `_get_frame_rng` for rationale.
@@ -337,19 +358,13 @@ def next_frame_size(stream_data):
     if frame_type == "Fixed":
         target_size = frame_size
     elif frame_type == "Random":
-        # Ensure frame_min <= frame_max before random selection
-        if frame_min > frame_max:
-            frame_min, frame_max = frame_max, frame_min
         target_size = _rng.randint(frame_min, frame_max)
     elif frame_type == "IMIX":
-        # Standard IMIX distribution: 58% 64B, 33% 576B, 9% 1518B
         rand = _rng.random()
-        if rand < 0.58:
-            target_size = 64
-        elif rand < 0.91:
-            target_size = 576
-        else:
-            target_size = 1518
+        for share, target_size in IMIX:
+            rand -= share
+            if rand < 0:
+                break
     else:
         # Default to Fixed
         target_size = frame_size

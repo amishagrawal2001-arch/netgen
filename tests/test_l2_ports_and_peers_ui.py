@@ -2,7 +2,9 @@
 ports, and a table that stays put while it refreshes. Names and addresses are
 made up; nothing here talks to a server."""
 
+import json as _json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -67,8 +69,11 @@ def sent(monkeypatch):
     monkeypatch.setattr(T, "_JsonPostWorker", Worker)
     monkeypatch.setattr(T, "_JsonFetchWorker", Worker)
     monkeypatch.setattr(T, "keep", lambda w: w, raising=False)
+    # A real thread must be kept: a timer of an earlier test can start one now,
+    # and without that Qt ends the whole program.
     import utils.qthread_keepalive as ka
-    monkeypatch.setattr(ka, "keep", lambda w: w)
+    keep = ka.keep
+    monkeypatch.setattr(ka, "keep", lambda w: w if isinstance(w, Worker) else keep(w))
     return out
 
 
@@ -717,6 +722,37 @@ def test_the_rows_buttons_mean_the_server_of_the_rows(tab, monkeypatch, sent):
     tab._on_start_clicked()                         # the bar's button
     assert sent[-1].url.startswith("http://other:5050")
     assert sent[-1].body["iface"] == "eth7"
+
+
+@pytest.mark.parametrize("answers,told", [
+    # A second click on Stop, while the row is still there
+    ([(200, {"stopped": False, "snapshot": None})], None),
+    ([(200, {"stopped": True}), (403, {"error": "it needs the operator role"})],
+     "1 could not be stopped, 1 stopped:\nVRRP on eth2: it needs the operator role"),
+    ([(None, None)], "1 could not be stopped:\nLLDP on eth1: the server did not answer in time")])
+def test_what_stop_says(tab, app, monkeypatch, answers, told):
+    """It was the ID, the HTTP status and the JSON of the answer."""
+    import requests
+    left, boxes = list(answers), []
+
+    def post(url, json=None, **_how):
+        code, body = left.pop(0)
+        if code is None:
+            raise requests.exceptions.ReadTimeout("x")
+        reply = requests.Response()
+        reply.status_code, reply._content = code, _json.dumps(body).encode()
+        return reply
+    monkeypatch.setattr(T.requests, "post", post)
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda _p, _t, text, *a: boxes.append(text)))
+    tab._on_refresh_ok(answer([session("a"), session("b", "vrrp", "eth2")]), 200)
+    refreshed = []
+    monkeypatch.setattr(tab, "refresh", lambda *a: refreshed.append(1))
+    tab._start_l2_stop_worker(URL, ["a", "b"][:len(answers)], all_flag=False)
+    end = time.monotonic() + 5
+    while not refreshed and time.monotonic() < end:
+        app.processEvents()
+        time.sleep(.01)
+    assert refreshed and boxes == ([told] if told else [])
 
 
 @pytest.mark.parametrize("entry", ("Stop", "Start emulation on eth1…"))

@@ -52,8 +52,8 @@ def why_failed(job: Dict[str, Any]) -> str:
     killed = is_number(rc) and rc < 0
     if "with no diagnostic" in text:
         line = ""
-    elif not line and lines and not killed:
-        line = lines[0]
+    elif not line and lines and not (killed and _RC_PREFIX.match(text)):
+        line = lines[0]     # without that start it is netgen's own reason
     if not line:
         if killed:
             return f"perftest was ended on the server (signal {-rc})"

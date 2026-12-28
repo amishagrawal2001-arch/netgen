@@ -550,7 +550,13 @@ class NetgenInstaller:
             )
             # Mellanox-optional pass — separate so a missing package
             # can't cascade-fail the core install.
-            r = self._apt_install("libmlx5-dev", check=False)
+            # Looked up first: apt's "E: Unable to locate package" would be
+            # quoted as the reason when the install fails at something else.
+            r = self.run_command(
+                'apt-cache policy libmlx5-dev 2>/dev/null '
+                '| grep -q "Candidate: [0-9]"', check=False)
+            if getattr(r, "returncode", 0) == 0:
+                r = self._apt_install("libmlx5-dev", check=False)
             if getattr(r, "returncode", 0) != 0:
                 self.log(
                     "libmlx5-dev not available — skipping (host lacks "
@@ -844,7 +850,7 @@ class NetgenInstaller:
             if update_result.returncode != 0:
                 self._log_apt_update_trouble()
             self._apt_install("software-properties-common")
-            self.run_command("add-apt-repository -y ppa:deadsnakes/ppa")
+            self._add_python310_source()
             update_result = self.run_command("apt-get update", check=False)
             if update_result.returncode != 0:
                 self._log_apt_update_trouble()
@@ -867,6 +873,41 @@ class NetgenInstaller:
         else:
             self.log("Failed to install Python 3.10", "ERROR")
             sys.exit(1)
+
+    # The key of ppa:deadsnakes, as Launchpad gives it.
+    _DEADSNAKES_KEY = "F23C5A6CF475977595C89F51BA6932366A755776"
+
+    def _add_python310_source(self):
+        """Newer Ubuntu has no Python 3.10 of its own; ppa:deadsnakes has.
+
+        add-apt-repository asks Launchpad first. On a server with an IPv6
+        address but no way out with it, that waits two minutes for each of
+        Launchpad's addresses, without a word. curl and apt go on with IPv4
+        by themselves, so the same source is then written without Launchpad.
+        """
+        self.log("Adding the package source for Python 3.10 (ppa:deadsnakes)...")
+        result = self.run_command(
+            "timeout 60 add-apt-repository -y -n ppa:deadsnakes/ppa", check=False)
+        if result.returncode == 0:
+            return
+        if self.system_info["distro"] != "ubuntu":  # the source is for Ubuntu
+            raise subprocess.CalledProcessError(
+                result.returncode, "add-apt-repository -y ppa:deadsnakes/ppa")
+        self.log("add-apt-repository did not get through to Launchpad. "
+                 "Adding the same source without it...")
+        # Two entries for one source with different keys stop all of apt.
+        self.run_command("rm -f /etc/apt/sources.list.d/deadsnakes-ubuntu-ppa*",
+                         check=False)
+        self._install_apt_keyring(
+            "deadsnakes",
+            '"https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x'
+            f'{self._DEADSNAKES_KEY}"')
+        self.run_command(
+            '. /etc/os-release && echo "deb '
+            '[signed-by=/etc/apt/keyrings/deadsnakes.gpg] '
+            'https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu '
+            '$VERSION_CODENAME main" '
+            '> /etc/apt/sources.list.d/deadsnakes-ubuntu-ppa.list')
 
     def _bootstrap_pip_for_python310(self):
         """Install pip for the freshly-installed python3.10 interpreter.

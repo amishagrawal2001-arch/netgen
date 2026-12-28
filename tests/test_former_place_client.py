@@ -309,8 +309,75 @@ def test_force_apply_sends_the_devices_that_were_refused(env, monkeypatch):     
     assert selected(env) == ["dev1", "dev2"] and all(device["_force_apply"] for device in refused)
 
 
+def test_force_apply_says_what_happens_to_the_other_device(env, monkeypatch):    # noqa: F811
+    """It was "a stale peer row", also when a colleague's device ran there. And
+    with the same address nothing was removed, though the question said so."""
+    from PyQt5.QtWidgets import QMessageBox
+    devices = [BGP.add(env, name=f"dev{number}", device_id=f"d-{number}") for number in "12"]
+    env.tab.update_device_table()
+    for device, code in zip(devices, ("duplicate_iface_vlan", "duplicate_loopback_ipv4")):
+        device["_apply_error_details"] = {
+            "force_supported": True, "conflicting_device_name": "theirs", "code": code}
+    env.tab.multi_device_apply_worker = MagicMock(devices_to_apply=list(enumerate(devices)))
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda _p, title, text, _buttons, usual: (
+        asked.append((title, text, usual)), QMessageBox.No)[1])
+    env.tab._on_multi_device_apply_finished([], 0, 2)
+    (title, text, usual), = asked
+    assert title == "Force Apply?" and usual == QMessageBox.No
+    assert "• dev1: 'theirs' is on the same interface and VLAN. Force Apply removes it" in text
+    assert "• dev2: 'theirs' has the same IPv4 loopback. It stays, and both then use it." in text
+    assert "Someone else may be using them" in text and "stale" not in text
+    assert not any(device.get("_force_apply") for device in devices)
+
+
 @pytest.mark.parametrize("gateway", ["10.77.0.254", ""])
 def test_bulk_edit_changes_the_gateway_that_bgp_apply_sends(env, gateway):      # noqa: F811
     device = BGP.add(env, Gateway="10.77.0.1", **{"IPv4 Gateway": "10.77.0.1"})
     env.tab._apply_plan_to_device(device, {"IPv4 Gateway": gateway})
     assert device["Gateway"] == device["IPv4 Gateway"] == gateway
+
+
+@pytest.mark.parametrize("code, says", [
+    (404, "Not on the server: select it and click Apply"),
+    (500, "The server did not say the status (HTTP 500)")])
+def test_the_status_of_a_device_that_was_not_applied(env, monkeypatch, code, says):      # noqa: F811
+    """"Database error", after a refused Apply."""
+    device = BGP.add(env)
+    monkeypatch.setattr(requests, "get", lambda *_a, **_k: _response(code, {}))
+    assert env.tab._check_arp_resolution_sync(device) == (False, says)
+
+
+@pytest.mark.parametrize("mac, shown", [("02:00:00:00:00:99", "02:00:00:00:00:99"), (None, "02:00:00:00:00:01")])
+def test_the_mac_in_use_is_shown_and_a_missing_one_changes_nothing(env, mac, shown):     # noqa: F811
+    device = BGP.add(env)
+    env.tab.update_device_table(env.tab.main_window.all_devices)
+    cell = env.tab.devices_table.item(0, env.tab.COL["MAC Address"])
+    cell.setText("02:00:00:00:00:01")
+    device["MAC Address"] = mac
+    env.tab._show_macs_in_use([device])
+    assert env.tab.devices_table.item(0, env.tab.COL["MAC Address"]).text() == shown
+    assert not env.tab.devices_table.signalsBlocked()
+
+
+@pytest.mark.parametrize("good, bad", [(1, 0), (0, 1)])
+def test_yes_to_force_apply_is_for_one_apply(env, good, bad):       # noqa: F811
+    """It stayed with the device: each later Apply removed what was in its
+    place, without a question."""
+    device = BGP.add(env)
+    device["_force_apply"] = True
+    env.tab.multi_device_apply_worker = MagicMock(devices_to_apply=[(0, device)])
+    env.tab._on_multi_device_apply_finished([], good, bad)
+    assert "_force_apply" not in device
+
+
+@pytest.mark.parametrize("said, shown", [
+    ("Failed", "ARP failed: the gateway or another neighbor does not answer"),
+    ("Unknown", "ARP is not checked yet"),
+    ("ARP pending: Gateway", "ARP pending: Gateway")])
+def test_the_status_says_that_it_is_about_arp(env, said, shown):    # noqa: F811
+    """"Failed" alone looked as if the Apply had failed."""
+    BGP.add(env)
+    env.tab.update_device_table()
+    env.tab.set_status_icon(0, resolved=False, status_text=said, device_status="Running")
+    assert env.tab.devices_table.item(0, env.tab.COL["Status"]).toolTip() == shown

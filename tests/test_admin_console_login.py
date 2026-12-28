@@ -457,12 +457,12 @@ def test_the_client_starts_the_measurement_by_reading(locked, samplers):
     for _ in range(2):
         status, answer = latency(locked, OPERATOR)
         assert (status, answer["ok"], answer["samples_seen"]) == (200, True, 1)
-    assert samplers == [("ens2f0", 4791)]
+    assert samplers == [("ens2f0", 5001)]
     # Now a viewer and a browser may look at it.
     assert latency(locked, VIEWER)[0] == 200
     assert latency(locked, VIEWER, **{"User-Agent": "Mozilla/5.0"})[0] == 200
     assert latency(locked, OPERATOR, "iface=ens2f0&udp_port=99999")[0] == 200
-    assert samplers == [("ens2f0", 4791)]
+    assert samplers == [("ens2f0", 5001)]
 
 
 @pytest.mark.parametrize("token, query, headers, words", [
@@ -577,7 +577,9 @@ def changing_routes():
 def test_every_changing_route_has_a_role():
     routes = list(changing_routes())
     assert len(routes) > 120
-    without = sorted(path for path, role in routes if not role)
+    # Another server calls these. It has no login here, but a ticket.
+    by_ticket = {"/api/receive/by-ticket/start", "/api/receive/by-ticket/stop"}
+    without = sorted({path for path, role in routes if not role} - by_ticket)
     assert not without, f"add @require_role(...) to: {without}"
 
 

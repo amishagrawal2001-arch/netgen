@@ -216,3 +216,11 @@ def test_actual_tx_cores_handles_unknown_interface_speed():
     )
     assert cores == 1
     assert auto is False
+
+
+@pytest.mark.parametrize("pps, cores", [(1000, 1), (3_000_000, 1), (4_000_000, 2), (40_000_000, 16)])
+def test_a_rate_has_the_cores_that_it_needs(pps, cores):
+    """It was one, whatever the rate."""
+    asked = {**_base_stream(), "stream_pps_rate": pps}
+    assert resolve_actual_tx_cores(asked, interface="ens1f0") == (cores, cores > 1)
+    assert resolve_actual_tx_cores({**asked, "dpdk_tx_cores": 1}, interface="ens1f0") == (1, False)

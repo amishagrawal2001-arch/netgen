@@ -207,7 +207,9 @@ def card_use(names: Iterable[str], run=None) -> List[str]:
         # Every card that is up has an fe80 address.
         if len(words) > 3 and words[2] in ("inet", "inet6") \
                 and not words[3].startswith("fe80:"):
-            addresses.setdefault(words[1].split("@", 1)[0], []).append(words[3])
+            # The network gave a dynamic one, for a time.
+            addresses.setdefault(words[1].split("@", 1)[0], []).append(
+                words[3] + (" (dynamic)" if "dynamic" in words else ""))
     out: List[str] = []
     for name in names:
         out += [f"address {address}" for address in addresses.get(name, ())]

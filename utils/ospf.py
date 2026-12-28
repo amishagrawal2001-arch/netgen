@@ -276,12 +276,31 @@ def _ospf_send(container, lines: List[str]) -> None:
         raise OspfConfigError(f"FRR refused the configuration: {_vtysh_first_error(output)}")
 
 
+_OSPF_NOTHING = "NETGEN-NONE"
+
+
 def _ospf_removal_lines(blocks: Dict[str, List[str]], families: List[str]) -> List[str]:
     """Lines that take the families out of a running-config, [] when
     nothing is left of them."""
     lines: List[str] = []
     for family in families:
-        lines += [f"no {router}" for router in _ospf_routers(blocks, family)]
+        # The router before the interfaces: only then the neighbors are told,
+        # else they keep the routes until their dead interval.
+        routers = _ospf_routers(blocks, family)
+        if routers and family == "IPv4":
+            # FRR 8.5.2: with a static default route in the VRF, as the
+            # gateway of a device is one, ``redistribute static`` (route
+            # pools) starts a timer that "no router ospf" leaves behind, and
+            # ospfd crashed (signal 11), also long after the pools were
+            # detached. This stops the timer; without the route-map the
+            # neighbors would get a default route for a moment.
+            lines += [f"route-map {_OSPF_NOTHING} deny 10", "exit"]
+            for router in routers:
+                lines += [router, f" default-information originate always route-map {_OSPF_NOTHING}",
+                          " no default-information originate", "exit", f"no {router}"]
+            lines.append(f"no route-map {_OSPF_NOTHING}")
+        else:
+            lines += [f"no {router}" for router in routers]
         for header, area in _ospf_interface_areas(blocks, family).items():
             lines += [header, f" no {area}", "exit"]
     return lines
@@ -913,10 +932,13 @@ def _configure_ospf_neighbor_locked(
                 f"router ospf6{vrf_suffix}",
             ])
             
-            # Set router ID (must be loopback IPv4)
+            # Set router ID (must be loopback IPv4). Only a new one: ospf6d
+            # resets every adjacency for the one it has too, so each Apply
+            # took IPv6 OSPF down.
             if router_id:
-                vtysh_commands.append(f" ospf6 router-id {router_id}")
-            else:
+                if f"ospf6 router-id {router_id}" not in router_lines["IPv6"]:
+                    vtysh_commands.append(f" ospf6 router-id {router_id}")
+            elif any(line.startswith("ospf6 router-id ") for line in router_lines["IPv6"]):
                 vtysh_commands.append(" no ospf6 router-id")
             
             # Configure graceful restart for IPv6 if enabled

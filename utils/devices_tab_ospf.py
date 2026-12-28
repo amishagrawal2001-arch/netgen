@@ -21,9 +21,11 @@ from utils.devices_tab_bgp import (
     config_to_send, delete_protocol, delete_rows, failed_apply_line, forget_removed, is_pending_removal,
     list_removed_families, protocol_applied, protocol_config, real_config, remove_protocol_from_devices,
     say_already_marked, say_marked_for_removal, selected_families, show_apply_results, split_apply,
-    store_protocol_config)
+    store_protocol_config, with_route_pools)
 from utils.devices_tab_background import in_background, wait_for_turn
-from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
+from utils.devices_tab_rows import (
+    PARTLY_UP, device_cell, device_key, keeps_view, neighbors_in_one_row, select_again)
+from utils.local_time import clock_time
 from utils.pending_apply import edits, ospf_edited
 from utils.qthread_keepalive import keep
 from utils.server_errors import (
@@ -240,8 +242,8 @@ class OSPFHandler:
         self.parent.add_ospf_button           = _ospf_btn("add.png",     "Add OSPF")
         self.parent.edit_ospf_button          = _ospf_btn("edit.png",    "Edit OSPF Configuration")
         self.parent.delete_ospf_button        = _ospf_btn("remove.png",  "Delete OSPF Configuration")
-        self.parent.attach_route_pools_button = _ospf_btn("readd.png",   "Attach Route Pools to OSPF Device")
-        self.parent.detach_route_pools_button = _ospf_btn("remove.png",  "Detach Route Pools from OSPF Device")
+        self.parent.attach_ospf_route_pools_button = _ospf_btn("readd.png",   "Attach Route Pools to OSPF Device")
+        self.parent.detach_ospf_route_pools_button = _ospf_btn("remove.png",  "Detach Route Pools from OSPF Device")
 
         # Runtime group (right)
         self.parent.apply_ospf_button   = _ospf_btn("apply.png",   "Apply OSPF Configurations to Server (selected rows, or all devices if none is selected)", style=BTN_APPLY)
@@ -253,8 +255,8 @@ class OSPFHandler:
         self.parent.add_ospf_button.clicked.connect(self.prompt_add_ospf)
         self.parent.edit_ospf_button.clicked.connect(self.prompt_edit_ospf)
         self.parent.delete_ospf_button.clicked.connect(self.prompt_delete_ospf)
-        self.parent.attach_route_pools_button.clicked.connect(self.prompt_attach_route_pools)
-        self.parent.detach_route_pools_button.clicked.connect(self.prompt_detach_route_pools)
+        self.parent.attach_ospf_route_pools_button.clicked.connect(self.prompt_attach_route_pools)
+        self.parent.detach_ospf_route_pools_button.clicked.connect(self.prompt_detach_route_pools)
         self.parent.apply_ospf_button.clicked.connect(self.apply_ospf_configurations)
         self.parent.ospf_start_button.clicked.connect(self.start_ospf_protocol)
         self.parent.ospf_stop_button.clicked.connect(self.stop_ospf_protocol)
@@ -262,8 +264,8 @@ class OSPFHandler:
 
         for b in (self.parent.add_ospf_button, self.parent.edit_ospf_button,
                   self.parent.delete_ospf_button,
-                  self.parent.attach_route_pools_button,
-                  self.parent.detach_route_pools_button):
+                  self.parent.attach_ospf_route_pools_button,
+                  self.parent.detach_ospf_route_pools_button):
             ospf_controls.addWidget(b)
 
         sep = QLabel()
@@ -649,17 +651,17 @@ class OSPFHandler:
 
                             # Determine OSPF status based on neighbors or overall OSPF status
                             if neighbors_for_type:
-                                # Use the first neighbor's information for this type
-                                neighbor = neighbors_for_type[0]
-                                neighbor_id = neighbor.get("neighbor_id", "N/A")
-                                state = neighbor.get("state", "Down")
+                                neighbor, ospf_status, neighbor_id, state, all_of_them = neighbors_in_one_row(
+                                    neighbors_for_type,
+                                    lambda n: str(n.get("state")).startswith(("Full", "2-Way")),
+                                    lambda n: n.get("neighbor_id") or "N/A")
                                 priority = neighbor.get("priority", "1")
                                 dead_timer = neighbor.get("dead_time", "40")
                                 live_iface = (neighbor.get("interface") or "").strip()
                                 if live_iface:
                                     ospf_interface = live_iface
-                                ospf_status = "Up" if any(state.startswith(s) for s in ["Full", "2-Way"]) else "Down"
                             else:
+                                all_of_them = ""
                                 # No neighbors found for this type - check if OSPF is running
                                 neighbor_id = "N/A"
                                 state = "No Neighbors"
@@ -681,7 +683,6 @@ class OSPFHandler:
                             uptime = "N/A"
                             if neighbors_for_type:
                                 # Use neighbor uptime if available
-                                neighbor = neighbors_for_type[0]
                                 uptime = neighbor.get("up_time", "N/A")
                             else:
                                 # Fall back to process uptime if no neighbors
@@ -717,15 +718,18 @@ class OSPFHandler:
                                     
                             self.parent.ospf_table.setItem(row, 0, device_cell(device))  # Device
                             # Set OSPF status icon instead of text
-                            self.set_ospf_status_icon(row, ospf_status, f"OSPF {ospf_status}")
+                            self.set_ospf_status_icon(row, ospf_status, f"OSPF {ospf_status}" + (
+                                f"\n{all_of_them}" if all_of_them else ""))
                             self.parent.ospf_table.setItem(row, 2, QTableWidgetItem(display_area_id))      # Area ID
                             self.parent.ospf_table.setItem(row, 3, QTableWidgetItem(protocol_type)) # Neighbor Type
                             self.parent.ospf_table.setItem(row, 4, QTableWidgetItem(ospf_interface)) # Interface
                             self.parent.ospf_table.setItem(row, 5, QTableWidgetItem(neighbor_id))   # Neighbor ID
                             self.parent.ospf_table.setItem(row, 6, QTableWidgetItem(state))         # State
+                            for column in (5, 6):
+                                self.parent.ospf_table.item(row, column).setToolTip(all_of_them)
                             self.parent.ospf_table.setItem(row, 7, QTableWidgetItem(priority))     # Priority
-                            self.parent.ospf_table.setItem(row, 8, QTableWidgetItem(dead_timer))   # Dead Timer
-                            self.parent.ospf_table.setItem(row, 9, QTableWidgetItem(uptime))        # Uptime
+                            self.parent.ospf_table.setItem(row, 8, QTableWidgetItem(clock_time(dead_timer)))   # Dead Timer
+                            self.parent.ospf_table.setItem(row, 9, QTableWidgetItem(clock_time(uptime)))        # Uptime
                             
                             # Graceful Restart (column 10) - Checkbox for graceful restart
                             graceful_restart_checkbox = QCheckBox()
@@ -823,7 +827,7 @@ class OSPFHandler:
         if ospf_status == "Up":
             icon = self.parent.green_dot
             tooltip = status_text or "OSPF Up"
-        elif ospf_status == "Running":
+        elif ospf_status in ("Running", PARTLY_UP):
             icon = self.parent.orange_dot
             tooltip = status_text or "OSPF Running (No Neighbors)"
         elif ospf_status == "Down":
@@ -938,6 +942,12 @@ class OSPFHandler:
         selected_items = self.parent.ospf_table.selectedItems()
         if not selected_items:
             QMessageBox.warning(self.parent, "No Selection", "Please select an OSPF configuration to edit.")
+            return
+
+        # IPv4 and IPv6 are edited one at a time; it took the first of the
+        # selected rows and did not say so.
+        if len({item.row() for item in selected_items}) > 1:
+            QMessageBox.warning(self.parent, "Multiple Selection", "Please select only one OSPF row to edit.")
             return
 
         row = selected_items[0].row()
@@ -1517,18 +1527,12 @@ class OSPFHandler:
                 QMessageBox.warning(self.parent, "No OSPF Devices", "No OSPF devices are configured. Please add OSPF configuration first.")
                 return
         
-        # Get available route pools (can reuse BGP route pools or use OSPF-specific)
-        if not hasattr(self.parent.main_window, 'bgp_route_pools'):
-            self.parent.main_window.bgp_route_pools = []
-        
-        available_pools = self.parent.main_window.bgp_route_pools
-        
-        if not available_pools:
-            QMessageBox.warning(self.parent, "No Route Pools", 
-                              "No route pools have been defined.\n\n"
-                              "Please use 🗂️ 'Manage Route Pools' button (in Devices tab) to create pools first.")
-            return
-        
+        with_route_pools(self.parent, self.parent.ospf_table, self._attach_route_pools)
+
+    def _attach_route_pools(self, available_pools):
+        """The dialog, for the rows that are chosen now."""
+        selected_items = self.parent.ospf_table.selectedItems()
+
         # Collect all selected OSPF devices with their address families
         selected_devices = []
         processed_devices = set()

@@ -15,7 +15,7 @@ import os as _os
 from PyQt5.QtCore import Qt, QUrl
 from PyQt5.QtGui import QDesktopServices, QFont
 from PyQt5.QtWidgets import (
-    QDialog, QDialogButtonBox, QFormLayout, QLabel, QMessageBox,
+    QDialog, QDialogButtonBox, QLabel, QMessageBox,
     QPushButton, QVBoxLayout, QWidget,
 )
 
@@ -28,6 +28,7 @@ from utils.license import (
     License, load as load_license,
     machine_fingerprint, remove as remove_license,
 )
+from utils.wide_form import WideForm
 
 
 class LicenseDialog(QDialog):
@@ -60,7 +61,7 @@ class LicenseDialog(QDialog):
             Qt.TextSelectableByMouse)
         outer.addWidget(self._status_label)
 
-        details = QFormLayout()
+        details = WideForm()
         details.setSpacing(6)
         self._email_val = QLabel("—")
         self._type_val = QLabel("—")

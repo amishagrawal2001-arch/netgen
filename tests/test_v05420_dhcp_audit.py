@@ -154,9 +154,10 @@ def test_hh13_ip_only_fallback_removed():
     # new WARN log IS there.
     assert "if _cur_ip == anchor_ip and _cur_pfx != anchor_pfx:" in body
     assert "v0.5.420 HH13: anchor sweep for" in body
-    # The pre-fix shape had `_match = (_cur_ip, _cur_pfx)` inside
-    # the loop body; the new shape only `break`s.
-    assert "_match = (_cur_ip, _cur_pfx)" not in body
+    # v0.5.432: with another prefix only an address that netgen noted as its
+    # own is taken (tests/test_dhcp_server_address.py has both cases).
+    assert body.count("_match = (_cur_ip, _cur_pfx)") == 1
+    assert body.index("host_state.is_anchor(") < body.index("_match = (_cur_ip, _cur_pfx)")
 
 
 # ─── HH15: docker.from_env carries HTTP timeout ───

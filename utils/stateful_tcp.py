@@ -25,8 +25,8 @@ Capabilities
     `src_ip` bind is still honoured.
   * **TLS** — opt-in TLS wrap on both sides (client uses an unverified
     context by default — these are test sessions, not production HTTPS;
-    set `tls_verify=True` to enforce. Server requires `tls_cert`/
-    `tls_key`).
+    set `tls_verify=True` to enforce. The server takes `tls_cert`/
+    `tls_key`, or makes a certificate of its own).
   * **L7 framing** — `protocol="raw"` (default) sends `N` bytes of "N"s
     and counts the echo. `protocol="http"` sends an HTTP/1.1 GET and
     parses the status; the server responds 200 OK with a body of the
@@ -43,11 +43,17 @@ Capabilities
 
 from __future__ import annotations
 
+import errno
+import ipaddress
+import json
 import logging
+import os
 import socket
 import ssl
 import struct
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -113,6 +119,28 @@ def _read_tcp_info(sock: socket.socket) -> Optional[Dict[str, int]]:
         "rtt_us":        fields[8 + 16],
         "rttvar_us":     fields[8 + 17],
     }
+
+
+def vrf_of_address(address: Optional[str]) -> Optional[str]:
+    """The VRF that has this address, None when there is none.
+
+    v0.5.432: each device has a VRF of its own. A session on the address
+    of a device ended with "Cannot assign requested address" unless the
+    user knew the name of that VRF."""
+    try:
+        wanted = ipaddress.ip_address(str(address or "").split("%")[0])
+        if wanted.is_unspecified:
+            return None
+        interfaces, vrfs = (json.loads(subprocess.run(
+            ["ip", "-j", *what], capture_output=True, text=True, timeout=5, check=True).stdout or "[]")
+            for what in (("addr", "show"), ("link", "show", "type", "vrf")))
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
+    masters = [i.get("master") for i in interfaces for a in i.get("addr_info") or ()
+               if a.get("local") and ipaddress.ip_address(a["local"]) == wanted]
+    names = {v.get("ifname") for v in vrfs}
+    found = [m if m in names else None for m in masters]
+    return found[0] if found and None not in found else None
 
 
 def _bind_to_vrf(sock: socket.socket, vrf: str) -> Optional[str]:
@@ -664,6 +692,45 @@ def _build_http_response(payload_bytes: int) -> bytes:
 # ---------------------------------------------------------------- client
 
 
+# Linux: bind() takes the address only, connect() chooses the port. A port is
+# then in use for one destination, not for all.
+_IP_BIND_ADDRESS_NO_PORT = getattr(socket, "IP_BIND_ADDRESS_NO_PORT", 24)
+
+
+def _no_port_left(exc: OSError) -> bool:
+    return exc.errno in (errno.EADDRNOTAVAIL, errno.EADDRINUSE)
+
+
+def _ports_used_up(src: str, dst: str, port: int) -> str:
+    """Why no more connections start: a closed one keeps its port for 60 s."""
+    count = ""
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range") as f:
+            first, last = map(int, f.read().split())
+        count = f"all {last - first + 1} "
+    except (OSError, ValueError):
+        pass
+    return (f"{count}local ports of {src or 'this server'} to {dst}:{port} are in use; a closed "
+            "connection keeps its port for 60 s. Set an interval, or use more destination ports.")
+
+
+def _own_certificate(ctx: ssl.SSLContext) -> None:
+    """A certificate made for this session only, signed by itself."""
+    with tempfile.TemporaryDirectory(prefix="netgen-tls-") as folder:
+        key, cert = os.path.join(folder, "key.pem"), os.path.join(folder, "cert.pem")
+        try:
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30",
+                 "-subj", "/CN=netgen", "-keyout", key, "-out", cert],
+                check=True, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            said = str(getattr(exc, "stderr", "") or exc).strip().splitlines()
+            raise ValueError("This server could not make a TLS certificate "
+                             f"({said[-1] if said else exc}). Give the paths of a certificate "
+                             "and its key.") from exc
+        ctx.load_cert_chain(certfile=cert, keyfile=key)
+
+
 def start_client(
     dst_ip: str,
     dst_port: int,
@@ -711,7 +778,7 @@ def start_client(
         "dst_ip": dst_ip,
         "dst_port": int(dst_port),
         "src_ip": src_ip,
-        "vrf": vrf,
+        "vrf": vrf or vrf_of_address(src_ip),
         "duration_s": float(duration_s),
         "payload_bytes": int(payload_bytes),
         "concurrency": int(concurrency),
@@ -772,6 +839,10 @@ def start_client(
 
                 if config["src_ip"]:
                     try:
+                        sock.setsockopt(socket.IPPROTO_IP, _IP_BIND_ADDRESS_NO_PORT, 1)
+                    except OSError:
+                        pass        # not Linux
+                    try:
                         sock.bind((config["src_ip"], 0))
                     except OSError as bind_err:
                         with sess.lock:
@@ -785,7 +856,19 @@ def start_client(
                         continue
 
                 t_connect = time.time()
-                sock.connect((config["dst_ip"], config["dst_port"]))
+                try:
+                    sock.connect((config["dst_ip"], config["dst_port"]))
+                except OSError as exc:
+                    if not _no_port_left(exc):
+                        raise
+                    with sess.lock:
+                        sess.counters.conns_failed += 1
+                        sess.counters.last_error = _ports_used_up(
+                            config["src_ip"], config["dst_ip"], config["dst_port"])
+                    # Nothing was sent. Some ports come back every second.
+                    if sess.stop_evt.wait(0.5):
+                        break
+                    continue
                 hs_ms = (time.time() - t_connect) * 1000.0
                 with sess.lock:
                     sess.counters.conns_established += 1
@@ -972,15 +1055,15 @@ def start_server(
     throughput in isolation. When `protocol="http"`, the server
     answers each request with a fixed 200 OK regardless of `mode`.
 
-    TLS: when `tls=True`, both `tls_cert` and `tls_key` (paths) are
-    required; the server wraps each accepted connection in a TLS
-    SSLContext built once at start.
+    TLS: with `tls=True` the server wraps each accepted connection in a
+    TLS SSLContext built once at start, with the certificate at `tls_cert`
+    and `tls_key` (paths), or one of its own when both are left out.
     """
     sid = str(uuid.uuid4())
     config = {
         "listen_ip": listen_ip,
         "listen_port": int(listen_port),
-        "vrf": vrf,
+        "vrf": vrf or vrf_of_address(listen_ip),
         "mode": mode,
         "protocol": str(protocol).lower(),
         "response_bytes": int(response_bytes),
@@ -996,10 +1079,13 @@ def start_server(
 
     tls_ctx: Optional[ssl.SSLContext] = None
     if config["tls"]:
-        if not tls_cert or not tls_key:
-            raise ValueError("tls=True requires both tls_cert and tls_key paths")
+        if bool(tls_cert) != bool(tls_key):
+            raise ValueError("TLS needs both the certificate and its key, or neither")
         tls_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-        tls_ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
+        if tls_cert:
+            tls_ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
+        else:
+            _own_certificate(tls_ctx)
 
     def _handle_one(conn: socket.socket, addr):
         try:

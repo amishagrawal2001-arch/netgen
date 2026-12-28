@@ -1,5 +1,7 @@
 #server_section.py#
 import logging
+import re
+
 import requests
 
 logger = logging.getLogger(__name__)
@@ -9,7 +11,7 @@ from PyQt5.QtWidgets import (
     QHeaderView, QRadioButton, QGroupBox, QGridLayout, QTabWidget, QScrollArea, QCheckBox,
     QInputDialog, QSplitter, QAction, QMenu, QAbstractItemView, QSizePolicy, QTreeWidget,
     QTreeWidgetItem, QTextEdit, QSpacerItem, QFileDialog, QMessageBox,
-    QFrame, QStyledItemDelegate
+    QApplication, QFrame, QStyle, QStyledItemDelegate
 )
 from PyQt5.QtGui import QIcon, QPainter, QPixmap, QColor, QFont, QPolygonF
 from PyQt5.QtCore import QItemSelectionModel, QModelIndex, QPointF, QRectF, Qt, QSize, QTimer
@@ -17,6 +19,7 @@ from PyQt5.QtCore import QItemSelectionModel, QModelIndex, QPointF, QRectF, Qt, 
 
 from utils.qicon_loader import qicon, r_icon
 from utils.server_errors import body_reason, response_reason
+from traffic_client import port_mtu
 from utils.pcap import settings_of
 from utils.stream_hints import duration_of, rate_of
 from utils.stream_ports import rx_of, why_no_loss
@@ -62,13 +65,25 @@ class _ServerTree(QTreeWidget):
 
 
 class _AddressDelegate(QStyledItemDelegate):
-    """Shows a server's address without "http://", so that the part that
-    differs is seen in a narrow column. The item keeps the whole address."""
+    """Shows a server's address without "http://", and in a narrow column also
+    without the usual port, so that the part that differs is seen: two servers
+    were both "lab-r...:5050". The item keeps the whole address."""
 
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
         option.text = option.text.split("://")[-1]
         option.textElideMode = Qt.ElideMiddle
+        style = option.widget.style() if option.widget else QApplication.style()
+        room = option.rect.width() - 2 * (
+            style.pixelMetric(QStyle.PM_FocusFrameHMargin, option, option.widget) + 1)
+        if option.rect.isValid() and option.fontMetrics.horizontalAdvance(option.text) > room:
+            option.text = re.sub(r":5050$", "", option.text)
+
+
+# For the list of ports: seconds to reach a server, and seconds for its answer.
+# One that is away is known at once. One that is busy, or behind a slow VPN,
+# can need several seconds, and without its ports nothing can be done with it.
+PORT_LIST_TIMEOUT = (3, 15)
 
 
 def _is_internal_iface(name: str) -> bool:
@@ -499,13 +514,18 @@ class TrafficGenClientServerSection():
         down_action.triggered.connect(
             lambda: self._set_interface_admin_state(server_addr, iface_name, "down"),
         )
+        mtu_action = QAction(port_mtu.menu_text(self, server_addr, iface_name), menu)
+        mtu_action.setToolTip("The largest packet that this port sends. 9000 for jumbo frames.")
+        mtu_action.triggered.connect(lambda: port_mtu.change(self, server_addr, iface_name))
         if item.text(1) == "DPDK":
-            for action in (up_action, down_action):
+            for action in (up_action, down_action, mtu_action):
                 action.setEnabled(False)
                 action.setToolTip("DPDK has this card. Unbind it first.")
         menu.setToolTipsVisible(True)
         menu.addAction(up_action)
         menu.addAction(down_action)
+        menu.addSeparator()
+        menu.addAction(mtu_action)
         menu.exec_(self.server_tree.viewport().mapToGlobal(pos))
 
     def _update_iface_icon_for_operstate(self, server_addr, iface, operstate):
@@ -646,9 +666,8 @@ class TrafficGenClientServerSection():
                 if status_code == 404:
                     QMessageBox.warning(
                         self, "Interface admin not supported",
-                        f"{server_addr} returned 404. The interface "
-                        f"admin endpoint is new in v0.5.4 — upgrade "
-                        f"the server to use Set Online / Offline.",
+                        f"{server_addr} runs an older netgen that can't switch a "
+                        f"port on or off. Upgrade it to use Set Online / Offline.",
                     )
                     return
                 if not ok_flag:
@@ -840,6 +859,10 @@ class TrafficGenClientServerSection():
         # Update VXLAN table to show only devices from selected TGen ports
         if hasattr(self.devices_tab, "vxlan_handler") and hasattr(self.devices_tab.vxlan_handler, "refresh_vxlan_table"):
             self.devices_tab.vxlan_handler.refresh_vxlan_table()
+        # The DHCP table kept the rows of the server that was selected before.
+        dhcp_table = getattr(self.devices_tab, "dhcp_table", None)
+        if dhcp_table is not None and dhcp_table.isVisible():
+            self.devices_tab.dhcp_handler.refresh_dhcp_status()
     
     def _update_stream_table_if_exists(self):
         """Update stream table if the method exists."""
@@ -1966,11 +1989,13 @@ class TrafficGenClientServerSection():
                             try:
                                 if self._conn_mgr is not None and hasattr(self._conn_mgr, "quick_get"):
                                     r = self._conn_mgr.quick_get(
-                                        f"{self._url}/api/interfaces", timeout=2
+                                        f"{self._url}/api/interfaces",
+                                        timeout=PORT_LIST_TIMEOUT
                                     )
                                 else:
                                     r = requests.get(
-                                        f"{self._url}/api/interfaces", timeout=2
+                                        f"{self._url}/api/interfaces",
+                                        timeout=PORT_LIST_TIMEOUT
                                     )
                                 if r.status_code == 200:
                                     _ok = True
@@ -2036,20 +2061,7 @@ class TrafficGenClientServerSection():
                         
                         added_interfaces.add(port_name)
 
-                        # Create interface name with icon-based status indicator
-                        port_item = QTreeWidgetItem([port_name, ""])  # Remove bullet prefix, use icon instead
-                        
-                        # Set status icon (icon-based, consistent with Streams table)
-                        self._paint_port_item(port_item, interface_status)
-                        
-                        # Increase font size for interface names (child items)
-                        font = port_item.font(0)
-                        font.setPointSize(12)
-                        font.setWeight(QFont.Medium)
-                        port_item.setFont(0, font)
-                        
-                        # Interface display updated
-                        server_item.addChild(port_item)
+                        server_item.addChild(self._make_port_item(port_name, interface_status))
 
             server["online"] = True
             self.update_server_status_icon(server, True)
@@ -2338,10 +2350,23 @@ class TrafficGenClientServerSection():
         port_item.setIcon(0, QIcon(QIcon(r_icon(icon)).pixmap(12, 12)))
         port_item.setToolTip(0, f"{name} - {state}")
 
+    def _make_port_item(self, port_name, status):
+        """A port's line in the tree, with its state as an icon."""
+        port_item = QTreeWidgetItem([port_name, ""])
+        self._paint_port_item(port_item, status)
+        font = port_item.font(0)
+        font.setPointSize(12)
+        font.setWeight(QFont.Medium)
+        port_item.setFont(0, font)
+        return port_item
+
     def show_port_states(self, server, interfaces):
-        """Show the polled link states in the tree. Only the rows change, so
-        the tree stays open and the selection stays."""
-        status = {p.get("name"): p.get("status") for p in interfaces}
+        """Show the polled ports and their link states in the tree. Only the
+        rows change, so the tree stays open and the selection stays."""
+        # Each once: older servers list a tunnel once for each container.
+        ports = list({p["name"]: p for p in _filter_internal_ifaces(interfaces) or []
+                      if p.get("name")}.values())
+        status = {p["name"]: p.get("status") for p in ports}
         server_item = server.get("status_item")
         if server_item is None:
             return
@@ -2350,8 +2375,44 @@ class TrafficGenClientServerSection():
                 port_item = server_item.child(i)
                 if status.get(port_item.text(0)):
                     self._paint_port_item(port_item, status[port_item.text(0)])
+            self._follow_ports(server, server_item, ports)
         except RuntimeError:
             pass  # the tree is being rebuilt, with the new states
+
+    def _follow_ports(self, server, server_item, ports):
+        """The tunnel of a device was still listed when the device was long
+        gone, and a new port only came with a refresh by hand."""
+        tg_id = server.get("tg_id")
+        missing = self.__dict__.setdefault("_ports_not_seen", {})
+        shown = {server_item.child(i).text(0): server_item.child(i)
+                 for i in range(server_item.childCount())}
+        there = {port["name"] for port in ports}
+        for name, port_item in shown.items():
+            key = (tg_id, name)
+            if name in there or self.streams.get(f"TG {tg_id} - Port: {name}"):
+                missing.pop(key, None)      # its streams can only be reached here
+                continue
+            missing[key] = missing.get(key, 0) + 1
+            if missing[key] > 1:            # not only for the moment of a restart
+                del missing[key]
+                server_item.removeChild(port_item)
+        removed = getattr(self, "removed_interfaces", ())
+        new = [(place, port) for place, port in enumerate(ports)
+               if port["name"] not in shown and f"TG {tg_id} - {port['name']}" not in removed]
+        for place, port in new:
+            server_item.insertChild(
+                min(place, server_item.childCount()),
+                self._make_port_item(port["name"], port.get("status") or "up"))
+        if new:
+            self._filter_ports()
+        if server.get("interfaces") and {p.get("name") for p in server["interfaces"]} != there:
+            kept = [p for p in server["interfaces"] if p.get("name") in shown
+                    and p.get("name") not in there and self._has_port(server_item, p["name"])]
+            server["interfaces"] = ports + kept
+
+    @staticmethod
+    def _has_port(server_item, name):
+        return any(server_item.child(i).text(0) == name for i in range(server_item.childCount()))
 
     def _cascade_offline_to_iface_children(self, server):
         """v0.3.9: when a server goes offline, walk the iface child
@@ -2612,11 +2673,13 @@ class TrafficGenClientServerSection():
                 try:
                     if self._conn_mgr is not None and hasattr(self._conn_mgr, "quick_get"):
                         r = self._conn_mgr.quick_get(
-                            f"{self._url}/api/interfaces", timeout=2
+                            f"{self._url}/api/interfaces",
+                            timeout=PORT_LIST_TIMEOUT
                         )
                     else:
                         r = requests.get(
-                            f"{self._url}/api/interfaces", timeout=2
+                            f"{self._url}/api/interfaces",
+                            timeout=PORT_LIST_TIMEOUT
                         )
                     if r.status_code == 200:
                         _ok = True
@@ -2952,14 +3015,10 @@ class TrafficGenClientServerSection():
     def _post_off_window(self, url, payload, timeout):
         """requests.post on a worker thread, so that the window stays usable
         while the server works."""
-        from PyQt5.QtCore import QEventLoop
         from traffic_client.stream_logic import _TrafficPostWorker
-        loop = QEventLoop()
+        from utils.wait_for_worker import run_and_wait
         worker = _TrafficPostWorker(url, payload, timeout)
-        worker.finished.connect(loop.quit)
-        worker.start()
-        loop.exec_()
-        worker.wait()
+        run_and_wait(worker)
         self._keepalive_worker(worker)
         if worker.error is not None:
             raise worker.error

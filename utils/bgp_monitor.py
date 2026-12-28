@@ -291,7 +291,9 @@ class BGPStatusMonitor:
                         'neighbor_ip': neighbor_ip,
                         'neighbor_as': neighbor.get('neighbor_as'),
                         'state': neighbor_state,
-                        'uptime': neighbor.get('uptime')
+                        'uptime': neighbor.get('uptime'),
+                        'prefixes_received': neighbor.get('prefixes_received'),
+                        'prefixes_sent': neighbor.get('prefixes_sent'),
                     }
                     bgp_neighbors.append(neighbor_status)
 
@@ -411,6 +413,7 @@ class BGPStatusMonitor:
                 'bgp_ipv6_established': bgp_status['bgp_ipv6_established'],
                 'bgp_ipv4_state': bgp_status['bgp_ipv4_state'],
                 'bgp_ipv6_state': bgp_status['bgp_ipv6_state'],
+                'bgp_neighbors': bgp_status['bgp_neighbors'],
                 'last_bgp_check': bgp_status['last_check'],
             }
             

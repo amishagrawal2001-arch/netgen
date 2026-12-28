@@ -45,6 +45,15 @@ if not os.environ.get("NETGEN_TEST_DOCKER"):
             raise docker.errors.ImageNotFound(f"{image}: not in the tests")
         ContainerCollection.run = ContainerCollection.create = _no_container
 
+# As the client does when it starts: a window that a test left behind can still
+# start a thread, and without this Qt ends the whole program when nobody keeps it.
+try:
+    from utils.qthread_keepalive import install as _keep_threads
+except ImportError:
+    pass
+else:
+    _keep_threads()
+
 
 def _only_our_own_programs():
     """No test may stop a program that the tests did not start. Some of them

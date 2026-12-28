@@ -142,3 +142,29 @@ def test_after_a_refusal_the_entries_are_still_there():
     assert out["again"] == [["typed-by-hand", ["ens1f0np0"]]]
     assert out["boxes"][0][0] == "question" and "bad name" in out["boxes"][0][2]
     assert out["n"] == 1 and not out["open"]
+
+
+def test_a_silent_vrrp_router_is_a_backup(tab):
+    """It was red, "Lost", then "Gone": but a backup router never talks."""
+    ours = [session("v", "vrrp", vrid=10, version=3)]
+    router = dict(partner(), protocol="vrrp", text="VRID 10 master, priority 100",
+                  info={"vrid": 10, "priority": 100, "version": 3})
+    tab._on_refresh_ok(answer(ours, [router]), 200)
+    got = answer(ours, [dict(router, lost=True, text="Lost", age_s=12.0)])
+    tab._on_refresh_ok(got, 200)
+    want = "Silent for 12s, this session is master"
+    assert text(tab, 0, tab.COL_PEER_STATE) == want
+    assert color(tab, 0, tab.COL_PEER_STATE) == "#166534"
+    tab._last_peer["v"] = (tab._last_peer["v"][0], T.time.monotonic() - 300)
+    tab._on_refresh_ok(answer(ours), 200)
+    assert text(tab, 0, tab.COL_PEER_STATE) == want.replace("12s", "5m 0s")
+    assert "A backup router is silent" in tab._table.item(0, tab.COL_PEER_STATE).toolTip()
+
+
+@pytest.mark.parametrize("ours, first", [("192.0.2.14", "192.0.2.1"), ("2001:db8::14", "fe80::1")])
+def test_the_peer_is_named_by_an_address_of_our_kind(tab, ours, first):
+    """One switch, and the row of an IPv4 session named it "fe80::1  +1"."""
+    both = [dict(partner(), protocol="pim", id=a, name=a, address=a, text="Hello", info={})
+            for a in ("fe80::1", "192.0.2.1")]
+    tab._on_refresh_ok(answer([session("p", "pim", src_ip=ours)], both), 200)
+    assert text(tab, 0, tab.COL_PEER) == f"{first}  +1"

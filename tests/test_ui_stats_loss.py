@@ -174,6 +174,25 @@ def test_a_new_run_a_late_answer_and_an_older_server():
                 seq_expected=6100, seq_missing=0) == (0, True)
 
 
+def test_the_counts_of_one_moment_tell_it_early():
+    """"≤ 14.14%" stood at a stream at line rate that lost nothing."""
+    def says(sent, came, unsure, asked, loss=StreamLoss("1"), **more):
+        return loss.read(dict({
+            "started_at": "1", "status": "Running", "tx_rate": 32e6, "rx_engine": "dpdk", "dpdk_enable": True,
+            "rx_interface": "eth1 on TG 1", "_asked_at": asked, "at_once": [sent, came, unsure]}, **more),
+            sent + 30_000_000, came, **({"at_click": more["click"]} if "click" in more else {}))
+    share, sure, text = says(600_000_000, 599_900_000, 300_000, 20)
+    assert share == pytest.approx(0.0667, abs=.001) and not sure and text.startswith("At most 400,000 of")
+    share, sure, text = says(700_000_000, 693_000_000, 300_000, 22)
+    assert (share, sure) == (pytest.approx(1), True) and text.startswith("About 7,000,000 of 700,000,000")
+    # Clear Stats was at the first look.
+    assert says(700_000_000, 599_900_000, 300_000, 24, click=(600_000_000, 100_000, 300_000))[:2] == (100, True)
+    # What it was at the click is not known: only the two counts are left.
+    assert not says(700_000_000, 693_000_000, 300_000, 26, click=False)[2].startswith("About 7,000,000")
+    # The end: every packet is known.
+    assert says(0, 899_000_000, 0, 28, status="Stopped", tx_rate=0, at_once=None)[1] is True
+
+
 ROWS = """
 S = w.stream_statistics_table
 w.poll_stream_stats = w.fetch_and_update_statistics = lambda *a, **k: None
@@ -216,6 +235,28 @@ say(all_lost=[loss(400, 0, "Stopped", 0.0, run="3"), loss(2000, 0, run="4"),
     assert out["all_lost"] == ["100.00%", "—", "100.00%", "100.00%"]
     assert out["few"] == ["< 0.01%", "0.00%"]
     assert out["no_tracking"] == "—"
+
+
+def test_it_says_when_the_packets_got_lost_in_the_receiving_card():
+    out = run(ROWS + """
+card = {"came": 1000, "dropped": 30, "no_room": 20, "linux": 950}
+end = dict(status="Stopped", rate=0.0, rx_interface="ens2")
+say(some=loss(1000, 950, rx_card=card, **end) and S.item(0, 10).toolTip(),
+    none=loss(1000, 1000, run="2", rx_card=card, **end) and S.item(0, 10).toolTip(),
+    one=[loss(1000, 950, run=f"6{n}", rx_card=card, one_flow=n < 2, rx_engine=eng, **end) and
+         "source port count up" in S.item(0, 10).toolTip() for n, eng in enumerate(("dpdk", "scapy", "dpdk"))],
+    wire=loss(1000, 950, run="3", rx_card={"came": 950, "linux": 950}, **end) and S.item(0, 10).toolTip(),
+    kept=loss(1000, 0, run="4", rx_card={"came": 1000, "linux": 0}, **end) and S.item(0, 10).toolTip(),
+    cell=loss(3000, 0, run="5", wire_delivery_warning={"reason": "card", "summary": "The card"}) and
+         S.item(0, 4).toolTip())
+""")
+    assert out["some"] == (
+        "50 of 1,000 packets were not received.\n\nThe card of ens2 had no room for 50 frames since "
+        "the stream began.\nThese are lost in the receiving server, not in the network.")
+    assert out["none"] == "0 of 1,000 packets were not received."
+    assert out["one"] == [True, False, False]
+    assert out["wire"] == "50 of 1,000 packets were not received."
+    assert "gave Linux none" in out["kept"] and out["cell"] == "The card"
 
 
 def test_loss_after_clear_stats():
@@ -299,3 +340,49 @@ say(ended=[loss(40000, 34050, "Stopped", 0.0), fits()])
     assert out["first"] == "—"
     assert out["ended"][0] == "14.88%"
     assert all(fits for _text, fits in out["seen"] + [out["ended"]]), out["seen"]
+
+
+def test_a_stream_that_has_sent_all_is_finishing():
+    """Some cards need 5 to 8 s to close: a stream of 5 s was "Running" 10 s."""
+    out = run("""
+w.poll_stream_stats = w.fetch_and_update_statistics = lambda *a, **k: None
+def status(**row):
+    w.update_stream_statistics_table([dict(
+        stream_id="a1", stream_name="a1", interface="eth0", status="running", tx_count=9, rx_count=9,
+        tx_rate=0, rx_rate=0, flow_tracking=False, started_at="1", **row)])
+    cell = w.stream_statistics_table.item(0, 11)
+    return [cell.text(), cell.toolTip()]
+say(runs=status(), ends=status(all_sent=True))
+""")
+    assert out["runs"] == ["Running", ""]
+    assert out["ends"][0] == "Finishing" and "All packets are sent" in out["ends"][1]
+
+
+def test_no_loss_is_made_up_when_the_other_server_counts_no_more():
+    """It said "≤ 100.00%" and that the receiver was too slow."""
+    out = run(ROWS + """
+gone = dict(loss_not_known="netgen was restarted on the receiving server")
+say(before=loss(5000, 5000), gone=loss(33800, 19200, **gone), tip=S.item(0, 10).toolTip(),
+    end=loss(40000, 19200, "Stopped", 0.0, **gone), new=loss(2000, 2000, run="2"))
+""")
+    assert (out["gone"], out["end"]) == ("—", "—")
+    assert out["tip"] == "The loss is not known: netgen was restarted on the receiving server."
+    assert out["new"] in ("—", "0.00%")
+
+
+def test_a_count_that_has_grown_is_not_cut_off():
+    """The columns got their width from the first row, and "239,8…" was left of
+    the count of a stream at line rate."""
+    out = run(ROWS + """
+def fits(c):
+    return S.columnWidth(c) >= S.sizeHintForColumn(c)
+loss(2, 2)
+first = S.columnWidth(3)
+loss(239812345678, 239812345678, rate=99000000.0)
+say(grows=[first < S.columnWidth(3), fits(3), fits(4), fits(11)])
+wide = S.columnWidth(3)
+loss(3, 3, run="2"); say(stays=S.columnWidth(3) == wide)
+S.setColumnWidth(3, 40)
+loss(239812345678, 239812345678, run="2"); say(by_hand=S.columnWidth(3))
+""")
+    assert out["grows"] == [True] * 4 and out["stays"] and out["by_hand"] == 40

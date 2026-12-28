@@ -4,6 +4,112 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+Fixes from a full regression test through the client: two servers with NVIDIA
+400G cards and three real switches between them. Clients and servers need this
+version together.
+
+### Traffic
+
+- Test packets go to UDP port 5001 when no port is given. The default was 4791,
+  the RDMA port: a card with RDMA keeps every packet to it, and the stream
+  looked 100 % lost. The stream window and the loss hint now say so when 4791
+  is chosen.
+- The loss of a stream between two servers is counted at the receiving server.
+  It is a dash with a reason when nobody can know it, and packets lost inside
+  the receiving card are named as such.
+- The answers of a device are no longer counted as received packets of a TCP
+  stream: 5,000 sent showed 10,000 received, and hid a loss.
+- A Scapy stream says why its frames are not sent, for example because they are
+  larger than the MTU. **New:** the MTU of a port can be changed in its
+  right-click menu.
+- While a DPDK stream runs, its loss is known to about 0.1 %. "At most 14 %"
+  stood at a stream at line rate that lost nothing, because the two servers
+  count at different moments. The receive rate no longer drops to half when an
+  answer comes late.
+- Large counts are no longer cut off in the statistics ("239,8…").
+- A packet capture starts on Ubuntu 26.04.
+- DPDK streams show their real rate, a stream that has sent all is "Finishing",
+  and Apply restarts only the streams that were edited.
+
+### DPDK and RFC 2544
+
+- The receiver takes small packets at up to 230 Mpps instead of 140, and
+  outlasts a short stop of its cores.
+- **New:** on an NVIDIA card the DPDK receiver takes only the packets of its
+  stream. It took the whole port: the devices there got no packets while a
+  stream was counted, a stream that Scapy counted on the same port showed 75 %
+  loss without having lost a packet, and a server that is reached over that
+  card could not be reached.
+- Add Stream counts with DPDK what DPDK sends to an NVIDIA card. It chose
+  Scapy, which shows 80 % loss at 400 Gbit/s, and warned in red of DPDK, which
+  counts it all.
+- It leaves the MTU of its port alone. With an MTU above 1500 it set the port
+  to 1500 while it ran, and Linux left the VLANs on it with that for good.
+- The sender makes up for a pause little by little, not in one burst.
+- RFC 2544 works between two servers and with DPDK. It repeats a trial that the
+  receiving server spoiled, and says when netgen was the limit and not the
+  network.
+- A card that comes back from DPDK has its MTU and addresses again.
+
+### Protocols and devices
+
+- **New:** BFD comes up together with a real router, and LACP joins the LAG of
+  a real switch. Both sent fixed frames before, which only the other netgen
+  understood.
+- VRRP says when the peer speaks another version, and that this session is the
+  master when the peer is silent.
+- BGP is up seconds after Apply instead of up to two minutes. Each neighbor is
+  shown with its own state and its routes.
+- A route pool of 16 networks announces 16, not one. IS-IS announces all routes
+  of a changed pool, and an Apply of OSPF no longer restarts it for IPv6.
+- OSPF and IS-IS no longer crash or lose routes when route pools are announced,
+  withdrawn or announced again. IS-IS of a device without a VLAN hears only
+  untagged frames.
+- A TCP session on a device's address works.
+- The same VLAN ID on two cards works when both devices are applied at once.
+  Start gives a VLAN device its interface and addresses, also after a reboot of
+  the server.
+- A DHCP client runs once, starts 5 seconds sooner, and gives its lease back.
+- VXLAN tunnels between two servers, and a warning when a card drops VXLAN on
+  UDP port 4789.
+- Force Apply ends what still runs of the device that it replaces. Clear All
+  Devices also takes devices with changes to apply out of the table, and a
+  device that the server does not have is not shown as running.
+
+### Client
+
+- Start of many streams with a duration comes back on a Mac. The window hung.
+- The fields of all forms fill their row on macOS, and servers can be told
+  apart in a narrow list of ports.
+- The DHCP table and the port statistics cover every selected server. The
+  windows for route pools and DHCP pools say of which server they are. The
+  tunnel of a device is one port in the lists, not one for each device.
+- Two crashes are gone: a late answer after a window was closed, and a refresh
+  of the DHCP tab.
+
+### RDMA and cards
+
+- Tests between two servers work by address, also on a card that carries a
+  device. The pre-flight check says what different MTUs mean.
+- A card that refuses other MAC addresses is noticed, and the device uses the
+  card's own. A card gets its own addresses and MTU back when the last device
+  leaves it.
+
+### Install and upgrade
+
+- The install of a new server does not wait for a site that gives nothing.
+- Before an upgrade netgen says which running streams it stops, and which ones
+  another server sends.
+
+### Good to know
+
+- Streams that were saved with port 4791 keep it. On a card with RDMA they
+  still show 100 % loss until the port is changed.
+- A DHCP client that an older version left in the FRR container is ended at the
+  next Apply, Start or Stop.
+- Client **and** servers need this version. A server with DPDK builds its
+  `tx_worker` and `rx_worker` again during the upgrade.
+
 ## [0.5.431] - 2026-12-27
 
 Fixes for the first install of a server: installs wait for each other, small

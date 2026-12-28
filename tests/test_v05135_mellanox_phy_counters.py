@@ -21,13 +21,17 @@ On srv06 over the iface lifetime:
 """
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+os.environ.setdefault(
+    "NETGEN_DB_PATH", str(Path(tempfile.gettempdir()) / f"netgen_v05135_{os.getpid()}.db"))
 
 
 def _fake_ethtool_output(rx_pkts, tx_pkts, rx_bytes, tx_bytes):
@@ -181,3 +185,25 @@ def test_phy_parser_handles_timeout():
     with patch("subprocess.run",
                side_effect=subprocess.TimeoutExpired("ethtool", 2.0)):
         assert _mellanox_phy_counters("ens2f0np0") is None
+
+
+def test_the_counters_of_an_amd_card():
+    """v0.5.432: they have other names, and Linux's own stay at 0 there."""
+    from unittest.mock import MagicMock, patch
+    from run_tgen_server import _mellanox_phy_counters, _PHY_CTRS_CACHE
+    _PHY_CTRS_CACHE.clear()
+    answer = """NIC statistics:
+     tx_packets: 238418
+     rx_packets: 0
+     frames_rx_ok: 700
+     frames_rx_all: 710
+     octets_rx_ok: 70000
+     frames_tx_ok: 900
+     octets_tx_ok: 90000
+     octets_tx_total: 90100
+"""
+    with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=answer)):
+        assert _mellanox_phy_counters("ens9f0") == {
+            "rx_packets_phy": 700, "tx_packets_phy": 900, "rx_bytes_phy": 70000, "tx_bytes_phy": 90000,
+            "refresh_seconds": 5}
+    _PHY_CTRS_CACHE.clear()

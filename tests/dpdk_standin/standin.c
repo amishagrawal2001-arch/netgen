@@ -9,11 +9,16 @@
  *  CARD=plain    No checksums, no RSS, 1024 descriptors, no change of the MTU.
  *  CARD_QUEUES=n  CARD_MAX_MTU=n     what the card has at most
  *  CARD_LINUX_MTU=n    what Linux has set (mlx5)
+ *  CARD_VLAN_MTU=n     a VLAN lies on it, which goes down with it, not up
  *  CARD_OLD_MLX5=1     as before 24.07: rte_eth_dev_configure() leaves that alone
  *  CARD_MTU_LOST=s     after so many seconds another program sets it back
  *  CARD_KEEPS_MTU=1    a change of the MTU fails
  *  CARD_NEEDS_RXQ=1    it does not start without a receive queue
  *  CARD_MEMORY_MB=n    huge pages for packet buffers
+ *  CARD_NO_SHARING=1   it can't put several packets into one buffer
+ *  CARD_NO_ISOLATE=1   it gives DPDK all packets or none (mlx5)
+ *  CARD_NO_RULES=1     it takes no rule for some of them
+ *  CARD_PRIORITIES=n   and has only so many for the rules, else 4
  *  CARD_GBPS=n         speed of the line, else endless
  *  CARD_FREES=n        it gives back send descriptors in groups of n
  *  CARD_LINK_AFTER=s   the link comes up so many seconds after the start, what
@@ -26,13 +31,15 @@
  *  CARD_CLOCK=own      Time passes only while all threads wait, so the result
  *                      is the same on a busy computer, and there at once. Then:
  *  CARD_STOP_AFTER=s   gets a signal so many seconds after the start: CARD_SIGNAL=n
- *  CARD_PAUSE_AT=s     no thread runs for a second
+ *  CARD_PAUSE_AT=s     no thread runs for a second, or for CARD_PAUSE=s
  */
 #define _GNU_SOURCE
 #include "standin.h"
 #include <net/if.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
 #include <time.h>
@@ -67,7 +74,7 @@ static void clock_to(uint64_t t)
     if (pause_at) t = RTE_MIN(t, RTE_MAX(pause_at, now_own));
     for (int i = 0; i < RTE_MAX_LCORE; i++) if (wake_at[i]) t = RTE_MIN(t, RTE_MAX(wake_at[i], now_own));
     now_own = RTE_MAX(now_own, t);
-    if (pause_at && now_own >= pause_at) { pause_at = 0; now_own += 1000000000ULL; }
+    if (pause_at && now_own >= pause_at) { pause_at = 0; now_own += (uint64_t)(setting("CARD_PAUSE", 1) * 1e9); }
     if (stop_at && now_own >= stop_at) { stop_at = 0; raise((int)setting("CARD_SIGNAL", SIGINT)); }
     for (int i = 0; i < RTE_MAX_LCORE; i++) if (wake_at[i] && wake_at[i] <= now_own) { wake_at[i] = 0; awake++; }
     pthread_cond_broadcast(&clock_moved);
@@ -223,6 +230,7 @@ static void *run_job(void *p)
     return NULL;
 }
 
+static int shares;      /* several packets in one buffer */
 int rte_eal_init(int argc, char **argv)
 {
     int i;
@@ -231,14 +239,26 @@ int rte_eal_init(int argc, char **argv)
         if (!strcmp(argv[i], "-l") && i + 1 < argc)
             for (char *s = argv[++i]; s && *s; s = strchr(s, ',') ? strchr(s, ',') + 1 : NULL)
                 lcores[nb_lcores++] = (unsigned)atoi(s);
+        else if (!strcmp(argv[i], "-a") && i + 1 < argc) { shares = strstr(argv[++i], "mprq_en=1") != NULL; LOG("card %s", argv[i]); }
     if (!nb_lcores) nb_lcores = 1;
     fprintf(stderr, "EAL: Detected CPU lcores: 16\n");
+    int memzone = open("memzone", O_CREAT | O_RDWR, 0600);      /* never closed, as in DPDK */
+    if (memzone < 0 || flock(memzone, LOCK_EX | LOCK_NB)) {
+        fprintf(stderr, "EAL: Cannot init memzone\n");
+        return -1;
+    }
     if (i >= argc) return argc - 1;
     argv[i] = argv[0];
     return i;
 }
 static int linux_mtu(int new_mtu);
-int rte_eal_cleanup(void) { LOG("cleanup linux_mtu=%d", linux_mtu(0)); return 0; }
+static int vlan_mtu = -1;
+int rte_eal_cleanup(void)
+{
+    if (linux_mtu(0) && vlan_mtu) LOG("vlan mtu=%d", vlan_mtu);
+    LOG("cleanup linux_mtu=%d", linux_mtu(0));
+    return 0;
+}
 void rte_exit(int exit_code, const char *format, ...)
 {
     va_list a;
@@ -291,6 +311,7 @@ static const struct card *card(void)
 static struct rte_eth_stats stats;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int configured, is_started, isolated;
+static unsigned nb_rules, for_linux;
 static uint16_t nb_rxq, nb_txq, rx_descs[64], tx_descs[64];
 static uint32_t mtu;
 static struct rte_mempool *rx_pool;
@@ -304,12 +325,13 @@ static int linux_mtu(int new_mtu)
 {
     static int now;
     static double lost_after = -1;
-    if (!now) { now = (int)setting("CARD_LINUX_MTU", 1500); lost_after = setting("CARD_MTU_LOST", 0); }
+    if (!now) { now = (int)setting("CARD_LINUX_MTU", 1500); lost_after = setting("CARD_MTU_LOST", 0); vlan_mtu = (int)setting("CARD_VLAN_MTU", 0); }
     if (lost_after > 0 && started && rte_get_timer_cycles() > started + (uint64_t)(lost_after * 1e9)) {
         lost_after = 0; now = 1500;
         LOG("mtu lost");
     }
     if (new_mtu) now = new_mtu;
+    if (vlan_mtu > now) vlan_mtu = now;
     return now;
 }
 char *if_indextoname(unsigned int index, char *name) { return index == 7 ? strcpy(name, "ens1") : NULL; }
@@ -319,8 +341,13 @@ int ioctl(int fd, unsigned long request, ...)
     va_start(a, request);
     struct ifreq *r = va_arg(a, struct ifreq *);
     va_end(a);
-    if (fd < 0 || request != SIOCGIFMTU || strcmp(r->ifr_name, "ens1")) wrong("ioctl");
-    r->ifr_mtu = linux_mtu(0);
+    int is_vlan = !strcmp(r->ifr_name, "vlan7"), sets = request == SIOCSIFMTU;
+    if (fd < 0 || (request != SIOCGIFMTU && !sets) || (!is_vlan && strcmp(r->ifr_name, "ens1"))) wrong("ioctl");
+    if (sets) LOG("linux sets mtu %d of %s", r->ifr_mtu, r->ifr_name);
+    if (!is_vlan) r->ifr_mtu = linux_mtu(sets ? r->ifr_mtu : 0);
+    else if (sets && r->ifr_mtu > linux_mtu(0)) return -1;
+    else if (sets) vlan_mtu = r->ifr_mtu;
+    else r->ifr_mtu = (linux_mtu(0), vlan_mtu);
     return 0;
 }
 
@@ -408,6 +435,7 @@ int rte_eth_rx_queue_setup(uint16_t port_id, uint16_t q, uint16_t n, unsigned in
     /* One frame in one buffer: nobody asked for scatter. */
     if (pool->room - RTE_PKTMBUF_HEADROOM < (int)mtu + 18) return -ENOSPC;
     rx_descs[q] = n; rx_pool = pool;
+    if (q == 0) LOG("rx queue size=%u", n);
     return 0;
 }
 int rte_eth_tx_queue_setup(uint16_t port_id, uint16_t q, uint16_t n, unsigned int socket_id,
@@ -427,6 +455,7 @@ int rte_eth_dev_start(uint16_t port_id)
     (void)port_id;
     if (!configured || is_started) return -EINVAL;
     if (card()->needs_queues && (!nb_rxq || !nb_txq)) wrong("bnxt without a receive or a send queue");
+    if (shares && setting("CARD_NO_SHARING", 0)) return -ENOMEM;
     if (setting("CARD_NEEDS_RXQ", 0) && !nb_rxq) { LOG("start refused"); return -EINVAL; }
     for (unsigned q = 0; q < nb_rxq; q++) {
         if (!rx_descs[q]) return -EINVAL;
@@ -466,6 +495,7 @@ int rte_eth_dev_stop(uint16_t port_id)
     is_started = 0;
     LOG("ran %.2f s", (double)(now - started) / 1e9);
     LOG("stop lost_in_ring=%u", lost);
+    if (nb_rules) LOG("for linux=%u", for_linux);
     if (tx_file) { fclose(tx_file); tx_file = NULL; }
     return 0;
 }
@@ -475,7 +505,60 @@ int rte_flow_isolate(uint16_t port_id, int set, struct rte_flow_error *error)
 {
     (void)port_id; (void)error;
     if (is_started) return -EBUSY;
+    if (setting("CARD_NO_ISOLATE", 0)) return -ENOTSUP;
     isolated = set; LOG("isolate %d", set);
+    return 0;
+}
+/* Rules for the packets that DPDK gets of an isolated port: the bytes of the
+ * frame with the headers in their places. */
+static struct rule { int vlan; uint8_t want[12 + 4], mask[12 + 4]; uint8_t proto, proto_mask; } rules[8];
+struct rte_flow *rte_flow_create(uint16_t port_id, const struct rte_flow_attr *attr, const struct rte_flow_item *item,
+                                 const struct rte_flow_action *action, struct rte_flow_error *error)
+{
+    (void)port_id;
+    struct rule *r = &rules[nb_rules];
+    if (!is_started || !isolated || !attr->ingress) wrong("a rule for a port that is not ours");
+    error->message = "no such rule";
+    if (setting("CARD_NO_RULES", 0) || attr->priority >= (uint32_t)setting("CARD_PRIORITIES", 4)) return NULL;
+    memset(r, 0, sizeof *r); r->vlan = -1;
+    if (item->type != RTE_FLOW_ITEM_TYPE_ETH || item->spec) wrong("a rule without Ethernet");
+    if ((++item)->type == RTE_FLOW_ITEM_TYPE_VLAN)
+        r->vlan = rte_be_to_cpu_16(((const struct rte_flow_item_vlan *)item++->spec)->hdr.vlan_tci);
+    if (item->type != RTE_FLOW_ITEM_TYPE_IPV4) wrong("a rule without IPv4");
+    const struct rte_ipv4_hdr *ip = item->spec, *ip_mask = item->mask;
+    memcpy(r->want, &ip->src_addr, 8); memcpy(r->mask, &ip_mask->src_addr, 8);
+    r->proto = ip->next_proto_id; r->proto_mask = ip_mask->next_proto_id;
+    if ((++item)->type == RTE_FLOW_ITEM_TYPE_UDP || item->type == RTE_FLOW_ITEM_TYPE_TCP) {
+        r->proto = item->type == RTE_FLOW_ITEM_TYPE_UDP ? 17 : 6; r->proto_mask = 0xFF;
+        memcpy(r->want + 8, item->spec, 4); memcpy(r->mask + 8, item++->mask, 4);
+    }
+    if (item->type != RTE_FLOW_ITEM_TYPE_END) wrong("a rule that goes on");
+    unsigned to = 1;
+    if (action->type == RTE_FLOW_ACTION_TYPE_RSS) {
+        const struct rte_flow_action_rss *rss = action->conf;
+        to = rss->queue_num;
+        if (!rss->types || to < 2) wrong("RSS for one queue");
+        for (unsigned q = 0; q < to; q++) if (rss->queue[q] != q) wrong("a queue twice");
+    }
+    if (to != nb_rxq || action[1].type != RTE_FLOW_ACTION_TYPE_END) wrong("a queue that gets nothing");
+    LOG("rule priority=%u vlan=%d proto=%d", attr->priority, r->vlan, r->proto_mask ? r->proto : -1);
+    nb_rules++;
+    return (struct rte_flow *)r;
+}
+static int is_ours(const uint8_t *b, uint32_t len)
+{
+    if (!isolated) return 1;
+    const int tagged = b[12] == 0x81;
+    const uint8_t *ip = b + (tagged ? 18 : 14);
+    if (len < (uint32_t)(ip - b) + 28 || ip[-2] != 8 || ip[-1] != 0) return 0;
+    for (unsigned i = 0; i < nb_rules; i++) {
+        const struct rule *r = &rules[i];
+        int fits = r->vlan < 0 || (tagged && ((b[14] & 15) << 8 | b[15]) == r->vlan);
+        fits = fits && (ip[9] & r->proto_mask) == (r->proto & r->proto_mask);
+        for (int k = 0; k < 12 && fits; k++)        /* addresses, then ports */
+            fits = (ip[(k < 8 ? 12 : 20 - 8) + k] & r->mask[k]) == (r->want[k] & r->mask[k]);
+        if (fits) return 1;
+    }
     return 0;
 }
 int rte_eth_link_get_nowait(uint16_t port_id, struct rte_eth_link *link)
@@ -574,6 +657,7 @@ uint16_t rte_eth_rx_burst(uint16_t port_id, uint16_t q, struct rte_mbuf **pkts, 
     while (rte_get_timer_cycles() < link_since && arrived < nb_frames && arrived < due) arrived++;
     while (arrived < nb_frames && arrived < due && k < n && queue_of(frames[arrived], frame_len[arrived]) == q) {
         const uint8_t *b = frames[arrived]; uint32_t len = frame_len[arrived++];
+        if (!is_ours(b, len)) { for_linux++; continue; }
         if (len > longest() || len > mtu + 18) { stats.ierrors++; continue; }
         if (rte_pktmbuf_alloc_bulk(rx_pool, &pkts[k], 1)) { stats.rx_nombuf++; continue; }
         memcpy(rte_pktmbuf_append(pkts[k++], (uint16_t)len), b, len);

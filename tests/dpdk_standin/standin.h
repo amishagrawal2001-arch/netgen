@@ -152,3 +152,22 @@ uint16_t rte_eth_rx_burst(uint16_t port_id, uint16_t queue, struct rte_mbuf **pk
 /* ---- rte_flow.h ---- */
 struct rte_flow_error { int type; const void *cause; const char *message; };
 int rte_flow_isolate(uint16_t port_id, int set, struct rte_flow_error *error);
+typedef uint16_t rte_be16_t;
+struct rte_tcp_hdr { uint16_t src_port, dst_port; uint32_t sent_seq, recv_ack; uint8_t data_off, tcp_flags;
+                     uint16_t rx_win, cksum, tcp_urp; } __attribute__((packed));
+struct rte_flow_item_vlan { struct rte_vlan_hdr hdr; };
+struct rte_flow_item_ipv4 { struct rte_ipv4_hdr hdr; };
+struct rte_flow_item_udp { struct rte_udp_hdr hdr; };
+struct rte_flow_item_tcp { struct rte_tcp_hdr hdr; };
+enum rte_flow_item_type { RTE_FLOW_ITEM_TYPE_END = 0, RTE_FLOW_ITEM_TYPE_ETH, RTE_FLOW_ITEM_TYPE_VLAN,
+                          RTE_FLOW_ITEM_TYPE_IPV4, RTE_FLOW_ITEM_TYPE_UDP, RTE_FLOW_ITEM_TYPE_TCP };
+struct rte_flow_item { enum rte_flow_item_type type; const void *spec, *last, *mask; };
+enum rte_flow_action_type { RTE_FLOW_ACTION_TYPE_END = 0, RTE_FLOW_ACTION_TYPE_QUEUE, RTE_FLOW_ACTION_TYPE_RSS };
+struct rte_flow_action { enum rte_flow_action_type type; const void *conf; };
+struct rte_flow_action_queue { uint16_t index; };
+struct rte_flow_action_rss { int func; uint32_t level; uint64_t types; uint32_t key_len, queue_num;
+                             const uint8_t *key; const uint16_t *queue; };
+struct rte_flow_attr { uint32_t group, priority, ingress:1, egress:1, transfer:1, reserved:29; };
+struct rte_flow;
+struct rte_flow *rte_flow_create(uint16_t port_id, const struct rte_flow_attr *attr, const struct rte_flow_item pattern[],
+                                 const struct rte_flow_action actions[], struct rte_flow_error *error);

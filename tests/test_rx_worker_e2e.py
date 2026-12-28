@@ -100,9 +100,10 @@ def test_e2e_start_observe_stop(client):
     pid = r.get_json()["pid"]
     assert pid > 0
 
-    # Wait for at least one real heartbeat to be parsed
+    # Wait for at least one real heartbeat to be parsed. (2 seconds were not
+    # enough for the process to start on a computer that is busy.)
     snap = None
-    for _ in range(100):
+    for _ in range(1000):
         snap_resp = c.get("/api/admin/dpdk/rx/latest/e2e-test")
         if snap_resp.status_code == 200:
             snap = snap_resp.get_json()
@@ -155,12 +156,14 @@ def test_e2e_stats_fold_via_real_subprocess(client, monkeypatch):
     c.post("/api/admin/dpdk/rx/start",
            json={"stream_id": "e2e-fold",
                  "pci_bdf": "0000:2b:00.1"})
-    # Wait for heartbeat
-    for _ in range(100):
+    # Wait for heartbeat (as long as in the test above, for a busy computer).
+    for _ in range(1000):
         snap = c.get("/api/admin/dpdk/rx/latest/e2e-fold")
         if snap.status_code == 200 and snap.get_json().get("rx_pkts", 0) >= 100:
             break
         time.sleep(0.02)
+    else:
+        pytest.fail("the stand-in receiver sent nothing for 20 seconds")
 
     # Stats reflect rx_worker
     stats = c.get("/api/streams/stats?status=Running").get_json()

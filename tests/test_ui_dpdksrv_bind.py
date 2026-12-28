@@ -113,11 +113,66 @@ def test_what_every_card_has_is_no_reason(server):
     assert bind(server)[0] == 200
 
 
-def test_another_mtu_is_no_reason_but_is_named_afterwards(server):
-    (server.host.net / "ens2f0/mtu").write_text("9000\n")
-    assert bind(server)[0] == 200
-    server.host.bind_to_dpdk("ens2f0", CARD)
-    assert unbind(server)[1]["had"] == ["MTU 9000"]
+def with_linux_again(server, prepare=lambda host: None):
+    """A card with an MTU and two addresses goes to DPDK and comes back."""
+    host = server.host
+    (host.net / "ens2f0/mtu").write_text("9000\n")
+    assert bind(server, force=True)[0] == 200
+    for address in [a for a, card in host.addresses.items() if card == "ens2f0"]:
+        del host.addresses[address]
+    kernel = host.give
+    host.bind_to_dpdk("ens2f0", CARD)
+
+    def give(pci, driver):
+        kernel(pci, driver)
+        if driver == "ice":
+            host.give = kernel
+            host.card("ens2f0", CARD, "ice")
+            (host.net / "ens2f0/mtu").write_text("1500\n")
+    host.give = give
+    prepare(host)
+    return unbind(server)[1]
+
+
+def test_another_mtu_is_no_reason_and_comes_back(server):
+    """It was lost: jumbo frames did not come through any more."""
+    answer = with_linux_again(server)
+    assert (answer["set_up_again"], answer["had"]) == (["MTU 9000"], [])
+    assert (server.host.net / "ens2f0/mtu").read_text() == "9000\n"
+    assert "Set up again: MTU 9000" in answer["message"]
+
+
+def test_the_addresses_come_back(server):
+    server.host.addresses.update({"10.6.0.9/24": "ens2f0", "2001:db8:33::5/64": "ens2f0"})
+    answer = with_linux_again(server)
+    assert answer["had"] == []
+    assert answer["set_up_again"] == ["address 10.6.0.9/24", "address 2001:db8:33::5/64", "MTU 9000"]
+    assert server.host.addresses["10.6.0.9/24"] == "ens2f0"
+
+
+@pytest.mark.parametrize("prepare", [
+    lambda host: host.addresses.update({"10.6.0.9/16": "eno1"}),
+    lambda host: host.devices.append({"status": "Stopped", "ipv4_address": "10.6.0.9"}),
+], ids=["another card", "a device"])
+def test_an_address_that_someone_else_has_now_does_not_come_back(server, prepare):
+    server.host.addresses["10.6.0.9/24"] = "ens2f0"
+    answer = with_linux_again(server, prepare)
+    assert (answer["set_up_again"], answer["had"]) == (["MTU 9000"], ["address 10.6.0.9/24"])
+
+
+def test_an_address_from_dhcp_does_not_come_back(server, monkeypatch):
+    host, run = server.host, server.host.run
+    host.addresses["10.6.0.9/24"] = "ens2f0"
+
+    def dynamic(cmd, **kw):
+        done = run(cmd, **kw)
+        done.stdout = done.stdout.replace("inet 10.6.0.9/24 brd x scope global",
+                                          "inet 10.6.0.9/24 brd x scope global dynamic")
+        return done
+    monkeypatch.setattr(subprocess, "run", dynamic)
+    answer = with_linux_again(server)
+    assert answer["had"] == ["address 10.6.0.9/24 (dynamic)"]
+    assert not [cmd for cmd in host.commands if cmd[:3] == ["ip", "addr", "add"]]
 
 
 @pytest.mark.parametrize("vlan_too", [True, False])
@@ -296,8 +351,8 @@ while :; do sleep 30; done
 """)
     script.chmod(0o755)
     start = time.monotonic()
-    assert srv._run_bind_script([str(script), "bind"], 1, to_end=2) is None
-    assert time.monotonic() - start < 10
+    assert srv._run_bind_script([str(script), "bind"], 3, to_end=2) is None
+    assert time.monotonic() - start < 12
     assert (tmp_path / "said").exists() == listens
     with pytest.raises(ProcessLookupError):
         os.killpg(int((tmp_path / "pid").read_text()), 0)

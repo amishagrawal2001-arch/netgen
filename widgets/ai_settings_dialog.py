@@ -4,7 +4,7 @@ Configure AI settings and preferences
 """
 
 from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
+    QDialog, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QCheckBox, QComboBox,
     QGroupBox, QMessageBox, QTextEdit, QWidget
 )
@@ -15,6 +15,7 @@ import os
 import logging
 import requests
 
+from utils.wide_form import WideForm
 from widgets.ai_worker import drop, failure, refusal
 from widgets.scroll_body import scroll_body
 
@@ -150,7 +151,7 @@ class AISettingsDialog(QDialog):
         
         # AI Mode Selection
         mode_group = QGroupBox("AI Mode")
-        mode_layout = QFormLayout()
+        mode_layout = WideForm()
         
         self.ai_mode = QComboBox()
         self.ai_mode.addItems(["Local Only", "Cloud Only", "Hybrid (Local + Cloud)"])
@@ -167,7 +168,7 @@ class AISettingsDialog(QDialog):
         
         # Cloud AI Settings
         cloud_group = QGroupBox("Cloud AI (OpenAI)")
-        cloud_layout = QFormLayout()
+        cloud_layout = WideForm()
         
         self.use_cloud_ai = QCheckBox("Enable Cloud AI")
         self.use_cloud_ai.setChecked(self.settings.get("use_ai_api", False))
@@ -210,7 +211,7 @@ class AISettingsDialog(QDialog):
         
         # Local AI Settings
         local_group = QGroupBox("Local AI")
-        local_layout = QFormLayout()
+        local_layout = WideForm()
         
         self.use_local_llm = QCheckBox("Enable Local LLM (Ollama)")
         self.use_local_llm.setChecked(self.settings.get("use_local_llm", True))
@@ -254,7 +255,7 @@ class AISettingsDialog(QDialog):
         
         # Advanced Settings
         advanced_group = QGroupBox("Advanced")
-        advanced_layout = QFormLayout()
+        advanced_layout = WideForm()
         
         self.test_timeout = QLineEdit()
         self.test_timeout.setText(str(self.settings.get("test_timeout", 300)))

@@ -130,6 +130,7 @@ class RxHandle:
     link_is_up: bool = True
     started_late: bool = False
     no_long_frames: bool = False
+    takes_the_port: bool = False    # although Linux has the card too
 
     def has_ended(self) -> bool:
         """Its output is closed, or there is no reader and it has ended."""
@@ -173,6 +174,13 @@ class RxHandle:
             return None
         return packets / seconds
 
+    def came_when(self) -> list:
+        """Its last two counts, see utils/at_once.py."""
+        with _LATEST_LOCK:
+            last = self._previous, self._latest
+        return [(float(one["ts"]), int(one["matched_pkts"])) for one in last
+                if one.get("ts") and one.get("matched_pkts")]
+
     def trouble(self) -> Optional[str]:
         """Why it doesn't count any more, for the user, or None."""
         if self.has_died():
@@ -184,6 +192,8 @@ class RxHandle:
                     f"seconds, so its count can be too low.")
         if self.misses_long_frames():
             return LONG_FRAMES_MISSED
+        if self.takes_the_port and self.final() is None:
+            return TAKES_THE_PORT
         if not self.link_is_up and self.final() is None:
             return ("The RX port has no link, so nothing is received. "
                     "Check the cable and the other side.")
@@ -280,6 +290,12 @@ LONG_FRAMES_MISSED = (
     "huge pages, or the card can't receive them. Set more huge pages with Setup DPDK.")
 
 
+TAKES_THE_PORT = (
+    "The DPDK receiver takes all packets of the RX port, because the card accepts no rule "
+    "for this stream. While it runs, the devices on that port and the streams that Scapy "
+    "counts there get nothing.")
+
+
 def missed_in(counts: dict) -> int:
     """So many packets came that rx_worker had no time or no memory for."""
     try:
@@ -296,6 +312,8 @@ def _notice(handle: "RxHandle", line: str) -> None:
         handle._receives.set()
     elif line.startswith("frames above 1518 bytes are not counted"):
         handle.no_long_frames = True
+    elif line.startswith("the card takes no rule for the stream"):
+        handle.takes_the_port = True
 
 
 def _knows_option(binary: str, option: str) -> bool:
@@ -304,6 +322,14 @@ def _knows_option(binary: str, option: str) -> bool:
         return _file_has(binary, option)
     except OSError:
         return False
+
+
+def shares_the_card(binary: Optional[str] = None) -> bool:
+    """Whether this rx_worker asks a card that Linux keeps (NVIDIA) for the
+    packets of its stream only. An older one takes all packets of the port:
+    Linux, the devices there and Scapy get none while it runs."""
+    binary = binary or _resolve_rx_worker_bin()
+    return bool(binary) and _knows_option(binary, "only-ours")
 
 
 def is_error_line(line: str) -> bool:
@@ -406,6 +432,9 @@ def start_rx_worker(
     duration_s: int = 0,
     extra_eal_args: Optional[list[str]] = None,
     frame_size: Optional[int] = None,
+    rate_pps: Optional[int] = None,
+    l4: Optional[str] = None,
+    only_ours: bool = False,
 ) -> RxHandle:
     """Spawn rx_worker as a subprocess capturing stdout. Returns a
     RxHandle the caller polls for counter updates.
@@ -421,11 +450,16 @@ def start_rx_worker(
         work across cores via RSS for >40Gbps line rates.
     vlan / dst_port / src_port / src_ip / dst_ip: optional filter
         spec — if any are set, only matched_pkts grows. rx_pkts
-        always counts every frame the port receives (useful for
-        validating "did the wire deliver?").
+        counts every frame that the card gives to DPDK: all of the
+        port, or with a filter on a card that Linux keeps those of it.
     duration_s: 0 = run until SIGTERM; >0 = self-stop after N sec.
     frame_size: of the stream, with the checksum. For long frames it
         takes fewer queues when there is little memory.
+    rate_pps: at which the stream arrives. For very many small packets it
+        lets the card put several of them into one buffer.
+    l4: "udp", "tcp", "icmp" or "igmp", also a part of the filter.
+    only_ours: the server is reached over this card. It ends rather than
+        take all packets of the port, see shares_the_card().
     """
     binary = _resolve_rx_worker_bin()
     if not binary:
@@ -490,6 +524,13 @@ def start_rx_worker(
         app.extend(["--duration", str(int(duration_s))])
     if frame_size and _knows_option(binary, "frame-size"):
         app.extend(["--frame-size", str(int(frame_size))])
+    if rate_pps and _knows_option(binary, "rate-pps"):
+        app.extend(["--rate-pps", str(int(rate_pps))])
+    if shares_the_card(binary):
+        if l4 in ("udp", "tcp", "icmp", "igmp"):
+            app.extend(["--l4", l4])
+        if only_ours:
+            app.append("--only-ours")
 
     cmd = eal + app
     # v0.5.169: wrap in systemd-run --scope for cgroup lifecycle

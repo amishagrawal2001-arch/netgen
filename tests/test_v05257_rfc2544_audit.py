@@ -79,7 +79,7 @@ def test_link_speed_validates_positive_from_sysfs():
     assert live_fallback == [], (
         f"live fallback assignment still present: {live_fallback!r}"
     )
-    assert "if _v > 0:" in body
+    assert body.count("if link_mbps <= 0:") == 2
 
 
 def test_link_speed_missing_raises_with_actionable_error():

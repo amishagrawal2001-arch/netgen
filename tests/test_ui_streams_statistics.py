@@ -102,6 +102,37 @@ now["n"] = 10700; w.poll_stream_stats(); say(next=shows("700"), now=shown())
     assert out["next"], out["now"]
 
 
+def test_a_stream_that_nothing_counts_shows_no_zero():
+    """"RX 0" with a warning, for a stream that arrived on another server."""
+    out = run("""
+S = w.stream_statistics_table
+said = {"stream_id": "b1", "stream_name": "one", "interface": "ens1f0np0", "status": "running",
+        "tx_count": 5000, "rx_count": 0, "tx_rate": 1000.0, "rx_rate": 0.0, "flow_tracking_enabled": False,
+        "wire_delivery_warning": {"summary": "Flow Tracking is DISABLED"}}
+SERVERS[1].answers["/api/streams/stats"] = lambda _request: {"active_streams": [dict(said)]}
+def shown():
+    return [(S.item(0, c).text(), S.item(0, c).toolTip()) for c in (4, 6, 8)] if S.rowCount() else []
+def shows(what):
+    return wait(lambda: shown() and what in shown()[0][1]) and shown()
+one = w.streams["TG 1 - Port: ens1f0np0"][0]
+w.server_tree.itemWidget(w.server_tree.topLevelItem(1), 2).setChecked(True)
+say(no_port=shows("no RX port"))
+for place in (one, one.setdefault("protocol_selection", {})): place["rx_port"] = "TG 0 - ens2f0np0"
+one["flow_tracking_enabled"] = True
+say(old=shows("TG 1 runs an older netgen"))
+said["loss_not_measured"] = "TG 0 can't be reached"
+say(far=shows("Loss is not measured: TG 0 can't be reached."))
+del said["loss_not_measured"]; one["flow_tracking_enabled"] = False
+for place in (one, one["protocol_selection"]): place["rx_port"] = "TG 1 - ens2f0np0"
+say(off=shows("Flow Tracking"))
+said["flow_tracking_enabled"] = True
+say(counted=wait(lambda: shown() and shown()[0][0] == "\u26a0 0"))
+""")
+    for case in ("no_port", "old", "far", "off"):
+        assert out[case] and [text for text, _tip in out[case]] == ["\u2014"] * 3, case
+    assert out["counted"]
+
+
 LOSS = """
 tx, rx, running = [900000], [40], [True]
 def ports_now(_request):

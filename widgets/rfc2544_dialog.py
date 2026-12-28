@@ -25,13 +25,14 @@ from PyQt5.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGridLayout, QLabel,
     QLineEdit, QPushButton, QSpinBox, QDoubleSpinBox, QCheckBox,
     QTableWidget, QTableWidgetItem, QGroupBox, QMessageBox, QFileDialog,
-    QHeaderView, QShortcut, QWidget,
+    QHeaderView, QMenu, QShortcut, QStyle, QWidget,
 )
 
 # v0.3.0: reuse the v0.2.96 Stream-dialog pure-function validators
 # for the MAC + IPv4 fields. Live red-border feedback on textChanged
 # + a backstop check at _on_start time.
 from utils.stream_input import validate_mac, validate_ipv4
+from utils.stream_ports import split_port
 
 _LIVE_OK_QSS  = ""  # Qt default — respects platform theme
 _LIVE_BAD_QSS = "QLineEdit { border: 1px solid #dc2626; background: #fef2f2; }"
@@ -40,6 +41,25 @@ logger = logging.getLogger(__name__)
 
 # Standard RFC 2544 frame sizes (bytes). Section 9 of the RFC.
 RFC2544_FRAME_SIZES = [64, 128, 256, 512, 1024, 1280, 1518]
+
+# Why a rate is not that of the device under test
+_LIMITS = {
+    "receiver_limited": (
+        "The receiver was the limit, not the network: packets of the next higher rate "
+        "reached its server,\nand it had no time or no room for them. DPDK on the card that "
+        "receives counts the most."),
+    "tx_rate_limited": (
+        "The sender was the limit: it did not reach the rate that was to be tested.\n"
+        "DPDK sends the most."),
+    "sender_limited": (
+        "The sender was the limit: it did not reach a higher rate. Nothing was lost at this one,\n"
+        "so the network may do more. DPDK sends the most."),
+}
+
+
+def _ports_of(server: dict) -> list:
+    return [str(one["name"]) for one in server.get("interfaces") or ()
+            if isinstance(one, dict) and one.get("name") not in (None, "", "lo")]
 
 
 # v0.5.394 (audit rfc2544 K1): every HTTP call from this dialog used
@@ -87,8 +107,13 @@ class Rfc2544Dialog(QDialog):
     drives the test directly via REST against the server."""
 
     def __init__(self, parent=None, server_url: Optional[str] = None,
-                 tx_iface: str = ""):
+                 tx_iface: str = "", servers=(), receiver_there=None):
+        """``servers``: those of the client, for the ports to choose from.
+        ``receiver_there(port)``: how another server counts on its port."""
         super().__init__(parent)
+        self._servers = [s for s in servers or () if s.get("online", True)]
+        self._receiver_there = receiver_there
+        self._params: dict = {}     # of the test that was started last
         # v0.4.0 compact refresh — tighter geometry now that the form
         # is a 2-column grid instead of a single-column QFormLayout
         # (~150px reclaimed for the results table).
@@ -151,7 +176,14 @@ class Rfc2544Dialog(QDialog):
             "(libdpdk + tx_worker built) for the line-rate tests."
         )
         self.rx_iface_field = QLineEdit("")
-        self.rx_iface_field.setPlaceholderText("(defaults to TX iface — loopback)")
+        self.rx_iface_field.setPlaceholderText("the port that receives")
+        self.rx_iface_field.setToolTip(
+            "The port that receives: another one of this server, or one of another "
+            "server, such as TG 1 - ens1f0np0. Not the one that sends: a card does "
+            "not get back what it sends.")
+        for field, ports in ((self.tx_iface_field, self._ports_here()),
+                             (self.rx_iface_field, self._ports_here() + self._ports_elsewhere())):
+            self._offer(field, ports)
 
         # v0.3.11: MAC defaults unified with Blast a DPDK Flow dialog
         # + the Stream templates library (both use 02:00:00:00:00:01/02).
@@ -345,6 +377,33 @@ class Rfc2544Dialog(QDialog):
             pass  # shortcut is convenience; never block dialog open
 
     # ─────────────────────────────────────── v0.3.0 helpers
+    def _own_tg(self) -> str:
+        return next((str(s.get("tg_id")) for s in self._servers
+                     if str(s.get("address") or "").rstrip("/") == self.server_url), "")
+
+    def _ports_here(self) -> list:
+        return [name for s in self._servers if str(s.get("tg_id")) == self._own_tg()
+                for name in _ports_of(s)]
+
+    def _ports_elsewhere(self) -> list:
+        return [f"TG {s.get('tg_id')} - {name}" for s in self._servers
+                if str(s.get("tg_id")) != self._own_tg() for name in _ports_of(s)]
+
+    @staticmethod
+    def _offer(field, ports) -> None:
+        """A list of these ports at the right end of the field"""
+        if not ports:
+            return
+        menu = QMenu(field)
+        for port in ports:
+            menu.addAction(port, lambda port=port: field.setText(port))
+        choose = field.addAction(field.style().standardIcon(QStyle.SP_ArrowDown),
+                                 QLineEdit.TrailingPosition)
+        choose.setToolTip("Choose a port")
+        choose.triggered.connect(
+            lambda: menu.exec_(field.mapToGlobal(field.rect().bottomLeft())))
+        field.ports_menu = menu
+
     def _wire_live_validators(self):
         """Wire textChanged on the MAC + IPv4 QLineEdits so the
         operator sees red-border + tooltip the moment they type
@@ -606,6 +665,21 @@ class Rfc2544Dialog(QDialog):
         errors = []
         if not self.tx_iface_field.text().strip():
             errors.append("  • TX interface: enter the port that sends")
+        tx = split_port(self.tx_iface_field.text())
+        rx = split_port(self.rx_iface_field.text())
+        far = bool(rx[0]) and rx[0] != self._own_tg()
+        if tx[0] not in ("", self._own_tg()):
+            errors.append("  • TX interface: it has to be a port of "
+                          f"{self.server_url}. To send from another server, select "
+                          "that one before you open this window")
+        if not rx[1]:
+            errors.append("  • RX interface: enter the port that receives")
+        elif not far and rx[1] == tx[1]:
+            errors.append("  • RX interface: choose another port than the one that "
+                          "sends. A card does not get back what it sends")
+        if far and self.latency_checkbox.isChecked():
+            errors.append("  • Capture latency: untick it, or choose two ports of one "
+                          "server. Two servers have two clocks")
         for label, value, validator in [
             ("Source MAC",       self.mac_src_field.text(), validate_mac),
             ("Destination MAC",  self.mac_dst_field.text(), validate_mac),
@@ -678,8 +752,8 @@ class Rfc2544Dialog(QDialog):
                     return
 
         params = {
-            "tx_iface": self.tx_iface_field.text().strip(),
-            "rx_iface": self.rx_iface_field.text().strip() or None,
+            "tx_iface": tx[1],
+            "rx_iface": self.rx_iface_field.text().strip() if far else rx[1],
             "frame_sizes": RFC2544_FRAME_SIZES,
             "duration_per_step": self.duration_spin.value(),
             "target_loss_pct": self.loss_spin.value(),
@@ -691,6 +765,20 @@ class Rfc2544Dialog(QDialog):
             "dpdk_enable": self.dpdk_checkbox.isChecked(),
             "capture_latency": self.latency_checkbox.isChecked(),
         }
+        if far:
+            there = self._receiver_there(self.rx_iface_field.text().strip()) if \
+                self._receiver_there else {"not_counted": "It is not known here"}
+            if there.get("not_counted"):
+                QMessageBox.warning(
+                    self, "The RX port can't count",
+                    f"{self.rx_iface_field.text().strip()} can't be the port that "
+                    f"receives: {there['not_counted']}.")
+                return
+            params["rx_elsewhere"] = there
+        self._send_start(params)
+
+    def _send_start(self, params: dict) -> None:
+        self._params = params
         url = f"{self.server_url}/api/rfc2544/start"
         # v0.5.394 (audit rfc2544 K1): fire the Start POST on a worker
         # thread. Pre-fix, the sync `requests.post(url, timeout=10)`
@@ -704,7 +792,7 @@ class Rfc2544Dialog(QDialog):
         self.status_label.setText("Starting…")
         self.status_label.setStyleSheet("color: #1d4ed8; font-weight: 600;")
         _w = _RfcHttpWorker(
-            "POST", url, json_payload=params, timeout=10.0,
+            "POST", url, json_payload=params, timeout=15.0,
         )
         _w.done.connect(self._on_start_response)
         _w.finished.connect(lambda w=_w: self._release_worker(w))
@@ -728,11 +816,31 @@ class Rfc2544Dialog(QDialog):
             self.start_btn.setEnabled(True)
             self.status_label.setText("")
             return
-        if not data.get("ok"):
-            QMessageBox.warning(self, "Start refused",
-                                data.get("error") or "Unknown error")
+        if data.get("warning") == "destination_unreachable":
             self.start_btn.setEnabled(True)
             self.status_label.setText("")
+            if QMessageBox.question(
+                    self, "The destination does not answer",
+                    f"{self._params.get('ip_dst')} does not answer a ping from "
+                    f"{self._params.get('tx_iface')}. That is normal when the address "
+                    f"belongs to no device. The packets need the right destination MAC "
+                    f"then.\n\nStart the test?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes:
+                self._send_start({**self._params, "confirm_unreachable": True})
+            return
+        if not data.get("ok"):
+            QMessageBox.warning(self, "Start refused",
+                                data.get("error") or f"The server answered HTTP {status_code}.")
+            self.start_btn.setEnabled(True)
+            self.status_label.setText("")
+            return
+        if self._params.get("rx_elsewhere") and not data.get("rx_elsewhere"):
+            self._on_stop()
+            self.start_btn.setEnabled(True)
+            QMessageBox.warning(
+                self, "Upgrade the server",
+                f"{self.server_url} runs an older netgen that can't test to a port of "
+                f"another server. The test was stopped.")
             return
 
         self.stop_btn.setEnabled(True)
@@ -743,6 +851,7 @@ class Rfc2544Dialog(QDialog):
         for i in range(len(RFC2544_FRAME_SIZES)):
             for c in range(1, self.results_table.columnCount()):
                 self.results_table.item(i, c).setText("—")
+                self.results_table.item(i, c).setToolTip("")
         # Poll every 2s
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(2000)
@@ -840,7 +949,7 @@ class Rfc2544Dialog(QDialog):
             return
 
         # Update results table
-        results = data.get("progress") or []
+        results, limited = data.get("progress") or [], 0
         for entry in results:
             fs = entry.get("frame_size")
             try:
@@ -855,6 +964,17 @@ class Rfc2544Dialog(QDialog):
             self.results_table.item(row, 2).setText(f"{gbps:.2f}")
             self.results_table.item(row, 3).setText(f"{pct:.1f}%")
             self.results_table.item(row, 4).setText(str(attempts))
+            limit = _LIMITS.get(entry.get("diagnosis"), "")
+            limited += bool(limit)
+            if limit:
+                self.results_table.item(row, 1).setText(f"⚠ {int(pps):,}")
+            for col in range(1, 5):
+                self.results_table.item(row, col).setToolTip(limit)
+            again = sum(bool(one.get("repeated")) for one in entry.get("attempts") or [])
+            if again:
+                self.results_table.item(row, 4).setToolTip(
+                    f"{again} of them {'was' if again == 1 else 'were'} done again: the receiving server "
+                    "itself lost a few packets,\nwhich says nothing about the network.")
             # Latency columns — 0.2.59 added them; pre-0.2.59 servers
             # don't supply the dict, so an "—" fallback keeps the table
             # usable against any server version.
@@ -939,6 +1059,7 @@ class Rfc2544Dialog(QDialog):
             else:
                 self.status_label.setText(
                     f"Done — {len(results)}/{len(RFC2544_FRAME_SIZES)} frame sizes"
+                    + (f". ⚠ {limited} limited by netgen: see their tooltip" if limited else "")
                 )
                 self.status_label.setStyleSheet("color: #15803d; font-weight: 600;")
                 self.export_btn.setEnabled(bool(results))
@@ -1122,8 +1243,7 @@ class Rfc2544Dialog(QDialog):
         than raw ints."""
         return {
             "tx_iface": self.tx_iface_field.text().strip(),
-            "rx_iface": (self.rx_iface_field.text().strip()
-                         or self.tx_iface_field.text().strip() + " (loopback)"),
+            "rx_iface": self.rx_iface_field.text().strip(),
             "mac_src": self.mac_src_field.text().strip(),
             "mac_dst": self.mac_dst_field.text().strip(),
             "ip_src":  self.ip_src_field.text().strip(),

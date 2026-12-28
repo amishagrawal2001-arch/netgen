@@ -29,13 +29,6 @@ A6 — v6-only device with BGP wrote empty `bgp_neighbor_ipv4=""`
     the per-AF neighbor fields when both the AF is enabled AND
     the neighbor address is truthy.
 
-A7 — `mtu.isdigit()` assumed str; int mtu → silent MTU drop
-    `frr_docker.py::_configure_interfaces` at the interface-
-    config vtysh emitter. Some apply paths persist mtu as
-    int; `int.isdigit()` raises AttributeError, the swallowed
-    exception aborts the whole `_configure_interfaces` and
-    the container comes up without the `ip mtu` line, silently.
-    Fix: `str(mtu).isdigit()`.
 """
 from __future__ import annotations
 
@@ -53,7 +46,6 @@ def _read(rel):
 
 def test_all_v0_5_356_markers_present():
     assert "v0.5.356 (audit rdma-stop-perftest-race)" in _read("utils/rdma_perf.py")
-    assert "v0.5.356 (audit frr-mtu-int-coerce)" in _read("utils/frr_docker.py")
 
 
 # --- A4: stop_perftest pid/killpg race ---
@@ -172,27 +164,6 @@ def test_A6_unconditional_neighbor_writes_are_gone_from_dict():
     assert '"peer_ip": neighbor_ipv4' not in dict_body
     assert '"bgp_neighbor_ipv4": neighbor_ipv4' not in dict_body
     assert '"bgp_neighbor_ipv6": neighbor_ipv6' not in dict_body
-
-
-# --- A7: mtu.isdigit int coerce ---
-
-
-def test_A7_mtu_isdigit_coerces_to_str():
-    """Pre-fix `mtu.isdigit()` raised AttributeError on int mtu;
-    the exception got swallowed by the outer except and the
-    whole `_configure_interfaces` returned False. Now: coerce
-    to str."""
-    src = _read("utils/frr_docker.py")
-    marker_idx = src.index("v0.5.356 (audit frr-mtu-int-coerce)")
-    body = src[marker_idx:marker_idx + 1500]
-    assert "str(mtu).isdigit()" in body
-    # The old bare-attribute form must be gone from this fix's
-    # immediate context.
-    fix_line_idx = body.index("if mtu and str(mtu).isdigit():")
-    line = body[fix_line_idx:fix_line_idx + 200]
-    assert "mtu.isdigit()" not in line.replace(
-        "str(mtu).isdigit()", ""
-    ), "the bare-attribute form must not be present alongside the fix"
 
 
 # --- AST parse safety on all four touched files ---

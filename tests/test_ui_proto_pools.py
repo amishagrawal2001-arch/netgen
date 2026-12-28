@@ -4,6 +4,7 @@ import pytest
 
 pytest.importorskip("PyQt5")
 from tests.client_window import run_client  # noqa: E402
+from tests.devices_window import run_devices  # noqa: E402
 
 SLOW = '''
 A = SERVERS[0].answers
@@ -300,3 +301,87 @@ say(box=BOXES[-1], sent=posted(), on=w.devices_tab.dhcp_apply_button.isEnabled()
 ''')
     assert out["box"][0] == "warning" and "dev1" in out["box"][2] and "Device not found" in out["box"][2]
     assert out["sent"] == [] and out["on"]
+
+
+_ATTACH = '''
+import widgets.add_bgp_route_dialog as _pools
+SHOWN = []
+
+
+def attach(proto, id="a1"):
+    """Attach Route Pools: what the dialog offers, or what a box said."""
+    table, handler = getattr(d, proto + "_table"), getattr(d, proto + "_handler")
+    del SHOWN[:], BOXES[:]
+    if not table.selectedItems():
+        select(id, table)
+    handler.prompt_attach_route_pools()
+    handler.prompt_attach_route_pools()         # a second click while it asks
+    wait(lambda: SHOWN or BOXES)
+    pump(.2)
+    return list(SHOWN) or [box[2].splitlines()[0] for box in BOXES]
+
+
+def _shown(dialog):
+    SHOWN.append(sorted((p["name"], p["subnet"]) for p in dialog.available_pools))
+    return dialog.Rejected
+_pools.AttachRoutePoolsDialog.exec_ = _shown
+d.update_bgp_table(), d.update_ospf_table(), d.update_isis_table()
+'''
+_ALL = '''
+has(SERVERS[0], row("a1", protocols=["BGP", "OSPF", "IS-IS"], bgp_config=dict(BGP, route_pools={}),
+                    ospf_config=dict(OSPF, route_pools={}), isis_config=ISIS))
+'''
+
+
+def test_attach_offers_the_pools_of_the_server_to_a_new_client():
+    """'No route pools have been defined', while the server had four and
+    'Manage Route Pools' showed them."""
+    out = run_devices(_ATTACH + '''
+say(new=[attach("bgp"), attach("ospf"), attach("isis")])
+# What is known here stays as it is here
+w.bgp_route_pools = [dict(name="p1", subnet="10.9.0.0/24", count=1, address_family="ipv4")]
+say(both=attach("bgp"), kept=[p["name"] for p in w.bgp_route_pools])
+''', _ALL + '''
+SERVERS[0].answers["/api/bgp/pools"] = {"pools": [
+    {"name": "p1", "subnet": "10.1.0.0/24", "count": 5, "address_family": "ipv4"},
+    {"name": "p2", "subnet": "10.2.0.0/24", "count": 5, "address_family": "ipv4"}]}
+SERVERS[1].answers["/api/bgp/pools"] = {"pools": [
+    {"name": "other", "subnet": "10.3.0.0/24", "count": 5, "address_family": "ipv4"}]}
+''')
+    assert out["new"] == [[[["p1", "10.1.0.0/24"], ["p2", "10.2.0.0/24"]]]] * 3
+    assert out["both"] == [[["p1", "10.9.0.0/24"], ["p2", "10.2.0.0/24"]]]
+    assert out["kept"] == ["p1", "p2"]
+
+
+def test_attach_tells_why_it_has_no_pools():
+    out = run_devices(_ATTACH + '''
+say(none=attach("bgp"))
+SERVERS[0].answers["/api/bgp/pools"] = (500, {"error": "database is locked"})
+say(broken=attach("ospf"))
+w.bgp_route_pools = [dict(name="p1", subnet="10.9.0.0/24", count=1, address_family="ipv4")]
+say(own=attach("isis"))
+''', _ALL + 'SERVERS[0].answers["/api/bgp/pools"] = {"pools": []}')
+    assert out["none"] == ["No route pools have been defined."]
+    assert out["broken"] == ["The route pools could not be fetched from the server: database is locked."]
+    assert out["own"] == [[["p1", "10.9.0.0/24"]]]
+
+
+@pytest.mark.parametrize("window, opens, title", [
+    ("widgets.add_bgp_route_dialog.ManageRoutePoolsDialog", "prompt_manage_route_pools", "Manage BGP Route Pools"),
+    ("utils.devices_tab_dhcp.ManageDHCPPoolsDialog", "dhcp_handler.manage_dhcp_pools", "Manage DHCP Pools")])
+def test_a_pools_window_says_of_which_server_they_are(window, opens, title):
+    """With two servers selected it is about the first one, and did not say so."""
+    module, name = window.rsplit(".", 1)
+    out = run_client(f"""
+from PyQt5.QtCore import QTimer
+from {module} import {name}
+def look():
+    p = [x for x in app.topLevelWidgets() if isinstance(x, {name})][0]
+    say(title=p.windowTitle(), url=p.server_url)
+    p.reject()
+QTimer.singleShot(300, look)
+w.devices_tab.{opens}()
+say(first=w.devices_tab.get_server_url(silent=True))
+""")
+    assert out["url"] == out["first"]
+    assert out["title"].startswith(title + " – TG 0 · ")

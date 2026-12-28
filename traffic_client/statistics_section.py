@@ -18,6 +18,10 @@ from widgets.empty_state_overlay import EmptyStateOverlay
 # Capture before the rebuild, restore after.
 from utils.table_sort_state import capture_sort_state, restore_sort_state
 from traffic_client.stream_logic import find_port_key
+from utils import udp_ports
+from utils.card_counts import explain
+from utils.far_rx import elsewhere
+from utils.stream_ports import counted_elsewhere, on_other_server, rx_of, split_port, why_no_loss
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +148,7 @@ class StreamLoss:
     """
     ON_WAY = 0.6        # seconds: the half second and a little more
     WORKER = 1.2        # seconds: that old can the count of a DPDK worker be
+    FAR = 1.5           # seconds: and that of a receiver on another server
     BATCH = 0.2         # seconds: and that of another sender, two batches
     OLD_BATCH = 1.0     # seconds: a server that numbers no packets sends such ones
     COPY = 2.1          # seconds: and the server's copy of the sender's count
@@ -176,11 +181,25 @@ class StreamLoss:
         missing -= (start or (0, 0))[1]
         return (sent, min(sent, max(0, missing))) if sent > 0 else None
 
-    def read(self, stream, tx, rx, missing=None, ahead=0, start=None):
+    @staticmethod
+    def at_once(stream, start=None):
+        """(how many were sent when the receiver counted, how many of them had
+        not come, by so many that can be wrong), or None. ``start``: as for
+        numbers()."""
+        said = stream.get("at_once")
+        if not said or start is False:
+            return None
+        sent, came, unsure = said
+        before = start or (0, 0, 0)
+        sent, missing, unsure = sent - before[0], sent - came - before[1], unsure + before[2]
+        return (sent, missing, unsure) if sent > unsure else None
+
+    def read(self, stream, tx, rx, missing=None, ahead=0, start=None, at_click=None):
         """(loss in %, or None while it is not known; False when it may also
         be less; a text about it). ``tx`` and ``rx``: since the start or since
         Clear Stats. ``missing``: tx - rx, and what may be lost since then.
-        ``ahead``: see ahead_at_click(). ``start``: see numbers()."""
+        ``ahead``: see ahead_at_click(). ``start``: see numbers(), ``at_click``:
+        the same for at_once()."""
         asked_at = stream.get("_asked_at", 0)
         if asked_at < self.asked_at:
             return self._said()         # the late answer of the slower poll
@@ -193,11 +212,22 @@ class StreamLoss:
             self.value = self.value[:2] + (
                 "This is from while the stream ran: the server does not have "
                 "the count of its receiver any more.",)
+        elif running and tx > 0 and stream.get("all_sent") and not self.numbers(stream, start):
+            share, _sure, text = self._ended(tx, tx - rx, missing, ahead)
+            sure, both = not share, self.at_once(stream, at_click)
+            if both and self._about(*both)[0] < share:
+                share, sure, text = self._about(*both)      # rx is seconds old here
+            self.value = share, sure, text + (
+                "\nAll is sent. The last ones may still be counted." if share else "")
         elif running and tx > 0:
             numbers = self.numbers(stream, start)
             self.value = self._running(tx, rx, missing, ahead, stream, numbers)
+            both = self.at_once(stream, at_click)
             if numbers and not self.silent:
                 self.value = self._exact(*numbers)
+            elif both and not self.silent:
+                self.value = self._about(*both)
+                self.least = max(0, both[1] - both[2])
         elif tx > 0:
             self.value = self._ended(tx, tx - rx, missing, ahead)
             self.lost = 0 if ahead else max(0, missing)
@@ -230,7 +260,8 @@ class StreamLoss:
     @classmethod
     def on_way(cls, stream, rate):
         """So many packets can be on their way when the receiver is read."""
-        age = cls.WORKER if stream.get("rx_engine") == "dpdk" else 0
+        age = (cls.WORKER if stream.get("rx_engine") == "dpdk" else 0) + (
+            cls.FAR if elsewhere(stream.get("rx_interface")) else 0)
         return rate * (cls.ON_WAY + age) + 1
 
     @classmethod
@@ -267,6 +298,17 @@ class StreamLoss:
     def _exact(tx, lost):
         return lost * 100.0 / tx, True, (
             f"{lost:,} of {tx:,} packets were not received.")
+
+    @staticmethod
+    def _about(sent, missing, unsure):
+        if missing > unsure:
+            return min(100.0, missing * 100.0 / sent), True, (
+                f"About {missing:,} of {sent:,} packets were not received.")
+        most = min(sent, max(0, missing) + unsure)
+        return most * 100.0 / sent, False, (
+            f"At most {most:,} of {sent:,} packets are lost. It can be fewer or none: the\n"
+            f"sender and the receiver count at different moments. The exact loss is\n"
+            f"shown when the stream has ended.")
 
     @classmethod
     def _ended(cls, tx, lost, missing, ahead):
@@ -626,6 +668,9 @@ def why_no_latency(stream):
     if stream.get("rx_engine") == "dpdk":
         return ("The DPDK receiver takes the packets, and it does not measure latency.\n"
                 "Choose Scapy as the receiver of this stream to see it.")
+    if elsewhere(stream.get("rx_interface")):
+        return ("The packets arrive on another server. Its clock can't be compared, so the\n"
+                "latency is known only for a stream that one server sends and receives.")
     return None
 
 
@@ -637,7 +682,7 @@ def port_that_measures(stream):
 
 def latency_ports(streams):
     """{stream ID: the UDP port that its packets go to}, for the server, which
-    finds the timestamps by it. DPDK sends to 4791 when the stream says 0."""
+    finds the timestamps by it. DPDK sends to its own when the stream says 0."""
     ports = {}
     for stream in (one for group in streams.values() for one in group):
         udp = (stream.get("protocol_data") or {}).get("udp") or {}
@@ -646,7 +691,8 @@ def latency_ports(streams):
             port = int(udp.get("udp_destination_port") or 0) if l4 == "UDP" else 0
         except (TypeError, ValueError):
             port = 0
-        ports[stream.get("stream_id")] = port if 0 < port < 65536 else 4791
+        ports[stream.get("stream_id")] = port if 0 < port < 65536 else (
+            udp_ports.RDMA if l4 in ("RoCEv2", "UEC") else udp_ports.DESTINATION)
     return ports
 
 
@@ -741,7 +787,7 @@ class StatisticsFetchWorker(QThread):
 
                         def sampler_of(s):
                             sid = s.get("stream_id") or s.get("id")
-                            return port_that_measures(s), self.udp_ports.get(sid, 4791)
+                            return port_that_measures(s), self.udp_ports.get(sid, udp_ports.DESTINATION)
 
                         wanted = dict.fromkeys(
                             sampler_of(s) for s in stream_stats
@@ -1059,6 +1105,9 @@ class TrafficGenClientStatisticsSection():
         self.stream_statistics_table.verticalHeader().setDefaultSectionSize(32)
         self.stream_statistics_table.verticalHeader().setMinimumSectionSize(28)
         self.stream_statistics_table.horizontalHeader().setFixedHeight(22)
+        self._stream_stats_by_hand, self._stream_stats_sizing = set(), False
+        self.stream_statistics_table.horizontalHeader().sectionResized.connect(
+            self._stream_stats_column_resized)
 
         # v0.3.11: filter input ABOVE the Stream Statistics table
         # (matches the Devices / L2 Emulation / Stateful TCP / Streams
@@ -1750,11 +1799,22 @@ class TrafficGenClientStatisticsSection():
         # same dead endpoint.
         self._record_stats_failure(server)
     
+    def _rx_port(self, prefix, stream):
+        """The port that receives a stream, "TG 0 - ens1f0". The sending server
+        doesn't know a number for another server, but the stream here does."""
+        port = stream.get("rx_interface") or stream.get("rx_port") or ""
+        if elsewhere(port):
+            return next((rx for key, streams in (getattr(self, "streams", None) or {}).items()
+                         for one in streams if one.get("stream_id") == stream.get("stream_id")
+                         for rx in [rx_of(one, key)] if on_other_server(key, rx)), "")
+        port = port.split(":")[-1].strip()
+        return f"{prefix}{port}" if port else ""
+
     def _count_run(self, prefix, stream, final=False):
         """Add what a stream has sent and received since the last look to the
         counts of its ports. ``final``: the server said that these are the last
         counts of the run. Returns (whether it is a new run, whether it runs,
-        the port that receives)."""
+        the port that receives, "TG 0 - ens1f0")."""
         ports = self.__dict__.setdefault("_port_counts", {})
         runs = self.__dict__.setdefault("_stream_runs", {})
         key = prefix + str(stream.get("stream_id"))
@@ -1791,13 +1851,12 @@ class TrafficGenClientStatisticsSection():
             size = int(stream.get("frame_size", 64))
         except (ValueError, TypeError):
             size = 64
-        rx_port = stream.get("rx_interface") or stream.get("rx_port") or ""
-        rx_port = rx_port.split(":")[-1].strip()
+        rx_port = self._rx_port(prefix, stream)
         for port, count, size_count, more in (
-                (stream.get("interface"), "tx", "sent_bytes", counted[0] - old[0]),
+                (f"{prefix}{stream.get('interface')}", "tx", "sent_bytes", counted[0] - old[0]),
                 (rx_port, "rx", "received_bytes", counted[1] - old[1])):
             if more or running or new_run:
-                counts = ports.setdefault(f"{prefix}{port}", dict.fromkeys(
+                counts = ports.setdefault(port, dict.fromkeys(
                     ("tx", "rx", "sent_bytes", "received_bytes"), 0))
                 counts[count] += more
                 counts[size_count] += more * size
@@ -1837,18 +1896,18 @@ class TrafficGenClientStatisticsSection():
             listed.add(prefix + str(stream.get("stream_id")))
             new_run, running, rx_port = self._count_run(prefix, stream)
             if rx_port and (running or new_run):    # or it ended since the last look
-                link_ports(statistics, f"{prefix}{stream.get('interface')}",
-                           f"{prefix}{rx_port}")
+                link_ports(statistics, f"{prefix}{stream.get('interface')}", rx_port)
         if answered:
             for key, run in runs.items():
                 if key.startswith(prefix):
                     run["listed"] = key in listed
                     # An older server leaves a stream out when it has ended.
                     run["running"] = run["running"] and run["listed"]
+        # All ports: this server's streams can be received on another one,
+        # which was at its counts of the last look until now.
         for iface, stats in statistics.items():
-            if iface.startswith(prefix):
-                stats.update(dict.fromkeys(("tx", "rx", "sent_bytes", "received_bytes"), 0))
-                stats.update(ports.get(iface, {}))
+            stats.update(dict.fromkeys(("tx", "rx", "sent_bytes", "received_bytes"), 0))
+            stats.update(ports.get(iface, {}))
 
     def _count_loss_from_stream_start(self, prefix, statistics, answered):
         """Packets Lost compares the counters of the ports of a stream. They
@@ -1859,7 +1918,8 @@ class TrafficGenClientStatisticsSection():
         baselines = self.__dict__.setdefault("_iface_baselines", {})
         look = self._stats_look
         ports = [iface for iface in statistics if iface.startswith(prefix)]
-        in_use = {iface for iface in ports if statistics[iface]["peer_ifaces"]}
+        all_in_use = {iface for iface in statistics if statistics[iface]["peer_ifaces"]}
+        in_use = all_in_use.intersection(ports)
         were_in_use = self.__dict__.setdefault("_busy_ports", {}).get(prefix, set())
         if answered:
             self._busy_ports[prefix] = in_use
@@ -1872,7 +1932,7 @@ class TrafficGenClientStatisticsSection():
                 # Nothing ran on these ports: count from the last look.
                 if start:
                     baselines.setdefault(iface, {}).update(start)
-                for port in group - in_use | {iface}:
+                for port in group - all_in_use | {iface}:
                     pairs.pop(port, None)
             # What was counted stays, so the ports of before still belong to it.
             kept = pairs.get(iface, {})
@@ -1932,6 +1992,7 @@ class TrafficGenClientStatisticsSection():
                     # pair-loss number on BOTH halves.
                     "phy_tx": int(interface.get("tx", 0) or 0),
                     "phy_rx": int(interface.get("rx", 0) or 0),
+                    "refresh_seconds": interface.get("counters_refresh_seconds") or 0,
                     "peer_ifaces": set(),
                     "sends_to": set(),
                     # v0.5.139: per-iface cumulative loss aggregation.
@@ -1969,7 +2030,6 @@ class TrafficGenClientStatisticsSection():
             # Process stream statistics for merged_statistics
             for stream in stream_stats:
                 tx_port = stream.get("interface")
-                rx_port_raw = stream.get("rx_interface") or stream.get("rx_port")
                 stream_name = stream.get("stream_name", "Unnamed")
                 tx = stream.get("tx_count", 0)
                 rx = stream.get("rx_count", 0)
@@ -1977,8 +2037,7 @@ class TrafficGenClientStatisticsSection():
                 flow_tracking = stream.get("flow_tracking_enabled", False)
 
                 tx_iface = f"TG {tg_id} - {tx_port}"
-                rx_port_clean = rx_port_raw.split(":")[-1].strip() if rx_port_raw else None
-                rx_iface = f"TG {tg_id} - {rx_port_clean}" if rx_port_clean else None
+                rx_iface = self._rx_port(f"TG {tg_id} - ", stream) or None
 
                 # The server reports per-stream tx_rate / rx_rate already in
                 # frames-per-second (delta-based, computed from successive
@@ -2064,55 +2123,28 @@ class TrafficGenClientStatisticsSection():
                     stream_entry["stream_id"] = stream_id
                     stream_entry["flow_tracking_enabled"] = flow_tracking
 
-            answered = data.get("streams_answered", False)
-            self._keep_port_counts(
-                f"TG {tg_id} - ", stream_stats, merged_statistics, answered)
+            self._keep_port_counts(f"TG {tg_id} - ", stream_stats, merged_statistics,
+                                   data.get("streams_answered", False))
+
+        # After all of them: a stream can use the ports of two servers.
+        for data in self._pending_stats_data.values():
             # Without its ports this look says nothing about which are in use.
             self._count_loss_from_stream_start(
-                f"TG {tg_id} - ", merged_statistics,
-                answered and bool(data.get("interfaces")))
+                f"TG {(data.get('server') or {}).get('tg_id')} - ", merged_statistics,
+                bool(data.get("streams_answered") and data.get("interfaces")))
 
         self._all_statistics = merged_statistics
         # Step 3: Filter by selected TGs (from checkboxes) AND currently selected TG in tree
         selected_tg_ids = {f"TG {s['tg_id']}" for s in self.selected_servers}
         
-        # Also include TG from currently selected item in server tree
+        # Also the servers selected in the tree, all of them: with two, only
+        # the ports of the first were shown.
         if hasattr(self, "server_tree"):
-            selected_items = self.server_tree.selectedItems()
-            if selected_items:
-                selected_item = selected_items[0]
-                # If a port is selected, get the parent (TG server)
-                server_item = selected_item.parent() if selected_item.parent() else selected_item
-                
-                # Try to get TG ID from the server item widget (same pattern as elsewhere in codebase)
-                tg_widget = self.server_tree.itemWidget(server_item, 0)
-                tg_id = None
-                if tg_widget:
-                    # Find all QLabel children and get the one with TG ID text (not the status icon)
-                    labels = tg_widget.findChildren(QLabel)
-                    for label in labels:
-                        label_text = label.text()
-                        if label_text and label_text.startswith("TG "):
-                            tg_id = label_text.replace("TG ", "").strip()
-                            break
-                
-                # Fallback: try to get from server_interfaces by matching address or index
-                if not tg_id:
-                    server_address = server_item.text(1)
-                    if server_address:
-                        for server in self.server_interfaces:
-                            if server.get("address") == server_address:
-                                tg_id = str(server.get("tg_id", ""))
-                                break
-                    # Last resort: use index
-                    if not tg_id:
-                        parent_index = self.server_tree.indexOfTopLevelItem(server_item)
-                        if parent_index >= 0 and parent_index < len(self.server_interfaces):
-                            tg_id = str(self.server_interfaces[parent_index].get("tg_id", ""))
-                
-                if tg_id:
-                    selected_tg_ids.add(f"TG {tg_id}")
-        
+            addresses = {(item.parent() or item).text(1)
+                         for item in self.server_tree.selectedItems()}
+            selected_tg_ids |= {f"TG {s['tg_id']}" for s in self.server_interfaces
+                                if s.get("address") in addresses}
+
         filtered_statistics = {
             iface: stats for iface, stats in merged_statistics.items()
             if iface.split(" - ")[0] in selected_tg_ids
@@ -3059,8 +3091,15 @@ class TrafficGenClientStatisticsSection():
             self.statistics_table.setItem(8, col, recv_bps_item)
             
             # (9) Errors (baseline-subtracted) - with color coding
+            # The card counts since it was set up. The other rows begin with
+            # this client, and old errors beside them looked like new ones.
+            iface_baselines.setdefault(iface_name, {}).setdefault(
+                "errors", stats.get("errors", 0) or 0)
             errors = adjusted(iface_name, stats, "errors")
             errors_item = QTableWidgetItem(format_number(errors))
+            errors_item.setToolTip(
+                "Errors since this client first saw the port, or since Clear Stats.\n"
+                f"The port counts {format_number(int(stats.get('errors', 0) or 0))} since it was set up.")
             errors_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             if errors > 0:
                 errors_item.setForeground(QColor("#ef4444"))  # Red for errors
@@ -3124,6 +3163,14 @@ class TrafficGenClientStatisticsSection():
             elif any(base.get("look", 0) < midway for base in bases):
                 not_known = ("Not known: the counts of these ports did not "
                              "begin together.\nClear Stats begins them again.")
+            elif any(statistics[name].get("refresh_seconds") for name in group):
+                # Compared with a card that counts live, the number jumped
+                # by what is sent in that time.
+                not_known = ("Not known: a card of the streams refreshes its counters only every few "
+                             "seconds.\nLoss % in Stream Statistics is exact.")
+            elif not sent and any(statistics[name].get("sends_to") and statistics[name].get("tx")
+                                  for name in group):
+                not_known = "Not known: the card that sends does not count its packets."
 
             # When neither this iface nor any peer has TX activity,
             # the loss row is meaningless — show em-dashes. This
@@ -3160,6 +3207,37 @@ class TrafficGenClientStatisticsSection():
             self.statistics_table.setItem(11, col, loss_pct_item)
 
         # print(f"✅ Traffic statistics updated: {len(statistics)} interfaces, {max_streams} max streams.")
+
+    def _why_not_counted(self, stream_id, told=None):
+        """Why nothing is counted for a stream without a loss, for the user.
+        ``told``: what the server says about it. "" when this client doesn't
+        have the stream: then the server's word."""
+        if told:
+            return f"Loss is not measured: {told}."
+        for port, streams in (getattr(self, "streams", None) or {}).items():
+            for one in streams:
+                if stream_id and one.get("stream_id") == stream_id:
+                    return why_no_loss(port, rx_of(one, port), one) or (
+                        f"Loss is not measured: TG {split_port(port)[0]} runs an older netgen that "
+                        "can't have another server count. Upgrade it."
+                        if counted_elsewhere(one, port) else
+                        "Not counted: Loss (Flow Tracking) is off for this stream.")
+        return ""
+
+    def _stream_stats_column_resized(self, column, _old, _new):
+        if not self._stream_stats_sizing:
+            self._stream_stats_by_hand.add(column)
+
+    def _widen_stream_stats_columns(self):
+        """The first row comes when little is sent: "239,8…" was all that stood
+        there of a count later. A column only grows, so that nothing jumps, and
+        one that the user has set stays."""
+        table = self.stream_statistics_table
+        self._stream_stats_sizing = True
+        for column in range(table.columnCount()):
+            needs = table.sizeHintForColumn(column) + 6
+            if column not in self._stream_stats_by_hand and needs > table.columnWidth(column):
+                table.setColumnWidth(column, needs)
 
     def update_stream_statistics_table(self, stream_stats_list):
         """Update the stream statistics table with detailed per-stream information."""
@@ -3405,15 +3483,27 @@ class TrafficGenClientStatisticsSection():
             # Kept by stream, so the last value stays when a stream has ended.
             loss_pct = None
             loss_sure, loss_low, loss_tip = True, None, ""
-            if flow_tracking and stream_id:
+            if flow_tracking and stream.get("loss_not_known"):
+                # The other server counts it no more, or does not say it now.
+                loss_tip = f"The loss is not known: {stream['loss_not_known']}."
+            elif flow_tracking and stream_id:
                 if getattr(self, "_latched_loss_pct", None) is None:
                     self._latched_loss_pct = {}
                 loss = self._latched_loss_pct.setdefault(stream_id, StreamLoss())
                 loss_pct, loss_sure, loss_tip = loss.read(
                     stream, tx_count, rx_count,
                     raw_tx - raw_rx - sb.get("lost", 0), sb.get("ahead", 0),
-                    sb.get("numbers"))
+                    sb.get("numbers"), sb.get("at_once"))
                 loss_low = loss.low
+                where = explain(stream.get("rx_card"), stream.get("rx_interface") or interface,
+                                raw_tx, raw_rx) if loss_pct else ""
+                if where:
+                    loss_tip = f"{loss_tip}\n\n{where}"
+                if loss_pct and (where or loss.too_slow) and stream.get("one_flow") \
+                        and stream.get("rx_engine") == "dpdk":
+                    loss_tip += ("\nAll its packets are one flow, and one core of the receiver gets them all.\n"
+                                 "Let the UDP source port count up (Increment), for example 64 ports: then\n"
+                                 "all its cores take part.")
             
             # Format interface name with TG ID if available
             if tg_id is not None:
@@ -3432,8 +3522,11 @@ class TrafficGenClientStatisticsSection():
                 "loss_sure": loss_sure,
                 "loss_low": loss_low,
                 "loss_tip": loss_tip,
+                "all_sent": bool(stream.get("all_sent")),
                 "status": status,
                 "flow_tracking": flow_tracking,
+                "not_counted": "" if flow_tracking or raw_rx else self._why_not_counted(
+                    stream_id, stream.get("loss_not_measured")),
                 "dpdk_enable": bool(stream.get("dpdk_enable", False)),
                 "dpdk_tx_cores": int(stream.get("dpdk_tx_cores") or 1),
                 "stream_id": stream_id,
@@ -3577,8 +3670,11 @@ class TrafficGenClientStatisticsSection():
 
             # RX Count
             rx_count = stream["rx_count"]
+            not_counted = stream["not_counted"]
             if rx_count is None:
                 rx_display = "N/A"
+            elif not_counted:
+                rx_display = "—"        # a 0 would look like a loss
             else:
                 rx_display = format_number(rx_count)
             # v0.5.115: prefix ⚠ when the server's switch-cap
@@ -3588,7 +3684,7 @@ class TrafficGenClientStatisticsSection():
             # the srv06 saga). Cell stays in the same column so
             # row layout is unaffected; the indicator is purely
             # informational.
-            wdw = stream.get("wire_delivery_warning")
+            wdw = None if not_counted else stream.get("wire_delivery_warning")
             if wdw and isinstance(wdw, dict):
                 rx_display = f"⚠ {rx_display}"
             # v0.5.374: numeric-aware item; sort by rx_count when
@@ -3599,6 +3695,9 @@ class TrafficGenClientStatisticsSection():
                 rx_display,
                 rx_count if isinstance(rx_count, (int, float)) else None,
             )
+            if not_counted:
+                rx_item.setForeground(QColor("#9ca3af"))
+                rx_item.setToolTip(not_counted)
             if stream["flow_tracking"] and isinstance(rx_count, int) and stream["tx_count"] > 0 and rx_count == 0:
                 rx_item.setForeground(QColor("#ef4444"))  # Red for 100% loss
             if wdw and isinstance(wdw, dict):
@@ -3609,7 +3708,7 @@ class TrafficGenClientStatisticsSection():
                 # act on instead of just stating the symptom.
                 rx_item.setForeground(QColor("#b45309"))
                 summary = wdw.get("summary") or "Wire is dropping frames."
-                rx_item.setToolTip(
+                rx_item.setToolTip(summary if wdw.get("reason") == "card" else
                     f"⚠ Wire delivery warning\n\n{summary}\n\n"
                     f"See Help → DPDK Workflow Guide → "
                     f"Troubleshooting: RX = 0 with DPDK."
@@ -3646,7 +3745,7 @@ class TrafficGenClientStatisticsSection():
             # RX Rate — same monospace as TX but regular weight + darker
             # neutral, matching the Receive Frame Rate row in Interface Stats.
             # v0.5.415 (audit stats-DD2): same None-vs-0.0 fix as TX.
-            rx_rate = stream.get("rx_rate")
+            rx_rate = None if not_counted else stream.get("rx_rate")
             if rx_rate is None:
                 rx_rate_display = "—"
             elif rx_rate == 0.0:
@@ -3696,8 +3795,11 @@ class TrafficGenClientStatisticsSection():
 
             # RX Bit Rate — neutral, matches RX Rate styling.
             # v0.5.374: numeric-aware; sort by raw bps.
-            rx_bps_item = _make_numeric_item(_format_bps(rx_bps_val), rx_bps_val)
-            rx_bps_item.setForeground(QColor("#111827"))
+            rx_bps_item = _make_numeric_item("—" if not_counted else _format_bps(rx_bps_val), rx_bps_val)
+            rx_bps_item.setForeground(QColor("#9ca3af" if not_counted else "#111827"))
+            if not_counted:
+                rx_rate_item.setToolTip(not_counted)
+                rx_bps_item.setToolTip(not_counted)
             self.stream_statistics_table.setItem(row, 8, rx_bps_item)
 
             # Latency (μs) — sourced from /api/latency/stats per-interface,
@@ -3853,7 +3955,9 @@ class TrafficGenClientStatisticsSection():
                 status = "stopped"
             else:
                 status = stream.get("status", "unknown")
-            status_item = QTableWidgetItem(status.capitalize())
+            # Some cards need seconds to close after the last packet.
+            finishing = status.lower() == "running" and stream.get("all_sent", False)
+            status_item = QTableWidgetItem("Finishing" if finishing else status.capitalize())
             if status.lower() == "running":
                 status_item.setForeground(QColor("#10b981"))  # Green
             elif status.lower() == "stopped":
@@ -3861,7 +3965,9 @@ class TrafficGenClientStatisticsSection():
             else:
                 status_item.setForeground(QColor("#ef4444"))  # Red
             status_item.setFont(QFont("", 12, QFont.Bold))
-            status_item.setToolTip(stream.get("last_error") or "")
+            status_item.setToolTip(stream.get("last_error") or (
+                "All packets are sent. The last ones are counted, and the card is "
+                "given back." if finishing else ""))
             self.stream_statistics_table.setItem(row, 11, status_item)
 
             # Flow Tracking
@@ -3887,12 +3993,17 @@ class TrafficGenClientStatisticsSection():
                 _loss_item = self.stream_statistics_table.item(0, 10)
                 _loss_text = _loss_item.text()
                 _loss_item.setText("10.00 – 100.00%")
+                self._stream_stats_sizing = True
                 self.stream_statistics_table.resizeColumnsToContents()
+                self._stream_stats_sizing = False
                 _loss_item.setText(_loss_text)
                 self._stream_stats_autosized = True
                 self._stream_stats_last_col_count = _now_col_count
+            self._widen_stream_stats_columns()
         except Exception:
             pass
+        finally:
+            self._stream_stats_sizing = False
 
         # v0.2.99: restore sort indicator + re-apply filter + update
         # the last-refresh chip. The capture happened at the top of
@@ -4247,6 +4358,7 @@ class TrafficGenClientStatisticsSection():
                 "sent": tx, "received": rx,
                 "on_way": on_way, "lost": lost, "ahead": ahead, "numbers": numbers,
                 "came": came, "missing": missing,
+                "at_once": StreamLoss.at_once(s) or False,
                 "run": s.get("started_at"),
                 "_asked_at": s.get("_asked_at", 0),
             }

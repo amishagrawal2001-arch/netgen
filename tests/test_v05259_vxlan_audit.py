@@ -10,11 +10,13 @@ VX = (REPO / "utils" / "vxlan.py").read_text()
 # --- VXLAN-1: bridge MAC uses all 24 bits --------------------------
 
 
-def test_bridge_mac_encodes_full_24_bit_vni():
-    assert "audit VXLAN-1" in VX
-    # New shape has FIVE hex bytes derived from VNI + a static 01 at
-    # the end: aa:bb:{high}:{mid}:{low}:01
-    assert 'f"aa:bb:{(vni >> 16) & 0xff:02x}:{(vni >> 8) & 0xff:02x}:{vni & 0xff:02x}:01"' in VX
+def test_bridge_mac_is_another_one_for_each_vni_and_device():
+    """v0.5.432: and for each device. Both ends of a tunnel had the same."""
+    from utils.vxlan import _bridge_mac
+    macs = [_bridge_mac(vni, device, vlan) for vni in (5000, 70536) for device in ("frr-a", "frr-b")
+            for vlan in (0, 20)]
+    assert len(set(macs)) == 8 and _bridge_mac(5000, "frr-a") == macs[0]
+    assert all(re.fullmatch("aa:bb(:[0-9a-f]{2}){4}", mac) for mac in macs)
 
 
 def test_old_bridge_mac_gone():

@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 from PyQt5.QtCore import Qt, QThread, QUrl, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QFont
 from PyQt5.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QGroupBox,
+    QCheckBox, QDialog, QDialogButtonBox, QGridLayout, QGroupBox,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
     QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
     QAbstractItemView,
@@ -51,6 +51,7 @@ from PyQt5.QtWidgets import (
 from traffic_client.dpdk_menu_actions import _DpdkApiWorker, short_error
 from utils import server_login
 from utils.server_errors import body_reason
+from utils.wide_form import WideForm
 
 
 # ---------------------------------------------------------------------------
@@ -325,14 +326,12 @@ class AddTGenDialog(QDialog):
         self.restart_btn = QPushButton("Restart TGEN Service")
         self.restart_btn.setToolTip(
             "systemctl restart netgen-server on the selected chassis. "
-            "Uses POST /api/system/restart_service (v0.5.3+); falls "
-            "back to SSH for older servers."
+            "An older server is restarted over SSH."
         )
         self.restart_btn.clicked.connect(self._restart_tgen_service)
         self.reboot_btn = QPushButton("Reboot Physical Server")
         self.reboot_btn.setToolTip(
-            "Physical host reboot. Uses POST /api/system/reboot "
-            "(v0.5.2+); falls back to SSH for older servers."
+            "Reboots the whole server. An older netgen is asked over SSH."
         )
         self.reboot_btn.clicked.connect(self._reboot_physical_server)
         # Two rows: in one the names of the buttons were cut off.
@@ -347,7 +346,7 @@ class AddTGenDialog(QDialog):
 
         # Form
         form_box = QGroupBox("Connect to")
-        form = QFormLayout(form_box)
+        form = WideForm(form_box)
 
         self.address_in = QLineEdit()
         self.address_in.setPlaceholderText("tgen-1  or  192.0.2.10")

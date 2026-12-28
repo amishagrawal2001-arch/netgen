@@ -1822,9 +1822,9 @@ class TrafficGeneratorClient(
         # the API Guide where operators couldn't find it.
         rdma_guide_action = QAction("RDMA Guide...", self)
         rdma_guide_action.setToolTip(
-            "Comprehensive RDMA walkthrough: install/auto-install "
-            "(v0.3.18+), device + port model, single-pair Blast vs "
-            "N×M Topology Test (v0.4.0+), stats aggregation, "
+            "Comprehensive RDMA walkthrough: install/auto-install, "
+            "device + port model, single-pair Blast vs "
+            "N×M Topology Test, stats aggregation, "
             "comparison with Ixia/Spirent, troubleshooting, and the "
             "REST surface for scripted runs."
         )
@@ -2119,6 +2119,13 @@ class TrafficGeneratorClient(
             removed = int(data.get("removed") or 0)
             failed = int(data.get("failed") or 0)
 
+            # The reload keeps a device that has changes to apply. These are
+            # gone from the server, and still stood there as "Running".
+            gone = {one.get("device_id") for one in data.get("results") or []
+                    if one.get("status_code") == 200} - {None}
+            for rows in self.all_devices.values():
+                rows[:] = [row for row in rows if row.get("device_id") not in gone]
+
             # Refresh the Devices tab so the operator sees the empty state.
             # v0.5.424 (audit stream-LL2): the pre-fix slot called ONLY
             # `reload_devices_from_server()`, which only refreshes the
@@ -2196,7 +2203,9 @@ class TrafficGeneratorClient(
             address = str(srv.get("address") or "")
             port = next((item.text(0).strip() for item in self.server_tree.selectedItems()
                          if item.parent() and item.parent().text(1) == address), "")
-            dlg = Rfc2544Dialog(self, server_url=address, tx_iface=port)
+            dlg = Rfc2544Dialog(self, server_url=address, tx_iface=port,
+                                servers=self.server_interfaces,
+                                receiver_there=self._receiver_there)
             dlg.exec_()
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
