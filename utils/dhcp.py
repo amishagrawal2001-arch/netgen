@@ -2843,6 +2843,19 @@ def _kill_stale_dhclients(interface: str, container=None) -> int:
     return len(_pids)
 
 
+def _end_client_beside_frr(device_id: str, interface: str) -> None:
+    """End a DHCP client that a version up to 0.5.431 left in the FRR container"""
+    try:
+        there = docker.from_env(timeout=30).containers.list(
+            filters={"name": f"-frr-{device_id}"})
+    except Exception as exc:
+        logger.debug("[DHCP] FRR container of %s not looked at: %s", device_id, exc)
+        return
+    for container in there:
+        _kill_stale_dhclients(interface, container=container)
+        _kill_stale_dhcp6c(interface, container=container)
+
+
 def _is_dhclient_running(interface: str, container=None) -> bool:
     """Check whether a dhclient process is running for the given interface.
 
@@ -5889,6 +5902,7 @@ def stop_dhcp_services(
     if dhcp_mode == "server":
         result = stop_dhcp_server(device_db, device_id, interface, container=container)
     elif dhcp_mode == "client":
+        _end_client_beside_frr(device_id, _normalize_iface_name(interface))
         result = stop_dhcp_client(device_db, device_id, interface, container=container)
     else:
         result = {"success": False, "error": f"Unsupported DHCP mode '{dhcp_mode}'"}
@@ -5958,10 +5972,10 @@ def ensure_dhcp_services(
 ) -> Dict:
     """Ensure DHCP services (client/server) are running as requested.
 
-    Note: For DHCP server mode, this always creates a separate DHCP container,
-    even if a container is passed. This allows DHCP server devices to have both:
+    Note: DHCP always runs in a container of its own, never in the one that is
+    passed (the device's FRR container). A device can have both:
     - FRR container for routing protocols (BGP, OSPF, ISIS)
-    - Separate DHCP container for DHCP server functionality
+    - Separate DHCP container, where Stop, the monitor and the status look
     """
     if not dhcp_config:
         return {"success": False, "error": "No DHCP configuration provided"}
@@ -6088,12 +6102,9 @@ def _ensure_dhcp_services_locked(
 
     report: Dict = {}
 
-    # For server mode, always create a separate DHCP container (don't use passed container)
-    # This allows DHCP server devices to have both FRR and DHCP containers
-    # For client mode, use passed container if available, otherwise create one
-    managed_container = container
-
-    # Server mode: always create separate DHCP container (ignore passed container)
+    # DHCP always gets a container of its own (don't use passed container).
+    # This allows DHCP devices to have both FRR and DHCP containers.
+    # Server mode
     if mode == "server":
         logger.info(f"[DHCP] Server mode detected for device {device_id}, creating separate DHCP container")
         managed_container = _ensure_dhcp_container(device_id, mode=mode, report=report)
@@ -6114,13 +6125,14 @@ def _ensure_dhcp_services_locked(
             container=managed_container,
         )
     
-    # Client mode: use passed container if available, otherwise create one
+    # Client mode
     if mode != "client":
         return {"success": False, "error": f"Unsupported DHCP mode '{mode}'"}
     
     # At this point, mode must be "client" (we validated above)
-    if managed_container is None:
-        managed_container = _ensure_dhcp_container(device_id, mode=mode, report=report)
+    # Apply ran it in the FRR container that it passes. Nobody looked for it
+    # there: the monitor started a second one, and Stop left the first alone.
+    managed_container = _ensure_dhcp_container(device_id, mode=mode, report=report)
     if managed_container is None:
         error_msg = (
             f"Failed to create/start DHCP container for client mode device {device_id}. "
@@ -6130,6 +6142,8 @@ def _ensure_dhcp_services_locked(
         logger.error(f"[DHCP] {error_msg}")
         return {"success": False, "error": error_msg, "container_error": report.get("reason", "")}
     
+    _end_client_beside_frr(device_id, _normalize_iface_name(interface))
+
     # Client mode logic
     if not force_client_restart:
         ip_info = _parse_ipv4(interface, container=managed_container)

@@ -65,3 +65,48 @@ def test_the_monitor_leaves_alone_what_apply_starts(monkeypatch, when):
         if lock.locked():
             lock.release()
     assert restarted == (["d9"] if when == "never" else [])
+
+
+@pytest.fixture
+def two_containers(ran, monkeypatch):
+    """The FRR container of d1 and one of its own; who was asked to end what"""
+    frr, own, ran.ended = SimpleNamespace(name="dhcp-frr-d1"), SimpleNamespace(name="dhcp-client-d1"), []
+    asked = []
+
+    def listed(filters):
+        asked.append(filters)
+        return [frr]
+    monkeypatch.setattr(dhcp.docker, "from_env", lambda **_k: SimpleNamespace(
+        containers=SimpleNamespace(list=listed)))
+    for name in ("_kill_stale_dhclients", "_kill_stale_dhcp6c"):
+        monkeypatch.setattr(dhcp, name, lambda iface, container=None: ran.ended.append((iface, container)) or 0)
+    monkeypatch.setattr(dhcp, "_ensure_dhcp_container", lambda *_a, **_k: own)
+    monkeypatch.setattr(dhcp, "_get_dhcp_container", lambda *_a, **_k: own)
+    monkeypatch.setattr(dhcp, "_stop_dhcp_container", lambda *_a, **_k: True)
+    return SimpleNamespace(frr=frr, own=own, asked=asked)
+
+
+def test_the_client_runs_in_its_own_container(ran, two_containers, monkeypatch):
+    """Apply ran it in the FRR container. The monitor did not find it there
+    and started a second one beside it."""
+    started = []
+    monkeypatch.setattr(dhcp, "start_dhcp_client", lambda *a, container=None, **_k:
+                        started.append(container) or {"success": True})
+    dhcp.ensure_dhcp_services(None, "d1", "vlan7@eth0", {"mode": "client"},
+                              container=two_containers.frr, force_client_restart=True)
+    assert started == [two_containers.own]
+    assert ran.ended == [("vlan7", two_containers.frr)] * 2
+    assert two_containers.asked == [{"name": "-frr-d1"}]
+
+
+def test_stop_ends_a_client_in_the_frr_container_too(ran, two_containers):
+    """It lived on after Stop and brought the address back later."""
+    dhcp.stop_dhcp_services(None, "d1", "vlan7@eth0", "client")
+    assert ("vlan7", two_containers.frr) in ran.ended and ("vlan7", two_containers.own) in ran.ended
+
+
+def test_no_docker_does_not_keep_a_client_from_stopping(ran, two_containers, monkeypatch):
+    def gone(**_k):
+        raise OSError("no docker")
+    monkeypatch.setattr(dhcp.docker, "from_env", gone)
+    assert dhcp.stop_dhcp_services(None, "d1", "vlan7", "client")["success"]

@@ -9443,7 +9443,7 @@ def apply_device():
             try:
                 logging.info(f"[DHCP APPLY] Ensuring DHCP {dhcp_apply_mode} services for device {device_id} during apply on {iface_name}")
                 container_for_dhcp = None
-                # Try to get FRR container (for client mode, it will be used; for server mode, ensure_dhcp_services will ignore it)
+                # Try to get FRR container (ensure_dhcp_services gives DHCP one of its own)
                 try:
                     from utils.frr_docker import FRRDockerManager
                     _frr_manager = FRRDockerManager()
