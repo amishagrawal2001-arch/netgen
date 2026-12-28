@@ -71,6 +71,12 @@ class _AddressDelegate(QStyledItemDelegate):
         option.textElideMode = Qt.ElideMiddle
 
 
+# For the list of ports: seconds to reach a server, and seconds for its answer.
+# One that is away is known at once. One that is busy, or behind a slow VPN,
+# can need several seconds, and without its ports nothing can be done with it.
+PORT_LIST_TIMEOUT = (3, 15)
+
+
 def _is_internal_iface(name: str) -> bool:
     """True for kernel-internal interfaces that should never appear in
     the TG / Interface picker. Mirrors the server-side filter in
@@ -1965,11 +1971,13 @@ class TrafficGenClientServerSection():
                             try:
                                 if self._conn_mgr is not None and hasattr(self._conn_mgr, "quick_get"):
                                     r = self._conn_mgr.quick_get(
-                                        f"{self._url}/api/interfaces", timeout=2
+                                        f"{self._url}/api/interfaces",
+                                        timeout=PORT_LIST_TIMEOUT
                                     )
                                 else:
                                     r = requests.get(
-                                        f"{self._url}/api/interfaces", timeout=2
+                                        f"{self._url}/api/interfaces",
+                                        timeout=PORT_LIST_TIMEOUT
                                     )
                                 if r.status_code == 200:
                                     _ok = True
@@ -2611,11 +2619,13 @@ class TrafficGenClientServerSection():
                 try:
                     if self._conn_mgr is not None and hasattr(self._conn_mgr, "quick_get"):
                         r = self._conn_mgr.quick_get(
-                            f"{self._url}/api/interfaces", timeout=2
+                            f"{self._url}/api/interfaces",
+                            timeout=PORT_LIST_TIMEOUT
                         )
                     else:
                         r = requests.get(
-                            f"{self._url}/api/interfaces", timeout=2
+                            f"{self._url}/api/interfaces",
+                            timeout=PORT_LIST_TIMEOUT
                         )
                     if r.status_code == 200:
                         _ok = True

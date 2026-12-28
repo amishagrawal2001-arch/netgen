@@ -2447,15 +2447,16 @@ class TrafficGenClientMenuAction():
                 self._conn_mgr = conn_mgr
 
             def run(self):
+                from traffic_client.server_section import PORT_LIST_TIMEOUT
                 try:
                     if self._conn_mgr is not None:
-                        r = self._conn_mgr.get(
-                            f"{self._url}/api/interfaces", timeout=2
+                        r = self._conn_mgr.quick_get(
+                            f"{self._url}/api/interfaces", timeout=PORT_LIST_TIMEOUT
                         )
                     else:
                         import requests
                         r = requests.get(
-                            f"{self._url}/api/interfaces", timeout=2
+                            f"{self._url}/api/interfaces", timeout=PORT_LIST_TIMEOUT
                         )
                     if r.status_code == 200:
                         try:
@@ -3209,15 +3210,16 @@ class TrafficGenClientMenuAction():
                 self._conn_mgr = conn_mgr
 
             def run(self):
+                from traffic_client.server_section import PORT_LIST_TIMEOUT
                 url = self._server.get("address")
                 try:
                     if self._conn_mgr is not None:
                         r = self._conn_mgr.quick_get(
-                            f"{url}/api/interfaces", timeout=4
+                            f"{url}/api/interfaces", timeout=PORT_LIST_TIMEOUT
                         )
                     else:
                         r = requests.get(
-                            f"{url}/api/interfaces", timeout=2
+                            f"{url}/api/interfaces", timeout=PORT_LIST_TIMEOUT
                         )
                     self.done.emit(self._server, r.status_code == 200)
                 except Exception as exc:

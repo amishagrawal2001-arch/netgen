@@ -2411,6 +2411,9 @@ class InstallServerDialog(QDialog):
         self._up_scroll.viewport().setAutoFillBackground(False)
         form = QFormLayout(w)
         form.setContentsMargins(0, 0, 0, 0)
+        # On macOS a field is else as narrow as it likes to be, and the name of
+        # the wheel does not fit.
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
 
         # Server URL — editable combobox seeded from ~/.netgen/chassis_history.json
         # (the same store Add TGEN Chassis uses). Operators who've already
@@ -2500,6 +2503,7 @@ class InstallServerDialog(QDialog):
         # leave the dialog the same height.
         ssh_form_wrap = QWidget()
         ssh_layout = QFormLayout(ssh_form_wrap)
+        ssh_layout.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         ssh_layout.setContentsMargins(0, 4, 0, 0)
         ssh_layout.setSpacing(4)
 
