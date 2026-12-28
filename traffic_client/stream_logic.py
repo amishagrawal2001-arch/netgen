@@ -6,13 +6,14 @@ import requests
 
 logger = logging.getLogger(__name__)
 from PyQt5.QtWidgets import QMessageBox
-from PyQt5.QtCore import QTimer, QSize, Qt, QThread, QEventLoop
+from PyQt5.QtCore import QTimer, QSize, Qt, QThread
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QTableWidgetItem
 from utils.qicon_loader import r_icon
 from traffic_client.start_notes import StartNotes
 from utils.stream_ports import counted_elsewhere, for_server, split_port
+from utils.wait_for_worker import run_and_wait
 
 
 def _normalize_interface(text: str) -> str:
@@ -270,12 +271,8 @@ class TrafficGenClientStreamLogic:
 
     def _post_async(self, url, payload, timeout):
         """See _post_traffic_async()"""
-        loop = QEventLoop()
         worker = _TrafficPostWorker(url, payload, timeout)
-        worker.finished.connect(loop.quit)
-        worker.start()
-        loop.exec_()
-        worker.wait()  # ensure thread is fully done before reading attrs
+        run_and_wait(worker)
         resp = worker.response
         err = worker.error
         # Permanent keepalive instead of an immediate deleteLater. On
@@ -303,12 +300,8 @@ class TrafficGenClientStreamLogic:
         a TG is unreachable: previously the sync GET timed out on the
         UI thread for ~5s, freezing the app before the dialog opened.
         """
-        loop = QEventLoop()
         worker = _HttpGetWorker(url, timeout)
-        worker.finished.connect(loop.quit)
-        worker.start()
-        loop.exec_()
-        worker.wait()
+        run_and_wait(worker)
         resp = worker.response
         err = worker.error
         # Permanent keepalive — see _post_traffic_async / _keepalive_worker.
@@ -2932,12 +2925,8 @@ class TrafficGenClientStreamLogic:
             return None
 
         upload_url = f"{server_url}/api/pcap/upload"
-        loop = QEventLoop()
         worker = _PcapUploadWorker(upload_url, local_path, timeout)
-        worker.finished.connect(loop.quit)
-        worker.start()
-        loop.exec_()
-        worker.wait()
+        run_and_wait(worker)
         response = worker.response
         err = worker.error
         # Permanent keepalive — see _post_traffic_async / _keepalive_worker.
@@ -2991,12 +2980,8 @@ class TrafficGenClientStreamLogic:
         if not pids:
             return {}
         url = f"{server_url.rstrip('/')}/api/streams/orphans/reap"
-        loop = QEventLoop()
         worker = _TrafficPostWorker(url, {"pids": list(pids)}, 8)
-        worker.finished.connect(loop.quit)
-        worker.start()
-        loop.exec_()
-        worker.wait()
+        run_and_wait(worker)
         if hasattr(self, "_keepalive_worker"):
             self._keepalive_worker(worker)
         resp = worker.response

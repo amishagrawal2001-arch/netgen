@@ -10029,7 +10029,8 @@ class DevicesTab(QWidget):
         is in flight.
         """
         import requests
-        from PyQt5.QtCore import QThread, QEventLoop
+        from PyQt5.QtCore import QThread
+        from utils.wait_for_worker import run_and_wait
 
         device_name = device_info.get("Device Name", "Unknown")
         device_id = device_info.get("device_id", "")
@@ -10057,12 +10058,8 @@ class DevicesTab(QWidget):
                     self.error = exc
 
         url = f"{server_url}/api/device/database/devices/{device_id}"
-        loop = QEventLoop()
         worker = _ArpGetWorker(url)
-        worker.finished.connect(loop.quit)
-        worker.start()
-        loop.exec_()
-        worker.wait()
+        run_and_wait(worker)
 
         # Adapt back to a fake-Response-style local: existing code below
         # uses `response.status_code` and `response.json()`. If the

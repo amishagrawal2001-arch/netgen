@@ -3009,14 +3009,10 @@ class TrafficGenClientServerSection():
     def _post_off_window(self, url, payload, timeout):
         """requests.post on a worker thread, so that the window stays usable
         while the server works."""
-        from PyQt5.QtCore import QEventLoop
         from traffic_client.stream_logic import _TrafficPostWorker
-        loop = QEventLoop()
+        from utils.wait_for_worker import run_and_wait
         worker = _TrafficPostWorker(url, payload, timeout)
-        worker.finished.connect(loop.quit)
-        worker.start()
-        loop.exec_()
-        worker.wait()
+        run_and_wait(worker)
         self._keepalive_worker(worker)
         if worker.error is not None:
             raise worker.error
