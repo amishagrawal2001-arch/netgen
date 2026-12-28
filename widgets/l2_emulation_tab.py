@@ -2606,7 +2606,11 @@ class L2EmulationTab(QWidget):
             sid = str(s.get("session_id", ""))
             link = links.get(sid) or {}
             mine = [by_id[i] for i in link.get("peers") or () if i in by_id]
-            mine.sort(key=lambda p: bool(p.get("lost")))
+            # First one that is there, with an address of our own kind: a router
+            # talks PIM over IPv4 and IPv6.
+            v6 = ":" in str((s.get("config") or {}).get("src_ip") or "")
+            mine.sort(key=lambda p: (bool(p.get("lost")), (
+                ":" in str(p.get("address") or "")) != v6))
             taken.update(p["id"] for p in mine)
             rows.append({"key": f"s:{sid}", "sid": sid, "session": s,
                          "peers": mine, "sees_us": link.get("sees_us"),

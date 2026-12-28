@@ -159,3 +159,12 @@ def test_a_silent_vrrp_router_is_a_backup(tab):
     tab._on_refresh_ok(answer(ours), 200)
     assert text(tab, 0, tab.COL_PEER_STATE) == want.replace("12s", "5m 0s")
     assert "A backup router is silent" in tab._table.item(0, tab.COL_PEER_STATE).toolTip()
+
+
+@pytest.mark.parametrize("ours, first", [("192.0.2.14", "192.0.2.1"), ("2001:db8::14", "fe80::1")])
+def test_the_peer_is_named_by_an_address_of_our_kind(tab, ours, first):
+    """One switch, and the row of an IPv4 session named it "fe80::1  +1"."""
+    both = [dict(partner(), protocol="pim", id=a, name=a, address=a, text="Hello", info={})
+            for a in ("fe80::1", "192.0.2.1")]
+    tab._on_refresh_ok(answer([session("p", "pim", src_ip=ours)], both), 200)
+    assert text(tab, 0, tab.COL_PEER) == f"{first}  +1"
