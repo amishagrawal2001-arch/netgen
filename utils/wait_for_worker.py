@@ -1,5 +1,5 @@
 """Wait for a request in a thread while the window goes on working."""
-from PyQt5.QtCore import QEventLoop, QTimer
+from PyQt5.QtCore import QAbstractEventDispatcher, QCoreApplication
 
 
 def run_and_wait(worker):
@@ -7,15 +7,14 @@ def run_and_wait(worker):
 
     This was `loop.exec_()` with the end of the thread as `loop.quit`. Such waits
     lie in each other: while Start waits, the time of a stream runs out and its
-    Stop waits as well. With a processEvents() in between, the outer ones missed
-    their quit on a Mac, and Start never came back although every answer was
-    there. Each round looks at the thread itself now.
+    Stop waits as well. On a Mac a loop inside takes the quit of the ones around
+    it, and Start never came back although every answer was there. So each round
+    looks at the thread itself, and at the end the loop around this one, such as
+    that of a dialog, is told to look whether it was closed meanwhile.
     """
-    loop, tick = QEventLoop(), QTimer()
-    worker.finished.connect(loop.quit)      # wakes the wait
-    tick.start(100)                         # and so does this, whatever happens
     worker.start()
-    while not worker.isFinished():
-        loop.processEvents(QEventLoop.AllEvents | QEventLoop.WaitForMoreEvents)
-    tick.stop()
-    worker.wait()       # fully done before its attributes are read
+    while not worker.wait(10):          # milliseconds
+        QCoreApplication.processEvents()
+    dispatcher = QAbstractEventDispatcher.instance()
+    if dispatcher is not None:
+        dispatcher.interrupt()
