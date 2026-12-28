@@ -611,7 +611,7 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
             "  • 1–16: standard BW scaling\n"
             "  • 32–128: queue saturation, CPU-bound\n"
             "  • 256+: synthetic stress; HCA max_qp shown per device "
-            "in Tools → RDMA → RDMA Devices (v0.3.15+)"
+            "in Tools → RDMA → RDMA Devices"
         )
 
         self._duration_spin = QSpinBox()
@@ -958,9 +958,8 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
             self._set_status_error(
                 f"perftest is NOT installed on {side} TG. "
                 "Tools > RDMA > Setup RDMA installs it. "
-                "v0.3.18+ servers auto-install in the "
-                "background — this banner will clear automatically "
-                "within ~2 min if so."
+                "The server may install it by itself right now: this "
+                "note goes away within 2 minutes then."
             )
             self._start_btn.setEnabled(False)
             self._perftest_missing_sides.add(side)

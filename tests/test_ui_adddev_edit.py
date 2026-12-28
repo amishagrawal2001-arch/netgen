@@ -62,8 +62,15 @@ def test_an_address_without_a_gateway_stays_without_one():
     ''', '''
     has(SERVERS[0], row("a1", ipv6_gateway=""), row("a2", vlan="2", ipv6_address="2001:db8::55", ipv6_gateway=""))
     ''')
-    assert out["said"] == [["Confirm empty gateway on Edit", "Device Updated"]] * 2
+    assert out["said"] == [["Device Updated"]] * 2, "it had none before, too"
     assert out["gateways"] == ["", ""]
+
+
+def test_a_gateway_that_goes_is_asked_about():
+    out = run('''
+    say(said=update("a1", lambda box: box.ipv4_gateway_input.setText("")), text=BOXES[0][2] if BOXES else "")
+    ''', 'has(SERVERS[0], row("a1", **NO_IPV6))')
+    assert out["said"] == ["Confirm empty gateway on Edit", "Device Updated"]
 
 
 def test_a_dhcp_server_gets_no_route_and_no_address():
@@ -96,7 +103,7 @@ def test_client_and_back_adds_no_gateway():
     has(SERVERS[0], row("a1", ipv4_gateway="", dhcp_mode="server", protocols=["DHCP"], **NO_IPV6, dhcp_config=dict(
         mode="server", pool_start="10.0.1.100", pool_end="10.0.1.120", ipv4_enabled=True, ipv6_enabled=False)))
     ''')
-    assert out["said"] == ["Confirm empty gateway on Edit", "Device Updated"]
+    assert out["said"] == ["Device Updated"]
     assert out["gateway"] == "" and out["ipv4"] == "10.0.1.1"
 
 

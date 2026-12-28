@@ -325,14 +325,12 @@ class AddTGenDialog(QDialog):
         self.restart_btn = QPushButton("Restart TGEN Service")
         self.restart_btn.setToolTip(
             "systemctl restart netgen-server on the selected chassis. "
-            "Uses POST /api/system/restart_service (v0.5.3+); falls "
-            "back to SSH for older servers."
+            "An older server is restarted over SSH."
         )
         self.restart_btn.clicked.connect(self._restart_tgen_service)
         self.reboot_btn = QPushButton("Reboot Physical Server")
         self.reboot_btn.setToolTip(
-            "Physical host reboot. Uses POST /api/system/reboot "
-            "(v0.5.2+); falls back to SSH for older servers."
+            "Reboots the whole server. An older netgen is asked over SSH."
         )
         self.reboot_btn.clicked.connect(self._reboot_physical_server)
         # Two rows: in one the names of the buttons were cut off.

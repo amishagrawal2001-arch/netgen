@@ -646,9 +646,8 @@ class TrafficGenClientServerSection():
                 if status_code == 404:
                     QMessageBox.warning(
                         self, "Interface admin not supported",
-                        f"{server_addr} returned 404. The interface "
-                        f"admin endpoint is new in v0.5.4 — upgrade "
-                        f"the server to use Set Online / Offline.",
+                        f"{server_addr} runs an older netgen that can't switch a "
+                        f"port on or off. Upgrade it to use Set Online / Offline.",
                     )
                     return
                 if not ok_flag:

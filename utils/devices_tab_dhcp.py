@@ -185,8 +185,9 @@ class DHCPPoolDialog(QDialog):
             "Optional. Relay's IP on the SERVER's segment (e.g. 172.16.30.10)."
         )
         self.relay_return_hop_edit.setToolTip(
-            "For DHCP-relay setups only. Leave blank for direct-attached "
-            "clients (default). See CHANGELOG v0.5.245 for the mechanics."
+            "Only for clients behind a DHCP relay: the relay's address in the network "
+            "of this server.\nThe answers go there. Leave it empty for clients in the "
+            "same network."
         )
         form.addRow("Relay Return-Hop:", self.relay_return_hop_edit)
 

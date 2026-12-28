@@ -6959,24 +6959,17 @@ class DevicesTab(QWidget):
         # choice + link the two failure modes for observability.
         _gw_warnings = []
         if ipv4 and not ipv4_gateway:
-            _gw_warnings.append(
-                f"• IPv4 address {ipv4!r} has NO gateway"
-            )
+            _gw_warnings.append(f"IPv4 address {ipv4}")
         if ipv6 and not ipv6_gateway:
-            _gw_warnings.append(
-                f"• IPv6 address {ipv6!r} has NO gateway"
-            )
-        if _gw_warnings:
+            _gw_warnings.append(f"IPv6 address {ipv6}")
+        # Its clients are in its own network.
+        if _gw_warnings and str((dhcp_config or {}).get("mode")).lower() != "server":
             _proceed = QMessageBox.question(
                 self, "Confirm empty gateway",
-                "You're about to Apply a device with:\n\n"
-                + "\n".join(_gw_warnings)
-                + "\n\nProceed anyway?\n\n"
-                "The device row will be saved WITHOUT a gateway.\n"
-                "Its ARP status may show amber ⚠ in the Devices tab\n"
-                "until a routing protocol (BGP/OSPF/ISIS) establishes\n"
-                "a peer (v0.5.376 falls back to that peer's address\n"
-                "as the ARP target).",
+                "No gateway is entered for:\n\n" + "\n".join(_gw_warnings)
+                + "\n\nWithout one the device reaches only its own network, and its "
+                "status stays orange until BGP, OSPF or IS-IS has found a neighbor."
+                "\n\nAdd the device without a gateway?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
@@ -8376,24 +8369,21 @@ class DevicesTab(QWidget):
         # on device1 — an existing device with populated fields
         # gets Edit-clicked, a checkbox toggle mid-session clears
         # the gateway silently, and Save persists the emptied row.
+        # So it asks when a gateway goes, not again for one without any.
         _gw_warnings = []
         if ipv4 and not ipv4_gateway:
-            _gw_warnings.append(
-                f"• IPv4 address {ipv4!r} has NO gateway"
-            )
+            if device_info.get("IPv4 Gateway"):
+                _gw_warnings.append(f"{device_info['IPv4 Gateway']} for {ipv4}")
         if ipv6 and not ipv6_gateway:
-            _gw_warnings.append(
-                f"• IPv6 address {ipv6!r} has NO gateway"
-            )
+            if device_info.get("IPv6 Gateway"):
+                _gw_warnings.append(f"{device_info['IPv6 Gateway']} for {ipv6}")
         if _gw_warnings:
             _proceed = QMessageBox.question(
                 self, "Confirm empty gateway on Edit",
-                "You're about to Save this device with:\n\n"
-                + "\n".join(_gw_warnings)
-                + "\n\nProceed anyway?\n\n"
-                "Existing gateway values in the DB will be OVERWRITTEN\n"
-                "with empty strings. ARP status may show amber ⚠ until\n"
-                "v0.5.376's peer-derived fallback kicks in.",
+                "The gateway field is empty now. It was:\n\n" + "\n".join(_gw_warnings)
+                + "\n\nWithout a gateway the device reaches only its own network, and its "
+                "status stays orange until BGP, OSPF or IS-IS has found a neighbor."
+                "\n\nSave the device without it?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )

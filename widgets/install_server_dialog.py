@@ -2854,7 +2854,7 @@ class InstallServerDialog(QDialog):
                         "  • A wheel (ostg_trafficgen-*.whl) for routine "
                         "upgrades — pip will install it on the target.\n"
                         "  • A server tarball "
-                        "(netgen-server-*-linux-*.tar.gz) for v0.5.0+ "
+                        "(netgen-server-*-linux-*.tar.gz) for "
                         "fresh installs — extracts into /opt/netgen-server.\n\n"
                         "Both are attached to each GitHub release."
                     )
