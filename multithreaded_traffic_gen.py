@@ -12,6 +12,7 @@ Multithreaded traffic generator with optional DPDK/tx_worker backend.
 """
 
 import copy
+import errno
 import functools
 import hashlib
 import re
@@ -2105,6 +2106,18 @@ class _Batch(list, Gen):
             self.sent += 1
 
 
+def _why_not_sent(error, interface):
+    """In words, for the one who looks at the stream."""
+    number = getattr(error, "errno", None)
+    if number == errno.EMSGSIZE:
+        mtu = pcap.mtu_of(interface)
+        return (f"Frames larger than the MTU of {interface}{f' ({mtu})' if mtu else ''} are not sent. "
+                "Choose smaller frames, or a larger MTU for the interface.")
+    if number in (errno.ENETDOWN, errno.ENODEV, errno.ENXIO):
+        return f"Nothing is sent: {interface} is {'down' if number == errno.ENETDOWN else 'not there'}."
+    return f"{interface} did not take all frames: {error}"
+
+
 # How _dpdk_backend.run_stream() ends when tx_worker could not even begin.
 _NO_PROGRAM, _NO_LIBRARY = 3, 127
 
@@ -2640,9 +2653,18 @@ def generate_packets(stream_data, interface, stop_event):
         return waited
 
     line = None
+    trouble = ""        # why frames did not go out, as last told
+
+    def _send_failed(kind, error):
+        nonlocal trouble
+        why = _why_not_sent(error, interface)
+        if why != trouble:
+            trouble = why
+            logging.warning(f"[{kind}] send failed for '{stream_name}': {error}. {why}")
+            stream_tracker.set_stream_field(interface, stream_id, "last_error", why)
 
     def _send_batch(to_send):
-        nonlocal sent_numbers, line
+        nonlocal sent_numbers, line, trouble
         if _wait_for_receiver() and (stop_event.is_set() or _duration_expired()):
             return
         to_send = _Batch(to_send, stop_event)
@@ -2664,6 +2686,10 @@ def generate_packets(stream_data, interface, stop_event):
                 sent_numbers += to_send.sent
             stream_tracker.update_tx_by_id(interface, stream_id, count=to_send.sent)
             _count_duration_sent(to_send.sent)
+        # The port is back. Of frames of several sizes the large ones still fail.
+        if trouble and to_send.sent and "MTU" not in trouble:
+            trouble = ""
+            stream_tracker.set_stream_field(interface, stream_id, "last_error", "")
 
     # v0.5.428 (streams bug 6, review follow-up): the Generic and UEC
     # loops schedule the next batch one interval after the previous
@@ -2802,7 +2828,7 @@ def generate_packets(stream_data, interface, stop_event):
 
                 _send_batch(to_send)
             except Exception as e:
-                logging.warning(f"[RoCEv2] send failed: {e}")
+                _send_failed("RoCEv2", e)
 
             if _maybe_stop_on_max():
                 return
@@ -2916,7 +2942,7 @@ def generate_packets(stream_data, interface, stop_event):
 
                 _send_batch(to_send)
             except Exception as e:
-                logging.warning(f"[UEC] send failed: {e}")
+                _send_failed("UEC", e)
 
             if _maybe_stop_on_max():
                 return
@@ -2957,7 +2983,7 @@ def generate_packets(stream_data, interface, stop_event):
                 to_send = _clamp_to_duration(to_send)
                 _send_batch(to_send)
             except Exception as e:
-                logging.warning(f"[ARP] send failed: {e}")
+                _send_failed("ARP", e)
 
             if _maybe_stop_on_max():
                 return
@@ -3059,7 +3085,7 @@ def generate_packets(stream_data, interface, stop_event):
             to_send = _clamp_to_duration(to_send)
             _send_batch(to_send)
         except Exception as e:
-            logging.warning(f"[Generic] send failed: {e}")
+            _send_failed("Generic", e)
 
         if _maybe_stop_on_max():
             return
