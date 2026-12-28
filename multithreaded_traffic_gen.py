@@ -2112,7 +2112,7 @@ def _why_not_sent(error, interface):
     if number == errno.EMSGSIZE:
         mtu = pcap.mtu_of(interface)
         return (f"Frames larger than the MTU of {interface}{f' ({mtu})' if mtu else ''} are not sent. "
-                "Choose smaller frames, or a larger MTU for the interface.")
+                "Choose smaller frames, or raise its MTU: right-click the port in the server list.")
     if number in (errno.ENETDOWN, errno.ENODEV, errno.ENXIO):
         return f"Nothing is sent: {interface} is {'down' if number == errno.ENETDOWN else 'not there'}."
     return f"{interface} did not take all frames: {error}"

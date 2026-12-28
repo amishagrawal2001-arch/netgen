@@ -58,15 +58,16 @@ def test_linux_can_not_turn_it_on_or_off():
 from PyQt5.QtWidgets import QMenu
 menus = []
 QMenu.exec_ = lambda menu, *_: menus.append(
-    [[a.text(), a.isEnabled(), a.toolTip()] for a in menu.actions()])
+    [[a.text(), a.isEnabled(), a.toolTip()] for a in menu.actions() if not a.isSeparator()])
 for item in (free, card):
     w.server_tree.scrollToItem(item); pump(.1)
     w._on_server_tree_context_menu(w.server_tree.visualItemRect(item).center())
 say(menus=menus)
 """)
     linux, bound = out["menus"]
-    assert [a[1] for a in linux] == [True, True]
-    assert [a[1] for a in bound] == [False, False]
+    assert [a[0] for a in linux][:2] == ["Online", "Offline"] and linux[2][0].startswith("MTU")
+    assert [a[1] for a in linux] == [True, True, True]
+    assert [a[1] for a in bound] == [False, False, False]
     assert "Unbind it first" in bound[0][2]
 
 

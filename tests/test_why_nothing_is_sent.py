@@ -44,7 +44,7 @@ def test_too_large_for_the_port(port, more):
     row, lines = port([TOO_LONG] * 1000, **more)
     assert row["tx_count"] == 0
     assert row["last_error"] == ("Frames larger than the MTU of ngt0 (1500) are not sent. "
-                                 "Choose smaller frames, or a larger MTU for the interface.")
+                                 "Choose smaller frames, or raise its MTU: right-click the port in the server list.")
     assert len(lines) == 1, "not one line for each batch"
 
 

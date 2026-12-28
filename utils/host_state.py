@@ -58,6 +58,15 @@ def link(name: str) -> Dict[str, Any]:
         return {}
 
 
+def mtu_limits(name: str) -> tuple:
+    """(the smallest, the largest MTU of an interface), 0 when Linux says none"""
+    try:
+        found = json.loads(_ip("-d", "-j", "link", "show", "dev", name).stdout or "[]")[0]
+        return int(found.get("min_mtu") or 0), int(found.get("max_mtu") or 0)
+    except (OSError, ValueError, LookupError, AttributeError, subprocess.SubprocessError):
+        return 0, 0
+
+
 def own_mac(card: str, shown: Optional[Dict[str, Any]] = None) -> str:
     """The address that the card was made with. Linux names it apart only when
     the card has another one now."""

@@ -19,6 +19,7 @@ from PyQt5.QtCore import QItemSelectionModel, QModelIndex, QPointF, QRectF, Qt, 
 
 from utils.qicon_loader import qicon, r_icon
 from utils.server_errors import body_reason, response_reason
+from traffic_client import port_mtu
 from utils.pcap import settings_of
 from utils.stream_hints import duration_of, rate_of
 from utils.stream_ports import rx_of, why_no_loss
@@ -513,13 +514,18 @@ class TrafficGenClientServerSection():
         down_action.triggered.connect(
             lambda: self._set_interface_admin_state(server_addr, iface_name, "down"),
         )
+        mtu_action = QAction(port_mtu.menu_text(self, server_addr, iface_name), menu)
+        mtu_action.setToolTip("The largest packet that this port sends. 9000 for jumbo frames.")
+        mtu_action.triggered.connect(lambda: port_mtu.change(self, server_addr, iface_name))
         if item.text(1) == "DPDK":
-            for action in (up_action, down_action):
+            for action in (up_action, down_action, mtu_action):
                 action.setEnabled(False)
                 action.setToolTip("DPDK has this card. Unbind it first.")
         menu.setToolTipsVisible(True)
         menu.addAction(up_action)
         menu.addAction(down_action)
+        menu.addSeparator()
+        menu.addAction(mtu_action)
         menu.exec_(self.server_tree.viewport().mapToGlobal(pos))
 
     def _update_iface_icon_for_operstate(self, server_addr, iface, operstate):

@@ -33394,6 +33394,47 @@ def interface_admin(iface):
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
+@app.route("/api/interfaces/<iface>/mtu", methods=["POST"])
+@require_role("admin")
+def interface_mtu(iface):
+    """Set the MTU of a port: {"mtu": 9000}. Linux keeps it until the server
+    restarts. Answers with the one that the port has now."""
+    data = request.get_json(silent=True) or {}
+    place = f"/sys/class/net/{iface}"
+    if "/" in iface or not os.path.isdir(place):
+        return jsonify({"ok": False, "code": "NO_PORT", "error": (
+            f"{iface} is no port of this server. A card that DPDK has is not "
+            f"there either: unbind it first.")}), 400
+    try:
+        mtu = int(str(data.get("mtu")).strip())
+    except ValueError:
+        return jsonify({"ok": False, "error": "The MTU has to be a number, such as 9000."}), 400
+    if _management_card_refusal("down", iface):
+        return jsonify({"ok": False, "code": "MANAGEMENT_CARD", "error": (
+            f"{iface} is the management card. With another MTU you could lose "
+            f"the connection to the server.")}), 409
+
+    def has():
+        with open(f"{place}/mtu") as file:
+            return int(file.read())
+    try:
+        before = has()
+        done = subprocess.run(
+            ["ip", "link", "set", "dev", iface, "mtu", str(mtu)],
+            capture_output=True, text=True, timeout=15)
+        now = has()
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return jsonify({"ok": False, "error": f"The MTU of {iface} was not changed: {exc}"}), 500
+    _admin_audit("iface_mtu", iface, rc="ok" if now == mtu else "fail", mtu=mtu, before=before)
+    if now != mtu:
+        least, most = host_state.mtu_limits(iface)
+        why = f"it takes {least} to {most}" if most and not least <= mtu <= most else (
+            done.stderr.strip().removeprefix("Error: ") or "Linux did not take it")
+        return jsonify({"ok": False, "mtu": now, "error": (
+            f"{iface} can't have an MTU of {mtu}: {why}. It stays at {now}.")}), 400
+    return jsonify({"ok": True, "iface": iface, "mtu": now, "before": before})
+
+
 @app.route("/api/system/restart_service", methods=["POST"])
 @require_role("admin")  # v0.5.370 (audit system-endpoints-no-role-
 # gate): pre-fix any authenticated caller (viewer role even) could
