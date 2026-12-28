@@ -33432,6 +33432,7 @@ def interface_mtu(iface):
             done.stderr.strip().removeprefix("Error: ") or "Linux did not take it")
         return jsonify({"ok": False, "mtu": now, "error": (
             f"{iface} can't have an MTU of {mtu}: {why}. It stays at {now}.")}), 400
+    host_state.user_chose_mtu(iface, mtu)
     return jsonify({"ok": True, "iface": iface, "mtu": now, "before": before})
 
 

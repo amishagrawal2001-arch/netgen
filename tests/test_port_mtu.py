@@ -11,7 +11,7 @@ from traffic_client import port_mtu  # noqa: E402
 @pytest.fixture
 def port(monkeypatch, tmp_path):
     """A card that takes 68 to 9978, as Linux shows it"""
-    card = types.SimpleNamespace(mtu=1500, asked=[], management=None)
+    card = types.SimpleNamespace(mtu=1500, asked=[], kept=[], management=None)
     real_open, real_isdir = open, server.os.path.isdir
 
     def fake_open(path, *a, **k):
@@ -33,6 +33,7 @@ def port(monkeypatch, tmp_path):
     monkeypatch.setattr(server.subprocess, "run", run)
     monkeypatch.setattr(server.host_state, "mtu_limits", lambda name: (68, 9978))
     monkeypatch.setattr(server, "_management_card_refusal", lambda action, name: card.management)
+    monkeypatch.setattr(server.host_state, "user_chose_mtu", lambda *what: card.kept.append(what))
     client = server.app.test_client()
     card.set = lambda mtu, name="ens1f0": client.post(f"/api/interfaces/{name}/mtu", json={"mtu": mtu})
     return card
@@ -42,6 +43,7 @@ def test_the_server_sets_it(port):
     answer = port.set(9000)
     assert (answer.status_code, answer.get_json()["mtu"], answer.get_json()["before"]) == (200, 9000, 1500)
     assert port.asked == [["ip", "link", "set", "dev", "ens1f0", "mtu", "9000"]]
+    assert port.kept == [("ens1f0", 9000)]
 
 
 @pytest.mark.parametrize("mtu, name, code, says", [
@@ -50,7 +52,7 @@ def test_the_server_sets_it(port):
     (9000, "ens9", 400, "ens9 is no port of this server")])
 def test_the_server_says_why_not(port, mtu, name, code, says):
     answer = port.set(mtu, name)
-    assert answer.status_code == code and says in answer.get_json()["error"] and port.mtu == 1500
+    assert answer.status_code == code and says in answer.get_json()["error"] and port.mtu == 1500 and not port.kept
 
 
 def test_the_management_card_is_left_alone(port):

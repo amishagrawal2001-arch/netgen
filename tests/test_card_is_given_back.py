@@ -109,6 +109,17 @@ def test_the_card_has_its_own_mac_and_mtu_again(lab):
     assert host_state._read()["cards"] == {}
 
 
+@pytest.mark.parametrize("mtu", (1500, 4000))
+def test_the_mtu_that_the_user_chose_meanwhile_stays(lab, mtu):
+    """Also when it is that of the device: the card had 9000 again."""
+    apply(lab, vlan="0")
+    lab.kernel.set[CARD]["mtu"] = mtu
+    host_state.user_chose_mtu(CARD, mtu)
+    host_state.user_chose_mtu("ens3f0", mtu)        # no device is there
+    remove(lab)
+    assert lab.kernel.set[CARD] == {"address": OWN, "mtu": mtu} and host_state._read()["cards"] == {}
+
+
 def test_the_server_gets_its_addresses_on_the_card_back(lab):
     """The one in the network of the device was taken off for good. And one
     that a DHCP server gave the card is not ours to set."""

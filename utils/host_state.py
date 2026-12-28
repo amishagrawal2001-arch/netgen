@@ -167,6 +167,16 @@ def give_back_card(card: str, others: Iterable[Dict[str, Any]], mtu: Any = None)
     return problems
 
 
+def user_chose_mtu(card: str, mtu: int) -> None:
+    """The card keeps this one, also when its last device leaves."""
+    with _lock:
+        kept = _read()
+        noted = kept.get("cards", {}).get(card)
+        if noted is not None and noted.get("mtu") != mtu:
+            noted["mtu"] = mtu
+            _write(kept)
+
+
 def _mtu_of_vlans(card: str) -> List[int]:
     try:
         shown = _ip("-j", "link", "show", "type", "vlan")
