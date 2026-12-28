@@ -334,3 +334,15 @@ say(runs=status(), ends=status(all_sent=True))
 """)
     assert out["runs"] == ["Running", ""]
     assert out["ends"][0] == "Finishing" and "All packets are sent" in out["ends"][1]
+
+
+def test_no_loss_is_made_up_when_the_other_server_counts_no_more():
+    """It said "≤ 100.00%" and that the receiver was too slow."""
+    out = run(ROWS + """
+gone = dict(loss_not_known="netgen was restarted on the receiving server")
+say(before=loss(5000, 5000), gone=loss(33800, 19200, **gone), tip=S.item(0, 10).toolTip(),
+    end=loss(40000, 19200, "Stopped", 0.0, **gone), new=loss(2000, 2000, run="2"))
+""")
+    assert (out["gone"], out["end"]) == ("—", "—")
+    assert out["tip"] == "The loss is not known: netgen was restarted on the receiving server."
+    assert out["new"] in ("—", "0.00%")

@@ -226,6 +226,7 @@ def test_a_receiver_that_is_gone_is_told_and_not_taken_for_a_loss(there):
     assert until(lambda: row().get("last_error"))
     now = row()
     assert "Its loss is not known: netgen was restarted" in now["last_error"]
+    assert now["loss_not_known"].startswith("netgen was restarted")
     assert now["seq_missing"] is None and now["rx_too_slow"] and now["rx_left_out"] is None
     stop()
     last = row()

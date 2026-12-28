@@ -3453,7 +3453,10 @@ class TrafficGenClientStatisticsSection():
             # Kept by stream, so the last value stays when a stream has ended.
             loss_pct = None
             loss_sure, loss_low, loss_tip = True, None, ""
-            if flow_tracking and stream_id:
+            if flow_tracking and stream.get("loss_not_known"):
+                # The other server counts it no more, or does not say it now.
+                loss_tip = f"The loss is not known: {stream['loss_not_known']}."
+            elif flow_tracking and stream_id:
                 if getattr(self, "_latched_loss_pct", None) is None:
                     self._latched_loss_pct = {}
                 loss = self._latched_loss_pct.setdefault(stream_id, StreamLoss())

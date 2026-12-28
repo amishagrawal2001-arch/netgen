@@ -903,6 +903,7 @@ def _notes_of(row):
     far = _far_of(row)
     if far and far.trouble:
         troubles.append(f"Its loss is not known: {far.trouble}.")
+        notes["loss_not_known"] = far.trouble
     if far and far.last.get("trouble"):
         troubles.append(f"The receiver on {far.name}: {far.last['trouble']}")
     if any(troubles):
