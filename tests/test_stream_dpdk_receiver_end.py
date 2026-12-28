@@ -245,7 +245,11 @@ def test_a_stream_that_is_started_again_has_no_old_receiver_count(lab):
     lab.stop("a")
     row = {**lab.stream("a"), "rx_engine": "scapy"}
     lab.ask("/api/traffic/start", {"streams": {"ngt0": [row]}})
-    server._save_stream_counts()
+
+    def counted():      # it is sent after the answer
+        server._save_stream_counts()
+        return lab.shown("a")[0]
+    lab.wait(counted)
     assert lab.shown("a") == (1500, 0, "scapy", "Running")
 
 

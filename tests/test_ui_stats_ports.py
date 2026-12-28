@@ -288,3 +288,20 @@ write_session()
     assert out["both"] == ["2,000", "1,900", "100", "100"] and out["clear"] == ""
     assert out["slow"] == ["2,000", "1,900", DASH, DASH]
     assert all("refreshes its counters only every few seconds" in why for why in out["why_slow"])
+
+
+def test_the_filter_puts_two_ports_side_by_side():
+    out = client("""
+tick(0); look()
+def ports(): return [S.horizontalHeaderItem(c).text() for c in range(S.columnCount()) if not S.isColumnHidden(c)]
+say(all=len(ports())); F = w.port_filter_edit
+F.setText("ENS2"); say(two=ports()); look(); say(stays=ports())
+import csv, io
+def exported():
+    out = io.StringIO(); w._dump_table_to_csv(csv.writer(out), "Interface Statistics", S)
+    return [len(row) for row in list(csv.reader(io.StringIO(out.getvalue())))[1:]]
+say(csv=exported()); F.setText("tg 1 - ens1"); say(one=ports()); F.setText("none"); say(none=ports()); F.clear(); say(again=len(ports()))
+""")
+    assert out["all"] == out["again"] == 6
+    assert out["two"] == out["stays"] == ["TG 0 - ens2f0np0", "TG 1 - ens2f0np0"]
+    assert set(out["csv"]) == {3} and out["one"] == ["TG 1 - ens1f0np0"] and out["none"] == []

@@ -1,6 +1,7 @@
 """Start, Stop and Restart on the server, for streams that were added on
 several ports at once, moved to another port, or received nowhere."""
 import subprocess
+import time
 import types
 
 import pytest
@@ -49,6 +50,42 @@ def test_more_than_ten_streams_send(api, lab):     # noqa: F811
     status, said = api("start", {"streams": {"ngt0": [stream(n) for n in names]}})
     assert status == 200 and len(said["started_streams"]) == 12
     lab.wait(lambda: len(api.sending) == 12)
+
+
+def test_all_receivers_are_ready_before_anything_is_sent(api, lab, monkeypatch):     # noqa: F811
+    """What starts on an NVIDIA card takes some packets from the others there:
+    the streams of one click lost some because of each other."""
+    ready = []
+
+    def receiver(data, *_):
+        ready.append((data["stream_id"], len(api.sending)))
+        time.sleep(0.15)
+        return {"requested": True, "actual": "dpdk", "reason": None, "pid": 1}
+    monkeypatch.setattr(server, "_start_receiver", receiver)
+    status, said = api("start", {"streams": {"ngt0": [stream(n) for n in "abc"], "ngt5": [stream("d")]}})
+    assert status == 200 and len(said["started_streams"]) == 4
+    assert ready == [("a", 0), ("b", 0), ("c", 0), ("d", 0)]
+    lab.wait(lambda: len(api.sending) == 4)
+
+
+def test_streams_wait_for_the_other_servers(api, lab, monkeypatch):     # noqa: F811
+    monkeypatch.setattr(server, "HOLD_AT_MOST_S", 1.5)
+    assert api("start", {"hold": "one", "streams": {"ngt0": [stream("a"), stream("b")]}})[0] == 200
+    assert api("start", {"hold": "two", "streams": {"ngt0": [stream("c")]}})[0] == 200
+    time.sleep(0.4)
+    assert api.sending == [] and len(running()) == 3
+    # Stop ends one that waits, and nothing is sent.
+    assert [s["stream_id"] for s in api("stop", {"streams": [
+        {"interface": "ngt0", "stream_id": "b"}]})[1]["stopped"]] == ["b"]
+    sent_after_stop = len(api.sending)
+    assert api("go", {"hold": "one"})[0] == 200
+    lab.wait(lambda: ("a", "ngt0") in api.sending)
+    assert ("c", "ngt0") not in api.sending and sent_after_stop <= 1
+    for body in ({"hold": "one"}, {}, None, ["one"]):       # only once
+        assert api("go", body)[0] == 404
+    # Nobody says go to the second one: the client has gone.
+    lab.wait(lambda: ("c", "ngt0") in api.sending)
+    assert api("go", {"hold": "two"})[0] == 404 and server._held_starts == {}
 
 
 def test_the_answer_says_what_could_not_start(api, monkeypatch):

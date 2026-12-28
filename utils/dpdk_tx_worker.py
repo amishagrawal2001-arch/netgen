@@ -953,6 +953,9 @@ def run_stream(
 
         try:
             _read_until_it_has_ended(1.0)       # when it ended by itself
+            # Its output is closed a moment before it has ended. A killed one
+            # counted as finished, and its run directory stayed.
+            proc.wait(timeout=1.0)
         except Exception as e:
             LOG.debug("[dpdk] last output of stream_id=%s: %s", stream_id, e)
 

@@ -2841,8 +2841,6 @@ def stream_stats():
         # Without a status in the request, that does not depend on whether
         # another stream runs: its row went away, and came back later.
         if status_filter == "Running" and (not asked or not streams):
-            import time
-            from datetime import datetime, timezone
             # v0.5.382 (audit stats-W6): pre-fix, `get_all_streams(
             # status="Stopped")` was called TWICE per empty-Running
             # response — once at :1207 and once inside the loop at
@@ -2938,6 +2936,8 @@ def stream_stats():
                 or protocol_selection.get("dpdk_enable")
                 or str(stream_data.get("engine") or "").strip().lower() == "dpdk"
             )
+            from utils.vlan_helpers import resolve_tx_vlan_id
+            vlan = resolve_tx_vlan_id(stream_data)
             dpdk_tx_cores, one_flow = 1, False
             if dpdk_enable:
                 from utils.dpdk_tx_worker import _resolve_count_flags, resolve_actual_tx_cores
@@ -3057,6 +3057,7 @@ def stream_stats():
                 "dpdk_enable": dpdk_enable,
                 "dpdk_tx_cores": dpdk_tx_cores,
                 "one_flow": one_flow,
+                "vlan": vlan,
                 # One-way latency timestamping flag — see ts_enabled above.
                 "enable_timestamps": ts_enabled,
                 # Add internal fields for debugging
@@ -3071,8 +3072,8 @@ def stream_stats():
         # /api/admin/dpdk/rx/start for a stream_id, the kernel-netdev
         # rx_count is unreliable at high pps (250M cumulative drops
         # was the srv06 bite). Prefer the worker's matched_pkts.
+        from utils.dpdk_rx_manager import registry as _rx_registry
         try:
-            from utils.dpdk_rx_manager import registry as _rx_registry
             _rxreg = _rx_registry()
             counted_by = {s.get("stream_id"): s.get("rx_engine") for s in streams}
             for s in active_streams:
@@ -3116,7 +3117,6 @@ def stream_stats():
         # missing, whatever the age of the two counts. Not when a DPDK receiver
         # counts: the kernel can miss packets that this one gets.
         try:
-            from utils.dpdk_rx_manager import registry as _rx_registry
             _tracked = {(s["interface"], s["stream_id"]): s
                         for s in stream_tracker.get_stream_stats()}
             for s in active_streams:
@@ -3224,13 +3224,14 @@ def stream_stats():
                         f"{rx_iface} is at {rx_rate:.0f} pps — "
                         f"wire is dropping ~"
                         f"{(1 - rx_rate / tx_rate) * 100:.0f}% "
-                        f"of frames. Likely causes: "
-                        f"(1) switch storm-control / pps cap "
-                        f"(common at line-rate); "
-                        f"(2) source MAC is synthetic — see "
-                        f"'Use port MAC' in the dialog; "
-                        f"(3) destination MAC doesn't match "
-                        f"the RX iface — also use that button."
+                        f"of frames. Likely causes: " + " ".join(
+                            f"({n}) {cause}" for n, cause in enumerate([
+                                *([f"the switch ports do not carry VLAN {s['vlan']} "
+                                   f"of the stream;"] if s.get("vlan") else []),
+                                "switch storm-control / pps cap (common at line-rate);",
+                                "source MAC is synthetic — see 'Use port MAC' in the dialog;",
+                                "destination MAC doesn't match the RX iface — also use that button.",
+                            ], 1))
                     ),
                 }
         except Exception as _wde:
@@ -3239,8 +3240,9 @@ def stream_stats():
         return jsonify({"active_streams": active_streams}), 200
     except Exception as e:
         logging.error(f"[STATS] Error getting stream statistics: {e}")
-        # Fallback to stream_tracker
-        stats = stream_tracker.get_stream_stats()
+        # Fallback to stream_tracker. What it has runs, and that is said too:
+        # the console counted no stream without it.
+        stats = [dict(row, status="Running") for row in stream_tracker.get_stream_stats()]
         return jsonify({"active_streams": stats}), 200
 
 
@@ -3557,7 +3559,8 @@ def restart_stream():
 
 
 
-def launch_single_stream(stream_data, interface):
+def launch_single_stream(stream_data, interface, gate=None):
+    """``gate``: an Event. Nothing is sent before it is set."""
     # v0.4.2 fix: top-level "name" key isn't always present — clients
     # sometimes store the name only inside protocol_selection (the
     # operator-reported case from svl-d-ai-srv04 where the stats table
@@ -3633,7 +3636,7 @@ def launch_single_stream(stream_data, interface):
                     "stream_id": stream_id}
         return _launch_single_stream_body(
             stream_data, interface, stream_id, stream_name,
-            _launch_key,
+            _launch_key, gate,
         )
     finally:
         far = _far_receivers.pop(stream_id, None)
@@ -3957,8 +3960,15 @@ def _rows_of(interface, stream_id):
     return [row for row in rows if row]
 
 
+def _send_after(gate, stream_data, interface, stop_event):
+    """The thread of a stream that is started together with others"""
+    while not (gate.wait(0.1) or stop_event.is_set()):
+        pass
+    generate_packets(stream_data, interface, stop_event)
+
+
 def _launch_single_stream_body(stream_data, interface, stream_id,
-                               stream_name, _launch_key):
+                               stream_name, _launch_key, gate=None):
     """v0.5.396 (audit streams M2): body split from
     launch_single_stream so the outer function can hold the
     reservation across the whole spawn + tracker-add cycle."""
@@ -4000,7 +4010,9 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
         far.follow(stream_tracker, interface, stop_event)
     # After the row is there: the thread uses it, and a short stream has ended
     # at once. Track the Future so we can wait for thread completion.
-    future = executor.submit(generate_packets, stream_data, interface, stop_event)
+    future = (executor.submit(generate_packets, stream_data, interface, stop_event)
+              if gate is None else
+              executor.submit(_send_after, gate, stream_data, interface, stop_event))
     stream_tracker.set_stream_field(interface, stream_id, "future", future)
 
     try:
@@ -4020,9 +4032,56 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
             "error": str(e)
         }
 
+# A DPDK program that starts on an NVIDIA card takes the packets of up to 30 ms
+# from all others there: the card's rules change. Streams that are started with
+# one click lost some because of each other. So all of them get their receivers
+# first, and then they send together: {the "hold" of a client: its gate}.
+_held_starts = {}
+HOLD_AT_MOST_S = 60.0       # when the client never says go
+
+
+def _hold(name, gate):
+    """Until /api/traffic/go"""
+    def let_go():
+        if _held_starts.pop(name, None):
+            logging.warning("[START] nobody said go, the streams are sent now")
+        gate.set()
+    _held_starts[name] = gate
+    timer = threading.Timer(HOLD_AT_MOST_S, let_go)
+    timer.daemon = True
+    timer.start()
+
+
+@app.route("/api/traffic/go", methods=["POST"])
+@require_role("operator")
+def go_traffic():
+    """For a client that starts streams on several servers at once: the
+    receivers of the one are on the other. Each server was asked to start with
+    the same "hold", and has all of them ready now."""
+    body = request.get_json(silent=True)
+    gate = _held_starts.pop(str((body if isinstance(body, dict) else {}).get("hold")), None)
+    if gate is None:
+        return jsonify({"error": "No streams wait here"}), 404
+    gate.set()
+    return jsonify({"message": "The streams are sent now."})
+
+
 @app.route("/api/traffic/start", methods=["POST"])
 @require_role("operator")
 def start_traffic():
+    gate = Event()
+    try:
+        return _start_traffic(gate)
+    finally:
+        data = request.get_json(silent=True)
+        name = data.get("hold") if isinstance(data, dict) else None
+        if isinstance(name, str) and name:
+            _hold(name, gate)
+        else:
+            gate.set()
+
+
+def _start_traffic(gate):
     data = request.get_json()
     if not data:
         return jsonify({"error": "Invalid JSON payload"}), 400
@@ -4211,7 +4270,7 @@ def start_traffic():
             _latency_scapy_gap = _ts_requested and actual_engine == "scapy"
 
             try:
-                result = launch_single_stream(stream_data, interface_name)
+                result = launch_single_stream(stream_data, interface_name, gate)
                 # Annotate the start response with the engine decision so
                 # the GUI can render a "DPDK requested but using Scapy"
                 # toast / column tooltip without polling extra endpoints.
@@ -5689,7 +5748,6 @@ def start_device():
                         protocols = device_data.get("protocols", [])
                         logging.info(f"[DEVICE START] Protocols from database: {protocols}")
                     if isinstance(protocols, str):
-                        import json
                         try:
                             protocols = json.loads(protocols) if protocols else []
                         except Exception:
@@ -5742,7 +5800,6 @@ def start_device():
                                 logging.info(f"[DEVICE START] Container {container_name} exists but not running, starting it...")
                                 try_docker(container.start)
                                 # Wait for container to be ready
-                                import time
                                 time.sleep(5)
                             else:
                                 logging.info(f"[DEVICE START] Container {container_name} is already running, reconfiguring protocols with updated configs")
@@ -5788,7 +5845,6 @@ def start_device():
                             # Always configure protocols with latest configs from payload (or database)
                             # This ensures that after device edit, protocols are updated even if container was already running
                             # Get protocol configs from payload first (if provided), otherwise from database
-                            import json
                             
                             # BGP config: prefer payload, fallback to database
                             # Check if bgp_config is in payload (even if empty dict, we should check explicitly)
@@ -5941,7 +5997,6 @@ def start_device():
                             }
                             
                             # Get protocol configs from payload first (if provided), otherwise from database
-                            import json
                             
                             # BGP config: prefer payload, fallback to database
                             bgp_config = data.get("bgp_config")
@@ -5990,7 +6045,6 @@ def start_device():
                                 # Wait for container to be ready
                                 # Note: Individual protocol configuration functions also have retry logic
                                 # This initial wait helps, but the protocol functions will retry if needed
-                                import time
                                 time.sleep(3)  # Reduced from 5 to 3 since protocol functions have retry logic
                                 
                                 try:
@@ -8432,7 +8486,6 @@ def apply_device():
                     # CRITICAL: Clean up duplicate IPv4 subnet routes on interfaces that are DOWN/LOWERLAYERDOWN
                     # This prevents routing issues when multiple interfaces have the same subnet but one is down
                     try:
-                        import ipaddress
                         ipv4_network = ipaddress.IPv4Network(f"{ipv4}/{ipv4_mask}", strict=False)
                         subnet = str(ipv4_network)
                         
@@ -8453,7 +8506,6 @@ def apply_device():
                                     continue  # Skip our own interface
                                 
                                 # Extract interface name from route
-                                import re
                                 dev_match = re.search(r'dev\s+(\S+)', route_line)
                                 if dev_match:
                                     other_iface = dev_match.group(1)
@@ -8598,7 +8650,6 @@ def apply_device():
                     # CRITICAL: Clean up duplicate IPv6 subnet routes on interfaces that are DOWN/LOWERLAYERDOWN
                     # This prevents routing issues when multiple interfaces have the same subnet but one is down
                     try:
-                        import ipaddress
                         ipv6_network = ipaddress.IPv6Network(f"{ipv6}/{ipv6_mask}", strict=False)
                         subnet = str(ipv6_network)
                         
@@ -8619,7 +8670,6 @@ def apply_device():
                                     continue  # Skip our own interface
                                 
                                 # Extract interface name from route
-                                import re
                                 dev_match = re.search(r'dev\s+(\S+)', route_line)
                                 if dev_match:
                                     other_iface = dev_match.group(1)
@@ -8685,7 +8735,6 @@ def apply_device():
                                     capture_output=True, text=True, timeout=5
                                 )
                                 logging.info(f"[DEVICE APPLY] Deleted zebra-managed/failed ARP entry for gateway {ipv4_gateway}")
-                                import time
                                 time.sleep(0.2)  # Brief delay after deletion
                         
                         # Try to resolve gateway MAC address via ARP
@@ -8701,7 +8750,6 @@ def apply_device():
                         )
                         if neigh_check2.returncode == 0 and neigh_check2.stdout:
                             # Extract MAC address from ARP entry
-                            import re
                             mac_match = re.search(r'lladdr\s+([0-9a-fA-F:]{17})', neigh_check2.stdout)
                             if mac_match:
                                 gateway_mac = mac_match.group(1)
@@ -8753,7 +8801,6 @@ def apply_device():
                                     capture_output=True, text=True, timeout=5
                                 )
                                 logging.info(f"[DEVICE APPLY] Deleted zebra-managed/failed IPv6 neighbor entry for gateway {ipv6_gateway}")
-                                import time
                                 time.sleep(0.2)  # Brief delay after deletion
                         
                         # Try to resolve IPv6 gateway MAC address via neighbor discovery
@@ -8769,7 +8816,6 @@ def apply_device():
                         )
                         if neigh_check2.returncode == 0 and neigh_check2.stdout:
                             # Extract MAC address from neighbor entry
-                            import re
                             mac_match = re.search(r'lladdr\s+([0-9a-fA-F:]{17})', neigh_check2.stdout)
                             if mac_match:
                                 gateway_mac = mac_match.group(1)
@@ -8799,8 +8845,8 @@ def apply_device():
         frr_manager = None
         container_error = former_error = ""
         if needs_frr_container:
+            from utils.docker_outage import docker_reason, try_docker
             try:
-                from utils.docker_outage import docker_reason, try_docker
                 from utils.frr_docker import FRRDockerManager, remove_former_container
                 frr_manager = try_docker(FRRDockerManager)
                 # v0.5.428: by the mode of this request. The row still has the
@@ -9140,11 +9186,9 @@ def apply_device():
         # NOTE: VXLAN must be configured BEFORE this point so zebra knows about the interface
         # Database is now updated above, so BGP EVPN can read VXLAN config
         if container_exists and container:
-            import threading
             def _configure_protocols_background():
                 try:
                     # Small delay to ensure database is updated with VXLAN config
-                    import time
                     # CRITICAL: Wait longer if VXLAN is enabled to ensure bridge SVI is fully configured
                     # and recognized by FRR's EVPN daemon before BGP EVPN enables advertise-all-vni
                     if vxlan_enabled:
@@ -9198,7 +9242,6 @@ def apply_device():
                     # This is critical for VXLAN connectivity - wait for EVPN routes to propagate
                     if vxlan_enabled and vxlan_config and bgp_config:
                         try:
-                            import time
                             logging.info(f"[DEVICE APPLY] Waiting 10 seconds for EVPN routes to propagate before configuring ARP/FDB")
                             time.sleep(10)  # Wait for EVPN routes to be exchanged
                             
@@ -9386,7 +9429,6 @@ def apply_device():
                         existing_device = device_db.get_device(device_id)
                         existing_ospf_config = existing_device.get("ospf_config", {}) if existing_device else {}
                         if isinstance(existing_ospf_config, str):
-                            import json
                             try:
                                 existing_ospf_config = json.loads(existing_ospf_config)
                             except Exception:
@@ -20502,8 +20544,8 @@ def dpdk_status():
         vfio_loaded = False
         
         # Check for DPDK libraries
+        from utils.dpdk_tx_worker import pkg_config_env
         try:
-            from utils.dpdk_tx_worker import pkg_config_env
             result = subprocess.run(
                 ["pkg-config", "--exists", "libdpdk"],
                 capture_output=True,
@@ -23890,7 +23932,6 @@ def dpdk_load_modules():
                     timeout=5
                 )
                 if result.returncode == 0:
-                    import re
                     module_pattern = module.replace("-", "_")
                     if re.search(rf'^{module_pattern}\s', result.stdout, re.MULTILINE | re.IGNORECASE):
                         loaded_modules.append(module)
@@ -30014,8 +30055,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     async function watchCounters(name, td, row) {
       let prev = null;
       const put = (cls, text) => setText(td.querySelector('.' + cls), text);
+      let secs = 0;
       const perSecond = (d, key) => {
-        const secs = prev ? (d.ts_ns - prev.ts_ns) / 1e9 : 0;
         return secs > 0 && d[key] != null && prev[key] != null && d[key] >= prev[key] ? (d[key] - prev[key]) / secs : null;
       };
       const flow = (packets, bytes) => packets == null ? '…' : `${num(packets)} packets/s${bytes == null ? '' : `, ${rate(bytes * 8)}`}`;
@@ -30028,7 +30069,11 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
           for (const [cls, key] of [['c-rxpkt', 'rx_packets'], ['c-txpkt', 'tx_packets'], ['c-rxerr', 'rx_errors'], ['c-txdrop', 'tx_dropped'], ['c-rxdrop', 'rx_dropped']]) {
             put(cls, d[key] == null ? 'not known' : num(d[key]));
           }
-          if (prev) {
+          secs = prev ? (d.ts_ns - prev.ts_ns) / 1e9 : 0;
+          const every = d.refresh_seconds || 0;   // some cards have new counts only every 5 seconds
+          const waits = prev && every && d.rx_packets === prev.rx_packets && d.tx_packets === prev.tx_packets && secs < 2.4 * every;
+          if (every) secs = Math.max(1, Math.round(secs / every)) * every;
+          if (prev && !waits) {
             put('c-rxpps', flow(perSecond(d, 'rx_packets'), perSecond(d, 'rx_bytes')));
             put('c-txpps', flow(perSecond(d, 'tx_packets'), perSecond(d, 'tx_bytes')));
             const drops = perSecond(d, 'rx_dropped');
@@ -30036,7 +30081,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
             setText(el, drops == null ? '…' : `${num(drops)} packets/s`);
             el.className = `value c-rxdroppps${drops ? ' t-bad' : ''}`;
           }
-          prev = d;
+          if (!waits) prev = d;
         } catch (e) {
           if (e instanceof SignInNeeded) return;
           put('c-warn', `Could not read the counters. ${problem(e)}`);
@@ -31453,6 +31498,15 @@ def admin_iface_counters(iface):
     except Exception as _e:
         logger.exception("[admin] counters read failed")
         return jsonify({"error": f"counter read failed: {_e}"}), 500
+    # Linux does not see what DPDK sends and receives on such a card: it said
+    # 0 packets/s at 291 Gbit/s. The card counts all of it.
+    card = _mellanox_phy_counters(iface) if snap.get("source") == "kernel" else None
+    for name in ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes"):
+        if card and card.get(name + "_phy", 0) > (snap.get(name) or 0):
+            snap[name] = card[name + "_phy"]
+            snap["refresh_seconds"] = card.get("refresh_seconds", 0)
+            # They may be up to half a second old, and a rate needs their time.
+            snap["ts_ns"] = int(_PHY_CTRS_CACHE[iface][0] * 1e9)
     return jsonify(snap)
 
 
@@ -37192,7 +37246,6 @@ If off-topic, ask for clarification."""
             if not llm_client and not use_cloud_only:
                 try:
                     from utils.ai.local_ai_engine import LocalLLMClient
-                    import json
                     
                     settings_file = os.path.expanduser("~/.ostg_ai_settings.json")
                     user_model = None

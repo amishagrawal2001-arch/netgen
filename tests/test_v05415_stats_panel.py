@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import re
 import sys
+import pytest
 from pathlib import Path
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -79,6 +80,17 @@ def test_dd3_chart_add_sample_uses_monotonic():
     body = src[_idx:_end]
     assert "ts = _time.monotonic()" in body
     assert "ts = _time.time()" not in body
+
+
+def test_the_legend_names_the_server_when_there_are_several():
+    """Two servers often have ports of the same name: both lines had one name."""
+    pytest.importorskip("PyQt5")
+    from traffic_client.statistics_section import ThroughputChart
+    names = ThroughputChart.legend_names
+    both = ["TG 0 - ens5f0np0", "TG 1 - ens5f0np0"]
+    assert names(both) == {port: port for port in both}
+    assert names(["TG 0 - ens1", "TG 0 - ens2"]) == {"TG 0 - ens1": "ens1", "TG 0 - ens2": "ens2"}
+    assert names(["ens1"]) == {"ens1": "ens1"} and names([]) == {}
 
 
 # ─── DD4: resize runs once per structural change ───

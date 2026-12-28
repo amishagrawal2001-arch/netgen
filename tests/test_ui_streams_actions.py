@@ -46,6 +46,43 @@ w.start_all_streams(); pump(.3); say(filtered=sent("start"))
     assert out["filtered"] == [[0, ["a2"]], [1, ["b2"]]]
 
 
+@pytest.mark.parametrize("click", ("T.selectAll(); w.start_stream()", "w.start_all_streams()"))
+def test_the_servers_send_together(click):
+    """The receivers of the one are on the other, and what starts there takes
+    packets from the streams that run already."""
+    out = run("""
+order = []
+for n, s in enumerate(SERVERS):
+    def ask(request, n=n):
+        order.append((n, request.body.get("hold")))
+        return started(request)
+    s.answers["/api/traffic/start"] = ask
+    s.answers["/api/traffic/go"] = lambda request, n=n: (order.append((n, "go " + request.body["hold"])), {})[1]
+""" + click + """
+pump(.5); say(order=order, boxes=[b[2] for b in BOXES]); order.clear()
+w.stop_all_streams(); pump(.4); T.clearSelection(); T.selectRow(row("a1")); w.start_stream(); pump(.4); say(alone=order)
+""")
+    (first, hold), (second, same), *gone = out["order"]
+    assert [first, second] == [0, 1] and hold == same and len(hold) == 32
+    assert gone == [[0, "go " + hold], [1, "go " + hold]] and out["boxes"] == []
+    assert out["alone"] == [[0, None]]
+
+
+def test_the_client_waits_as_long_as_the_receivers_may_take():
+    """After ten seconds it said that the streams could not be started. All of
+    them ran: each receiver takes two seconds."""
+    from traffic_client.stream_logic import _Together
+    asked = []
+
+    class Client:
+        def _post_traffic_async(self, url, action, payload, timeout):
+            asked.append((action, payload, timeout))
+    _Together(Client(), ["one"]).start("one", {"streams": {"p": [{"stream_id": n} for n in range(6)]}})
+    (action, payload, (connect, answer)), = asked
+    assert action == "start" and "hold" not in payload
+    assert connect == 10 and answer >= 6 * 10       # READY_WITHIN_S of utils/dpdk_rx_worker.py
+
+
 def test_start_all_names_the_server_that_is_away():
     out = run("""
 w.server_interfaces[1]["online"] = False
