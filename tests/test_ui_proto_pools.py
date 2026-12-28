@@ -364,3 +364,24 @@ say(own=attach("isis"))
     assert out["none"] == ["No route pools have been defined."]
     assert out["broken"] == ["The route pools could not be fetched from the server: database is locked."]
     assert out["own"] == [[["p1", "10.9.0.0/24"]]]
+
+
+@pytest.mark.parametrize("window, opens, title", [
+    ("widgets.add_bgp_route_dialog.ManageRoutePoolsDialog", "prompt_manage_route_pools", "Manage BGP Route Pools"),
+    ("utils.devices_tab_dhcp.ManageDHCPPoolsDialog", "dhcp_handler.manage_dhcp_pools", "Manage DHCP Pools")])
+def test_a_pools_window_says_of_which_server_they_are(window, opens, title):
+    """With two servers selected it is about the first one, and did not say so."""
+    module, name = window.rsplit(".", 1)
+    out = run_client(f"""
+from PyQt5.QtCore import QTimer
+from {module} import {name}
+def look():
+    p = [x for x in app.topLevelWidgets() if isinstance(x, {name})][0]
+    say(title=p.windowTitle(), url=p.server_url)
+    p.reject()
+QTimer.singleShot(300, look)
+w.devices_tab.{opens}()
+say(first=w.devices_tab.get_server_url(silent=True))
+""")
+    assert out["url"] == out["first"]
+    assert out["title"].startswith(title + " – TG 0 · ")

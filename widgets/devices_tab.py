@@ -9968,6 +9968,9 @@ class DevicesTab(QWidget):
         
         # Open dialog with server URL
         dialog = ManageRoutePoolsDialog(self, existing_pools=existing_pools, server_url=server_url)
+        # With several servers selected it is the first one: say which.
+        from widgets.l2_emulation_tab import server_name
+        dialog.setWindowTitle(f"{dialog.windowTitle()} – {server_name(self.main_window, server_url)}")
         if dialog.exec_() != dialog.Accepted:
             return
         

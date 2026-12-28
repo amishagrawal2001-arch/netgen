@@ -1828,6 +1828,9 @@ class DHCPHandler:
             return
 
         dialog = ManageDHCPPoolsDialog(self.parent, server_url)
+        # With several servers selected it is the first one: say which.
+        from widgets.l2_emulation_tab import server_name
+        dialog.setWindowTitle(f"{dialog.windowTitle()} – {server_name(self.parent.main_window, server_url)}")
         dialog.exec_()
 
     def restart_dhcp_service(self):
