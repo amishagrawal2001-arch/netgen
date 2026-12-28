@@ -209,6 +209,17 @@ def test_an_installer_that_is_gone(lab, left):  # noqa: F811
         "restarted. Its last step was: Building the DPDK sender. To try again, click Install.")
 
 
+def test_an_installer_that_was_stopped(lab):  # noqa: F811
+    """Its exit code says so. The log then holds only errors of no weight."""
+    (lab.root / LOG).write_text("E: Unable to locate package something-optional\n")
+    (lab.root / EXIT).write_text("143\n")
+    got = _follow(lab, lambda n, cmd: None)
+    assert got.ok == [False]
+    assert got.worker.failure_reason == (
+        "The install on lab-1 was stopped on the server before it was done (signal 15). "
+        "To try again, click Install.")
+
+
 @pytest.mark.parametrize("hidden", [False, True])
 def test_a_quiet_installer_is_not_taken_for_a_dead_one(lab, hidden):  # noqa: F811
     """Compiling DPDK writes nothing for minutes. And some servers show a

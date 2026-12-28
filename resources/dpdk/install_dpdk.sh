@@ -928,23 +928,32 @@ step_clone_dpdk() {
     # v0.5.371 (audit install-dpdk-must-not-fail): several places and ways, as
     # a site can be blocked or slow. Small downloads first; the last one works
     # with web servers that only offer the whole history.
-    # git must not ask for a password, and must give up on a dead connection.
-    export GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60
-    local _clone_ok=0 _clone_rc _try
+    # git must not ask for a password. The first tries also give up on a
+    # download that crawls (under 200 kB/s for 30 s): dpdk.org needed ten
+    # minutes where github.com needed seconds. If both are slow, it is the
+    # network: then only a dead connection ends a try.
+    export GIT_TERMINAL_PROMPT=0
+    local _clone_ok=0 _clone_rc _try _limit
+    local _shallow="git clone --depth 1 --branch v$DPDK_VERSION"
     local _clone_attempts=(
-        "git clone --depth 1 --branch v$DPDK_VERSION https://dpdk.org/git/$DPDK_REPO $dpdk_name"
-        "git clone --depth 1 --branch v$DPDK_VERSION https://github.com/DPDK/$DPDK_REPO.git $dpdk_name"
-        "git clone https://dpdk.org/git/$DPDK_REPO $dpdk_name"
+        "200000:30 $_shallow https://dpdk.org/git/$DPDK_REPO $dpdk_name"
+        "200000:30 $_shallow https://github.com/DPDK/$DPDK_REPO.git $dpdk_name"
+        "1000:60 $_shallow https://dpdk.org/git/$DPDK_REPO $dpdk_name"
+        "1000:60 $_shallow https://github.com/DPDK/$DPDK_REPO.git $dpdk_name"
+        "1000:60 git clone https://dpdk.org/git/$DPDK_REPO $dpdk_name"
     )
     for _try in "${_clone_attempts[@]}"; do
+        _limit="${_try%% *}"
+        _try="${_try#* }"
         log_info "clone: $_try"
         _clone_rc=0
-        $_try </dev/null || _clone_rc=$?
+        GIT_HTTP_LOW_SPEED_LIMIT="${_limit%:*}" GIT_HTTP_LOW_SPEED_TIME="${_limit#*:}" \
+            $_try </dev/null || _clone_rc=$?
         if [[ $_clone_rc -eq 0 && -d "$dpdk_name/.git" ]]; then
             _clone_ok=1
             break
         fi
-        log_info "This download did not work (code $_clone_rc). Trying another way..."
+        log_info "This download failed or was too slow (code $_clone_rc). Trying another way..."
         rm -rf "$dpdk_name" 2>/dev/null || true
         sleep 5
     done

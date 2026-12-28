@@ -1280,6 +1280,11 @@ class SshInstallWorker(QThread):
                 why = re.sub(r" (?=The version before\b)", "\n\n",
                              self.results.server_reason, count=1)
                 self.failure_reason = f"netgen was not installed on {self.host}.\n\n{why}"
+            elif 128 < rc < 160:
+                # Killed. The errors in the log are then not the reason.
+                self.failure_reason = (
+                    f"The install on {self.host} was stopped on the server before "
+                    f"it was done (signal {rc - 128}). To try again, click Install.")
             self.status.emit(f"Install failed (rc={rc})")
             self.finished_ok.emit(False)
 

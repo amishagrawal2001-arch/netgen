@@ -123,6 +123,9 @@ case "$1" in
   clone)
     for a; do url="$prev"; prev="$a"; done
     if grep -q "$url" "$STATE/git_fails" 2>/dev/null; then echo "fatal: unable to access $url"; exit 128; fi
+    # A site that gives 48 kB/s: git ends it only when it was told to.
+    if [ "$GIT_HTTP_LOW_SPEED_LIMIT" -gt 48000 ] && [ "$GIT_HTTP_LOW_SPEED_TIME" -gt 0 ] && grep -q "$url" "$STATE/git_slow" 2>/dev/null; then
+      echo "error: RPC failed; curl 28 Operation too slow."; exit 128; fi
     mkdir -p "$prev/.git" "$prev/lib"; echo "project()" > "$prev/meson.build";;
 esac
 exit 0'''),
@@ -598,6 +601,24 @@ def test_another_download_site_is_used(server):
     run = server.run("--auto")
     assert_ready(server, run)
     assert "github.com/DPDK/dpdk.git" in run.called("git clone")[-1]
+
+
+def test_a_crawling_download_goes_to_the_other_site(server):
+    """dpdk.org sent 48 kB/s: ten minutes, where github.com took seven seconds."""
+    server.set("git_slow", "https://dpdk.org/git/dpdk\n")
+    run = server.run("--auto")
+    assert_ready(server, run)
+    assert ["dpdk.org" in c for c in run.called("git clone")] == [True, False]
+    assert "too slow" in run.out
+
+
+def test_a_slow_network_still_gets_there(server):
+    """With both sites slow it is the network. The next try is patient."""
+    server.set("git_slow", "https://dpdk.org/git/dpdk\nhttps://github.com/DPDK/dpdk.git\n")
+    run = server.run("--auto")
+    assert_ready(server, run)
+    clones = run.called("git clone")
+    assert len(clones) == 3 and clones[2] == clones[0] and "--depth 1" in clones[2]
 
 
 UBUNTU_26 = 'PRETTY_NAME="Ubuntu 26.04.1 LTS"\nVERSION_ID="26.04"\nID=ubuntu\nID_LIKE=debian\n'
