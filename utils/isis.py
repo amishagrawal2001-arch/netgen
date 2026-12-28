@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from utils.docker_outage import docker_reason
 from utils.isis_net import validate_isis_net
 from utils.isis_net import compose_isis_net, is_short_area_form, system_id_from_net
+from utils.isis_own_vlan import is_vlan_interface, own_frames_only
 from utils.vlan_names import vlan_interface
 
 
@@ -879,6 +880,26 @@ def _neighbors_in_text(text: str) -> List[Dict[str, Any]]:
     return list(neighbors.values())
 
 
+# v0.5.432: a neighbor FRR 8.5 keeps on a point-to-point link although it is
+# down and says nothing; it takes no other one there.
+_STUCK_NEIGHBOR = re.compile(r"Interface: (\S+), Level: \S+, State: Down\s+Expiring")
+
+
+def reopen_isis_link(container: Any, device_id: str, interface: str) -> None:
+    """Take a point-to-point link down and up in isisd, so that it drops its
+    neighbor. Not when IS-IS has left the interface meanwhile."""
+    from utils.frr_docker import _exec_run_with_timeout
+    with _isis_device_lock(device_id):
+        config = _exec_run_with_timeout(container, "vtysh -c 'show running-config'", timeout_sec=5)
+        text = config.output.decode(errors="replace") if config is not None and config.exit_code == 0 else ""
+        block = re.search(rf"^interface {re.escape(interface)}(?: vrf \S+)?\n(.*?)^exit", text, re.M | re.S)
+        if not block or " isis network point-to-point" not in block.group(1):
+            return
+        _exec_run_with_timeout(container, [
+            "vtysh", "-c", "configure terminal", "-c", f"interface {interface}",
+            "-c", "no isis network point-to-point", "-c", "isis network point-to-point"], timeout_sec=10)
+
+
 def get_isis_status(device_id: str, device_name: str, container_id: str) -> Dict[str, Any]:
     """
     Get ISIS status from FRR container.
@@ -979,6 +1000,7 @@ def get_isis_status(device_id: str, device_name: str, container_id: str) -> Dict
                 answer = neighbor_result.stdout.strip()
                 neighbor_data, end = json.JSONDecoder().raw_decode(answer)
                 isis_status["neighbors"] = _neighbors_in_text(answer[end:])
+                isis_status["stuck_on"] = _STUCK_NEIGHBOR.findall(answer[end:])
 
                 # The text has all of them.
                 areas = [] if isis_status["neighbors"] else neighbor_data.get("areas", [])
@@ -1397,7 +1419,8 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         
         # Use timeout wrapper to prevent hanging if container is not ready
         # Use longer timeout (30s) for full configuration execution (ISIS config can take time)
-        result = exec_run_with_timeout(["bash", "-c", exec_cmd], timeout_sec=30)
+        with own_frames_only(container, interface):
+            result = exec_run_with_timeout(["bash", "-c", exec_cmd], timeout_sec=30)
         if not result:
             logging.error(f"[ISIS CONFIGURE] Command timed out or failed (no result) - container may not be ready or command took too long")
             _note_isis_error("vtysh timed out")
@@ -1648,7 +1671,9 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
 
         # Use Docker SDK exec with here-doc
         logger.info(f"[ISIS START] Using container SDK for {device_name} (container {container_name})")
-        result = container.exec_run(["bash", "-c", f"vtysh << 'EOF'\n{cmd_input}\nEOF" ])
+        untagged = next((i for i in interfaces_to_enable if not is_vlan_interface(i)), "")
+        with own_frames_only(container, untagged):
+            result = container.exec_run(["bash", "-c", f"vtysh << 'EOF'\n{cmd_input}\nEOF" ])
         exit_code = result.exit_code
         stdout = result.output.decode() if isinstance(result.output, (bytes, bytearray)) else str(result.output)
         logger.info(f"[ISIS START] exit_code={exit_code}")
