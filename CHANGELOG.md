@@ -4,6 +4,11 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+### Fixed
+
+- Install / Upgrade Server: a typed path that starts with `~` works. The key field suggests `~/.ssh/id_ed25519`, and typing exactly that gave "Pick a valid SSH key file." The same goes for the package and installer fields.
+- `netgen-uninstall --purge` removes netgen's state, all its logs, its links in `/opt` and its settings of the service too. They stayed behind, and a later install started with the history of the old one. A license, a login token and your own service settings stay, and it says so.
+
 ## [0.5.432] - 2026-12-28
 
 Fixes from a full regression test through the client: two servers with NVIDIA

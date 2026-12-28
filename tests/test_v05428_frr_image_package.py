@@ -522,7 +522,8 @@ def test_uninstall_purge_removes_both_image_tags(tmp_path, fake_docker, monkeypa
     monkeypatch.setattr(mod, "_require_root", lambda: None)
     monkeypatch.setattr(mod, "SYSTEMD_UNIT_PATH", tmp_path / "absent.service")
     monkeypatch.setattr(mod, "Path", lambda p: real_path(
-        str(tmp_path) + str(p) if str(p).startswith(("/usr/local/bin", "/var/log")) else p))
+        str(tmp_path) + str(p) if str(p).startswith(
+            ("/usr/", "/var/log", "/var/lib/", "/etc/", "/opt/")) else p))
     monkeypatch.setattr(sys, "argv", ["netgen-uninstall", "--purge", "--install-root", str(root)])
     assert mod.main() == 0
     assert fake_docker.images == {"other:latest": {}}

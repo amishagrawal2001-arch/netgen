@@ -2154,6 +2154,12 @@ class _QuitWatch(QObject):
             self.quitting = False
 
 
+def _typed_path(field: QLineEdit) -> str:
+    """The path in ``field``. A shell would turn "~" into the home folder,
+    and the key fields suggest such a path: opening it needs the real one."""
+    return os.path.expanduser((field.text() or "").strip())
+
+
 class InstallServerDialog(QDialog):
     """Two-tab window: upgrade running server (HTTP) | fresh install (SSH).
 
@@ -2759,7 +2765,7 @@ class InstallServerDialog(QDialog):
         install_ostg_complete.py field is irrelevant)."""
         if not hasattr(self, "_fresh_install_mode_label"):
             return
-        path = (self.ssh_wheel.text() or "").strip().lower()
+        path = _typed_path(self.ssh_wheel).lower()
         is_tarball = path.endswith(".tar.gz")
         is_wheel = path.endswith(".whl")
         if is_tarball:
@@ -2898,7 +2904,7 @@ class InstallServerDialog(QDialog):
             self._say_busy()
             return
         url = (self.up_server.currentText() or "").strip()
-        wheel = (self.up_wheel.text() or "").strip()
+        wheel = _typed_path(self.up_wheel)
         token = (self.up_token.text() or "").strip()
         if not url:
             QMessageBox.warning(self, "Missing", "Server URL is required (used to derive the SSH host).")
@@ -2920,7 +2926,7 @@ class InstallServerDialog(QDialog):
             self._say_busy()
             return
         url = (self.up_server.currentText() or "").strip()
-        wheel = (self.up_wheel.text() or "").strip()
+        wheel = _typed_path(self.up_wheel)
         token = (self.up_token.text() or "").strip()
         if not url:
             QMessageBox.warning(self, "Missing", "Server URL is required.")
@@ -3079,7 +3085,7 @@ class InstallServerDialog(QDialog):
                 return
         else:
             password = None
-            key_path = (self.up_ssh_key.text() or "").strip()
+            key_path = _typed_path(self.up_ssh_key)
             if not key_path or not os.path.isfile(key_path):
                 self._set_upgrade_busy(False)
                 QMessageBox.warning(
@@ -3630,7 +3636,7 @@ class InstallServerDialog(QDialog):
                 QMessageBox.warning(self, "Missing", "Enter the SSH password.")
                 return None
         else:
-            key_path = (self.ssh_key.text() or "").strip()
+            key_path = _typed_path(self.ssh_key)
             if not key_path or not os.path.isfile(key_path):
                 QMessageBox.warning(self, "Missing", "Pick a valid SSH key file.")
                 return None
@@ -3675,15 +3681,15 @@ class InstallServerDialog(QDialog):
             return server_probe.Source(
                 "release", release.version if release else "",
                 release.label if release else "", self.pkg_auto_rb.isChecked())
-        path = (self.ssh_wheel.text() or "").strip()
+        path = _typed_path(self.ssh_wheel)
         return server_probe.Source(
             "package" if path.lower().endswith(".tar.gz") else "wheel",
             server_probe.version_in_name(path), os.path.basename(path))
 
     def _file_problem(self) -> str:
         """Why the file on this computer can't be installed, or ""."""
-        wheel = (self.ssh_wheel.text() or "").strip()
-        installer = (self.ssh_installer.text() or "").strip()
+        wheel = _typed_path(self.ssh_wheel)
+        installer = _typed_path(self.ssh_installer)
         if not wheel or not os.path.isfile(wheel):
             return ("Pick a wheel (.whl) or server tarball "
                     "(netgen-server-*-linux-*.tar.gz).")
@@ -3825,7 +3831,7 @@ class InstallServerDialog(QDialog):
             return
         # The file field carries a wheel or a server tarball; the worker
         # takes a different way for each.
-        wheel = (self.ssh_wheel.text() or "").strip()
+        wheel = _typed_path(self.ssh_wheel)
         is_tarball = wheel.lower().endswith(".tar.gz")
         flags = []
         if not is_tarball:
@@ -3835,7 +3841,7 @@ class InstallServerDialog(QDialog):
                 flags.append("--skip-dpdk-build")
         self._launch_install(
             wheel_path=("" if is_tarball else wheel),
-            installer_path=("" if is_tarball else (self.ssh_installer.text() or "").strip()),
+            installer_path=("" if is_tarball else _typed_path(self.ssh_installer)),
             tarball_path=(wheel if is_tarball else None),
             extra_flags=flags, dpdk=(plan.dpdk if is_tarball else None),
             resume_mode=False, **login)
