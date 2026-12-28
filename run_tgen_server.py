@@ -5347,6 +5347,35 @@ def _make_lost_tunnels(device_id, device_name, container_name, frr_manager):
     return "; ".join(errors)
 
 
+def _vlan_for_start(vlan, card, row):
+    """The interface of a VLAN device that is started, and why there is none.
+
+    It is gone after a reboot of the server. Only Apply made one, and Start
+    went on without it. So it is made here too, with the MAC and the MTU that
+    the device had.
+    """
+    from utils import former_place
+    with _VLAN_NAME_LOCK:
+        name = vlan_interface(vlan, card)
+        if former_place.is_there(name) is not False:
+            return name, ""
+        steps = [["add", "link", card, "name", name, "type", "vlan", "id", str(vlan)]]
+        if row.get("mac_address") and not card_mac.takes_only_its_own(card):
+            steps.append(["set", name, "address", str(row["mac_address"]).lower()])
+        if str(row.get("mtu") or "").strip().isdigit():
+            steps.append(["set", name, "mtu", str(row["mtu"]).strip()])
+        for step in steps:
+            done = subprocess.run(["ip", "link", *step], capture_output=True, text=True, timeout=5)
+            if done.returncode:
+                error = str(done.stderr).strip().rstrip(".") or "see the server log"
+                logging.warning(f"[DEVICE START] ip link {' '.join(step)}: {error}")
+                if step[0] == "add":
+                    return name, (f"VLAN {vlan} could not be created on {card}: "
+                                  f"{_why_no_vlan(card, vlan, error)}")
+        logging.info(f"[DEVICE START] Made {name} on {card} again: it was gone")
+        return name, ""
+
+
 def _start_failed(device_id, former_status):
     """v0.5.428: a Device Start that failed left the device "Starting"."""
     try:
@@ -5429,12 +5458,16 @@ def start_device():
 
         # Light start: enable interface and configure IP addresses if provided
         result = {"device_id": device_id, "device": device_name, "interface": iface_normalized}
-        # CRITICAL: For VLAN interfaces, use format vlan{vlan}@{interface} to avoid conflicts
-        if vlan and vlan != "0":
-            iface_name = f"{vlan_interface(vlan, iface_normalized)}@{iface_normalized}"
-        else:
-            iface_name = iface_normalized
-        
+        # The name that Linux knows. With "@card" behind it, no command here
+        # found the interface.
+        iface_name = iface_normalized
+        if vlan and vlan != "0" and iface_normalized:
+            iface_name, no_vlan = _vlan_for_start(vlan, iface_normalized, _row)
+            if no_vlan:
+                logging.error(f"[DEVICE START] {device_name} ({device_id}): {no_vlan}")
+                _start_failed(device_id, former_status)
+                return jsonify({"error": f"{no_vlan}."}), 400
+
         # CRITICAL: Validate interface name when VLAN is not used
         if not iface_name:
             error_msg = "Interface name is required when VLAN is not specified"
@@ -5551,13 +5584,9 @@ def start_device():
         # Step 3: Configure IPv6 address if provided
         if ipv6:
             try:
-                # Remove existing IPv6 address if any
-                subprocess.run(["ip", "addr", "del", f"{ipv6}/{ipv6_mask}", "dev", iface_name], 
-                             capture_output=True, text=True, timeout=5)
-                
-                # Add new IPv6 address
+                # Not "del" and "add", as for IPv4.
                 ipv6_result = subprocess.run([
-                    "ip", "addr", "add", f"{ipv6}/{ipv6_mask}", "dev", iface_name
+                    "ip", "addr", "replace", f"{ipv6}/{ipv6_mask}", "dev", iface_name
                 ], capture_output=True, text=True, timeout=5)
                 
                 if ipv6_result.returncode == 0:

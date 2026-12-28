@@ -361,6 +361,50 @@ def test_start_sets_the_table_of_the_second_device_up_again(lab):
     is_right(lab)
 
 
+def test_start_sets_the_addresses_of_a_vlan(lab):
+    """It said "Cannot find device vlan30@ens2f0" and went on without them."""
+    apply(lab, D1, D2)
+    for name in (FIRST, SECOND):
+        lab.kernel.links[name]["addresses"].clear()
+    lab.kernel.commands.clear()
+    for device_id in (D1, D2):
+        post(lab, "/api/device/start", body(device_id, ipv6="2001:db8::7", ipv6_mask="64"))
+    assert [lab.kernel.links[name]["addresses"] for name in (FIRST, SECOND)] == [
+        [f"{OWN[D1]}/24", "2001:db8::7/64"], [f"{OWN[D2]}/24", "2001:db8::7/64"]]
+    assert not [c for c in lab.kernel.commands if f"{FIRST}@" in c or f"{SECOND}@" in c]
+    # A device that runs keeps its sessions: nothing is taken away first.
+    assert not [c for c in lab.kernel.commands if "addr del" in c]
+
+
+def test_start_makes_the_vlan_again_after_a_reboot(lab):
+    """Only Apply made one. Start said "started", and nothing worked."""
+    apply(lab, D1, mac_address="02:00:00:00:00:0A", mtu="1400")
+    apply(lab, D2)
+    for name in (FIRST, SECOND, f"vrf-{D1}", f"vrf-{D2}"):
+        lab.kernel.links.pop(name, None)
+    lab.kernel.commands.clear()
+    # The cards get their VLANs in another order this time.
+    post(lab, "/api/device/start", body(D2))
+    post(lab, "/api/device/start", body(D1))
+    second = "vlan30-ens2f0"
+    assert {name: link["below"] for name, link in lab.kernel.links.items() if link["below"]} == {
+        FIRST: "ens3f0", second: "ens2f0"}
+    assert lab.kernel.vrfs() == {FIRST: f"vrf-{D2}", second: f"vrf-{D1}"}
+    assert lab.kernel.links[second]["addresses"] == [f"{OWN[D1]}/24"]
+    assert f"ip link set {second} address 02:00:00:00:00:0a" in lab.kernel.commands
+    assert f"ip link set {second} mtu 1400" in lab.kernel.commands
+
+
+def test_start_says_why_there_is_no_vlan(lab):
+    apply(lab, D1)
+    lab.db.update_device_status(D1, "Stopped")
+    del lab.kernel.links[FIRST], lab.kernel.links["ens2f0"]     # the card was taken out
+    answer = lab.srv.app.test_client().post("/api/device/start", json=body(D1))
+    assert (answer.status_code, answer.get_json()["error"]) == (
+        400, "VLAN 30 could not be created on ens2f0: Cannot find device 'ens2f0'.")
+    assert lab.db.get_device(D1)["status"] == "Stopped"
+
+
 @pytest.mark.parametrize("path", ["stop", "remove", "start"])
 @pytest.mark.parametrize("mode", ["client", "server"])
 def test_dhcp_goes_to_the_second_vlan(lab, path, mode):
