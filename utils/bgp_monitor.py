@@ -411,6 +411,7 @@ class BGPStatusMonitor:
                 'bgp_ipv6_established': bgp_status['bgp_ipv6_established'],
                 'bgp_ipv4_state': bgp_status['bgp_ipv4_state'],
                 'bgp_ipv6_state': bgp_status['bgp_ipv6_state'],
+                'bgp_neighbors': bgp_status['bgp_neighbors'],
                 'last_bgp_check': bgp_status['last_check'],
             }
             

@@ -17,6 +17,27 @@ def device_cell(device, text=None):
     return item
 
 
+PARTLY_UP = "Partly up"
+
+
+def neighbors_in_one_row(neighbors, up, name):
+    """OSPF and IS-IS have one row for all neighbors of a device. It showed the
+    first one only: a stuck neighbor hid one that worked, and the other way
+    round. ``up(neighbor)``: does it work, ``name(neighbor)``: what to call it.
+
+    Returns (the neighbor for the other columns, "Up", "Down" or PARTLY_UP,
+    their names, their states, the tooltip)."""
+    neighbors = sorted(neighbors, key=lambda n: not up(n))
+    good = sum(map(up, neighbors))
+    status = "Up" if good == len(neighbors) else PARTLY_UP if good else "Down"
+    lines = [f"{name(n)}: {n.get('state') or 'Unknown'}" + (
+        f" on {n['interface']}" if n.get("interface") else "") for n in neighbors]
+    tip = "" if len(neighbors) == 1 else "\n".join(
+        [f"{good} of {len(neighbors)} neighbors are up", *lines])
+    return (neighbors[0], status, ", ".join(dict.fromkeys(map(name, neighbors))),
+            ", ".join(n.get("state") or "Unknown" for n in neighbors), tip)
+
+
 def device_key(table, row, column=0):
     """The id of the device in this row, or its name when it has none."""
     item = table.item(row, column)

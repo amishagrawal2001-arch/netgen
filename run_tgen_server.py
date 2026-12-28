@@ -18252,7 +18252,7 @@ def export_devices():
             "status", "arp_status", "arp_ipv4_resolved",
             "arp_ipv6_resolved", "arp_gateway_resolved", "last_arp_check",
             "bgp_established", "bgp_ipv4_established", "bgp_ipv6_established",
-            "bgp_ipv4_state", "bgp_ipv6_state", "last_bgp_check",
+            "bgp_ipv4_state", "bgp_ipv6_state", "bgp_neighbors", "last_bgp_check",
             "ospf_established", "ospf_state", "ospf_neighbors",
             "ospf_ipv4_running", "ospf_ipv6_running",
             "ospf_ipv4_established", "ospf_ipv6_established",

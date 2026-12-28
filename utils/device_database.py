@@ -359,6 +359,7 @@ class DeviceDatabase:
                     bgp_ipv6_established BOOLEAN DEFAULT FALSE,
                     bgp_ipv4_state TEXT DEFAULT 'Unknown',
                     bgp_ipv6_state TEXT DEFAULT 'Unknown',
+                    bgp_neighbors TEXT,  -- JSON: the state of each neighbor
                     last_bgp_check TIMESTAMP,
                     ospf_established BOOLEAN DEFAULT FALSE,
                     ospf_state TEXT DEFAULT 'Unknown',
@@ -673,6 +674,11 @@ class DeviceDatabase:
                 conn.execute("ALTER TABLE devices ADD COLUMN bgp_ipv6_state TEXT DEFAULT 'Unknown'")
                 conn.commit()
                 logger.info("[DEVICE DB] Successfully added BGP IPv4/IPv6 columns to devices table")
+
+            # v0.5.432: the state of each BGP neighbor
+            if 'bgp_neighbors' not in columns:
+                conn.execute("ALTER TABLE devices ADD COLUMN bgp_neighbors TEXT")
+                conn.commit()
 
             # Check if OSPF status columns exist in devices table
             # v0.5.288: DEBUG (was INFO) — the second largest log
@@ -1324,8 +1330,15 @@ class DeviceDatabase:
                 update_fields = []
                 update_values = []
                 
+                # A new BGP state without the neighbors, such as after a Stop:
+                # what is known of each of them is outdated.
+                if 'bgp_neighbors' not in device_data and any(
+                        str(key).startswith('bgp_ipv') for key in device_data):
+                    device_data = {**device_data, 'bgp_neighbors': None}
+
                 # Map device_data to database fields
                 field_mapping = {
+                    'bgp_neighbors': 'bgp_neighbors',
                     'device_name': 'device_name',
                     'interface': 'interface',
                     'server_interface': 'server_interface',
@@ -1424,6 +1437,9 @@ class DeviceDatabase:
                         elif key in ['protocols', 'bgp_config', 'ospf_config', 'isis_config']:
                             update_fields.append(f"{db_field} = ?")
                             update_values.append(json.dumps(device_data[key]))
+                        elif key == 'bgp_neighbors':
+                            update_fields.append(f"{db_field} = ?")
+                            update_values.append(json.dumps(device_data[key]) if device_data[key] else None)
                         elif key == 'vxlan_config':
                             prepared_vxlan = self._prepare_vxlan_config(device_data[key])
                             update_fields.append(f"{db_field} = ?")

@@ -17,7 +17,7 @@ import time
 from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.devices_tab_bgp import agrees_to_all, delete_rows, selected_families, with_route_pools
 from utils.devices_tab_background import wait_for_turn
-from utils.devices_tab_rows import device_cell, device_key, keeps_view
+from utils.devices_tab_rows import device_cell, device_key, keeps_view, neighbors_in_one_row
 from utils.qthread_keepalive import keep
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, request_error_reason, response_reason)
@@ -1430,25 +1430,12 @@ class ISISHandler:
                         
                         # Show each protocol type (IPv4/IPv6) as separate row
                         for protocol_type in protocols_to_show:
-                            # Get neighbor info for this protocol type
-                            neighbor = neighbors[0] if neighbors else {}
-                            
-                            # Determine ISIS status based on neighbor state
-                            isis_status = neighbor.get("state", "Down")
-                            if isis_status.lower() in ["up", "established"]:
-                                isis_status_display = "Up"
-                            elif isis_status.lower() in ["down"]:
-                                isis_status_display = "Down"
-                            else:
-                                isis_status_display = isis_status
-                            
-                            # Get neighbor info based on protocol type
-                            if protocol_type == "IPv4":
-                                neighbor_addr = neighbor.get("ipv4_address", "N/A")
-                            elif protocol_type == "IPv6":
-                                neighbor_addr = neighbor.get("ipv6_global", neighbor.get("ipv6_link_local", "N/A"))
-                            else:
-                                neighbor_addr = "N/A"
+                            neighbor, isis_status_display, neighbor_hostname, _, all_of_them = neighbors_in_one_row(
+                                neighbors,
+                                lambda n: str(n.get("state")).lower() in ("up", "established"),
+                                lambda n: n.get("system_id") or n.get("hostname") or "")
+                            if len(neighbors) == 1 and isis_status_display == "Down":
+                                isis_status_display = neighbor.get("state") or "Down"
                             
                             row = self.parent.isis_table.rowCount()
                             self.parent.isis_table.insertRow(row)
@@ -1457,14 +1444,15 @@ class ISISHandler:
                             self.parent.isis_table.setItem(row, 0, device_cell(device))
                             
                             # ISIS Status (with icon)
-                            self.parent.set_isis_status_icon(row, isis_status_display, f"ISIS {isis_status_display}")
+                            self.parent.set_isis_status_icon(row, isis_status_display, f"ISIS {isis_status_display}" + (
+                                f"\n{all_of_them}" if all_of_them else ""))
                             
                             # Neighbor Type (IPv4 or IPv6)
                             self.parent.isis_table.setItem(row, 2, QTableWidgetItem(protocol_type))
                             
                             # Neighbor Hostname
-                            neighbor_hostname = neighbor.get("system_id", neighbor.get("hostname", "N/A"))
                             self.parent.isis_table.setItem(row, 3, QTableWidgetItem(neighbor_hostname))
+                            self.parent.isis_table.item(row, 3).setToolTip(all_of_them)
                             
                             # Interface - show device VLAN interface
                             self.parent.isis_table.setItem(row, 4, QTableWidgetItem(device_interface))

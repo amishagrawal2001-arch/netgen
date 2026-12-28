@@ -23,7 +23,8 @@ from utils.devices_tab_bgp import (
     say_already_marked, say_marked_for_removal, selected_families, show_apply_results, split_apply,
     store_protocol_config, with_route_pools)
 from utils.devices_tab_background import in_background, wait_for_turn
-from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
+from utils.devices_tab_rows import (
+    PARTLY_UP, device_cell, device_key, keeps_view, neighbors_in_one_row, select_again)
 from utils.pending_apply import edits, ospf_edited
 from utils.qthread_keepalive import keep
 from utils.server_errors import (
@@ -649,17 +650,17 @@ class OSPFHandler:
 
                             # Determine OSPF status based on neighbors or overall OSPF status
                             if neighbors_for_type:
-                                # Use the first neighbor's information for this type
-                                neighbor = neighbors_for_type[0]
-                                neighbor_id = neighbor.get("neighbor_id", "N/A")
-                                state = neighbor.get("state", "Down")
+                                neighbor, ospf_status, neighbor_id, state, all_of_them = neighbors_in_one_row(
+                                    neighbors_for_type,
+                                    lambda n: str(n.get("state")).startswith(("Full", "2-Way")),
+                                    lambda n: n.get("neighbor_id") or "N/A")
                                 priority = neighbor.get("priority", "1")
                                 dead_timer = neighbor.get("dead_time", "40")
                                 live_iface = (neighbor.get("interface") or "").strip()
                                 if live_iface:
                                     ospf_interface = live_iface
-                                ospf_status = "Up" if any(state.startswith(s) for s in ["Full", "2-Way"]) else "Down"
                             else:
+                                all_of_them = ""
                                 # No neighbors found for this type - check if OSPF is running
                                 neighbor_id = "N/A"
                                 state = "No Neighbors"
@@ -681,7 +682,6 @@ class OSPFHandler:
                             uptime = "N/A"
                             if neighbors_for_type:
                                 # Use neighbor uptime if available
-                                neighbor = neighbors_for_type[0]
                                 uptime = neighbor.get("up_time", "N/A")
                             else:
                                 # Fall back to process uptime if no neighbors
@@ -717,12 +717,15 @@ class OSPFHandler:
                                     
                             self.parent.ospf_table.setItem(row, 0, device_cell(device))  # Device
                             # Set OSPF status icon instead of text
-                            self.set_ospf_status_icon(row, ospf_status, f"OSPF {ospf_status}")
+                            self.set_ospf_status_icon(row, ospf_status, f"OSPF {ospf_status}" + (
+                                f"\n{all_of_them}" if all_of_them else ""))
                             self.parent.ospf_table.setItem(row, 2, QTableWidgetItem(display_area_id))      # Area ID
                             self.parent.ospf_table.setItem(row, 3, QTableWidgetItem(protocol_type)) # Neighbor Type
                             self.parent.ospf_table.setItem(row, 4, QTableWidgetItem(ospf_interface)) # Interface
                             self.parent.ospf_table.setItem(row, 5, QTableWidgetItem(neighbor_id))   # Neighbor ID
                             self.parent.ospf_table.setItem(row, 6, QTableWidgetItem(state))         # State
+                            for column in (5, 6):
+                                self.parent.ospf_table.item(row, column).setToolTip(all_of_them)
                             self.parent.ospf_table.setItem(row, 7, QTableWidgetItem(priority))     # Priority
                             self.parent.ospf_table.setItem(row, 8, QTableWidgetItem(dead_timer))   # Dead Timer
                             self.parent.ospf_table.setItem(row, 9, QTableWidgetItem(uptime))        # Uptime
@@ -823,7 +826,7 @@ class OSPFHandler:
         if ospf_status == "Up":
             icon = self.parent.green_dot
             tooltip = status_text or "OSPF Up"
-        elif ospf_status == "Running":
+        elif ospf_status in ("Running", PARTLY_UP):
             icon = self.parent.orange_dot
             tooltip = status_text or "OSPF Running (No Neighbors)"
         elif ospf_status == "Down":

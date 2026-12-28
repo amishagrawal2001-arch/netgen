@@ -13,6 +13,7 @@ from PyQt5.QtGui import QIcon
 import requests
 import logging
 
+from utils.bgp import normalize_neighbor_ip
 from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.devices_tab_background import in_background, side_by_side, tell, wait_for_turn
 from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
@@ -654,6 +655,38 @@ def say_marked_for_removal(tab, protocol, name):
         f"to finish removing it, or add {protocol} to the device again.")
 
 
+def _state_of_neighbor(row, neighbor_ip):
+    """The state of one BGP neighbor from the server's row of the device. An
+    older server only knows one state for all neighbors of an address family:
+    with several, each was shown as "Established" when one of them was."""
+    neighbors = row.get("bgp_neighbors")
+    if isinstance(neighbors, str):
+        try:
+            neighbors = json.loads(neighbors)
+        except ValueError:
+            neighbors = None
+    wanted = normalize_neighbor_ip(neighbor_ip)
+    for neighbor in neighbors or ():
+        if normalize_neighbor_ip(neighbor.get("neighbor_ip")) == wanted:
+            return neighbor.get("state") or "Unknown"
+    if neighbors:
+        return "Idle"                       # the server lists others, not this one
+    family = "ipv6" if ":" in neighbor_ip else "ipv4"
+    if row.get(f"bgp_{family}_established"):
+        return "Established"
+    state = row.get(f"bgp_{family}_state", "Unknown")
+    return state if state != "Unknown" else "Idle"
+
+
+def _same_network(address, mask, other):
+    try:
+        network = ipaddress.ip_interface(f"{str(address).split('/')[0]}/{mask}").network
+        return ipaddress.ip_address(other.split("%")[0]) in network or ipaddress.ip_address(
+            other.split("%")[0]).is_link_local
+    except ValueError:
+        return True                         # not known: no advice about a gateway
+
+
 class BGPHandler:
     """Handler class for BGP-related functionality in DevicesTab."""
     
@@ -1001,66 +1034,32 @@ class BGPHandler:
 
 
     def _get_bgp_neighbor_state_from_database(self, device_id, neighbor_ip, device_info=None):
-        """Get BGP neighbor state from database instead of direct server check"""
+        """The state of this neighbor, as the server saw it last."""
         try:
-            # First check if device is started (ARP is successful)
-            if device_info:
-                gateway = device_info.get("Gateway", "")
-                device_ip = device_info.get("IPv4", "")
-                
-                # If no device IP configured, device is not configured
-                if not device_ip:
-                    return "Device Not Configured"
-                
-                # If no gateway configured, show BGP status but indicate connectivity issue
-                if not gateway:
-                        return "Gateway Not Configured"
-            
-            snap_state, device_data = self.parent.device_db_snapshot.lookup(device_id)
-            if snap_state == PENDING:
+            found, row = self.parent.device_db_snapshot.lookup(device_id)
+            if found == PENDING:
                 return "Checking"
-
-            try:
-                if device_data is not None:
-                    # Check if device is running
-                    device_status = device_data.get('status', 'Unknown')
-                    if device_status != 'Running':
-                        return "Device Not Started"
-                    
-                    # Get BGP status from database
-                    bgp_ipv4_established = device_data.get('bgp_ipv4_established', False)
-                    bgp_ipv6_established = device_data.get('bgp_ipv6_established', False)
-                    bgp_ipv4_state = device_data.get('bgp_ipv4_state', 'Unknown')
-                    bgp_ipv6_state = device_data.get('bgp_ipv6_state', 'Unknown')
-                    last_bgp_check = device_data.get('last_bgp_check', '')
-                    
-                    # Debug logging for BGP status (reduced to prevent UI spam)
-                    # print(f"[BGP STATUS DEBUG] Device {device_id}, Neighbor {neighbor_ip}")
-                    
-                    # Determine if this is IPv4 or IPv6 neighbor
-                    is_ipv6 = ':' in neighbor_ip
-                    
-                    if is_ipv6:
-                        # IPv6 neighbor
-                        if bgp_ipv6_established:
-                            result_status = "Established"
-                        else:
-                            result_status = bgp_ipv6_state if bgp_ipv6_state != 'Unknown' else "Idle"
-                    else:
-                        # IPv4 neighbor
-                        if bgp_ipv4_established:
-                            result_status = "Established"
-                        else:
-                            result_status = bgp_ipv4_state if bgp_ipv4_state != 'Unknown' else "Idle"
-                    
-                    # print(f"[BGP STATUS DEBUG] Returning status: {result_status}")
-                    return result_status
-                else:
-                    return "Unknown"
-            except Exception:
-                # Don't print debug errors to reduce spam
+            if row is None:
                 return "Unknown"
-                
+            if row.get("status", "Unknown") != "Running":
+                return "Device Not Started"
+            state = _state_of_neighbor(row, neighbor_ip)
+            if state == "Established" or not device_info:
+                return state
+            # The address family of the neighbor counts: a device with IPv6
+            # only was "Device Not Configured", also when its BGP was up.
+            family = "IPv6" if ":" in neighbor_ip else "IPv4"
+            address = device_info.get(family) or row.get(
+                "dhcp_lease_ip6" if family == "IPv6" else "dhcp_lease_ip")
+            if not address:
+                return "Device Not Configured" if state in ("Idle", "Unknown") else state
+            gateway = device_info.get(f"{family} Gateway") or (
+                family == "IPv4" and device_info.get("Gateway")) or row.get(
+                "dhcp_lease_gateway6" if family == "IPv6" else "dhcp_lease_gateway")
+            mask = device_info.get(f"{family.lower()}_mask") or ("64" if family == "IPv6" else "24")
+            if not gateway and not _same_network(address, mask, neighbor_ip):
+                return "Gateway Not Configured"
+            return state
         except Exception as e:
             logger.debug(f"[DEBUG] Error getting BGP state for {neighbor_ip}: {e}")
             return "Unknown"
