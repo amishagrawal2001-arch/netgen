@@ -52,6 +52,8 @@
 #include <time.h>
 #include <inttypes.h>
 #include <arpa/inet.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -88,6 +90,9 @@
 #endif
 #ifndef SYS_PCI
 #define SYS_PCI "/sys/bus/pci/devices"
+#endif
+#ifndef SYS_NET
+#define SYS_NET "/sys/class/net"
 #endif
 
 /* With a buffer for each packet a 400G card of NVIDIA takes about 140 Mpps. It
@@ -239,16 +244,23 @@ static void aggregate(uint64_t *pkts, uint64_t *bytes,
 }
 
 /* The MTU that Linux has for a card which it shares with DPDK (mlx5), else 0. */
-static int linux_mtu(unsigned int if_index)
+static int mtu_of(const char *name, int new_mtu)        /* 0: only tell it */
 {
     struct ifreq req;
     memset(&req, 0, sizeof(req));
-    if (if_index == 0 || !if_indextoname(if_index, req.ifr_name)) return 0;
+    snprintf(req.ifr_name, sizeof(req.ifr_name), "%s", name);
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return 0;
-    int mtu = ioctl(s, SIOCGIFMTU, &req) == 0 ? req.ifr_mtu : 0;
+    req.ifr_mtu = new_mtu;
+    int mtu = ioctl(s, new_mtu ? SIOCSIFMTU : SIOCGIFMTU, &req) == 0 ? req.ifr_mtu : 0;
     close(s);
     return mtu;
+}
+
+static int linux_mtu(unsigned int if_index)
+{
+    char name[IF_NAMESIZE];
+    return if_index && if_indextoname(if_index, name) ? mtu_of(name, 0) : 0;
 }
 
 static int g_linux_mtu;     /* before we came, 0 = Linux does not use the card */
@@ -260,6 +272,40 @@ static void put_mtu_back(unsigned int if_index)
     if (g_linux_mtu > 0 && g_linux_mtu != g_port_mtu && linux_mtu(if_index) == g_port_mtu
         && rte_eth_dev_set_mtu(0, (uint16_t)g_linux_mtu) != 0)
         fprintf(stderr, "could not put back MTU %d\n", g_linux_mtu);
+}
+
+/* The VLANs on the card */
+static struct { char name[IF_NAMESIZE]; int mtu; } g_above[1024];
+static int g_nb_above;
+
+static void remember_vlans(unsigned int if_index)
+{
+    char name[IF_NAMESIZE], path[256];
+    const int room = (int)(sizeof(g_above) / sizeof(g_above[0]));
+    if (!if_index || !if_indextoname(if_index, name)) return;
+    snprintf(path, sizeof(path), SYS_NET "/%s", name);
+    DIR *dir = opendir(path);
+    if (!dir) return;
+    for (struct dirent *e; g_nb_above < room && (e = readdir(dir));) {
+        if (strncmp(e->d_name, "upper_", 6) != 0 || strlen(e->d_name + 6) >= IF_NAMESIZE) continue;
+        strcpy(g_above[g_nb_above].name, e->d_name + 6);
+        g_above[g_nb_above].mtu = mtu_of(e->d_name + 6, 0);
+        g_nb_above++;
+    }
+    closedir(dir);
+}
+
+/* mlx5 gives the MTU of the port to Linux too. When Linux had a larger one, the
+ * other streams and the devices on this card could not send their long frames,
+ * and Linux lowers that of the VLANs with it, for good. */
+static void leave_linux_its_mtu(unsigned int if_index)
+{
+    char name[IF_NAMESIZE];
+    if (g_linux_mtu <= g_port_mtu || !if_indextoname(if_index, name)) return;
+    if (mtu_of(name, 0) == g_port_mtu && mtu_of(name, g_linux_mtu) != g_linux_mtu)
+        fprintf(stderr, "could not put back MTU %d\n", g_linux_mtu);
+    for (int i = 0; i < g_nb_above; i++)
+        if (mtu_of(g_above[i].name, 0) < g_above[i].mtu) mtu_of(g_above[i].name, g_above[i].mtu);
 }
 
 /* Is it at most half of the free huge pages here? The other half is for the
@@ -361,13 +407,25 @@ static void ask_for_shared_buffers(int argc, char **argv)
     g_shared = 1;
 }
 
-/* An older card, or one with a large MTU, or too little memory. */
+/* What DPDK has locked would stay so in the program that comes next, which then
+ * ended with "Cannot init memzone". */
+static void close_files_at_exec(void)
+{
+    DIR *dir = opendir("/dev/fd");
+    if (!dir) return;
+    for (struct dirent *e; (e = readdir(dir));)
+        if (atoi(e->d_name) > STDERR_FILENO) fcntl(atoi(e->d_name), F_SETFD, FD_CLOEXEC);
+    closedir(dir);
+}
+
+/* An older card, or too little memory. */
 static int with_own_buffers(char **argv)
 {
     fprintf(stderr, "starting again with a buffer for each packet\n");
     rte_eth_dev_close(0);
     rte_eal_cleanup();
     setenv(OWN_BUFFERS, "1", 1);
+    close_files_at_exec();
     execv("/proc/self/exe", argv);
     execv(argv[0], argv);
     perror("could not start again");
@@ -474,6 +532,7 @@ int main(int argc, char **argv)
      * when the card can take them and there is enough memory. For a stream that
      * has such frames, fewer queues are better than none of it counted. */
     g_linux_mtu = linux_mtu(dev_info.if_index);
+    remember_vlans(dev_info.if_index);
     const int usual_mtu = RTE_MIN((int)dev_info.max_mtu, RTE_ETHER_MTU);
     const uint64_t jumbo_queue = (uint64_t)JUMBO_POOL_SIZE * (JUMBO_ROOM + 512);
     const int is_long = frame_size - 18 - (g_filter.vlan_id >= 0 ? 4 : 0) > RTE_ETHER_MTU;
@@ -488,7 +547,7 @@ int main(int argc, char **argv)
     second_mtu = RTE_MIN(second_mtu, mtu);
     struct rte_mempool *mp = NULL;
     uint16_t queue_size = RX_QUEUE_SIZE;
-    const int is_short = frame_size > 0 && !is_long && g_linux_mtu <= usual_mtu;
+    const int is_short = frame_size > 0 && !is_long;
     const int shortest = g_shared ? RX_QUEUE_SIZE : 2 * RX_QUEUE_SIZE;
     for (int size = LONG_QUEUE_SIZE; is_short && !mp && size >= shortest; size /= 2) {
         unsigned int buffers = (unsigned int)(size + MORE_BUFFERS) * num_queues;
@@ -532,6 +591,7 @@ int main(int argc, char **argv)
         mtu = second_mtu;
         rc = start_port(&dev_info, num_queues, queue_size, rss_hf, (uint16_t)mtu, mp);
     }
+    leave_linux_its_mtu(dev_info.if_index);
     if (rc < 0) {
         put_mtu_back(dev_info.if_index);
         return g_shared ? with_own_buffers(first_argv) : 1;

@@ -14,6 +14,7 @@ from dpdk_workers import receive, udp_frame  # noqa: E402
 pytestmark = pytest.mark.skipif(not dpdk_workers.COMPILER, reason="no C compiler here")
 FLOWS = [udp_frame(64, src_port=port) for port in range(1000, 1200)]
 LONG = [udp_frame(size) for size in (64, 1518, 1600, 2048, 2049, 9000, 9230)] * 10
+NVIDIA, FAST = dict(driver="mlx5_core"), 131_000_000
 
 
 def configured(run):
@@ -67,6 +68,21 @@ def test_the_mtu_of_linux_is_put_back():
 def test_not_when_somebody_else_has_changed_it():
     run = receive(LONG, dict(linux_mtu=2000, mtu_lost=0.3)).stop(after=0.8)
     assert run.log[-1] == "cleanup linux_mtu=1500"
+
+
+@pytest.mark.parametrize("more", ({}, NVIDIA))
+@pytest.mark.parametrize("vlan", (9000, 4000, 1500))
+def test_a_card_and_its_vlans_keep_a_large_mtu(more, vlan):
+    """The stream has short frames only. The MTU went to 1500 meanwhile: other
+    streams could not send, and Linux left the VLANs with that for good."""
+    run = receive(FLOWS, dict(linux_mtu=9000, vlan_mtu=vlan, **more), queues=2, frame_size=64,
+                  rate_pps=FAST).stop(after=0.8)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200 and "again" not in run.err, run.err
+    assert "rx queue size=16384" in run.log
+    back = ["linux sets mtu 9000 of ens1"] + [f"linux sets mtu {vlan} of vlan7"] * (vlan > 1500)
+    at = run.log.index(back[0])
+    assert run.log[at - 1] == "start" and run.log[at:at + len(back)] == back
+    assert run.log[-2:] == [f"vlan mtu={vlan}", "cleanup linux_mtu=9000"]
 
 
 @pytest.mark.parametrize("card, long_ones", (
@@ -150,8 +166,7 @@ def test_a_stream_of_short_frames_gets_a_queue_that_lasts_longer(memory_mb, queu
 
 
 @pytest.mark.parametrize("card, options", (
-    ({}, {}), ({}, {"frame_size": 9000}), ({}, {"frame_size": 1519}),
-    (dict(linux_mtu=9000), {"frame_size": 64})))
+    ({}, {}), ({}, {"frame_size": 9000}), ({}, {"frame_size": 1519}), (dict(linux_mtu=9000), {})))
 def test_the_queue_stays_as_it_is_when_long_frames_may_come(card, options):
     run = receive(LONG, card, **options).stop(after=0.6)
     assert "rx queue size=4096" in run.log and run.summary["rx_pkts"] == 70, run.err
@@ -163,7 +178,6 @@ def test_a_long_queue_is_no_longer_than_the_card_allows():
     assert [line for line in run.log if line.startswith("rx queue size=")] == ["rx queue size=4096"]
 
 
-NVIDIA, FAST = dict(driver="mlx5_core"), 131_000_000
 SHARED = "mprq_en=1,rxqs_min_mprq=1,mprq_log_stride_num=8,mprq_log_stride_size=8"
 
 
@@ -192,7 +206,7 @@ def test_shared_buffers_leave_memory_for_the_sender(card, queues, size):
 
 
 @pytest.mark.parametrize("card, queues", (
-    (dict(no_sharing=1), 2), (dict(linux_mtu=9000), 2), (dict(memory_mb=200), 8)))
+    (dict(no_sharing=1), 2), (dict(no_sharing=1, linux_mtu=9000), 2), (dict(memory_mb=200), 8)))
 def test_it_starts_again_when_the_card_can_not_share_them(card, queues):
     run = receive(FLOWS, {**NVIDIA, **card}, queues=queues, frame_size=64, rate_pps=FAST).stop(after=1.5)
     assert run.rc == 0 and run.summary["rx_pkts"] == 200, run.err

@@ -9,6 +9,7 @@
  *  CARD=plain    No checksums, no RSS, 1024 descriptors, no change of the MTU.
  *  CARD_QUEUES=n  CARD_MAX_MTU=n     what the card has at most
  *  CARD_LINUX_MTU=n    what Linux has set (mlx5)
+ *  CARD_VLAN_MTU=n     a VLAN lies on it, which goes down with it, not up
  *  CARD_OLD_MLX5=1     as before 24.07: rte_eth_dev_configure() leaves that alone
  *  CARD_MTU_LOST=s     after so many seconds another program sets it back
  *  CARD_KEEPS_MTU=1    a change of the MTU fails
@@ -32,8 +33,10 @@
 #define _GNU_SOURCE
 #include "standin.h"
 #include <net/if.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
 #include <time.h>
@@ -236,12 +239,23 @@ int rte_eal_init(int argc, char **argv)
         else if (!strcmp(argv[i], "-a") && i + 1 < argc) { shares = strstr(argv[++i], "mprq_en=1") != NULL; LOG("card %s", argv[i]); }
     if (!nb_lcores) nb_lcores = 1;
     fprintf(stderr, "EAL: Detected CPU lcores: 16\n");
+    int memzone = open("memzone", O_CREAT | O_RDWR, 0600);      /* never closed, as in DPDK */
+    if (memzone < 0 || flock(memzone, LOCK_EX | LOCK_NB)) {
+        fprintf(stderr, "EAL: Cannot init memzone\n");
+        return -1;
+    }
     if (i >= argc) return argc - 1;
     argv[i] = argv[0];
     return i;
 }
 static int linux_mtu(int new_mtu);
-int rte_eal_cleanup(void) { LOG("cleanup linux_mtu=%d", linux_mtu(0)); return 0; }
+static int vlan_mtu = -1;
+int rte_eal_cleanup(void)
+{
+    if (linux_mtu(0) && vlan_mtu) LOG("vlan mtu=%d", vlan_mtu);
+    LOG("cleanup linux_mtu=%d", linux_mtu(0));
+    return 0;
+}
 void rte_exit(int exit_code, const char *format, ...)
 {
     va_list a;
@@ -307,12 +321,13 @@ static int linux_mtu(int new_mtu)
 {
     static int now;
     static double lost_after = -1;
-    if (!now) { now = (int)setting("CARD_LINUX_MTU", 1500); lost_after = setting("CARD_MTU_LOST", 0); }
+    if (!now) { now = (int)setting("CARD_LINUX_MTU", 1500); lost_after = setting("CARD_MTU_LOST", 0); vlan_mtu = (int)setting("CARD_VLAN_MTU", 0); }
     if (lost_after > 0 && started && rte_get_timer_cycles() > started + (uint64_t)(lost_after * 1e9)) {
         lost_after = 0; now = 1500;
         LOG("mtu lost");
     }
     if (new_mtu) now = new_mtu;
+    if (vlan_mtu > now) vlan_mtu = now;
     return now;
 }
 char *if_indextoname(unsigned int index, char *name) { return index == 7 ? strcpy(name, "ens1") : NULL; }
@@ -322,8 +337,13 @@ int ioctl(int fd, unsigned long request, ...)
     va_start(a, request);
     struct ifreq *r = va_arg(a, struct ifreq *);
     va_end(a);
-    if (fd < 0 || request != SIOCGIFMTU || strcmp(r->ifr_name, "ens1")) wrong("ioctl");
-    r->ifr_mtu = linux_mtu(0);
+    int is_vlan = !strcmp(r->ifr_name, "vlan7"), sets = request == SIOCSIFMTU;
+    if (fd < 0 || (request != SIOCGIFMTU && !sets) || (!is_vlan && strcmp(r->ifr_name, "ens1"))) wrong("ioctl");
+    if (sets) LOG("linux sets mtu %d of %s", r->ifr_mtu, r->ifr_name);
+    if (!is_vlan) r->ifr_mtu = linux_mtu(sets ? r->ifr_mtu : 0);
+    else if (sets && r->ifr_mtu > linux_mtu(0)) return -1;
+    else if (sets) vlan_mtu = r->ifr_mtu;
+    else r->ifr_mtu = (linux_mtu(0), vlan_mtu);
     return 0;
 }
 
