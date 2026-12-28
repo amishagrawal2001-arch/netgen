@@ -136,3 +136,28 @@ def test_long_frames_get_fewer_queues_when_there_is_little_memory(size, vlan, qu
                   **({"vlan": vlan} if vlan else {})).stop(after=1.2)
     assert configured(run)[0].startswith(f"configure rxq={queues} ")
     assert run.summary["rx_pkts"] == counted, run.err
+
+
+@pytest.mark.parametrize("memory_mb, queues, size", (
+    (300, 1, 16384), (300, 2, 16384), (300, 4, 8192), (300, 8, 4096), (1024, 16, 8192)))
+def test_a_stream_of_short_frames_gets_a_queue_that_lasts_longer(memory_mb, queues, size):
+    """Linux now and then holds all cores for half a millisecond. At 8 Mpps the
+    queue was full by then, and RFC 2544 took that for the limit."""
+    run = receive(FLOWS, dict(memory_mb=memory_mb), queues=queues, frame_size=64).stop(after=1.2)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200, run.err
+    assert f"rx queue size={size}" in run.log
+    assert "frames above" not in run.err
+
+
+@pytest.mark.parametrize("card, options", (
+    ({}, {}), ({}, {"frame_size": 9000}), ({}, {"frame_size": 1519}),
+    (dict(linux_mtu=9000), {"frame_size": 64})))
+def test_the_queue_stays_as_it_is_when_long_frames_may_come(card, options):
+    run = receive(LONG, card, **options).stop(after=0.6)
+    assert "rx queue size=4096" in run.log and run.summary["rx_pkts"] == 70, run.err
+
+
+def test_a_long_queue_is_no_longer_than_the_card_allows():
+    run = receive(FLOWS, dict(card="intel"), frame_size=64).stop(after=0.6)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200, run.err
+    assert [line for line in run.log if line.startswith("rx queue size=")] == ["rx queue size=4096"]

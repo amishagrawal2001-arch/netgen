@@ -69,6 +69,12 @@
 #define MBUF_POOL_SIZE 8191
 #define MBUF_CACHE_SIZE 250
 #define RX_QUEUE_SIZE 4096
+/* When the stream is known to have no long frames there is memory for a queue
+ * that lasts longer. Now and then Linux holds all cores for half a millisecond,
+ * and at 8 Mpps that is all of RX_QUEUE_SIZE. */
+#define LONG_QUEUE_SIZE 16384
+#define MORE_BUFFERS 2047     /* than a long queue holds */
+#define SHORT_BUFFER 2560     /* bytes of memory for one of its packets */
 #define BURST_SIZE 64
 #define MAX_RX_QUEUES 16
 #define MAX_MTU 9216
@@ -273,7 +279,7 @@ static int link_is_down(void)
 }
 
 /* Configure and start port 0 for packets up to `mtu`. */
-static int start_port(const struct rte_eth_dev_info *info, uint16_t num_queues,
+static int start_port(const struct rte_eth_dev_info *info, uint16_t num_queues, uint16_t nb_rxd,
                       uint64_t rss_hf, uint16_t mtu, struct rte_mempool *mp)
 {
     struct rte_eth_conf port_conf = {0};
@@ -288,7 +294,7 @@ static int start_port(const struct rte_eth_dev_info *info, uint16_t num_queues,
         fprintf(stderr, "eth_dev_configure failed\n");
         return -1;
     }
-    uint16_t nb_rxd = RX_QUEUE_SIZE, nb_txd = 512;
+    uint16_t nb_txd = 512;
     if (rte_eth_dev_adjust_nb_rx_tx_desc(0, &nb_rxd, &nb_txd) < 0) {
         fprintf(stderr, "adjust_nb_rx_tx_desc failed\n");
         return -1;
@@ -422,7 +428,18 @@ int main(int argc, char **argv)
     int second_mtu = RTE_MAX(usual_mtu, g_linux_mtu);       /* if the first fails */
     second_mtu = RTE_MIN(second_mtu, mtu);
     struct rte_mempool *mp = NULL;
-    if (mtu > usual_mtu) {
+    uint16_t queue_size = RX_QUEUE_SIZE;
+    const int is_short = frame_size > 0 && !is_long && g_linux_mtu <= usual_mtu;
+    for (int size = LONG_QUEUE_SIZE; is_short && !mp && size > RX_QUEUE_SIZE; size /= 2) {
+        unsigned int buffers = (unsigned int)(size + MORE_BUFFERS) * num_queues;
+        if (!enough_memory((uint64_t)buffers * SHORT_BUFFER)) continue;
+        mp = rte_pktmbuf_pool_create("rxmbuf_short", buffers, MBUF_CACHE_SIZE,
+                                     0, RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
+        queue_size = mp ? (uint16_t)size : RX_QUEUE_SIZE;
+    }
+    if (mp) {
+        mtu = second_mtu = usual_mtu;
+    } else if (mtu > usual_mtu) {
         if (enough_memory(jumbo_queue * num_queues))
             mp = rte_pktmbuf_pool_create(
                 "rxmbuf_jumbo", JUMBO_POOL_SIZE * num_queues, MBUF_CACHE_SIZE,
@@ -446,17 +463,17 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
 
     /* RX-only, promisc on so we see every frame regardless of dst MAC. */
-    int rc = start_port(&dev_info, num_queues, rss_hf, (uint16_t)mtu, mp);
+    int rc = start_port(&dev_info, num_queues, queue_size, rss_hf, (uint16_t)mtu, mp);
     if (rc < 0 && second_mtu < mtu) {
         put_mtu_back(dev_info.if_index);
         mtu = second_mtu;
-        rc = start_port(&dev_info, num_queues, rss_hf, (uint16_t)mtu, mp);
+        rc = start_port(&dev_info, num_queues, queue_size, rss_hf, (uint16_t)mtu, mp);
     }
     if (rc < 0) {
         put_mtu_back(dev_info.if_index);
         return 1;
     }
-    if (mtu <= RTE_ETHER_MTU)
+    if (mtu <= RTE_ETHER_MTU && !is_short)
         fprintf(stderr, "frames above 1518 bytes are not counted\n");
     rte_eth_promiscuous_enable(0);
 

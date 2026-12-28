@@ -408,6 +408,7 @@ int rte_eth_rx_queue_setup(uint16_t port_id, uint16_t q, uint16_t n, unsigned in
     /* One frame in one buffer: nobody asked for scatter. */
     if (pool->room - RTE_PKTMBUF_HEADROOM < (int)mtu + 18) return -ENOSPC;
     rx_descs[q] = n; rx_pool = pool;
+    if (q == 0) LOG("rx queue size=%u", n);
     return 0;
 }
 int rte_eth_tx_queue_setup(uint16_t port_id, uint16_t q, uint16_t n, unsigned int socket_id,
