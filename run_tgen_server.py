@@ -2500,9 +2500,7 @@ def _maybe_start_dpdk_rx_for_stream(
         # override down if they don't want the full fleet.
         if pps == 0 and not by_dpdk:
             return 1            # Scapy sends it, that is slow
-        if pps == 0:            # Line Rate: that of the link, if it is known
-            for port in (stream_data.get("interface"), rx_interface):
-                pps = pps or _compute_line_pps(port, _frame_size(stream_data))
+        pps = pps or _expected_pps()
         if pps == 0 or pps >= 30_000_000:
             # v0.5.133: count concurrent DPDK streams BEFORE this
             # one. Pre-v0.5.133 a 2nd stream's tx_worker EAL would
@@ -2525,6 +2523,25 @@ def _maybe_start_dpdk_rx_for_stream(
                     pass        # a rate that can't be used: it will not start
             queues = max(1, min(queues, free))
         return queues
+    try:
+        # v0.5.253 (audit DPDK-2): pass iface + frame_size so the
+        # Load-% rate mode scales off the real link speed. Under-
+        # provisioning RX queues from a 120x-too-low pps estimate
+        # was the second-order symptom of the load-% baseline bug.
+        _fs = _frame_size(stream_data)
+        _tgt_pps = int(_resolve_target_pps(
+            stream_data, iface=stream_data.get("interface") or rx_interface,
+            frame_size=_fs) or 0)
+    except Exception:
+        _tgt_pps = 0
+
+    def _expected_pps() -> int:
+        """Line Rate is that of the link, if it is known."""
+        pps = _tgt_pps
+        if not pps and by_dpdk:
+            for port in (stream_data.get("interface"), rx_interface):
+                pps = pps or _compute_line_pps(port, _frame_size(stream_data))
+        return pps
     explicit_rxq = stream_data.get("rx_queues")
     explicit_lcores = stream_data.get("rx_lcores")
     if explicit_rxq is not None:
@@ -2533,17 +2550,6 @@ def _maybe_start_dpdk_rx_for_stream(
         except (TypeError, ValueError):
             auto_rx_queues = 1
     else:
-        try:
-            # v0.5.253 (audit DPDK-2): pass iface + frame_size so the
-            # Load-% rate mode scales off the real link speed. Under-
-            # provisioning RX queues from a 120x-too-low pps estimate
-            # was the second-order symptom of the load-% baseline bug.
-            _fs = _frame_size(stream_data)
-            _tgt_pps = int(_resolve_target_pps(
-                stream_data, iface=stream_data.get("interface") or rx_interface,
-                frame_size=_fs) or 0)
-        except Exception:
-            _tgt_pps = 0
         auto_rx_queues = None
 
     # v0.5.134: skip lcores already pinned by other rx_workers and
@@ -2572,6 +2578,7 @@ def _maybe_start_dpdk_rx_for_stream(
         src_ip=wanted["src_ip"],
         dst_ip=wanted["dst_ip"],
         frame_size=_longest_frame(stream_data),
+        rate_pps=_expected_pps(),
     )
 
     try:

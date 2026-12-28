@@ -406,6 +406,7 @@ def start_rx_worker(
     duration_s: int = 0,
     extra_eal_args: Optional[list[str]] = None,
     frame_size: Optional[int] = None,
+    rate_pps: Optional[int] = None,
 ) -> RxHandle:
     """Spawn rx_worker as a subprocess capturing stdout. Returns a
     RxHandle the caller polls for counter updates.
@@ -426,6 +427,8 @@ def start_rx_worker(
     duration_s: 0 = run until SIGTERM; >0 = self-stop after N sec.
     frame_size: of the stream, with the checksum. For long frames it
         takes fewer queues when there is little memory.
+    rate_pps: at which the stream arrives. For very many small packets it
+        lets the card put several of them into one buffer.
     """
     binary = _resolve_rx_worker_bin()
     if not binary:
@@ -490,6 +493,8 @@ def start_rx_worker(
         app.extend(["--duration", str(int(duration_s))])
     if frame_size and _knows_option(binary, "frame-size"):
         app.extend(["--frame-size", str(int(frame_size))])
+    if rate_pps and _knows_option(binary, "rate-pps"):
+        app.extend(["--rate-pps", str(int(rate_pps))])
 
     cmd = eal + app
     # v0.5.169: wrap in systemd-run --scope for cgroup lifecycle

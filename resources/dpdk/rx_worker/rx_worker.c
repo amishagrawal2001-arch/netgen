@@ -90,9 +90,11 @@
 #define SYS_PCI "/sys/bus/pci/devices"
 #endif
 
-/* With a buffer for each packet a 400G card of NVIDIA takes about 140 Mpps, and
- * drops some already at half of that. It can also put small packets behind each
- * other into one buffer, 256 of them with 256 bytes each: that makes 230 Mpps. */
+/* With a buffer for each packet a 400G card of NVIDIA takes about 140 Mpps. It
+ * can also put small packets behind each other into one buffer, 256 of them with
+ * 256 bytes each: that makes 230 Mpps. But then the card itself drops a few
+ * thousand packets now and then, also at 90 Mpps, where it can do without. */
+#define OWN_BUFFERS_REACH 130000000ULL      /* packets per second */
 #define SMALL_FRAME 256
 #define SHARED_BUFFERS ",mprq_en=1,rxqs_min_mprq=1,mprq_log_stride_num=8,mprq_log_stride_size=8"
 #define SHARED_COPIES 5       /* so many times its queue does the driver allocate */
@@ -132,7 +134,8 @@ static void usage(const char *p)
     fprintf(stderr,
         "Usage: %s EAL... -- --stream-id STR [--vlan VID] [--dst-port P]\n"
         "                 [--src-port P] [--src-ip A.B.C.D] [--dst-ip A.B.C.D]\n"
-        "                 [--duration SEC] [--rx-queues N] [--frame-size BYTES]\n", p);
+        "                 [--duration SEC] [--rx-queues N] [--frame-size BYTES]\n"
+        "                 [--rate-pps N]\n", p);
 }
 
 /* Apply filter against a single mbuf; return 1 if it matches. Hot
@@ -340,11 +343,14 @@ static void ask_for_shared_buffers(int argc, char **argv)
     static char card[256];
     char path[256], driver[256];
     int at = 0, size = 0;
+    unsigned long long rate = 0;
     for (int i = 1; i + 1 < argc; i++) {
         if (strcmp(argv[i], "-a") == 0) at = i + 1;
         if (strcmp(argv[i], "--frame-size") == 0) size = atoi(argv[i + 1]);
+        if (strcmp(argv[i], "--rate-pps") == 0) rate = strtoull(argv[i + 1], NULL, 10);
     }
     if (getenv(OWN_BUFFERS) || !at || size <= 0 || size > SMALL_FRAME || strchr(argv[at], ',')) return;
+    if (rate <= OWN_BUFFERS_REACH) return;
     snprintf(path, sizeof(path), SYS_PCI "/%s/driver", argv[at]);
     ssize_t len = readlink(path, driver, sizeof(driver) - 1);
     if (len < 0) return;
@@ -403,6 +409,7 @@ int main(int argc, char **argv)
         {"duration",        required_argument, 0, 7},
         {"rx-queues",       required_argument, 0, 8},
         {"frame-size",      required_argument, 0, 9},
+        {"rate-pps",        required_argument, 0, 10},
         {"help",            no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
@@ -431,6 +438,7 @@ int main(int argc, char **argv)
                 if (num_queues > MAX_RX_QUEUES) num_queues = MAX_RX_QUEUES;
                 break;
         case 9: frame_size = atoi(optarg); break;
+        case 10: break;         /* ask_for_shared_buffers() has read it */
         case 'h':
         default: usage(argv[0]); return c == 'h' ? 0 : 1;
         }

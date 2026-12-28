@@ -78,6 +78,7 @@ class RxRegistry:
         dst_ip: Optional[str] = None,
         duration_s: int = 0,
         frame_size: Optional[int] = None,
+        rate_pps: Optional[int] = None,
     ) -> dict:
         """Start an rx_worker for stream_id. Returns a small status
         dict; caller surfaces it via the HTTP response. Raises
@@ -119,6 +120,7 @@ class RxRegistry:
                 dst_port=dst_port, src_port=src_port,
                 src_ip=src_ip, dst_ip=dst_ip,
                 duration_s=duration_s, frame_size=frame_size,
+                rate_pps=rate_pps,
             )
         except Exception:
             # Spawn failed — release the reservation so a retry works.

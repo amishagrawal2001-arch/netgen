@@ -140,6 +140,22 @@ def test_the_receiver_knows_the_longest_frame(api, receiver, tmp_path, more, siz
     assert option(cmd, "--frame-size") == size and "--huge-unlink" in cmd[:cmd.index("--")]
 
 
+@pytest.mark.parametrize("more, rate", [
+    ({"stream_rate_type": "Packets Per Second (PPS)", "stream_pps_rate": "90000000"}, "90000000"),
+    ({"stream_rate_type": "Line Rate"}, "148809523")])
+def test_the_receiver_knows_how_fast_the_stream_is(api, receiver, tmp_path, monkeypatch, more, rate):   # noqa: F811
+    """It takes the buffers for its packets differently then."""
+    monkeypatch.setattr(dpdk, "_compute_line_pps", lambda _port, _size: 148_809_523)
+    receiver((0, f"{READY}, link=up"))
+    start(api, **more)
+    assert "--rate-pps" not in manager.registry()._handles["s1"].cmd, "an older one ends then"
+    api.stop()
+    with open(tmp_path / "rx_worker", "a") as f:
+        f.write("# rate-pps\n")
+    start(api, **more)
+    assert option(manager.registry()._handles["s1"].cmd, "--rate-pps") == rate
+
+
 def test_a_receiver_that_was_too_slow_says_so(api, receiver):       # noqa: F811
     """Its misses looked like losses of the network."""
     receiver((0, f"{READY}, link=up"), hw_imissed=7)
