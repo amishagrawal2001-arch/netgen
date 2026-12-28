@@ -12868,66 +12868,10 @@ def generate_host_routes_from_pool(network, count):
         return []
 
 def generate_network_routes_from_pool(network, count):
-    """Generate network routes from a network pool using increment logic."""
+    """The networks of a pool with "network" increment."""
+    from utils.route_pool_networks import networks_of_pool
     try:
-        import ipaddress
-        
-        base_addr = network.network_address
-        prefix_len = network.prefixlen
-        generated_routes = []
-        
-        for i in range(count):
-            if network.version == 4:
-                # For IPv4, increment the network portion
-                if prefix_len <= 16:
-                    # For /16 and larger, increment by 2^8 (one octet)
-                    increment = 2 ** 8
-                    new_addr = base_addr + (i * increment)
-                elif prefix_len <= 24:
-                    # For /24, increment by 2^8 (one octet)
-                    increment = 2 ** 8
-                    new_addr = base_addr + (i * increment)
-                else:
-                    # For smaller networks, use minimal increment
-                    new_addr = base_addr + i
-                
-                # For IPv4, we need to be more careful about boundary checking
-                # For /24 networks, increment by 256 (2^8) to get 1.1.1.0/24 -> 1.1.2.0/24 -> 1.1.3.0/24
-                # Don't check against broadcast address as it's too restrictive for network increment
-                    
-            else:
-                # For IPv6, increment the network portion correctly
-                if prefix_len <= 64:
-                    # For /64 and larger networks, increment by 2^64 (one /64 subnet)
-                    subnet_size = 2 ** 64
-                    new_addr = base_addr + (i * subnet_size)
-                elif prefix_len <= 80:
-                    # For /80, increment by 2^48 (one /80 subnet)
-                    subnet_size = 2 ** 48
-                    new_addr = base_addr + (i * subnet_size)
-                elif prefix_len <= 120:
-                    # For /120, increment by 2^8 (256 addresses)
-                    subnet_size = 2 ** 8
-                    new_addr = base_addr + (i * subnet_size)
-                else:
-                    # For very small networks, use minimal increment
-                    new_addr = base_addr + i
-                
-                # Check if we're still within a reasonable range
-                if prefix_len <= 64:
-                    # For /64 and larger, limit to reasonable number of routes
-                    if i >= count:  # Stop when we've generated the requested number
-                        break
-                else:
-                    # For smaller networks, check against broadcast address
-                    if new_addr >= network.broadcast_address:
-                        break
-            
-            route = f"{new_addr}/{prefix_len}"
-            generated_routes.append(route)
-        
-        return generated_routes
-            
+        return networks_of_pool(network, count)
     except Exception as e:
         logging.error(f"[BGP ROUTE ADV] Error generating network routes: {e}")
         return []

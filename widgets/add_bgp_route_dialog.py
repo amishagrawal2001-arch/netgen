@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 
 from utils.devices_tab_background import in_background, tell
+from utils.route_pool_networks import networks_of_pool
 from utils.server_errors import request_error_reason, response_reason
 from utils.wide_form import WideForm
 
@@ -184,7 +185,7 @@ class ManageRoutePoolsDialog(QDialog):
         increment_layout.addWidget(self.host_increment_checkbox)
         
         self.network_increment_checkbox = QCheckBox("Increment Network Addresses")
-        self.network_increment_checkbox.setToolTip("Generate multiple subnets by incrementing network addresses based on route count")
+        self.network_increment_checkbox.setToolTip("This network and those right after it: 198.51.100.0/28, 198.51.100.16/28, …")
         self.network_increment_checkbox.setChecked(True)  # Default to network increment
         self.network_increment_checkbox.toggled.connect(self.on_network_increment_toggled)
         increment_layout.addWidget(self.network_increment_checkbox)
@@ -810,61 +811,8 @@ class ManageRoutePoolsDialog(QDialog):
                 last_host = generated_routes[-1].split('/')[0] if generated_routes else ""
                 
             elif self.network_increment_checkbox.isChecked():
-                # Network increment: Generate multiple subnets based on route count
-                base_addr = base_network.network_address
-                prefix_len = base_network.prefixlen
-                
-                for i in range(route_count):
-                    if address_family == "ipv4":
-                        # For IPv4, increment by step_size in the appropriate octet
-                        if prefix_len <= 24:  # /24 or larger network
-                            # Increment the third octet
-                            addr_parts = str(base_addr).split('.')
-                            third_octet = int(addr_parts[2]) + (i * step_size)
-                            if third_octet > 255:
-                                break
-                            addr_parts[2] = str(third_octet)
-                            new_addr = ipaddress.IPv4Address('.'.join(addr_parts))
-                        else:
-                            # For smaller networks, increment the second octet
-                            addr_parts = str(base_addr).split('.')
-                            second_octet = int(addr_parts[1]) + (i * step_size)
-                            if second_octet > 255:
-                                break
-                            addr_parts[1] = str(second_octet)
-                            new_addr = ipaddress.IPv4Address('.'.join(addr_parts))
-                    else:
-                        # For IPv6, increment the network portion correctly
-                        # Use a more direct approach for network increment
-                        if prefix_len <= 64:
-                            # For /64 and larger networks, increment by 2^64 (one /64 subnet)
-                            # This will increment the network portion correctly
-                            subnet_size = 2 ** 64
-                            new_addr = base_addr + (i * step_size * subnet_size)
-                        elif prefix_len <= 80:
-                            # For /80, increment by 2^48 (one /80 subnet)
-                            subnet_size = 2 ** 48
-                            new_addr = base_addr + (i * step_size * subnet_size)
-                        elif prefix_len <= 120:
-                            # For /120, increment by 2^8 (256 addresses)
-                            subnet_size = 2 ** 8
-                            new_addr = base_addr + (i * step_size * subnet_size)
-                        else:
-                            # For very small networks, use minimal increment
-                            new_addr = base_addr + (i * step_size)
-                        
-                        # Check if we're still within a reasonable range
-                        if prefix_len <= 64:
-                            # For /64 and larger, limit to reasonable number of routes
-                            if i >= route_count:  # Stop when we've generated the requested number
-                                break
-                        else:
-                            # For smaller networks, check against broadcast address
-                            if new_addr >= base_network.broadcast_address:
-                                break
-                    
-                    route = f"{new_addr}/{prefix_len}"
-                    generated_routes.append(route)
+                # Network increment: this network and those right after it
+                generated_routes = networks_of_pool(base_network, route_count)
                 
                 # Update route count to actual generated routes
                 actual_count = len(generated_routes)

@@ -75,3 +75,17 @@ def look():
 w.selected_servers.clear(); left("TG 0", "TG 1"); both = look(); left("TG 1 - ens1f0np0"); one = look(); say(both=both, one=one)
 ''')
     assert (out["both"], out["one"]) == (["TG 0", "TG 1"], ["TG 1"])
+
+
+def test_a_refresh_after_the_window_is_gone_does_nothing():
+    """The timer of the DHCP table still ran, and ended the program."""
+    out = run('''
+from PyQt5 import sip
+from types import SimpleNamespace
+from PyQt5.QtWidgets import QTreeWidget
+tab, tree = w.devices_tab, QTreeWidget()
+sip.delete(tree); real = tab.main_window
+tab.main_window = SimpleNamespace(server_tree=tree)
+say(asked=tab.get_server_urls()); tab.dhcp_handler.refresh_dhcp_status(); tab.main_window = real
+''')
+    assert out["asked"] == []

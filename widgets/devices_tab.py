@@ -1,5 +1,6 @@
 #devices_tab.py#
 
+from PyQt5 import sip
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QTableWidget, QLabel, QHBoxLayout,
     QPushButton, QTableWidgetItem, QGroupBox, QTextEdit, QSplitter,
@@ -4155,6 +4156,8 @@ class DevicesTab(QWidget):
         """All servers that are selected in the tree, also by one of their
         ports. Without a tree the one of get_server_url()."""
         tree = getattr(self.main_window, "server_tree", None)
+        if tree is not None and sip.isdeleted(tree):
+            return []                       # the window is gone, a timer was still running
         items = tree.selectedItems() if tree is not None else []
         urls = dict.fromkeys((item.parent() or item).text(1) for item in items)
         urls = [url for url in urls if url.startswith(("http://", "https://"))]
