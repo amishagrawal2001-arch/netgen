@@ -2295,11 +2295,12 @@ If DPDK still fails:
                         "Unbind it again. If that does not help, reboot the server."))
             elif result.get('success'):
                 driver = result.get('driver') or kernel_driver
-                had = result.get('had') or []
+                had, again = result.get('had') or [], result.get('set_up_again') or []
                 QMessageBox.information(
                     self, "Success",
                     f"{name} is back with Linux{f' (driver {driver})' if driver else ''}. "
                     f"It should appear in 'ip link show' now."
+                    + (f"\n\nIt has again: {', '.join(again)}." if again else "")
                     + (f"\n\nThis was on it before and is not set up again: "
                        f"{', '.join(had)}." if had else ""))
             else:

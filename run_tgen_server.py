@@ -1582,20 +1582,61 @@ _SET_UP_WAIT = 5
 def _not_set_up_again(pci, had):
     """What of `had` is not on the card. Linux itself puts back what is in the
     network settings of the server, soon after it has the card."""
-    from utils.dpdk_bind_safety import card_use, ifaces_for_pci, other_mtu
     latest = time.monotonic() + _SET_UP_WAIT
     while had:
-        try:
-            names = ifaces_for_pci(pci)
-            now = card_use(names) + other_mtu(names)
-            missing = [what for what in had if what not in now]
-        except Exception as exc:
-            logging.warning(f"[DPDK BIND] use of {pci} not readable: {exc}")
-            missing = had
+        missing = _not_on_card(pci, had)
         if not missing or time.monotonic() >= latest:
             return missing
         time.sleep(0.5)
     return []
+
+
+def _not_on_card(pci, had):
+    from utils.dpdk_bind_safety import card_use, ifaces_for_pci, other_mtu
+    try:
+        names = ifaces_for_pci(pci)
+        now = card_use(names) + other_mtu(names)
+    except Exception as exc:
+        logging.warning(f"[DPDK BIND] use of {pci} not readable: {exc}")
+        return had
+    return [what for what in had if what not in now]
+
+
+def _set_up_again(pci, had):
+    """(what netgen put back on the card, what of `had` is still not there).
+
+    What is not in the network settings of the server was set by hand, and
+    nobody else puts it back: the MTU and the addresses. Not an address that
+    is in use elsewhere now, and not the one of a device: that has its own
+    Start."""
+    from utils.dpdk_bind_safety import ifaces_for_pci
+    missing = _not_set_up_again(pci, had)
+    if not missing:
+        return [], []
+    try:
+        (name,) = ifaces_for_pci(pci)
+        taken = subprocess.run(["ip", "-o", "addr", "show"], capture_output=True,
+                               text=True, timeout=5, check=True).stdout.split()
+        taken = {word.split("/")[0] for word in taken} | {
+            str(device.get(key) or "").split("/")[0]
+            for device in device_db.get_all_devices(limit=None, strict=True)
+            for key in ("ipv4_address", "ipv6_address")}
+        # IPv6 needs its MTU first.
+        for what in sorted(missing, key=lambda one: not one.startswith("MTU ")):
+            kind, _, value = what.partition(" ")
+            if kind == "MTU" and value.isdigit():
+                cmd = ["ip", "link", "set", "dev", name, "mtu", value]
+            elif kind == "address" and " " not in value and value.split("/")[0] not in taken:
+                cmd = ["ip", "addr", "add", value, "dev", name]
+            else:
+                continue
+            done = subprocess.run(_maybe_sudo(cmd), capture_output=True, text=True, timeout=5)
+            if done.returncode:
+                logging.warning(f"[DPDK BIND] {what} not put back on {name}: {done.stderr}")
+    except Exception as exc:
+        logging.warning(f"[DPDK BIND] {pci} not set up again: {exc}")
+    left = _not_on_card(pci, missing)
+    return [what for what in missing if what not in left], left
 
 
 def _remember_link_speed(pci, name, mbps):
@@ -21400,7 +21441,7 @@ def dpdk_bind():
             now = _get_driver_from_pci(pci)
             card = interface or pci
             lost = [] if now in _DPDK_KERNEL_DRIVERS else \
-                _not_set_up_again(pci, _was_on_card(pci))
+                _set_up_again(pci, _was_on_card(pci))[1]
             return jsonify({
                 "success": False,
                 "message": "The bind took longer than 30 seconds and was "
@@ -21479,7 +21520,8 @@ def dpdk_unbind():
     it: the kernel then chooses its driver. Answers 409 while streams use
     the card, while an install runs, or when the card is in use by Linux
     and is the management card. "success" is true when Linux has the card.
-    "had" is what was on it before the bind and is not on it now.
+    "set_up_again" is what netgen put back on it, "had" what else was on it
+    before the bind and is not on it now.
     """
     try:
         import subprocess
@@ -21636,11 +21678,13 @@ def dpdk_unbind():
                         "server.")),
             }), 200
         _admin_audit("unbind", card, force=force, rc="ok", pci=pci)
-        had = _not_set_up_again(
-            pci, _was_on_card(pci, forget=True)) if was_away else []
+        again, had = _set_up_again(
+            pci, _was_on_card(pci, forget=True)) if was_away else ([], [])
         return jsonify({
             **answer, "success": True, "reboot_needed": False, "had": had,
+            "set_up_again": again,
             "message": "Interface unbound from DPDK successfully" + (
+                f". Set up again: {_some(again)}" if again else "") + (
                 f". Not set up again: {_some(had)}." if had else ""),
         }), 200
 
