@@ -1915,7 +1915,7 @@ class DevicesTab(QWidget):
         layout.addWidget(self.devices_table)
         
         # Configure column widths - make Status column smaller and ensure proper alignment
-        self.devices_table.setColumnWidth(self.COL["Status"], 80)  # Smaller width for Status column
+        self.devices_table.setColumnWidth(self.COL["Status"], 110)  # an icon and "Starting..."
         self.devices_table.setColumnWidth(self.COL["Device Name"], 150)
         self.devices_table.setColumnWidth(self.COL["IPv4"], 120)
         self.devices_table.setColumnWidth(self.COL["IPv6"], 150)
@@ -4150,6 +4150,15 @@ class DevicesTab(QWidget):
             QMessageBox.critical(self, "No Server Selected",
                                  "Please select a server before starting/stopping devices.")
         return None
+
+    def get_server_urls(self):
+        """All servers that are selected in the tree, also by one of their
+        ports. Without a tree the one of get_server_url()."""
+        tree = getattr(self.main_window, "server_tree", None)
+        items = tree.selectedItems() if tree is not None else []
+        urls = dict.fromkeys((item.parent() or item).text(1) for item in items)
+        urls = [url for url in urls if url.startswith(("http://", "https://"))]
+        return urls or list(filter(None, [self.get_server_url(silent=True)]))
 
     def _get_server_url_from_interface(self, iface_label, device_info=None):
         """Derive the server URL from an interface label or device_info (e.g., 'TG 0 - Port: • ens4np0')."""

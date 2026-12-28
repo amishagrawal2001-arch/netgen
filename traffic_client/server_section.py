@@ -853,6 +853,10 @@ class TrafficGenClientServerSection():
         # Update VXLAN table to show only devices from selected TGen ports
         if hasattr(self.devices_tab, "vxlan_handler") and hasattr(self.devices_tab.vxlan_handler, "refresh_vxlan_table"):
             self.devices_tab.vxlan_handler.refresh_vxlan_table()
+        # The DHCP table kept the rows of the server that was selected before.
+        dhcp_table = getattr(self.devices_tab, "dhcp_table", None)
+        if dhcp_table is not None and dhcp_table.isVisible():
+            self.devices_tab.dhcp_handler.refresh_dhcp_status()
     
     def _update_stream_table_if_exists(self):
         """Update stream table if the method exists."""
@@ -2051,20 +2055,7 @@ class TrafficGenClientServerSection():
                         
                         added_interfaces.add(port_name)
 
-                        # Create interface name with icon-based status indicator
-                        port_item = QTreeWidgetItem([port_name, ""])  # Remove bullet prefix, use icon instead
-                        
-                        # Set status icon (icon-based, consistent with Streams table)
-                        self._paint_port_item(port_item, interface_status)
-                        
-                        # Increase font size for interface names (child items)
-                        font = port_item.font(0)
-                        font.setPointSize(12)
-                        font.setWeight(QFont.Medium)
-                        port_item.setFont(0, font)
-                        
-                        # Interface display updated
-                        server_item.addChild(port_item)
+                        server_item.addChild(self._make_port_item(port_name, interface_status))
 
             server["online"] = True
             self.update_server_status_icon(server, True)
@@ -2353,10 +2344,21 @@ class TrafficGenClientServerSection():
         port_item.setIcon(0, QIcon(QIcon(r_icon(icon)).pixmap(12, 12)))
         port_item.setToolTip(0, f"{name} - {state}")
 
+    def _make_port_item(self, port_name, status):
+        """A port's line in the tree, with its state as an icon."""
+        port_item = QTreeWidgetItem([port_name, ""])
+        self._paint_port_item(port_item, status)
+        font = port_item.font(0)
+        font.setPointSize(12)
+        font.setWeight(QFont.Medium)
+        port_item.setFont(0, font)
+        return port_item
+
     def show_port_states(self, server, interfaces):
-        """Show the polled link states in the tree. Only the rows change, so
-        the tree stays open and the selection stays."""
-        status = {p.get("name"): p.get("status") for p in interfaces}
+        """Show the polled ports and their link states in the tree. Only the
+        rows change, so the tree stays open and the selection stays."""
+        ports = [p for p in _filter_internal_ifaces(interfaces) or [] if p.get("name")]
+        status = {p["name"]: p.get("status") for p in ports}
         server_item = server.get("status_item")
         if server_item is None:
             return
@@ -2365,8 +2367,44 @@ class TrafficGenClientServerSection():
                 port_item = server_item.child(i)
                 if status.get(port_item.text(0)):
                     self._paint_port_item(port_item, status[port_item.text(0)])
+            self._follow_ports(server, server_item, ports)
         except RuntimeError:
             pass  # the tree is being rebuilt, with the new states
+
+    def _follow_ports(self, server, server_item, ports):
+        """The tunnel of a device was still listed when the device was long
+        gone, and a new port only came with a refresh by hand."""
+        tg_id = server.get("tg_id")
+        missing = self.__dict__.setdefault("_ports_not_seen", {})
+        shown = {server_item.child(i).text(0): server_item.child(i)
+                 for i in range(server_item.childCount())}
+        there = {port["name"] for port in ports}
+        for name, port_item in shown.items():
+            key = (tg_id, name)
+            if name in there or self.streams.get(f"TG {tg_id} - Port: {name}"):
+                missing.pop(key, None)      # its streams can only be reached here
+                continue
+            missing[key] = missing.get(key, 0) + 1
+            if missing[key] > 1:            # not only for the moment of a restart
+                del missing[key]
+                server_item.removeChild(port_item)
+        removed = getattr(self, "removed_interfaces", ())
+        new = [(place, port) for place, port in enumerate(ports)
+               if port["name"] not in shown and f"TG {tg_id} - {port['name']}" not in removed]
+        for place, port in new:
+            server_item.insertChild(
+                min(place, server_item.childCount()),
+                self._make_port_item(port["name"], port.get("status") or "up"))
+        if new:
+            self._filter_ports()
+        if server.get("interfaces") and {p.get("name") for p in server["interfaces"]} != there:
+            kept = [p for p in server["interfaces"] if p.get("name") in shown
+                    and p.get("name") not in there and self._has_port(server_item, p["name"])]
+            server["interfaces"] = ports + kept
+
+    @staticmethod
+    def _has_port(server_item, name):
+        return any(server_item.child(i).text(0) == name for i in range(server_item.childCount()))
 
     def _cascade_offline_to_iface_children(self, server):
         """v0.3.9: when a server goes offline, walk the iface child

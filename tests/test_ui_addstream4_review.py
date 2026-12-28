@@ -91,7 +91,7 @@ def ports(mtu, speed): return [dict(port(name), mtu=mtu, speed=speed) for name i
 def test_ports_of_two_servers_are_named_with_their_server():
     out = run(PORTS + """
 for n, (mtu, speed) in enumerate(((9000, 100000), (1400, 25000))):
-    one = w.server_interfaces[n]; one["interfaces"] = ports(mtu, speed)
+    one = w.server_interfaces[n]; one["interfaces"] = SERVERS[n].answers["/api/interfaces"] = ports(mtu, speed)
 def look(d):
     d.engine_combo.setCurrentIndex(d.engine_combo.findData("dpdk"))
     d.rate_type_dropdown.setCurrentText("Load (%)"); d.stream_load_percentage.setText("50"); d.frame_size.setText("1518")

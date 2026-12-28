@@ -2102,43 +2102,14 @@ class TrafficGenClientStatisticsSection():
         # Step 3: Filter by selected TGs (from checkboxes) AND currently selected TG in tree
         selected_tg_ids = {f"TG {s['tg_id']}" for s in self.selected_servers}
         
-        # Also include TG from currently selected item in server tree
+        # Also the servers selected in the tree, all of them: with two, only
+        # the ports of the first were shown.
         if hasattr(self, "server_tree"):
-            selected_items = self.server_tree.selectedItems()
-            if selected_items:
-                selected_item = selected_items[0]
-                # If a port is selected, get the parent (TG server)
-                server_item = selected_item.parent() if selected_item.parent() else selected_item
-                
-                # Try to get TG ID from the server item widget (same pattern as elsewhere in codebase)
-                tg_widget = self.server_tree.itemWidget(server_item, 0)
-                tg_id = None
-                if tg_widget:
-                    # Find all QLabel children and get the one with TG ID text (not the status icon)
-                    labels = tg_widget.findChildren(QLabel)
-                    for label in labels:
-                        label_text = label.text()
-                        if label_text and label_text.startswith("TG "):
-                            tg_id = label_text.replace("TG ", "").strip()
-                            break
-                
-                # Fallback: try to get from server_interfaces by matching address or index
-                if not tg_id:
-                    server_address = server_item.text(1)
-                    if server_address:
-                        for server in self.server_interfaces:
-                            if server.get("address") == server_address:
-                                tg_id = str(server.get("tg_id", ""))
-                                break
-                    # Last resort: use index
-                    if not tg_id:
-                        parent_index = self.server_tree.indexOfTopLevelItem(server_item)
-                        if parent_index >= 0 and parent_index < len(self.server_interfaces):
-                            tg_id = str(self.server_interfaces[parent_index].get("tg_id", ""))
-                
-                if tg_id:
-                    selected_tg_ids.add(f"TG {tg_id}")
-        
+            addresses = {(item.parent() or item).text(1)
+                         for item in self.server_tree.selectedItems()}
+            selected_tg_ids |= {f"TG {s['tg_id']}" for s in self.server_interfaces
+                                if s.get("address") in addresses}
+
         filtered_statistics = {
             iface: stats for iface, stats in merged_statistics.items()
             if iface.split(" - ")[0] in selected_tg_ids
@@ -3085,8 +3056,15 @@ class TrafficGenClientStatisticsSection():
             self.statistics_table.setItem(8, col, recv_bps_item)
             
             # (9) Errors (baseline-subtracted) - with color coding
+            # The card counts since it was set up. The other rows begin with
+            # this client, and old errors beside them looked like new ones.
+            iface_baselines.setdefault(iface_name, {}).setdefault(
+                "errors", stats.get("errors", 0) or 0)
             errors = adjusted(iface_name, stats, "errors")
             errors_item = QTableWidgetItem(format_number(errors))
+            errors_item.setToolTip(
+                "Errors since this client first saw the port, or since Clear Stats.\n"
+                f"The port counts {format_number(int(stats.get('errors', 0) or 0))} since it was set up.")
             errors_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             if errors > 0:
                 errors_item.setForeground(QColor("#ef4444"))  # Red for errors
