@@ -349,3 +349,21 @@ say(before=loss(5000, 5000), gone=loss(33800, 19200, **gone), tip=S.item(0, 10).
     assert (out["gone"], out["end"]) == ("—", "—")
     assert out["tip"] == "The loss is not known: netgen was restarted on the receiving server."
     assert out["new"] in ("—", "0.00%")
+
+
+def test_a_count_that_has_grown_is_not_cut_off():
+    """The columns got their width from the first row, and "239,8…" was left of
+    the count of a stream at line rate."""
+    out = run(ROWS + """
+def fits(c):
+    return S.columnWidth(c) >= S.sizeHintForColumn(c)
+loss(2, 2)
+first = S.columnWidth(3)
+loss(239812345678, 239812345678, rate=99000000.0)
+say(grows=[first < S.columnWidth(3), fits(3), fits(4), fits(11)])
+wide = S.columnWidth(3)
+loss(3, 3, run="2"); say(stays=S.columnWidth(3) == wide)
+S.setColumnWidth(3, 40)
+loss(239812345678, 239812345678, run="2"); say(by_hand=S.columnWidth(3))
+""")
+    assert out["grows"] == [True] * 4 and out["stays"] and out["by_hand"] == 40

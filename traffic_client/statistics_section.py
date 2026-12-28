@@ -1073,6 +1073,9 @@ class TrafficGenClientStatisticsSection():
         self.stream_statistics_table.verticalHeader().setDefaultSectionSize(32)
         self.stream_statistics_table.verticalHeader().setMinimumSectionSize(28)
         self.stream_statistics_table.horizontalHeader().setFixedHeight(22)
+        self._stream_stats_by_hand, self._stream_stats_sizing = set(), False
+        self.stream_statistics_table.horizontalHeader().sectionResized.connect(
+            self._stream_stats_column_resized)
 
         # v0.3.11: filter input ABOVE the Stream Statistics table
         # (matches the Devices / L2 Emulation / Stateful TCP / Streams
@@ -3189,6 +3192,21 @@ class TrafficGenClientStatisticsSection():
                         "Not counted: Loss (Flow Tracking) is off for this stream.")
         return ""
 
+    def _stream_stats_column_resized(self, column, _old, _new):
+        if not self._stream_stats_sizing:
+            self._stream_stats_by_hand.add(column)
+
+    def _widen_stream_stats_columns(self):
+        """The first row comes when little is sent: "239,8…" was all that stood
+        there of a count later. A column only grows, so that nothing jumps, and
+        one that the user has set stays."""
+        table = self.stream_statistics_table
+        self._stream_stats_sizing = True
+        for column in range(table.columnCount()):
+            needs = table.sizeHintForColumn(column) + 6
+            if column not in self._stream_stats_by_hand and needs > table.columnWidth(column):
+                table.setColumnWidth(column, needs)
+
     def update_stream_statistics_table(self, stream_stats_list):
         """Update the stream statistics table with detailed per-stream information."""
         # Clear Stats counts from these values. By stream, because one of the
@@ -3943,12 +3961,17 @@ class TrafficGenClientStatisticsSection():
                 _loss_item = self.stream_statistics_table.item(0, 10)
                 _loss_text = _loss_item.text()
                 _loss_item.setText("10.00 – 100.00%")
+                self._stream_stats_sizing = True
                 self.stream_statistics_table.resizeColumnsToContents()
+                self._stream_stats_sizing = False
                 _loss_item.setText(_loss_text)
                 self._stream_stats_autosized = True
                 self._stream_stats_last_col_count = _now_col_count
+            self._widen_stream_stats_columns()
         except Exception:
             pass
+        finally:
+            self._stream_stats_sizing = False
 
         # v0.2.99: restore sort indicator + re-apply filter + update
         # the last-refresh chip. The capture happened at the top of
