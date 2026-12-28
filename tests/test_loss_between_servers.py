@@ -427,3 +427,23 @@ def test_the_two_names_of_a_port():
     assert far_rx.elsewhere("eth1 on TG 12")
     for own in ("eth1", "TG 1 - eth1", "", None, "eth1 on", "a b on TG 1"):
         assert not far_rx.elsewhere(own)
+
+
+def test_an_upgrade_says_that_another_server_sends_the_stream(there):
+    """It said that this stops a stream, and that one ran on."""
+    start(there)
+    ask = lambda work: srv._running_work_refusal({"devices": 0, **work}, "")["error"]      # noqa: E731
+    both = srv._running_work()          # here one process is both servers
+    assert both["streams"] == 1 and "received" not in both
+    monkey = srv.stream_tracker.active_streams
+    srv.stream_tracker.active_streams = []
+    try:
+        work = srv._running_work()
+    finally:
+        srv.stream_tracker.active_streams = monkey
+    assert (work["streams"], work["received"]) == (1, 1)
+    assert ask(work) == ("1 stream that another server sends is counted here. It runs on, but "
+                         "nobody counts what comes any more.")
+    assert ask({"streams": 3, "received": 2}) == (
+        "This stops 1 running stream. It does not start again by itself. 2 streams that another "
+        "server sends are counted here. They run on, but nobody counts what comes any more.")

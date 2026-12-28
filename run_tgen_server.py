@@ -1728,13 +1728,17 @@ def _called_from_page():
 
 def _running_work():
     """{"streams": n, "devices": n}; None where it could not be read. With the
-    names of RDMA tests in "rdma_tests" when some run."""
+    names of RDMA tests in "rdma_tests" when some run, and in "received" how
+    many of the streams another server sends."""
     out = {"streams": None, "devices": None}
     try:
         tests = _rdma_tests()
-        out["streams"] = len(tests.keys() | {
+        own = tests.keys() | {
             row.get("stream_id") for row in stream_tracker.get_stream_stats() or []}
-            | far_receivers.ids())
+        received = far_receivers.ids() - own
+        out["streams"] = len(own) + len(received)
+        if received:
+            out["received"] = len(received)
         if tests:
             out["rdma_tests"] = sorted(set(tests.values()))
     except Exception as exc:
@@ -1755,12 +1759,20 @@ def _running_work_refusal(work, device_text):
     parts = []
     if streams is None:
         parts.append("The server could not check whether streams are running.")
-    elif streams:
+    received = work.get("received") or 0
+    own = (streams or 0) - received
+    if own:
         parts.append(
-            f"This stops {_count(streams, 'running stream')}"
+            f"This stops {_count(own, 'running stream')}"
             f"{_named(work.get('rdma_tests') or ())}. "
-            f"{'It does' if streams == 1 else 'They do'} not start again "
-            f"by {'itself' if streams == 1 else 'themselves'}.")
+            f"{'It does' if own == 1 else 'They do'} not start again "
+            f"by {'itself' if own == 1 else 'themselves'}.")
+    if received:
+        parts.append(
+            f"{_count(received, 'stream')} that another server sends "
+            f"{'is' if received == 1 else 'are'} counted here. "
+            f"{'It runs' if received == 1 else 'They run'} on, but nobody "
+            f"counts what comes any more.")
     if devices:
         parts.append(f"{_count(devices, 'running device')} {device_text}.")
     if not parts:
