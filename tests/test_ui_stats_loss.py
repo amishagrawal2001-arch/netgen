@@ -318,3 +318,19 @@ say(ended=[loss(40000, 34050, "Stopped", 0.0), fits()])
     assert out["first"] == "—"
     assert out["ended"][0] == "14.88%"
     assert all(fits for _text, fits in out["seen"] + [out["ended"]]), out["seen"]
+
+
+def test_a_stream_that_has_sent_all_is_finishing():
+    """Some cards need 5 to 8 s to close: a stream of 5 s was "Running" 10 s."""
+    out = run("""
+w.poll_stream_stats = w.fetch_and_update_statistics = lambda *a, **k: None
+def status(**row):
+    w.update_stream_statistics_table([dict(
+        stream_id="a1", stream_name="a1", interface="eth0", status="running", tx_count=9, rx_count=9,
+        tx_rate=0, rx_rate=0, flow_tracking=False, started_at="1", **row)])
+    cell = w.stream_statistics_table.item(0, 11)
+    return [cell.text(), cell.toolTip()]
+say(runs=status(), ends=status(all_sent=True))
+""")
+    assert out["runs"] == ["Running", ""]
+    assert out["ends"][0] == "Finishing" and "All packets are sent" in out["ends"][1]

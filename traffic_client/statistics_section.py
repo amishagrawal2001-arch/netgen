@@ -3484,6 +3484,7 @@ class TrafficGenClientStatisticsSection():
                 "loss_sure": loss_sure,
                 "loss_low": loss_low,
                 "loss_tip": loss_tip,
+                "all_sent": bool(stream.get("all_sent")),
                 "status": status,
                 "flow_tracking": flow_tracking,
                 "not_counted": "" if flow_tracking or raw_rx else self._why_not_counted(
@@ -3916,7 +3917,9 @@ class TrafficGenClientStatisticsSection():
                 status = "stopped"
             else:
                 status = stream.get("status", "unknown")
-            status_item = QTableWidgetItem(status.capitalize())
+            # Some cards need seconds to close after the last packet.
+            finishing = status.lower() == "running" and stream.get("all_sent", False)
+            status_item = QTableWidgetItem("Finishing" if finishing else status.capitalize())
             if status.lower() == "running":
                 status_item.setForeground(QColor("#10b981"))  # Green
             elif status.lower() == "stopped":
@@ -3924,7 +3927,9 @@ class TrafficGenClientStatisticsSection():
             else:
                 status_item.setForeground(QColor("#ef4444"))  # Red
             status_item.setFont(QFont("", 12, QFont.Bold))
-            status_item.setToolTip(stream.get("last_error") or "")
+            status_item.setToolTip(stream.get("last_error") or (
+                "All packets are sent. The last ones are counted, and the card is "
+                "given back." if finishing else ""))
             self.stream_statistics_table.setItem(row, 11, status_item)
 
             # Flow Tracking
