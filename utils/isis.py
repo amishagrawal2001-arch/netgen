@@ -825,6 +825,60 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+_NEIGHBOR_LINES = tuple((re.compile(pattern), keys) for pattern, keys in (
+    (r"Interface: (\S+), Level: (\d+), State: ([^,]+)", ("interface", "level", "state")),
+    (r"Adjacency flaps: .*, Last: (\S+) ago", ("uptime",)),
+    (r"Circuit type: ([^,]+), Speaks: (.+)", ("circuit_type", "speaks")),
+    (r"SNPA: ([^,]+)", ("snpa",)),
+    (r"LAN Priority: (\d+)", ("priority",)),
+))
+_NEIGHBOR_ADDRESSES = {"Area Address(es):": "net", "IPv4 Address(es):": "ipv4_address",
+                       "IPv6 Address(es):": "ipv6_link_local",
+                       "Global IPv6 Address(es):": "ipv6_global"}
+
+
+def _neighbors_in_text(text: str) -> List[Dict[str, Any]]:
+    """All neighbors, from "show isis neighbor detail". Its JSON has only one of
+    each interface: FRR writes them over each other, also those of two levels.
+    A neighbor that has the same state on both levels is one neighbor here."""
+    found: List[Dict[str, Any]] = []
+    area = below = ""
+    for line in text.splitlines():
+        said = line.strip()
+        if line.startswith("Area "):
+            area = said[5:].rstrip(":")
+        elif not said:
+            below = ""
+        elif re.match(r" \S", line):
+            found.append({"state": "Down", "type": "ISIS", "interface": "", "area": area,
+                          "level": "", "net": "", "system_id": said, "priority": "64",
+                          "uptime": "", "circuit_type": "", "speaks": "", "snpa": "",
+                          "ipv4_address": "", "ipv6_link_local": "", "ipv6_global": ""})
+        elif not found:
+            continue
+        elif said in _NEIGHBOR_ADDRESSES:
+            below = _NEIGHBOR_ADDRESSES[said]
+        elif said.endswith(":"):
+            below = ""
+        elif below and line.startswith("      "):
+            found[-1][below] = found[-1][below] or said
+        else:
+            for pattern, keys in _NEIGHBOR_LINES:
+                match = pattern.match(said)
+                if match:
+                    found[-1].update(zip(keys, match.groups()))
+    neighbors: Dict[Any, Dict[str, Any]] = {}
+    for one in found:
+        one["state"] = "Up" if one["state"].strip() == "Up" else "Down"
+        one["level"] = f"Level-{one['level'] or 2}"
+        key = one["area"], one["system_id"], one["interface"], one["state"]
+        if key in neighbors and neighbors[key]["level"] != one["level"]:
+            neighbors[key]["level"] = "Level-1-2"
+        else:
+            neighbors[key] = one
+    return list(neighbors.values())
+
+
 def get_isis_status(device_id: str, device_name: str, container_id: str) -> Dict[str, Any]:
     """
     Get ISIS status from FRR container.
@@ -860,6 +914,7 @@ def get_isis_status(device_id: str, device_name: str, container_id: str) -> Dict
         neighbor_cmd = [
             "docker", "exec", container_id, "vtysh",
             "-c", f"sh isis{_scope_argv} nei det json",
+            "-c", f"sh isis{_scope_argv} nei det",
         ]
         neighbor_result = subprocess.run(
             neighbor_cmd, shell=False, capture_output=True, text=True, timeout=10,
@@ -921,9 +976,12 @@ def get_isis_status(device_id: str, device_name: str, container_id: str) -> Dict
         # Parse ISIS neighbors
         if neighbor_result.returncode == 0 and neighbor_result.stdout.strip():
             try:
-                neighbor_data = json.loads(neighbor_result.stdout.strip())
-                
-                areas = neighbor_data.get("areas", [])
+                answer = neighbor_result.stdout.strip()
+                neighbor_data, end = json.JSONDecoder().raw_decode(answer)
+                isis_status["neighbors"] = _neighbors_in_text(answer[end:])
+
+                # The text has all of them.
+                areas = [] if isis_status["neighbors"] else neighbor_data.get("areas", [])
                 for area in areas:
                     circuits = area.get("circuits", [])
                     for circuit in circuits:
