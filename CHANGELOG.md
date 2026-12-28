@@ -36,7 +36,7 @@ version together.
 - The receiver takes small packets at up to 230 Mpps instead of 140, and
   outlasts a short stop of its cores.
 - **New:** on an NVIDIA card the DPDK receiver takes only the packets of its
-  stream. It took the whole port: the devices there lost their sessions while a
+  stream. It took the whole port: the devices there got no packets while a
   stream was counted, a stream that Scapy counted on the same port showed 75 %
   loss without having lost a packet, and a server that is reached over that
   card could not be reached.
