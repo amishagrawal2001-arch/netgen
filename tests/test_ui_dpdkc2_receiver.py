@@ -118,12 +118,60 @@ def test_a_stop_cleans_up_and_gives_the_last_count(sig):
     assert run.log[-3:] == ["set_mtu 1500", "close", "cleanup linux_mtu=1500"]
 
 
-def test_the_filter_counts_its_own_packets():
-    frames = [udp_frame(64), udp_frame(64, dst_port=5), udp_frame(9000, vlan=7), udp_frame(64, vlan=8)] * 10
-    runs = [receive(frames, vlan=7), receive(frames, dst_port=5)]
-    for run in runs:
-        summary = run.stop(after=0.6).summary
-        assert (summary["rx_pkts"], summary["matched_pkts"]) == (40, 10)
+MIXED = [udp_frame(64), udp_frame(64, dst_port=5), udp_frame(9000, vlan=7), udp_frame(64, vlan=8)] * 10
+
+
+@pytest.mark.parametrize("card", (dict(card="bnxt"), dict(no_isolate=1), dict(no_rules=1)))
+def test_the_filter_counts_its_own_packets(card):
+    for run in [receive(MIXED, card, vlan=7), receive(MIXED, card, dst_port=5)]:
+        summary = run.stop(after=0.9).summary
+        assert (summary["rx_pkts"], summary["matched_pkts"]) == (40, 10), run.err
+        assert "promiscuous" in run.log
+        if "card" not in card:
+            assert "takes all packets of the port\n" in run.err
+        assert run.err.count("starting again with all packets of the port") == ("no_rules" in card)
+        assert run.log[-1] == "cleanup linux_mtu=1500"
+
+
+@pytest.mark.parametrize("queues", (1, 4))
+@pytest.mark.parametrize("options, count, rules", (
+    ({"vlan": 7}, 10, ["priority=2 vlan=7 proto=-1"]),
+    ({"vlan": 7, "l4": "udp"}, 10, ["priority=2 vlan=7 proto=17"]),
+    ({"dst_port": 5}, 10, ["priority=2 vlan=-1 proto=17", "priority=2 vlan=-1 proto=6"]),
+    ({"dst_port": 5, "l4": "udp", "src_ip": "10.0.0.1"}, 10, ["priority=2 vlan=-1 proto=17"]),
+    ({"dst_port": 5, "src_port": 9, "l4": "udp"}, 0, ["priority=1 vlan=-1 proto=17"]),
+    ({"dst_port": 5, "l4": "tcp"}, 0, ["priority=2 vlan=-1 proto=6"]),
+    ({"src_ip": "10.0.0.1", "l4": "udp"}, 40, ["priority=3 vlan=-1 proto=17"]),
+    ({"src_ip": "10.0.0.1", "l4": "icmp"}, 0, ["priority=3 vlan=-1 proto=1"]),
+    ({"dst_ip": "10.0.0.9"}, 0, ["priority=3 vlan=-1 proto=-1"])))
+def test_linux_keeps_the_other_packets_of_a_card_that_it_shares(options, count, rules, queues):
+    """It took all packets of the port. The devices there lost their sessions,
+    and a stream that Scapy counts looked lost."""
+    run = receive(MIXED, queues=queues, **options).stop(after=0.6)
+    assert run.rc == 0 and "takes only its own packets\n" in run.err
+    assert (run.summary["rx_pkts"], run.summary["matched_pkts"]) == (count, count)
+    assert [line[5:] for line in run.log if line.startswith("rule ")] == rules
+    assert f"for linux={40 - count}" in run.log and "promiscuous" not in run.log
+    assert run.log[-1] == "cleanup linux_mtu=1500"
+
+
+def test_a_card_with_fewer_priorities_takes_the_rule_too():
+    run = receive(MIXED, dict(priorities=1), dst_port=5, l4="udp").stop(after=0.6)
+    assert run.summary["matched_pkts"] == 10 and "rule priority=0 vlan=-1 proto=17" in run.log, run.err
+
+
+@pytest.mark.parametrize("card, options", (
+    (dict(no_isolate=1), {"dst_port": 5}), (dict(no_rules=1), {"dst_port": 5}), ({}, {})))
+def test_it_ends_rather_than_cut_the_server_off(card, options):
+    """The server is reached over this card. Nobody could even stop the stream."""
+    run = receive(MIXED, card, only_ours=None, **options).end()
+    assert run.rc == 1 and "failed: this card gives DPDK all packets or none, and Linux needs it" in run.err
+    assert "promiscuous" not in run.log and run.log[-1] == "cleanup linux_mtu=1500"
+
+
+def test_a_card_that_only_dpdk_has_needs_no_rule():
+    run = receive(MIXED, dict(card="bnxt"), only_ours=None, dst_port=5).stop(after=0.6)
+    assert run.summary["matched_pkts"] == 10 and not [line for line in run.log if line.startswith("rule ")]
 
 
 def test_it_says_when_the_port_can_receive():
@@ -148,7 +196,7 @@ def test_a_port_without_a_link_says_so_every_second():
     (9000, None, 2, 70), (1600, 7, 2, 70), (1522, 7, 6, 20), (64, None, 6, 20)))
 def test_long_frames_get_fewer_queues_when_there_is_little_memory(size, vlan, queues, counted):
     """None of them was counted, and the stream had 100 % loss."""
-    run = receive(LONG, dict(memory_mb=300), queues=6, frame_size=size,
+    run = receive(LONG, dict(memory_mb=300, no_isolate=1), queues=6, frame_size=size,
                   **({"vlan": vlan} if vlan else {})).stop(after=1.2)
     assert configured(run)[0].startswith(f"configure rxq={queues} ")
     assert run.summary["rx_pkts"] == counted, run.err

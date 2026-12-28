@@ -25,9 +25,9 @@
  * Filtering:
  *   Default: count EVERY frame the port receives. Optional
  *   --vlan-filter / --dst-port-filter / --src-ip-filter narrow the
- *   match. Filters are software-level (post-RX); for true hardware
- *   steering the Mellanox bifurcated rte_flow path is future work
- *   (v0.5.106+).
+ *   match. A card that Linux keeps (NVIDIA) gets them as rules and gives
+ *   us only the packets that match, see take_only_ours(). Everywhere else,
+ *   and after that once more, they are applied to what came.
  *
  * Output (stdout, one line per second + final summary on exit):
  *
@@ -55,6 +55,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <net/if.h>
+#ifdef __linux__
+#include <linux/if_packet.h>
+#endif
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 
@@ -67,6 +70,7 @@
 #include <rte_ip.h>
 #include <rte_udp.h>
 #include <rte_tcp.h>
+#include <rte_flow.h>
 
 #define MBUF_POOL_SIZE 8191
 #define MBUF_CACHE_SIZE 250
@@ -128,8 +132,15 @@ struct filter {
     int      src_port;       /* -1 = any */
     uint32_t src_ip_be;      /* 0  = any (network order) */
     uint32_t dst_ip_be;      /* 0  = any (network order) */
+    int      l4;             /* 0  = any, else the protocol in the IP header */
 };
-static struct filter g_filter = {-1, -1, -1, 0, 0};
+static struct filter g_filter = {-1, -1, -1, 0, 0, 0};
+
+static int has_filter(void)
+{
+    return g_filter.vlan_id >= 0 || g_filter.dst_port >= 0 || g_filter.src_port >= 0 ||
+           g_filter.src_ip_be || g_filter.dst_ip_be || g_filter.l4;
+}
 
 /* Stream id for log prefix — operator correlates with netgen UI. */
 static char g_stream_id[64] = "rx";
@@ -140,18 +151,14 @@ static void usage(const char *p)
         "Usage: %s EAL... -- --stream-id STR [--vlan VID] [--dst-port P]\n"
         "                 [--src-port P] [--src-ip A.B.C.D] [--dst-ip A.B.C.D]\n"
         "                 [--duration SEC] [--rx-queues N] [--frame-size BYTES]\n"
-        "                 [--rate-pps N]\n", p);
+        "                 [--rate-pps N] [--l4 udp|tcp|icmp|igmp] [--only-ours]\n", p);
 }
 
 /* Apply filter against a single mbuf; return 1 if it matches. Hot
  * path — keep branch count low. */
 static inline int packet_matches(struct rte_mbuf *m)
 {
-    if (g_filter.vlan_id < 0 && g_filter.dst_port < 0 &&
-        g_filter.src_port < 0 && g_filter.src_ip_be == 0 &&
-        g_filter.dst_ip_be == 0) {
-        return 1;   /* No filter set → match everything */
-    }
+    if (!has_filter()) return 1;    /* No filter set → match everything */
 
     struct rte_ether_hdr *eth = rte_pktmbuf_mtod(m, struct rte_ether_hdr *);
     uint16_t eth_type = rte_be_to_cpu_16(eth->ether_type);
@@ -182,6 +189,7 @@ static inline int packet_matches(struct rte_mbuf *m)
 
     if (g_filter.src_ip_be && ip->src_addr != g_filter.src_ip_be) return 0;
     if (g_filter.dst_ip_be && ip->dst_addr != g_filter.dst_ip_be) return 0;
+    if (g_filter.l4 && ip->next_proto_id != g_filter.l4) return 0;
 
     if (g_filter.dst_port >= 0 || g_filter.src_port >= 0) {
         uint16_t l4_off = l3_off + ((ip->version_ihl & 0x0F) * 4);
@@ -339,6 +347,130 @@ static int link_is_down(void)
     return rte_eth_link_get_nowait(0, &link) == 0 && link.link_status != RTE_ETH_LINK_UP;
 }
 
+/* Linux and DPDK share a card of NVIDIA. When this program takes the whole port,
+ * Linux gets nothing while it runs: the devices on it lose their sessions, a
+ * stream that Scapy counts looks lost, and nobody reaches the server over it. So
+ * it asks the card for the packets of its stream only. The rest goes to Linux. */
+#define WHOLE_PORT "NETGEN_RX_WHOLE_PORT"
+static int g_only_ours = 0;
+
+static int one_rule(uint8_t l4, uint16_t num_queues, uint64_t rss_hf, struct rte_flow_error *why)
+{
+    struct rte_flow_item_vlan vlan, vlan_mask;
+    struct rte_flow_item_ipv4 ip, ip_mask;
+    struct rte_flow_item_udp udp, udp_mask;     /* the ports of TCP are at the same place */
+    struct rte_flow_item_tcp tcp, tcp_mask;
+    memset(&vlan, 0, sizeof(vlan)); memset(&vlan_mask, 0, sizeof(vlan_mask));
+    memset(&ip, 0, sizeof(ip)); memset(&ip_mask, 0, sizeof(ip_mask));
+    memset(&udp, 0, sizeof(udp)); memset(&udp_mask, 0, sizeof(udp_mask));
+    memset(&tcp, 0, sizeof(tcp)); memset(&tcp_mask, 0, sizeof(tcp_mask));
+
+    struct rte_flow_item items[5];
+    memset(items, 0, sizeof(items));
+    int n = 0;
+    items[n++].type = RTE_FLOW_ITEM_TYPE_ETH;
+    if (g_filter.vlan_id >= 0) {
+        vlan.hdr.vlan_tci = rte_cpu_to_be_16((uint16_t)g_filter.vlan_id);
+        vlan_mask.hdr.vlan_tci = rte_cpu_to_be_16(0x0FFF);
+        items[n].type = RTE_FLOW_ITEM_TYPE_VLAN;
+        items[n].spec = &vlan;
+        items[n++].mask = &vlan_mask;
+    }
+    ip.hdr.src_addr = g_filter.src_ip_be;
+    ip.hdr.dst_addr = g_filter.dst_ip_be;
+    ip_mask.hdr.src_addr = g_filter.src_ip_be ? 0xFFFFFFFF : 0;
+    ip_mask.hdr.dst_addr = g_filter.dst_ip_be ? 0xFFFFFFFF : 0;
+    const int has_ports = l4 == IPPROTO_UDP || l4 == IPPROTO_TCP;
+    if (l4 && !has_ports) {
+        ip.hdr.next_proto_id = l4;
+        ip_mask.hdr.next_proto_id = 0xFF;
+    }
+    items[n].type = RTE_FLOW_ITEM_TYPE_IPV4;
+    items[n].spec = &ip;
+    items[n++].mask = &ip_mask;
+    if (has_ports) {
+        rte_be16_t from = 0, to = 0, from_mask = 0, to_mask = 0;
+        if (g_filter.src_port >= 0) {
+            from = rte_cpu_to_be_16((uint16_t)g_filter.src_port);
+            from_mask = 0xFFFF;
+        }
+        if (g_filter.dst_port >= 0) {
+            to = rte_cpu_to_be_16((uint16_t)g_filter.dst_port);
+            to_mask = 0xFFFF;
+        }
+        udp.hdr.src_port = tcp.hdr.src_port = from;
+        udp.hdr.dst_port = tcp.hdr.dst_port = to;
+        udp_mask.hdr.src_port = tcp_mask.hdr.src_port = from_mask;
+        udp_mask.hdr.dst_port = tcp_mask.hdr.dst_port = to_mask;
+        const int is_udp = l4 == IPPROTO_UDP;
+        items[n].type = is_udp ? RTE_FLOW_ITEM_TYPE_UDP : RTE_FLOW_ITEM_TYPE_TCP;
+        items[n].spec = is_udp ? (const void *)&udp : (const void *)&tcp;
+        items[n++].mask = is_udp ? (const void *)&udp_mask : (const void *)&tcp_mask;
+    }
+    items[n].type = RTE_FLOW_ITEM_TYPE_END;
+
+    uint16_t queues[MAX_RX_QUEUES];
+    for (uint16_t q = 0; q < num_queues; q++) queues[q] = q;
+    struct rte_flow_action_queue one = {.index = 0};
+    struct rte_flow_action_rss all;
+    memset(&all, 0, sizeof(all));
+    all.types = rss_hf;
+    all.queue_num = num_queues;
+    all.queue = queues;
+    const int several = num_queues > 1 && rss_hf;
+    struct rte_flow_action actions[2];
+    memset(actions, 0, sizeof(actions));
+    actions[0].type = several ? RTE_FLOW_ACTION_TYPE_RSS : RTE_FLOW_ACTION_TYPE_QUEUE;
+    actions[0].conf = several ? (const void *)&all : (const void *)&one;
+    actions[1].type = RTE_FLOW_ACTION_TYPE_END;
+
+    /* Of two streams the one that is described closer gets its packets: when
+     * they differ by a port that the other one leaves open. 0 comes first. */
+    struct rte_flow_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.ingress = 1;
+    attr.priority = 3 - (g_filter.vlan_id >= 0) - (g_filter.src_port >= 0) - (g_filter.dst_port >= 0);
+    if (rte_flow_create(0, &attr, items, actions, why)) return 0;
+    attr.priority = 0;          /* a card with fewer of them */
+    return rte_flow_create(0, &attr, items, actions, why) ? 0 : -1;
+}
+
+/* After the start of the port */
+static int take_only_ours(uint16_t num_queues, uint64_t rss_hf)
+{
+    struct rte_flow_error why;
+    memset(&why, 0, sizeof(why));
+    const int ports = g_filter.src_port >= 0 || g_filter.dst_port >= 0;
+    int rc;
+    if (g_filter.l4 || !ports) {
+        rc = one_rule((uint8_t)g_filter.l4, num_queues, rss_hf, &why);
+    } else {
+        rc = one_rule(IPPROTO_UDP, num_queues, rss_hf, &why);
+        if (rc == 0) rc = one_rule(IPPROTO_TCP, num_queues, rss_hf, &why);
+    }
+    if (rc != 0)
+        fprintf(stderr, "the card takes no rule for the stream: %s\n",
+                why.message ? why.message : "no reason given");
+    return rc;
+}
+
+/* Packets for another MAC address are counted too. With rules of our own the
+ * driver does not ask for them, so Linux does, until this program has ended. */
+static void hear_every_address(unsigned int if_index)
+{
+#ifdef PACKET_MR_PROMISC
+    int s = socket(AF_PACKET, SOCK_RAW, 0);     /* 0: it gets no packets itself */
+    struct packet_mreq all;
+    memset(&all, 0, sizeof(all));
+    all.mr_ifindex = (int)if_index;
+    all.mr_type = PACKET_MR_PROMISC;
+    if (s < 0 || setsockopt(s, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &all, sizeof(all)) != 0)
+        fprintf(stderr, "packets for other MAC addresses may not be counted\n");
+#else
+    (void)if_index;
+#endif
+}
+
 /* Configure and start port 0 for packets up to `mtu`. */
 static int start_port(const struct rte_eth_dev_info *info, uint16_t num_queues, uint16_t nb_rxd,
                       uint64_t rss_hf, uint16_t mtu, struct rte_mempool *mp)
@@ -418,18 +550,23 @@ static void close_files_at_exec(void)
     closedir(dir);
 }
 
-/* An older card, or too little memory. */
-static int with_own_buffers(char **argv)
+static int start_again(char **argv, const char *name, const char *how)
 {
-    fprintf(stderr, "starting again with a buffer for each packet\n");
+    fprintf(stderr, "starting again with %s\n", how);
     rte_eth_dev_close(0);
     rte_eal_cleanup();
-    setenv(OWN_BUFFERS, "1", 1);
+    setenv(name, "1", 1);
     close_files_at_exec();
     execv("/proc/self/exe", argv);
     execv(argv[0], argv);
     perror("could not start again");
     return 1;
+}
+
+/* An older card, or too little memory. */
+static int with_own_buffers(char **argv)
+{
+    return start_again(argv, OWN_BUFFERS, "a buffer for each packet");
 }
 
 int main(int argc, char **argv)
@@ -456,6 +593,7 @@ int main(int argc, char **argv)
     uint32_t duration_s = 0;
     int num_queues = 1;
     int frame_size = 0;         /* of the stream with its checksum, 0 = not known */
+    int never_all = 0;          /* the server is reached over this card */
 
     static struct option opts[] = {
         {"stream-id",       required_argument, 0, 1},
@@ -468,6 +606,8 @@ int main(int argc, char **argv)
         {"rx-queues",       required_argument, 0, 8},
         {"frame-size",      required_argument, 0, 9},
         {"rate-pps",        required_argument, 0, 10},
+        {"l4",              required_argument, 0, 11},
+        {"only-ours",       no_argument,       0, 12},
         {"help",            no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
@@ -497,6 +637,13 @@ int main(int argc, char **argv)
                 break;
         case 9: frame_size = atoi(optarg); break;
         case 10: break;         /* ask_for_shared_buffers() has read it */
+        case 11:
+            g_filter.l4 = strcmp(optarg, "udp") == 0 ? IPPROTO_UDP :
+                          strcmp(optarg, "tcp") == 0 ? IPPROTO_TCP :
+                          strcmp(optarg, "icmp") == 0 ? IPPROTO_ICMP :
+                          strcmp(optarg, "igmp") == 0 ? IPPROTO_IGMP : 0;
+            break;
+        case 12: never_all = 1; break;
         case 'h':
         default: usage(argv[0]); return c == 'h' ? 0 : 1;
         }
@@ -512,6 +659,18 @@ int main(int argc, char **argv)
     struct rte_eth_dev_info dev_info;
     if (rte_eth_dev_info_get(0, &dev_info) != 0) {
         fprintf(stderr, "eth_dev_info_get failed\n");
+        return 1;
+    }
+
+    /* Before the port is configured */
+    struct rte_flow_error why;
+    memset(&why, 0, sizeof(why));
+    if (dev_info.if_index && has_filter() && !getenv(WHOLE_PORT))
+        g_only_ours = rte_flow_isolate(0, 1, &why) == 0;
+    if (never_all && dev_info.if_index && !g_only_ours) {
+        fprintf(stderr, "failed: this card gives DPDK all packets or none, and Linux needs it\n");
+        rte_eth_dev_close(0);
+        rte_eal_cleanup();
         return 1;
     }
 
@@ -584,7 +743,7 @@ int main(int argc, char **argv)
     signal(SIGINT,  on_sig);
     signal(SIGTERM, on_sig);
 
-    /* RX-only, promisc on so we see every frame regardless of dst MAC. */
+    /* RX-only, and we see every frame regardless of dst MAC. */
     int rc = start_port(&dev_info, num_queues, queue_size, rss_hf, (uint16_t)mtu, mp);
     if (rc < 0 && second_mtu < mtu) {
         put_mtu_back(dev_info.if_index);
@@ -598,7 +757,19 @@ int main(int argc, char **argv)
     }
     if (mtu <= RTE_ETHER_MTU && !is_short)
         fprintf(stderr, "frames above 1518 bytes are not counted\n");
-    rte_eth_promiscuous_enable(0);
+    if (!g_only_ours) {
+        rte_eth_promiscuous_enable(0);
+    } else {
+        hear_every_address(dev_info.if_index);
+        if (take_only_ours((uint16_t)num_queues, rss_hf) != 0) {
+            rte_eth_dev_stop(0);
+            put_mtu_back(dev_info.if_index);
+            return start_again(first_argv, WHOLE_PORT, "all packets of the port");
+        }
+    }
+    if (dev_info.if_index)
+        fprintf(stderr, "rx_worker[%s] takes %s\n", g_stream_id,
+                g_only_ours ? "only its own packets" : "all packets of the port");
 
     /* Launch worker per RX queue on dedicated lcores. */
     unsigned int lcore = rte_get_next_lcore(-1, 1, 0);

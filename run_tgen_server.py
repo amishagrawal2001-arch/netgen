@@ -1230,6 +1230,21 @@ def _management_card_refusal(action, interface=None, pci=None):
     }
 
 
+def _server_is_reached_over(interface, pci):
+    """Why DPDK must leave Linux its packets on this card, or None. True when
+    that can't be told."""
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, ifaces_for_pci, main_name, protected_iface)
+    try:
+        names = sorted(set(ifaces_for_pci(pci)) | ({main_name(interface) or interface} if interface else set()))
+        management = _management_ifaces()
+    except SafetyCheckError as exc:
+        logging.warning(f"[DPDK-RX] is the server reached over {interface or pci}? {exc}")
+        return True
+    hit = protected_iface(names, management)
+    return f"this server is reached over {hit}" if hit else None
+
+
 def _device_card_refusal(card, vlan, device_id):
     """Why a device must not go onto this card, or None.
 
@@ -2417,6 +2432,7 @@ def _maybe_start_dpdk_rx_for_stream(
         _compute_line_pps, _frame_size, _iface_to_bdf, _resolve_target_pps,
         card_of_dpdk, give_back_cores, resolve_actual_tx_cores, resolve_engine,
         take_cores, unknown_card, why_not_on_port)
+    from utils.dpdk_rx_worker import shares_the_card
     from utils.vlan_helpers import resolve_tx_vlan_id
     pci_bdf = (stream_data.get("rx_pci_bdf") or "").strip().lower()
     if not pci_bdf:
@@ -2448,6 +2464,10 @@ def _maybe_start_dpdk_rx_for_stream(
 
     no = why_not_on_port(rx_interface) if not stream_data.get("rx_pci_bdf") else None
     no = no or _why_dpdk_cannot_count(stream_data)
+    reached = None if no else _server_is_reached_over(rx_interface, pci_bdf)
+    if isinstance(reached, str) and not shares_the_card():
+        no = (f"{reached}, and the DPDK programs here are old: they would take all of its "
+              f"packets. Press Rebuild DPDK in the admin console")
     if no:
         logging.warning(f"[DPDK-RX] no rx_worker for stream {stream_id}: {no}")
         return {"requested": True, "actual": "scapy", "reason": no, "pid": None}
@@ -2580,6 +2600,8 @@ def _maybe_start_dpdk_rx_for_stream(
         dst_ip=wanted["dst_ip"],
         frame_size=_longest_frame(stream_data),
         rate_pps=_expected_pps(),
+        l4=wanted["l4"],
+        only_ours=bool(reached),
     )
 
     try:
@@ -17920,11 +17942,11 @@ def _dpdk_receiver_not_ready():
 @app.route("/api/interfaces/<iface_name>/rx_engine_advice", methods=["GET"])
 def get_interface_rx_engine_advice(iface_name):
     """v0.5.114: tell the client what rx_engine should default to
-    on this iface, and surface the reason. Closes the srv06 saga's
-    most painful detour — operator picks rx_engine=DPDK on a
-    Mellanox bifurcated kernel-bound NIC, rx_worker grabs the
-    chip queue + dies, kernel goes blind, stream stats show RX=0
-    forever even at line-rate ingress.
+    on this iface, and surface the reason. NVIDIA cards were told to
+    have Scapy count: with DPDK the count was 0 once. That came from
+    the sender's VLAN tag (fixed in v0.5.120), not from the receiver.
+    It counts there up to the speed of the card, and since it asks the
+    card for the packets of its stream only, Linux keeps the others.
 
     Response shape:
       {
@@ -17935,9 +17957,10 @@ def get_interface_rx_engine_advice(iface_name):
       }
 
     The dialog reads this on render and:
-      1. Defaults the rx_engine combo to `recommended`
-      2. Shows a yellow chip when the operator overrides the
-         recommendation, naming the reason.
+      1. Defaults the rx_engine combo to `recommended`, for a
+         stream that DPDK sends
+      2. Shows a yellow chip when DPDK shall count and Scapy is
+         recommended, naming the reason.
     """
     import re
     if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,15}", iface_name or ""):
@@ -17947,19 +17970,6 @@ def get_interface_rx_engine_advice(iface_name):
         bifurcated = is_mellanox_bifurcated_kernel(iface_name)
     except Exception:
         bifurcated = False
-    if bifurcated:
-        return jsonify({
-            "interface": iface_name,
-            "recommended": "scapy",
-            "reason": (
-                "Mellanox bifurcated kernel-bound NIC. rx_worker "
-                "would grab the chip's RX queue via DPDK PMD and "
-                "leave the kernel blind. Use Scapy until rte_flow "
-                "rules land in rx_worker (tracked for future "
-                "release)."
-            ),
-            "bifurcated_mellanox": True,
-        })
     not_ready = _dpdk_receiver_not_ready()
     if not_ready:
         return jsonify({
@@ -17967,6 +17977,22 @@ def get_interface_rx_engine_advice(iface_name):
             "recommended": "scapy",
             "reason": not_ready,
             "bifurcated_mellanox": False,
+        })
+    if bifurcated:
+        from utils.dpdk_rx_worker import shares_the_card
+        shares = shares_the_card()
+        return jsonify({
+            "interface": iface_name,
+            "recommended": "dpdk" if shares else "scapy",
+            "reason": (
+                "It counts as fast as this card receives, and Linux keeps "
+                "all other packets of the port." if shares else
+                "The DPDK programs there are old: while they count, the "
+                "devices on this port and Scapy get no packets. Press "
+                "Rebuild DPDK in the admin console of that server."
+            ),
+            # Older clients warn of DPDK then.
+            "bifurcated_mellanox": not shares,
         })
     return jsonify({
         "interface": iface_name,
@@ -31503,8 +31529,16 @@ def api_admin_dpdk_rx_start():
 
     try:
         from utils.dpdk_rx_manager import registry as _rx_registry
+        from utils.dpdk_rx_worker import shares_the_card
     except Exception as _e:
         return jsonify({"error": f"rx_manager import: {_e}"}), 500
+    reached = _server_is_reached_over(None, kwargs["pci_bdf"])
+    if isinstance(reached, str) and not (shares_the_card() and any(
+            kwargs[name] for name in ("vlan", "dst_port", "src_port", "src_ip", "dst_ip"))):
+        return jsonify({"error": (
+            f"DPDK would take all packets of the card, and {reached}. Give a filter, or "
+            f"use another card."), "code": "MANAGEMENT_CARD"}), 409
+    kwargs["only_ours"] = bool(reached)
     try:
         info = _rx_registry().start(**kwargs)
     except ValueError as _e:

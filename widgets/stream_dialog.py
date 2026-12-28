@@ -1,5 +1,6 @@
 # stream_dialog.py
 import copy
+import html
 import logging
 import os
 import uuid
@@ -3236,16 +3237,12 @@ populates real iface MACs on open. No clicks required for the
 common path. Real saved MACs from older streams are not
 overwritten — per-field gate.</p>
 
-<h3>Smart rx_engine default <span class="ver new">0.5.114</span></h3>
-<p>New endpoint
-<code>GET /api/interfaces/&lt;iface&gt;/rx_engine_advice</code>
-detects bifurcated Mellanox kernel-bound NICs (mlx5_core driver
-+ infiniband devnode present) and recommends <code>scapy</code> for
-RX. The dialog defaults the rx_engine combo to whatever the
-server recommends; an override surfaces a warning chip with the
-reason. Red chip explicitly when overriding the bifurcated-
-Mellanox recommendation — that's the override that costs hours
-when missed.
+<h3>What counts a DPDK stream <span class="ver new">0.5.432</span></h3>
+<p>On a card of NVIDIA, DPDK counts what DPDK sends, up to the speed of
+the card. It takes only the packets of the stream: the devices on that
+port, their protocols and the streams that Scapy counts there go on.
+Where the server recommends Scapy, a yellow line says why when you
+choose DPDK. For the latency choose Scapy.
 <span class="where">Where: stream dialog → Engine tab.</span></p>
 
 <h3>RX-engine telemetry + edit-save fix <span class="ver new">0.5.110</span>
@@ -5979,10 +5976,8 @@ class AddStreamDialog(QDialog):
             "DPDK: up to the speed of a fast card. The server needs rx_worker.")
         self._engine_hint = self._hint()
         grid.addWidget(self._engine_hint, 1, 1, 1, 4)
-        # v0.5.114: warning chip rendered when rx_engine override
-        # contradicts the server's recommended value. Filled in
-        # by _refresh_rx_engine_advice() — populated lazily on
-        # first rx_engine combo change or on dialog open.
+        # v0.5.114: a yellow line when DPDK shall count where the
+        # server recommends Scapy, see _refresh_rx_engine_advice().
         self._rx_engine_advice_label = QLabel("")
         self._rx_engine_advice_label.setTextFormat(Qt.RichText)
         self._rx_engine_advice_label.setWordWrap(True)
@@ -6086,7 +6081,7 @@ class AddStreamDialog(QDialog):
             "(minimum, average, p50, p99 and maximum). One server must send and receive: the\n"
             "clocks of two servers can't be compared.\n"
             "Needs frames of at least 60 bytes.")
-        self.enable_timestamps_checkbox.toggled.connect(self._refresh_latency_hint)
+        self.enable_timestamps_checkbox.toggled.connect(self._refresh_rx_engine_advice)
         grid.addWidget(self.enable_timestamps_checkbox, 2, 1, 1, 4)
         self._latency_hint = self._hint()
         self._latency_hint.setText(
@@ -9028,42 +9023,29 @@ class AddStreamDialog(QDialog):
             advice = self._fetch_rx_engine_advice(port, on_ready=self._refresh_rx_engine_advice)
         recommended = (advice or {}).get("recommended")
         if not self._rx_engine_chosen:
-            current = "dpdk" if sends and recommended == "dpdk" else "scapy"
+            # The latency is read from packets that Linux gets.
+            current = "dpdk" if sends and recommended == "dpdk" and not \
+                self.enable_timestamps_checkbox.isChecked() else "scapy"
             quiet = self.rx_engine_combo.blockSignals(True)
             self.rx_engine_combo.setCurrentIndex(self.rx_engine_combo.findData(current))
             self.rx_engine_combo.blockSignals(quiet)
         self._refresh_latency_hint()
-        if recommended in (None, current):
+        # Scapy works everywhere. Who chooses it needs no advice.
+        if current != "dpdk" or recommended in (None, "dpdk"):
             self._rx_engine_advice_label.hide()
             return
-        # Operator overrode the recommendation. Show why the
-        # server thinks the other engine is right.
         reason = advice.get("reason") or ""
-        if advice.get("bifurcated_mellanox") and current == "dpdk":
-            # The big warning — operator picked the broken combo.
-            self._rx_engine_advice_label.setText(
-                "<b>RX engine override on Mellanox bifurcated NIC.</b> "
-                "rx_worker grabs the chip queue via DPDK PMD and "
-                "leaves the kernel blind, often dropping all RX "
-                "counters to 0. Use <b>Scapy</b> on this NIC until "
-                "rte_flow rules land in rx_worker."
-            )
-            self._rx_engine_advice_label.setStyleSheet(
-                "QLabel { background: #fee2e2; border: 1px solid "
-                "#ef4444; border-radius: 4px; padding: 4px 8px; "
-                "color: #991b1b; font-size: 11px; }"
-            )
-        else:
-            # Generic mismatch — yellow chip.
-            self._rx_engine_advice_label.setText(
-                f"Server recommends <b>{recommended}</b> for this "
-                f"interface. {reason}"
-            )
-            self._rx_engine_advice_label.setStyleSheet(
-                "QLabel { background: #fef3c7; border: 1px solid "
-                "#f59e0b; border-radius: 4px; padding: 4px 8px; "
-                "color: #92400e; font-size: 11px; }"
-            )
+        if "rte_flow" in reason:
+            # A server of before 0.5.432 said that DPDK does not count there.
+            reason = ("DPDK counts on this card, but while it does, the devices on this port "
+                      "and Scapy get no packets. A newer netgen on that server leaves them theirs.")
+        self._rx_engine_advice_label.setText(
+            f"The server recommends <b>Scapy</b> for this port. {html.escape(reason)}")
+        self._rx_engine_advice_label.setStyleSheet(
+            "QLabel { background: #fef3c7; border: 1px solid "
+            "#f59e0b; border-radius: 4px; padding: 4px 8px; "
+            "color: #92400e; font-size: 11px; }"
+        )
         self._rx_engine_advice_label.show()
 
     def _refresh_mac_mismatch_warning(self):
