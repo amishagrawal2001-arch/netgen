@@ -10,7 +10,7 @@ from typing import List, Dict, Optional, Any
 from urllib.parse import quote
 
 import requests
-from PyQt5.QtCore import Qt, QSize, QTimer
+from PyQt5.QtCore import QEvent, QObject, Qt, QSize, QTimer
 from PyQt5.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -1013,6 +1013,20 @@ class AttachDHCPPoolsDialog(QDialog):
         super().accept()
 
 
+class _WhenShown(QObject):
+    """Calls ``then`` each time the widget comes into view."""
+
+    def __init__(self, widget, then):
+        super().__init__(widget)
+        self._then = then
+        widget.installEventFilter(self)
+
+    def eventFilter(self, _widget, event):
+        if event.type() == QEvent.Show:
+            QTimer.singleShot(0, self._then)
+        return False
+
+
 class DHCPHandler:
     """Handler class for DHCP-focused UI interactions."""
 
@@ -1286,6 +1300,9 @@ class DHCPHandler:
 
         # Kick off an initial status refresh once the UI finishes rendering
         QTimer.singleShot(200, self.refresh_dhcp_status)
+        # At that time no server is selected, and later nobody asked: the tab
+        # was empty until Refresh was clicked.
+        _WhenShown(self.parent.dhcp_subtab, self.refresh_dhcp_status)
 
     def refresh_dhcp_status(self, user_initiated: bool = False):
         """Fetch DHCP status from server and update table.

@@ -34,6 +34,19 @@ say(both=both, one=one, kept=kept, cell=cell)
     assert out["cell"] == at.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def test_the_dhcp_table_is_filled_when_it_is_opened():
+    """It was empty until Refresh, when the servers were selected before."""
+    out = run(HELP + '''
+from PyQt5.QtWidgets import QTabWidget
+for t in w.findChildren(QTabWidget):
+    for i in range(t.count()):
+        if t.widget(i).isAncestorOf(DT) or t.widget(i) is DT: t.setCurrentIndex(i)
+DT.tab_widget.setCurrentIndex(0); left("TG 0", "TG 1"); wait(lambda: not H._dhcp_refresh_in_flight); DT.dhcp_table.setRowCount(0)
+before = rows(); DT.tab_widget.setCurrentIndex(sub); wait(lambda: len(rows()) == 2, 5); say(before=before, after=rows())
+''')
+    assert out["before"] == [] and out["after"] == [["dev0", True], ["dev1", True]]
+
+
 def test_the_dhcp_table_follows_the_selection():
     out = run(HELP + '''
 import threading
