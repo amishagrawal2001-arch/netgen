@@ -44,6 +44,8 @@ Capabilities
 from __future__ import annotations
 
 import errno
+import ipaddress
+import json
 import logging
 import os
 import socket
@@ -117,6 +119,28 @@ def _read_tcp_info(sock: socket.socket) -> Optional[Dict[str, int]]:
         "rtt_us":        fields[8 + 16],
         "rttvar_us":     fields[8 + 17],
     }
+
+
+def vrf_of_address(address: Optional[str]) -> Optional[str]:
+    """The VRF that has this address, None when there is none.
+
+    v0.5.432: each device has a VRF of its own. A session on the address
+    of a device ended with "Cannot assign requested address" unless the
+    user knew the name of that VRF."""
+    try:
+        wanted = ipaddress.ip_address(str(address or "").split("%")[0])
+        if wanted.is_unspecified:
+            return None
+        interfaces, vrfs = (json.loads(subprocess.run(
+            ["ip", "-j", *what], capture_output=True, text=True, timeout=5, check=True).stdout or "[]")
+            for what in (("addr", "show"), ("link", "show", "type", "vrf")))
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
+    masters = [i.get("master") for i in interfaces for a in i.get("addr_info") or ()
+               if a.get("local") and ipaddress.ip_address(a["local"]) == wanted]
+    names = {v.get("ifname") for v in vrfs}
+    found = [m if m in names else None for m in masters]
+    return found[0] if found and None not in found else None
 
 
 def _bind_to_vrf(sock: socket.socket, vrf: str) -> Optional[str]:
@@ -754,7 +778,7 @@ def start_client(
         "dst_ip": dst_ip,
         "dst_port": int(dst_port),
         "src_ip": src_ip,
-        "vrf": vrf,
+        "vrf": vrf or vrf_of_address(src_ip),
         "duration_s": float(duration_s),
         "payload_bytes": int(payload_bytes),
         "concurrency": int(concurrency),
@@ -1039,7 +1063,7 @@ def start_server(
     config = {
         "listen_ip": listen_ip,
         "listen_port": int(listen_port),
-        "vrf": vrf,
+        "vrf": vrf or vrf_of_address(listen_ip),
         "mode": mode,
         "protocol": str(protocol).lower(),
         "response_bytes": int(response_bytes),

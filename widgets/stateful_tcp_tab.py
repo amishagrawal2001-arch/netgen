@@ -216,10 +216,8 @@ class _StatefulTcpConfigDialog(QDialog):
     def __init__(self, parent=None, server: str = ""):
         super().__init__(parent)
         self.setWindowTitle("Start stateful-TCP session")
-        # v0.5.353 (audit ui-cramp): _cli_vrf placeholder is 82 chars
-        # ("optional — Linux VRF / iface (no-op on macOS, falls
-        # back to default routing table)"). At 560px the tail is
-        # clipped. Bump so the longest field fits.
+        # v0.5.353 (audit ui-cramp): at 560px the longest placeholders
+        # were clipped.
         self.setMinimumWidth(760)
         self._payload: Optional[Dict[str, Any]] = None
         self._fitted = 0                # the height that _fit() gave
@@ -342,8 +340,7 @@ class _StatefulTcpConfigDialog(QDialog):
 
         self._cli_vrf = QLineEdit()
         self._cli_vrf.setPlaceholderText(
-            "optional — Linux VRF / iface (no-op on macOS, falls back to "
-            "default routing table)"
+            "optional — that of the source IP when empty"
         )
         form.addRow("VRF:", self._cli_vrf)
 
@@ -412,7 +409,7 @@ class _StatefulTcpConfigDialog(QDialog):
         form.addRow("Listen port:", self._srv_listen_port)
 
         self._srv_vrf = QLineEdit()
-        self._srv_vrf.setPlaceholderText("optional — Linux VRF / iface")
+        self._srv_vrf.setPlaceholderText("optional — that of the listen IP when empty")
         form.addRow("VRF:", self._srv_vrf)
 
         self._srv_mode = QComboBox()
