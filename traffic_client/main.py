@@ -1822,9 +1822,9 @@ class TrafficGeneratorClient(
         # the API Guide where operators couldn't find it.
         rdma_guide_action = QAction("RDMA Guide...", self)
         rdma_guide_action.setToolTip(
-            "Comprehensive RDMA walkthrough: install/auto-install "
-            "(v0.3.18+), device + port model, single-pair Blast vs "
-            "N×M Topology Test (v0.4.0+), stats aggregation, "
+            "Comprehensive RDMA walkthrough: install/auto-install, "
+            "device + port model, single-pair Blast vs "
+            "N×M Topology Test, stats aggregation, "
             "comparison with Ixia/Spirent, troubleshooting, and the "
             "REST surface for scripted runs."
         )
@@ -2196,7 +2196,9 @@ class TrafficGeneratorClient(
             address = str(srv.get("address") or "")
             port = next((item.text(0).strip() for item in self.server_tree.selectedItems()
                          if item.parent() and item.parent().text(1) == address), "")
-            dlg = Rfc2544Dialog(self, server_url=address, tx_iface=port)
+            dlg = Rfc2544Dialog(self, server_url=address, tx_iface=port,
+                                servers=self.server_interfaces,
+                                receiver_there=self._receiver_there)
             dlg.exec_()
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox

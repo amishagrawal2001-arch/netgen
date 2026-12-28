@@ -32340,10 +32340,27 @@ from utils.rfc2544 import _decide_step as _rfc2544_decide_step  # noqa: E402
 from utils.rfc2544 import _check_reachable as _rfc2544_check_reachable  # noqa: E402
 
 
+def _rfc2544_why_not(answer):
+    """Why a trial says nothing, from the answer to its start, or None."""
+    said = answer.json()
+    if not isinstance(said, dict):
+        return None
+    row = next(iter((said.get("started_streams") or []) + (said.get("refused_streams") or [])), {})
+    return row.get("error") or row.get("loss_not_measured") or said.get("error")
+
+
+def _rfc2544_lost_in_receiver(row):
+    """How many packets of a trial reached the receiver, which had no time or
+    no room for them."""
+    card = row.get("rx_card") or {}
+    return (row.get("rx_left_out") or 0) + (card.get("dropped") or 0) + (
+        0 if row.get("rx_engine") == "dpdk" else card.get("no_room") or 0)
+
+
 def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
                      target_loss_pct, resolution_pps, mac_src, mac_dst,
                      ip_src, ip_dst, dpdk_enable, dpdk_tx_cores,
-                     capture_latency=False):
+                     capture_latency=False, rx_elsewhere=None):
     """Binary-search the max no-drop rate at one frame size.
 
     Returns (max_no_drop_pps, attempts, diagnosis) where `attempts`
@@ -32351,7 +32368,9 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
     None on a normal converged run or a short tag like
     ``"tx_rate_limited"`` when the smart-search logic detected an
     early-bail condition (TX path can't reach the requested rate
-    — see _rfc2544_decide_step)."""
+    — see _rfc2544_decide_step), or ``"receiver_limited"``: a higher
+    rate failed because the receiver was too slow. ``rx_elsewhere``: how
+    another server counts, see far_rx."""
     import time as _t
     import uuid as _uuid
 
@@ -32433,6 +32452,12 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         if dpdk_enable:
             stream_data["dpdk_enable"] = True
             stream_data["dpdk_tx_cores"] = int(dpdk_tx_cores or 1)
+            # Scapy counts far less than DPDK sends, and that was said to be
+            # the loss. The latency is read from packets that Linux gets.
+            if not capture_latency:
+                stream_data["rx_engine"] = "dpdk"
+        if rx_elsewhere:
+            stream_data["rx_elsewhere"] = rx_elsewhere
         # When the user asked for latency capture (RFC 2544 §26.2), embed
         # NLAT timestamps in the payload so the rx-side LatencySampler can
         # decode them. Each trial is measured for itself.
@@ -32453,13 +32478,14 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         # under-reported the true rate and could spuriously trigger
         # `tx_rate_limited`. Anchor a monotonic clock across the
         # start→stop window and hand THAT to `_decide_step`.
-        tx_window_start = _t.monotonic()
-        try:
-            own_calls.post(f"{base_url}/api/traffic/start",
-                           json={"streams": {f"Port:{tx_iface}": [stream_data]}},
-                           timeout=10)
+        try:        # it waits until a DPDK receiver counts
+            answer = own_calls.post(f"{base_url}/api/traffic/start",
+                                    json={"streams": {f"Port:{tx_iface}": [stream_data]}},
+                                    timeout=45)
+            why_not = _rfc2544_why_not(answer)
         except Exception as e:
-            logging.warning(f"[RFC 2544] start failed: {e}")
+            why_not = str(e)
+        tx_window_start = _t.monotonic()
 
         # Stash the active stream so /api/rfc2544/stop can halt it
         # mid-iteration rather than waiting the full duration_s out.
@@ -32477,7 +32503,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         # `last_good` (the search "upgrades" `last_good` to a value
         # the DUT never actually sustained for the full trial).
         slept = 0.0
-        target = duration_s + 1.5
+        target = 0 if why_not else duration_s + 1.5
         cancelled_mid_sleep = False
         while slept < target:
             _t.sleep(0.5)
@@ -32497,6 +32523,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
                            timeout=15)
         except Exception as e:
             logging.warning(f"[RFC 2544] stop failed: {e}")
+        if why_not:
+            raise RuntimeError(why_not)
         tx_window_end = _t.monotonic()
         actual_tx_window_s = max(0.001, tx_window_end - tx_window_start)
 
@@ -32515,19 +32543,21 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
                 _streams = _r.json().get("active_streams", []) if _r.ok else []
                 _ours = next((s for s in _streams if s.get("stream_id") == stream_id), None)
                 if _ours is None:
-                    return 0, 0
-                return int(_ours.get("tx_count") or 0), int(_ours.get("rx_count") or 0)
+                    return 0, 0, {}
+                return int(_ours.get("tx_count") or 0), int(_ours.get("rx_count") or 0), _ours
             except Exception as _e:
                 logging.debug(f"[RFC 2544] stats read failed: {_e}")
-                return 0, 0
+                return 0, 0, {}
 
         _prev_tx = _prev_rx = -1
         tx = rx = 0
         _wait_deadline = _t.monotonic() + 3.0
+        if rx_elsewhere:    # it says its last count when the stream has ended
+            _wait_deadline += 12.0
         while _t.monotonic() < _wait_deadline:
             _t.sleep(0.25)
-            _cur_tx, _cur_rx = _read_stats_once()
-            if _prev_tx >= 0:
+            _cur_tx, _cur_rx, _row = _read_stats_once()
+            if _prev_tx >= 0 and str(_row.get("status")).lower() != "running":
                 _tx_delta = abs(_cur_tx - _prev_tx)
                 _rx_delta = abs(_cur_rx - _prev_rx)
                 _tx_stable = _cur_tx == 0 or (_tx_delta / max(1, _cur_tx)) < 0.001
@@ -32546,10 +32576,15 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             _RFC2544_STATE["active_stream_id"] = None
             _RFC2544_STATE["active_tx_iface"] = None
 
+        if not tx and _row.get("last_error") and not cancelled_mid_sleep:
+            raise RuntimeError(_row["last_error"])
+
         loss_pct = ((tx - rx) / tx * 100.0) if tx > 0 else 100.0
         attempts.append({"pps": trying_pps, "tx": tx, "rx": rx, "loss_pct": loss_pct})
         if sampler:
             attempts[-1]["latency"] = sampler.stats()
+        if tx > rx and _rfc2544_lost_in_receiver(_row) * 2 >= tx - rx:
+            attempts[-1]["receiver_too_slow"] = True
 
         # v0.4.0 live progress: expose the running attempts list +
         # iteration counter so the client's poll loop can render
@@ -32605,6 +32640,10 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
     # the search actually failed to find any passing rate.
     if diagnosis == "tx_rate_limited" and last_good > 0:
         diagnosis = None
+    failed = [one for one in attempts if one["loss_pct"] > target_loss_pct]
+    if failed and diagnosis is None and min(
+            failed, key=lambda one: one["pps"]).get("receiver_too_slow"):
+        diagnosis = "receiver_limited"
 
     return last_good, attempts, diagnosis
 
@@ -32669,6 +32708,7 @@ def _rfc2544_thread(params):
                 dpdk_enable=bool(params.get("dpdk_enable", True)),
                 dpdk_tx_cores=int(params.get("dpdk_tx_cores", 0) or 0),
                 capture_latency=capture_latency,
+                rx_elsewhere=params.get("rx_elsewhere"),
             )
             gbps = (max_pps * (fs + 20) * 8) / 1e9
             # The one-way latency (RFC 2544 §26.2) at the rate that was found.
@@ -32709,7 +32749,11 @@ def rfc2544_start():
 
     Body:
       tx_iface: str (required)
-      rx_iface: str (optional, defaults to tx_iface for loopback)
+      rx_iface: str (required, another port than tx_iface: a card does not
+        get back what it sends)
+      rx_elsewhere: dict (optional: rx_iface is a port of another server.
+        {"url", "at", "ticket", "interface", "name"}, with a ticket from its
+        /api/receive/ticket)
       frame_sizes: list[int] (optional, default RFC 2544 set)
       duration_per_step: int seconds (default 10)
       target_loss_pct: float (default 0.0 — strict no-loss)
@@ -32729,6 +32773,21 @@ def rfc2544_start():
             return jsonify({"ok": False, "error": "mac_src and mac_dst required"}), 400
         if not data.get("ip_src") or not data.get("ip_dst"):
             return jsonify({"ok": False, "error": "ip_src and ip_dst required"}), 400
+        there = data.get("rx_elsewhere")
+        if there is not None:
+            from utils.far_rx import FarReceiver, NotCounted
+            try:
+                FarReceiver("rfc2544", there if isinstance(there, dict) else {})
+            except NotCounted as exc:
+                return jsonify({"ok": False, "error": str(exc)}), 400
+            if data.get("capture_latency"):
+                return jsonify({"ok": False, "error": (
+                    "The latency can only be measured when both ports are on one server: "
+                    "two servers have two clocks.")}), 400
+        elif data.get("rx_iface") in (None, "", data["tx_iface"]):
+            return jsonify({"ok": False, "error": (
+                "rx_iface required: the port that receives. It has to be another one than the "
+                "one that sends, because a card does not get back what it sends.")}), 400
 
         # v0.5.257 (audit RFC-7): reject an explicit empty
         # frame_sizes list. Pre-fix `setdefault` only applied when
@@ -32809,7 +32868,8 @@ def rfc2544_start():
         _RFC2544_STATE["active_tx_iface"] = None
 
     threading.Thread(target=_rfc2544_thread, args=(params,), daemon=True).start()
-    return jsonify({"ok": True, "started_at": _RFC2544_STATE["started_at"]})
+    return jsonify({"ok": True, "started_at": _RFC2544_STATE["started_at"],
+                    "rx_elsewhere": bool(params.get("rx_elsewhere"))})
 
 
 @app.route("/api/rfc2544/stop", methods=["POST"])
@@ -32861,7 +32921,9 @@ def rfc2544_progress():
             "running":      _RFC2544_STATE["running"],
             "started_at":   _RFC2544_STATE["started_at"],
             "finished_at":  _RFC2544_STATE["finished_at"],
-            "params":       _RFC2544_STATE["params"],
+            # Not the ticket for another server
+            "params":       {name: value for name, value in (_RFC2544_STATE["params"] or {}).items()
+                             if name != "rx_elsewhere"} or None,
             "progress":     list(_RFC2544_STATE["progress"]),
             "current_step": _RFC2544_STATE["current_step"],
             "error":        _RFC2544_STATE["error"],
