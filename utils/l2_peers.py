@@ -878,15 +878,19 @@ def port_facts(names: Iterable[str],
 # ---------------------------------------------------------------- the answer
 
 
-def _from_lldp_service(neighbors: Dict[str, List[Dict[str, Any]]]
-                       ) -> List[Dict[str, Any]]:
+def _from_lldp_service(neighbors: Dict[str, List[Dict[str, Any]]],
+                       cards: Iterable[str] = ()) -> List[Dict[str, Any]]:
     """What the server's own LLDP service (lldpd) knows already. LLDP comes
-    every 30 seconds; this shows the switches without that wait."""
-    out = []
+    every 30 seconds; this shows the switches without that wait. The service
+    also hears itself through the tunnel of a device (veth5010 and
+    veth5010-peer); only on two `cards` is that a cable."""
+    out, us = [], socket.gethostname().split(".")[0].lower()
     for iface, found in (neighbors or {}).items():
         for n in found:
             chassis, port = n.get("chassis_id") or "", n.get("port_id") or ""
-            if not (chassis or n.get("sys_name")):
+            name = str(n.get("sys_name") or "")
+            if not (chassis or name) or (
+                    iface not in cards and name.split(".")[0].lower() == us):
                 continue
             via = str(n.get("via") or "LLDP").lower()
             proto = "lldp" if via.startswith("lldp") else (
@@ -1036,7 +1040,8 @@ def describe(sessions: List[Dict[str, Any]], heard: List[Dict[str, Any]],
     # device that is only silent here is taken from the service.
     known = {who(p) for p in heard if p["protocol"] == "lldp"
              and (p["left"] or not p["lost"])}
-    more = {who(p): p for p in _from_lldp_service(lldp or {})
+    cards = {p["iface"] for p in ports or [] if p.get("card")}
+    more = {who(p): p for p in _from_lldp_service(lldp or {}, cards)
             if who(p) not in known}
     peers = [p for p in heard
              if p["protocol"] != "lldp" or who(p) not in more]

@@ -2864,6 +2864,11 @@ class L2EmulationTab(QWidget):
                 state += f" · this server's {p['own_port']}"
             if p.get("lost"):
                 color = "#94a3b8" if session is None else "#dc2626"
+                if session is not None and p.get("protocol") == "vrrp":
+                    # Only the master of a group talks, and that is us now.
+                    state = (f"Silent for {self._fmt_uptime(p.get('age_s'))}, "
+                             "this session is master")
+                    color = "#166534"
             elif row["sees_us"] is True:
                 state += " · sees us"
                 color = "#166534"
@@ -2893,6 +2898,10 @@ class L2EmulationTab(QWidget):
                 state, color = f"Gone, heard {ago} ago", "#b45309"
                 gone = tip = (f"{html.escape(str(name))} sent "
                               f"{html.escape(proto)} until {ago} ago.")
+                if proto == "VRRP":     # as above, two minutes later
+                    state = f"Silent for {ago}, this session is master"
+                    color = "#166534"
+                    gone = tip = gone + " A backup router is silent."
             for f in self._peers_cache.get("ports") or ():
                 if f.get("iface") == iface and (f.get("error")
                                                 or f.get("busy")):

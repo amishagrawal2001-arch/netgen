@@ -165,3 +165,30 @@ def test_vrrp_says_that_the_versions_differ():
     assert note() == "speaks version 2, this session version 3: they ignore each other"
     session["config"]["version"] = 2
     assert note() == ""
+
+
+def test_the_partner_says_how_often_lacp_is_sent(wire):
+    """A switch with "periodic fast" gives up after three seconds. The LAG went
+    down and up again all the time with a frame each 30 seconds."""
+    a = LacpAnswer("02:00:00:00:00:01", 1, 0x05)
+    assert a.every(30.0) == 30.0
+    a.heard(lacp("02:00:00:00:00:99", 4, 0x07))
+    assert (a.every(30.0), a.every(1.0)) == (1.0, 1.0)
+    a.heard(lacp("02:00:00:00:00:99", 4, 0x05))
+    assert a.every(30.0) == 30.0
+
+    L.start_lacp("eth9", fast=False)
+    assert until(lambda: wire)
+    P.FINDER.table.heard("eth9", dict(lacp("02:00:00:00:00:99", 4, 0x3F, ("02:00:00:00:00:01", 1)),
+                                      protocol="lacp", key="x", name="sw", life_s=95))
+    assert until(lambda: len(wire) == 2)        # the answer, and the next one after a second
+    began = time.monotonic()
+    assert until(lambda: len(wire) == 3) and .5 < time.monotonic() - began < 2
+
+
+def test_bfd_is_sent_as_often_as_both_declared():
+    a = BfdAnswer(1, 300_000, desired_min_tx_us=300_000)
+    assert a.every(1.0) == 1.0                  # nobody there yet
+    a.heard({"info": {"state": "Down", "discriminator": 9, "your_discriminator": 0, "detect_mult": 3,
+                      "tx_us": 300_000, "rx_us": 100_000, "poll": False}})
+    assert a.every(1.0) == .3 and a.every(.1) == .1

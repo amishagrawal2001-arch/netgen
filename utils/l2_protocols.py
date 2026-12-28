@@ -419,10 +419,12 @@ def _run_periodic(sess: _Session, frame_factory, interval_s: float,
             with sess.lock:
                 sess.counters.frames_failed += 1
                 sess.counters.last_error = f"{type(exc).__name__}: {exc}"
-        if _between:
-            _between = False            # an answer; the next one has its time
+        _every = sess.answer.every(interval_s) if sess.answer else interval_s
+        if _between:                    # an answer; the next one has its time
+            _between = False
+            next_tick_at = min(next_tick_at, time.time() + _every)
         else:
-            next_tick_at += interval_s
+            next_tick_at += _every
         _residual = next_tick_at - time.time()
         if _residual > 0:
             _said = _pause(sess, _residual)
@@ -1335,7 +1337,8 @@ def start_bfd(
                     sess.config["dst_mac"] = peer["mac"]
                     if sess.counters.last_error == _arp_fail_diag:
                         sess.counters.last_error = None
-        sess.answer = BfdAnswer(my_discriminator, required_min_rx_us)
+        sess.answer = BfdAnswer(my_discriminator, required_min_rx_us,
+                                desired_min_tx_us=desired_min_tx_us)
         _answer_peer(sess, follow_key(iface, "bfd", dst_ip, eff_src_ip, vlan_id, outer_vlan_id), _heard)
 
     # v0.5.269 (L2-C8): RFC 5881 §4 requires the src UDP port to be

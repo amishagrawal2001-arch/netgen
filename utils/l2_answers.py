@@ -16,8 +16,10 @@ _TIMED_OUT, _SAID_DOWN = 1, 3           # diagnostics
 class BfdAnswer:
     """The state that the next frame of a BFD session carries."""
 
-    def __init__(self, discriminator, required_min_rx_us, clock=time.monotonic):
+    def __init__(self, discriminator, required_min_rx_us, clock=time.monotonic,
+                 desired_min_tx_us=1_000_000):
         self._mine, self._rx = int(discriminator), int(required_min_rx_us)
+        self._tx, self._peer_rx = int(desired_min_tx_us), 0
         self._clock, self._lock = clock, threading.Lock()
         self._state, self._diag, self._peer, self._until = DOWN, 0, 0, 0.0
         self._final = False
@@ -31,7 +33,7 @@ class BfdAnswer:
         with self._lock:
             before = self._state, self._peer
             self._look()
-            self._peer = info["discriminator"]
+            self._peer, self._peer_rx = info["discriminator"], info.get("rx_us", 0)
             self._until = self._clock() + max(
                 1.0, info["detect_mult"] * max(self._rx, info["tx_us"]) / 1e6)
             if theirs == "AdminDown" or (theirs == "Down" and self._state == UP):
@@ -57,6 +59,13 @@ class BfdAnswer:
             self._look()
             final, self._final = self._final, False
             return self._state, self._diag, self._peer, final
+
+    def every(self, chosen):
+        """Seconds to the next frame. The peer counts on the time that both
+        declared: with a longer one the session goes down again."""
+        if not self._peer:
+            return chosen
+        return min(chosen, max(.02, self._tx / 1e6, self._peer_rx / 1e6))
 
     def text(self):
         return ("AdminDown", "Down", "Init", "Up")[self._state]
@@ -95,6 +104,11 @@ class LacpAnswer:
             if self._until and self._clock() > self._until:
                 self._partner, self._bits, self._until = _NOBODY, 0, 0.0
             return self._partner, self._own | self._bits
+
+    def every(self, chosen):
+        """Seconds to the next frame. The partner's Timeout flag asks for one
+        each second; it gives up after three without."""
+        return min(chosen, 1.0) if self.now()[0]["state"] & 0x02 else chosen
 
     def text(self):
         state = self.now()[1]
