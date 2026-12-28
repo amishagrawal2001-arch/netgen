@@ -36,6 +36,7 @@ from utils.devices_tab_background import in_background, tell
 from utils.qthread_keepalive import keep
 from utils.server_errors import request_error_reason, response_reason
 from utils.table_look import set_table_look
+from utils.wide_form import WideForm
 
 
 # v0.5.231 (audit U monitor-6): plain-English disambiguation for
@@ -130,7 +131,7 @@ class DHCPPoolDialog(QDialog):
 
         layout = QVBoxLayout(self)
 
-        form = QFormLayout()
+        form = WideForm()
         form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
 
         self.pool_name_edit = QLineEdit(self.defaults.get("name", ""))

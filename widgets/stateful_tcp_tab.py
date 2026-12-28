@@ -35,7 +35,7 @@ from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetrics
 from PyQt5.QtWidgets import (
     QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
-    QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
+    QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFrame,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
     QPushButton, QRadioButton, QSizePolicy, QSpinBox, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
@@ -52,6 +52,7 @@ from PyQt5.QtWidgets import (
 #     loading, or broken?).
 from utils.table_look import add_line, set_table_look
 from utils.table_sort_state import capture_sort_state, restore_sort_state
+from utils.wide_form import WideForm
 from widgets.l2_emulation_tab import (
     FilterOverlay, StatusLine, _FitScroll, _FitStack,
     _JsonPostWorker as _JsonStartWorker, _WheelScrolls, ask_again,
@@ -268,7 +269,7 @@ class _StatefulTcpConfigDialog(QDialog):
 
         # ── Common settings ──────────────────────────────────────────
         common_box = QGroupBox("Common")
-        common_form = QFormLayout(common_box)
+        common_form = WideForm(common_box)
         common_form.setLabelAlignment(Qt.AlignRight)
 
         self._proto_combo = QComboBox()
@@ -320,7 +321,7 @@ class _StatefulTcpConfigDialog(QDialog):
 
     def _build_client_panel(self) -> QWidget:
         w = QWidget()
-        form = QFormLayout(w)
+        form = WideForm(w)
         form.setLabelAlignment(Qt.AlignRight)
         form.setContentsMargins(0, 4, 0, 4)
 
@@ -395,7 +396,7 @@ class _StatefulTcpConfigDialog(QDialog):
 
     def _build_server_panel(self) -> QWidget:
         w = QWidget()
-        form = QFormLayout(w)
+        form = WideForm(w)
         form.setLabelAlignment(Qt.AlignRight)
         form.setContentsMargins(0, 4, 0, 4)
 
@@ -434,7 +435,7 @@ class _StatefulTcpConfigDialog(QDialog):
 
     def _build_tls_group(self) -> QGroupBox:
         box = QGroupBox("TLS")
-        form = QFormLayout(box)
+        form = WideForm(box)
         form.setLabelAlignment(Qt.AlignRight)
 
         # NOTE on visibility: every row hides BOTH its label and its

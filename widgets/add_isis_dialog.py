@@ -1,8 +1,9 @@
-from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
+from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
                              QLineEdit, QComboBox, QCheckBox, QGroupBox, QDialogButtonBox,
                              QWidget, QMessageBox)
 from PyQt5.QtGui import QIntValidator
 import re
+from utils.wide_form import WideForm
 
 
 class AddIsisDialog(QDialog):
@@ -32,7 +33,7 @@ class AddIsisDialog(QDialog):
     def setup_isis_form(self):
         """Setup IS-IS configuration form."""
         form_widget = QWidget()
-        layout = QFormLayout(form_widget)
+        layout = WideForm(form_widget)
 
         # v0.5.207: Address Families group — parity with the OSPF
         # v0.5.205 fix. Pre-fix `get_values()` emitted no
@@ -108,7 +109,7 @@ class AddIsisDialog(QDialog):
 
         # Additional IS-IS options
         options_group = QGroupBox("Additional Options")
-        options_layout = QFormLayout(options_group)
+        options_layout = WideForm(options_group)
         
         # Hello interval
         hello_interval_default = self.isis_config.get("hello_interval", "10")

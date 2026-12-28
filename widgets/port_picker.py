@@ -17,7 +17,6 @@ from utils.stream_ports import stream_key
 from widgets.l2_emulation_tab import server_name
 
 HINT_STYLE = "color: #7b818d; font-size: 11px;"    # on light and on dark
-NOT_COUNTED = "not counted"     # the state of a port where a stream is not measured
 _WITH_TG = re.compile(r"TG\s*(\d+)\s*-\s*(.*)", re.IGNORECASE)
 
 
@@ -375,8 +374,7 @@ class _PortList(QFrame):
                 # Only _take() ticks. Qt would do it too for a click on the box.
                 row.setFlags(row.flags() & ~Qt.ItemIsUserCheckable)
                 row.setToolTip(0, f"TG {tg} - {port}")
-                row.setForeground(1, QColor(
-                    "#6b7280" if state == NOT_COUNTED else "#f87171" if dark else "#b91c1c"))
+                row.setForeground(1, QColor("#f87171" if dark else "#b91c1c"))
             self._rows.update(rows)
             self._servers.append((heading, list(rows.values())))
 

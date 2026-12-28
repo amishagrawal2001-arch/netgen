@@ -35,7 +35,7 @@ def test_lacp_panel_uses_vbox_wrapper_for_banner():
     body = DLG[idx:end]
     assert "_outer = QVBoxLayout(w)" in body
     assert "_form_holder = QWidget()" in body
-    assert "f = QFormLayout(_form_holder)" in body
+    assert "f = WideForm(_form_holder)" in body
 
 
 # --- L2-D2: IGMP snooping-behavior banner -----------------------

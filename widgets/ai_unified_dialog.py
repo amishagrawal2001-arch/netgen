@@ -22,6 +22,7 @@ import textwrap
 import ast
 import html
 
+from utils.wide_form import WideForm
 from widgets.ai_worker import (
     AI_SETTINGS, HOW_TO_GET_AI, NO_SERVER, AIRequest, drop, failure, refusal, server_of,
 )
@@ -1535,7 +1536,7 @@ class AIUnifiedDialog(QDialog):
         
         # Input group
         input_group = QGroupBox("Diagnosis Input")
-        form = QFormLayout(input_group)
+        form = WideForm(input_group)
         form.setSpacing(16)
         form.setContentsMargins(20, 24, 20, 20)
         
@@ -1602,7 +1603,7 @@ class AIUnifiedDialog(QDialog):
                 padding: 0 4px;
             }
         """)
-        form = QFormLayout(input_group)
+        form = WideForm(input_group)
         form.setSpacing(6)
         form.setContentsMargins(10, 12, 10, 10)
         form.setRowWrapPolicy(QFormLayout.DontWrapRows)
@@ -2241,7 +2242,7 @@ class AIUnifiedDialog(QDialog):
         
         # Input group - more compact
         input_group = QGroupBox("Code Generation Input")
-        form = QFormLayout(input_group)
+        form = WideForm(input_group)
         form.setSpacing(12)
         form.setContentsMargins(16, 16, 16, 12)
         
@@ -2413,7 +2414,7 @@ class AIUnifiedDialog(QDialog):
         
         # Input group
         input_group = QGroupBox("Device Test Configuration")
-        form = QFormLayout(input_group)
+        form = WideForm(input_group)
         form.setSpacing(16)
         form.setContentsMargins(20, 24, 20, 20)
         

@@ -4,7 +4,7 @@ Allows users to add external network devices (non-FRR containers)
 """
 
 from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QFormLayout,
+    QDialog, QVBoxLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QComboBox, QCheckBox,
     QGroupBox, QTextEdit, QMessageBox, QScrollArea, QWidget
 )
@@ -12,6 +12,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QIntValidator
 import uuid
 import json
+from utils.wide_form import WideForm
 
 logger = None
 try:
@@ -53,7 +54,7 @@ class AddExternalDeviceDialog(QDialog):
         
         # Device Information
         device_group = QGroupBox("Device Information")
-        device_layout = QFormLayout()
+        device_layout = WideForm()
         
         self.device_name_input = QLineEdit()
         self.device_name_input.setPlaceholderText("e.g., Core-Switch-01")
@@ -78,7 +79,7 @@ class AddExternalDeviceDialog(QDialog):
         
         # Connection Information
         connection_group = QGroupBox("Connection Information")
-        connection_layout = QFormLayout()
+        connection_layout = WideForm()
         
         self.connection_method_combo = QComboBox()
         self.connection_method_combo.addItems(["ssh", "snmp", "rest", "netconf"])
@@ -121,7 +122,7 @@ class AddExternalDeviceDialog(QDialog):
         
         # Network Configuration (Optional)
         network_group = QGroupBox("Network Configuration (Optional)")
-        network_layout = QFormLayout()
+        network_layout = WideForm()
         
         self.ipv4_input = QLineEdit()
         self.ipv4_input.setPlaceholderText("192.168.1.1/24")

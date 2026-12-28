@@ -42,7 +42,7 @@ from utils.stream_ports import (
 from widgets.add_device_dialog import AddDeviceDialog
 from widgets.count_and_step import CountAndStep
 from widgets.l2_emulation_tab import StatusLine
-from widgets.port_picker import HINT_STYLE, NOT_COUNTED, PortBox, PortField, Ports
+from widgets.port_picker import HINT_STYLE, PortBox, PortField, Ports
 from widgets.scroll_body import in_scroll_area
 
 MOST_IN_A_ROW = 65536       # addresses, ports or queue pairs of one stream that counts
@@ -6840,15 +6840,12 @@ class AddStreamDialog(QDialog):
                                  taken, self._mac_of)
 
     def _fill_rx_ports(self, current):
-        """All ports but those that send: the sending servers first, then the
-        others, where nothing is counted."""
+        """All ports but those that send: those of the sending servers first."""
         ports, home = self.chosen_ports(), {split_port(one)[0] for one in self.chosen_ports()}
         servers = []
         for tg, name, its_ports in sorted(self._ports.servers, key=lambda one: one[0] not in home):
-            far = [NOT_COUNTED] if home and tg not in home else []
             servers.append((tg, name, [
-                (port, ", ".join(filter(None, [state] + far)), icon)
-                for port, state, icon in its_ports
+                (port, state, icon) for port, state, icon in its_ports
                 if port != "lo" and f"TG {tg} - {port}" not in ports]))
         several = len(ports) > 1 and not self.editing
         if current == PAIRS and not several:

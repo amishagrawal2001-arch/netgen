@@ -45,6 +45,7 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.table_look import add_line, set_table_look
+from utils.wide_form import WideForm
 from widgets.empty_state_overlay import EmptyStateOverlay
 
 
@@ -997,7 +998,7 @@ class _L2ConfigDialog(QDialog):
         )
         _outer.addWidget(_snug(_warn))
         _form_holder = QWidget()
-        f = QFormLayout(_form_holder)
+        f = WideForm(_form_holder)
         _outer.addWidget(_form_holder)
         # v0.5.269 (L2-C7): default blank → server derives System MAC
         # from the egress interface. Same MAC-flap prevention pattern
@@ -1045,7 +1046,7 @@ class _L2ConfigDialog(QDialog):
 
     def _build_lldp_panel(self) -> QWidget:
         w = QGroupBox("LLDP parameters")
-        f = QFormLayout(w)
+        f = WideForm(w)
         # v0.5.268 (L2-B3 + L2-B4): two netgen boxes on the same broadcast
         # domain must not both be "netgen-host": a switch folds them into
         # one neighbor. v0.5.432: nor the name of this computer, which was
@@ -1139,7 +1140,7 @@ class _L2ConfigDialog(QDialog):
 
     def _build_vrrp_panel(self) -> QWidget:
         w = QGroupBox("VRRP parameters")
-        f = QFormLayout(w)
+        f = WideForm(w)
         self._vrrp_version = QComboBox()
         self._vrrp_version.addItem("v3", 3)
         self._vrrp_version.addItem("v2 (IPv4 only)", 2)
@@ -1278,7 +1279,7 @@ class _L2ConfigDialog(QDialog):
         )
         _outer.addWidget(_snug(_note))
         _form_holder = QWidget()
-        f = QFormLayout(_form_holder)
+        f = WideForm(_form_holder)
         _outer.addWidget(_form_holder)
         self._igmp_version = QComboBox()
         self._igmp_version.addItem("v1 (RFC 1112)", 1)
@@ -1354,7 +1355,7 @@ class _L2ConfigDialog(QDialog):
         )
         _outer.addWidget(_snug(_note))
         _form_holder = QWidget()
-        f = QFormLayout(_form_holder)
+        f = WideForm(_form_holder)
         _outer.addWidget(_form_holder)
         self._pim_hold_time = QSpinBox()
         self._pim_hold_time.setRange(0, 65535)
@@ -1399,7 +1400,7 @@ class _L2ConfigDialog(QDialog):
 
     def _build_bfd_panel(self) -> QWidget:
         w = QGroupBox("BFD parameters (RFC 5880 single-hop async)")
-        f = QFormLayout(w)
+        f = WideForm(w)
 
         # State combo — most useful day-1 control. Up = peer thinks
         # we're alive (default). Down = simulate us going down. Init/

@@ -3,7 +3,7 @@
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QTableWidget, QLabel, QHBoxLayout,
     QPushButton, QTableWidgetItem, QGroupBox, QTextEdit, QSplitter,
-    QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QTreeWidget,
+    QDialog, QDialogButtonBox, QLineEdit, QTreeWidget,
     QStackedWidget, QComboBox, QCheckBox,QMessageBox,QWidget, QVBoxLayout, QTableWidget, QLabel, QHBoxLayout,
     QPushButton, QTableWidgetItem, QMessageBox, QInputDialog,QSpinBox,QApplication,
     QTabWidget, QListWidget, QListWidgetItem, QGridLayout, QSlider, QFrame,
@@ -39,6 +39,7 @@ from utils.table_look import LINE_HEIGHT, BesideTabs, set_table_look
 from utils.server_errors import (
     answer_warnings, applied_line, protocol_errors, request_error_reason, response_reason,
 )
+from utils.wide_form import WideForm
 from .add_device_dialog import AddDeviceDialog
 from .l2_emulation_tab import no_server_text
 from .port_picker import PastePortDialog, known_ports, port_key, show_port_too, tg_of
@@ -912,7 +913,7 @@ class BgpRouteManagementDialog(QDialog):
         
         # Route Configuration Group
         config_group = QGroupBox("Route Configuration")
-        config_layout = QFormLayout(config_group)
+        config_layout = WideForm(config_group)
         
         # Prefixes
         self.prefixes_input = QTextEdit()
@@ -951,7 +952,7 @@ class BgpRouteManagementDialog(QDialog):
         
         # Quick Generation Group
         quick_group = QGroupBox("Quick Route Generation")
-        quick_layout = QFormLayout(quick_group)
+        quick_layout = WideForm(quick_group)
         
         self.base_prefix_input = QLineEdit("10.0.0.0/8")
         quick_layout.addRow("Base Prefix:", self.base_prefix_input)
@@ -1216,7 +1217,7 @@ class BgpRouteManagementDialog(QDialog):
 
     def init_device_name(self):
         widget = QWidget()
-        layout = QFormLayout(widget)
+        layout = WideForm(widget)
         self.device_name_input.setPlaceholderText("e.g., Device1")
         layout.addRow("Device Name:", self.device_name_input)
         self.stack.addWidget(widget)
@@ -1259,7 +1260,7 @@ class BgpRouteManagementDialog(QDialog):
         from PyQt5.QtCore import QRegExp
 
         widget = QWidget()
-        layout = QFormLayout(widget)
+        layout = WideForm(widget)
 
         self.iface_input = QLineEdit()
         self.iface_input.setText(self.default_iface)
@@ -1330,7 +1331,7 @@ class BgpRouteManagementDialog(QDialog):
 
     def build_ospf_config_page(self):
         widget = QWidget()
-        layout = QFormLayout(widget)
+        layout = WideForm(widget)
 
         self.area_id_input = QLineEdit("0.0.0.0")
         self.graceful_restart_checkbox = QCheckBox("Enable Graceful Restart")
@@ -1342,7 +1343,7 @@ class BgpRouteManagementDialog(QDialog):
 
     def build_bgp_config_page(self):
         widget = QWidget()
-        layout = QFormLayout(widget)
+        layout = WideForm(widget)
 
         self.bgp_mode_combo = QComboBox()
         self.bgp_mode_combo.addItems(["eBGP", "iBGP"])
@@ -12378,7 +12379,7 @@ class _BulkEditDialog(QDialog):
         layout.addWidget(header)
 
         # ── Field grid ────────────────────────────────────────────────
-        form = QFormLayout()
+        form = WideForm()
         form.setLabelAlignment(Qt.AlignRight)
 
         self._fields = {}  # key → (enable_checkbox, start_lineedit, step_spin)

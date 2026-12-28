@@ -4,7 +4,7 @@ import logging
 import requests
 from urllib.parse import quote
 
-from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
+from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
                              QLineEdit, QSpinBox, QGroupBox, QPushButton,
                              QDialogButtonBox, QTableWidget, QTableWidgetItem,
                              QMessageBox, QHeaderView, QLabel, QCheckBox, QListWidget,
@@ -13,6 +13,7 @@ from PyQt5.QtCore import Qt, QThread, pyqtSignal
 
 from utils.devices_tab_background import in_background, tell
 from utils.server_errors import request_error_reason, response_reason
+from utils.wide_form import WideForm
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +154,7 @@ class ManageRoutePoolsDialog(QDialog):
         
         # Input form group
         input_group = QGroupBox("Create New Route Pool")
-        input_layout = QFormLayout(input_group)
+        input_layout = WideForm(input_group)
         
         # Pool name
         self.pool_name_input = QLineEdit()

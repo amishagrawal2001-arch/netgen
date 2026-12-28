@@ -871,9 +871,10 @@ class TrafficGenClientMenuAction():
     def open_settings_dialog(self):
         """File → Settings… — QSettings-backed preferences dialog."""
         from PyQt5.QtWidgets import (
-            QDialog, QFormLayout, QSpinBox, QLineEdit, QDialogButtonBox,
+            QDialog, QSpinBox, QLineEdit, QDialogButtonBox,
             QLabel, QVBoxLayout,
         )
+        from utils.wide_form import WideForm
         from PyQt5.QtCore import QSettings
 
         s = QSettings()
@@ -890,7 +891,7 @@ class TrafficGenClientMenuAction():
         intro.setStyleSheet("color: #6b7280; font-size: 11px; padding-bottom: 6px;")
         layout.addWidget(intro)
 
-        form = QFormLayout()
+        form = WideForm()
         form.setSpacing(8)
 
         # Monitor poll interval

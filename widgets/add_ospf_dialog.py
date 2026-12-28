@@ -1,8 +1,9 @@
-from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
+from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
                              QLineEdit, QCheckBox, QGroupBox, QDialogButtonBox,
                              QWidget, QMessageBox, QLabel)
 from PyQt5.QtGui import QIntValidator
 import ipaddress
+from utils.wide_form import WideForm
 
 # v0.2.95: live-validation styles. Red border = invalid, normal border
 # = valid / empty. The accept-time validator (in `_validate`) is kept
@@ -45,7 +46,7 @@ class AddOspfDialog(QDialog):
     def setup_ospf_form(self):
         """Setup OSPF configuration form."""
         form_widget = QWidget()
-        layout = QFormLayout(form_widget)
+        layout = WideForm(form_widget)
 
         # v0.5.205: Address Families group. Pre-fix the dialog
         # emitted no `ipv4_enabled`/`ipv6_enabled` at all, so the
@@ -100,7 +101,7 @@ class AddOspfDialog(QDialog):
 
         # Additional OSPF options can be added here
         options_group = QGroupBox("Additional Options")
-        options_layout = QFormLayout(options_group)
+        options_layout = WideForm(options_group)
 
         # Router ID (optional)
         self.router_id_input = QLineEdit()
