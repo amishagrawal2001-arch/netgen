@@ -21,6 +21,7 @@ import logging
 import math
 import os
 import subprocess
+import sys
 import threading
 import uuid
 
@@ -930,6 +931,10 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     final_bpf = _build_bpf(sel, stream_id)
     if not final_bpf:
         final_bpf = "udp or tcp or icmp or icmp6"
+    if sys.platform.startswith("linux"):
+        # What this server sends on the port is not received: the resets with
+        # which a device answers a TCP stream were counted as its packets.
+        final_bpf = f"inbound and ({final_bpf})"
     logging.info(f"[RX] BPF applied on {sniff_iface}: {final_bpf}")
 
     # ---- local state ----
@@ -1102,13 +1107,8 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
                 return False
             ps, pd = int(pkt[TCP].sport), int(pkt[TCP].dport)
             ssel, dsel = sel.get("sport"), sel.get("dport")
-            if ssel is None and dsel is None:
-                return True
-            if sel.get("direction", "either") == "either":
-                fwd_ok = ((ssel is None or ps == ssel) and (dsel is None or pd == dsel))
-                rev_ok = ((ssel is None or pd == ssel) and (dsel is None or ps == dsel))
-                return fwd_ok or rev_ok
-            return ((ssel is None or ps == ssel) and (dsel is None or pd == dsel))
+            # Not the other way round: without a mark that is an answer.
+            return (ssel is None or ps == ssel) and (dsel is None or pd == dsel)
         elif l4 == "icmp":
             return ICMP in pkt or ICMPv6EchoRequest in pkt
         if ARP in pkt:
