@@ -14091,11 +14091,13 @@ def configure_isis_route_advertisement(device_id, device_name, area_id, route_po
             f"router isis CORE{_vrf_suffix}",
         ])
 
-        # Add address-family specific redistribution based on AF type
-        if is_ipv6:
-            vtysh_commands.append(" redistribute ipv6 static level-2 route-map RM-ISIS6-EXPORT")
-        else:
-            vtysh_commands.append(" redistribute ipv4 static level-2 route-map RM-ISIS-EXPORT")
+        # Add address-family specific redistribution based on AF type.
+        # Off and on: isisd looks at the filter when a route comes in, and not
+        # again when the filter changes. Of a changed pool, only the routes that
+        # it had before were announced.
+        _redistribute = ("redistribute ipv6 static level-2 route-map RM-ISIS6-EXPORT" if is_ipv6
+                         else "redistribute ipv4 static level-2 route-map RM-ISIS-EXPORT")
+        vtysh_commands.extend([f" no {_redistribute}", f" {_redistribute}"])
 
         vtysh_commands.append("exit")
         
@@ -19994,6 +19996,12 @@ def update_bgp_route_pool(pool_name):
         return jsonify({"error": str(e)}), 500
 
 
+def _names_of_devices(rows):
+    """"r1, r2" for rows with a device_id: the numbers say nothing to a user."""
+    ids = dict.fromkeys(str(row.get("device_id")) for row in rows)
+    return ", ".join(sorted((device_db.get_device(one) or {}).get("device_name") or one for one in ids))
+
+
 @app.route("/api/bgp/pools/<pool_name>", methods=["DELETE"])
 @require_role("operator")  # v0.5.366 (audit route-auth-sweep)
 def delete_bgp_route_pool(pool_name):
@@ -20028,18 +20036,10 @@ def delete_bgp_route_pool(pool_name):
                 )
                 _in_use = []
             if _in_use:
-                _ids = list({str(r.get("device_id")) for r in _in_use})
                 return jsonify({
-                    "error": (
-                        f"BGP route pool '{pool_name}' is attached to "
-                        f"{len(_ids)} device(s): {', '.join(sorted(_ids))}. "
-                        f"Detach the pool from those devices first, "
-                        f"or re-issue DELETE with ?force=true to "
-                        f"remove the pool anyway (leaves orphaned "
-                        f"attachments in device_route_pools; next "
-                        f"Apply will hit the 'unknown pool' warning "
-                        f"and advertise nothing)."
-                    ),
+                    # ?force=true in the API removes it anyway
+                    "error": (f"Route pool '{pool_name}' is attached to {_names_of_devices(_in_use)}. "
+                              f"Detach it there and apply that first."),
                     "in_use_by": _in_use,
                 }), 409
 
@@ -20305,16 +20305,10 @@ def delete_dhcp_pool(pool_name):
                 )
                 _in_use = []
             if _in_use:
-                _ids = [str(r.get("device_id")) for r in _in_use]
                 return jsonify({
-                    "error": (
-                        f"DHCP pool '{pool_name}' is attached to "
-                        f"{len(_ids)} device(s): {', '.join(_ids)}. "
-                        f"Detach or delete those devices first, "
-                        f"or re-issue DELETE with ?force=true to "
-                        f"remove the pool anyway (leaves orphaned "
-                        f"attachments in device_dhcp_pools)."
-                    ),
+                    # ?force=true in the API removes it anyway
+                    "error": (f"DHCP pool '{pool_name}' is attached to {_names_of_devices(_in_use)}. "
+                              f"Detach it there and apply that first."),
                     "in_use_by": _in_use,
                 }), 409
 

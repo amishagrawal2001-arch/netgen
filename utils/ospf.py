@@ -932,10 +932,13 @@ def _configure_ospf_neighbor_locked(
                 f"router ospf6{vrf_suffix}",
             ])
             
-            # Set router ID (must be loopback IPv4)
+            # Set router ID (must be loopback IPv4). Only a new one: ospf6d
+            # resets every adjacency for the one it has too, so each Apply
+            # took IPv6 OSPF down.
             if router_id:
-                vtysh_commands.append(f" ospf6 router-id {router_id}")
-            else:
+                if f"ospf6 router-id {router_id}" not in router_lines["IPv6"]:
+                    vtysh_commands.append(f" ospf6 router-id {router_id}")
+            elif any(line.startswith("ospf6 router-id ") for line in router_lines["IPv6"]):
                 vtysh_commands.append(" no ospf6 router-id")
             
             # Configure graceful restart for IPv6 if enabled

@@ -4149,7 +4149,7 @@ class DevicesTab(QWidget):
         logger.debug(f"No server URL found - main_window.server_url: {getattr(self.main_window, 'server_url', None)}")
         if not silent:
             QMessageBox.critical(self, "No Server Selected",
-                                 "Please select a server before starting/stopping devices.")
+                                 "Select a server in the list on the left first.")
         return None
 
     def get_server_urls(self):

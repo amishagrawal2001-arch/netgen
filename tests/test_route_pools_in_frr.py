@@ -67,3 +67,24 @@ def test_bgp_tries_a_neighbor_again_soon(rig):      # noqa: F811
     assert rig.configure(config()) == 200
     assert {line for line in rig.bgp() if "timers connect" in line} == {
         f"neighbor {address} timers connect 10" for address in (A4, A6)}
+
+
+@pytest.mark.parametrize("family,pool,name", [("IPv4", POOL, "PL-ISIS-EXPORT"), ("IPv6", POOL6, "PL-ISIS6-EXPORT")])
+def test_isis_looks_at_its_routes_again_after_the_filter_changed(rig, monkeypatch, family, pool, name):   # noqa: F811
+    """Of a pool that had one route and has 16 now, a switch saw the one."""
+    rig.db.add_route_pool(pool)
+    pools = [{"name": pool["name"], "subnet": pool["subnet"], "count": 2}]
+    lines = sent(rig, monkeypatch)
+    assert rig.srv.configure_isis_route_advertisement(DEVICE_ID, "bgpA", "49.0001", [pool["name"]], pools, af_type=family)
+    text = [" ".join(line.split()) for line in lines]
+    last = max(i for i, line in enumerate(text) if f"prefix-list {name}" in line)
+    after = [line for line in text[last:] if "redistribute" in line]
+    assert len(after) == 2 and after[0] == "no " + after[1]
+
+
+def test_a_pool_in_use_names_its_devices(rig):   # noqa: F811
+    assert rig.configure(config(pools={A4: ["p4"]})) == 200
+    answer = rig.srv.app.test_client().delete("/api/bgp/pools/p4")
+    assert answer.status_code == 409
+    assert answer.get_json()["error"] == (
+        "Route pool 'p4' is attached to bgpA. Detach it there and apply that first.")

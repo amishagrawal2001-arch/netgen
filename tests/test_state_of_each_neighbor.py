@@ -37,7 +37,7 @@ def test_a_stuck_ospf_neighbor_does_not_hide_one_that_works(      # noqa: F811
     table = env.tab.ospf_table
     assert rows(table, 5, 6)[0] == [ids, states]
     assert table.item(0, 1).toolTip() == status
-    assert table.item(0, 9).text() == ("1h" if len(neighbors) > 1 or states == "Full" else "1s")
+    assert table.item(0, 9).text() == ("01:00:00" if len(neighbors) > 1 or states == "Full" else "00:00:01")
 
 
 def test_a_stuck_isis_neighbor_does_not_hide_one_that_works(isis_env, monkeypatch):     # noqa: F811

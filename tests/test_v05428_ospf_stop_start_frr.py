@@ -368,6 +368,16 @@ def test_start_restores_every_setting(rig, sent):
     assert rig.frr.running_config() == before
 
 
+def test_an_apply_without_a_change_leaves_ospfv3_up(rig, monkeypatch):
+    """ospf6d resets all adjacencies for a router ID, also for the one it has."""
+    before = configured(rig, **FULL)
+    lines, session = [], rig.frr.session
+    monkeypatch.setattr(rig.frr, "session", lambda more: lines.extend(more) or session(more))
+    configured(rig, **FULL)
+    assert rig.frr.running_config() == before
+    assert not [line for line in lines if "ospf6 router-id" in line]
+
+
 def test_start_after_a_container_restart(rig):
     """The container's frr.conf is written from the template again."""
     before = configured(rig, **FULL)
