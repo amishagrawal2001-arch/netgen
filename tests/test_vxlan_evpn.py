@@ -1186,4 +1186,4 @@ def test_the_client_does_not_offer_the_svi_as_a_port(host, monkeypatch):
     monkeypatch.setattr(psutil, "net_if_addrs", dict)
     r = host.client.get("/api/interfaces", headers={"Authorization": f"Bearer {OPERATOR}"})
     names = {card["name"] for card in json.loads(r.data)}
-    assert "ens2f0" in names and not names & {"svi5000", "br5000", "vlan30"}
+    assert names == {"ens2f0", "br5000", "vx5000-35f9e0"}       # the tunnel is one, as before

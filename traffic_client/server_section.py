@@ -2357,7 +2357,9 @@ class TrafficGenClientServerSection():
     def show_port_states(self, server, interfaces):
         """Show the polled ports and their link states in the tree. Only the
         rows change, so the tree stays open and the selection stays."""
-        ports = [p for p in _filter_internal_ifaces(interfaces) or [] if p.get("name")]
+        # Each once: older servers list a tunnel once for each container.
+        ports = list({p["name"]: p for p in _filter_internal_ifaces(interfaces) or []
+                      if p.get("name")}.values())
         status = {p["name"]: p.get("status") for p in ports}
         server_item = server.get("status_item")
         if server_item is None:

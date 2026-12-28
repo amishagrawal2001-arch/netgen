@@ -196,7 +196,7 @@ def poll(ports, times=1):
     return names()
 server = w.server_interfaces[0]; all_ports = cards(0); tree.topLevelItem(0).setExpanded(True)
 w.streams["TG 0 - Port: ens2f0np0"] = [{"stream_id": "s", "name": "s"}]; left("TG 0 - ens1f0np0")
-new = poll(all_ports[:1] + [port("br77"), {"name": "vrf-1", "status": "up"}] + all_ports[1:]); known = [p["name"] for p in server["interfaces"]]
+new = poll(all_ports[:1] + [port("br77"), port("br77"), {"name": "vrf-1", "status": "up"}] + all_ports[1:]); known = [p["name"] for p in server["interfaces"]]
 once = poll(all_ports); twice = poll(all_ports); after = [p["name"] for p in server["interfaces"]]
 away = poll([p for p in all_ports if p["name"] not in ("ens2f0np0", "ens3f0")], 3)
 rebuild(); built = names(); chosen = picked(); back = poll(all_ports)

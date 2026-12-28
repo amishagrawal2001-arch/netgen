@@ -17696,7 +17696,7 @@ def get_interfaces():
     """
     API endpoint to fetch dynamic network interfaces with traffic statistics.
     Excludes VLAN interfaces to prevent them from appearing as separate ports.
-    Also includes VXLAN bridges and interfaces from FRR containers.
+    Also includes the VXLAN tunnels of devices and their bridges.
     """
     interfaces = []
     try:
@@ -17715,12 +17715,16 @@ def get_interfaces():
             _real_ctrs = psutil.net_io_counters(pernic=True)
         except Exception:
             _real_ctrs = {}
-        for name, stats in psutil.net_if_stats().items():
+        all_ports = psutil.net_if_stats()
+        # The tunnels of devices: vx5000-9d751a and its bridge br5000. The FRR
+        # containers share the network of the server, so they are here, once.
+        # Each container was asked for them: a tunnel came once per container,
+        # and with many devices the answer took seconds.
+        tunnels = {name[2:].split('-')[0] for name in all_ports if re.match(r'^vx\d+-\w+$', name)}
+        for name, stats in all_ports.items():
             # Skip VLAN interfaces (vlan*), loopback (lo*), and other virtual interfaces
-            # Skip VXLAN-style bridges (br followed by numbers) on host - these come from containers
-            # Skip VXLAN interfaces (vx* followed by numbers and dashes) on host - these come from containers
-            is_vxlan_bridge = re.match(r'^br\d+$', name)  # Matches br5000, br5001, etc.
-            is_vxlan_interface = re.match(r'^(vx\d+-\w+|svi\d+)$', name)  # Matches vx5000-9d751a, svi5000, etc.
+            is_other_bridge = re.match(r'^br\d+$', name) and name[2:] not in tunnels
+            is_svi = re.match(r'^svi\d+$', name)
             
             if (name.startswith('vlan') or
                 (name.startswith('lo') and name != 'lo') or  # Skip lo* except 'lo' itself
@@ -17743,8 +17747,8 @@ def get_interfaces():
                 # would let the user accidentally pick a non-selectable
                 # interface.
                 name.startswith('vrf-') or
-                is_vxlan_bridge or  # Skip VXLAN bridges on host (they come from containers)
-                is_vxlan_interface or  # Skip VXLAN interfaces on host (they come from containers)
+                is_other_bridge or
+                is_svi or
                 "." in name and is_receiver_vlan(name)):  # There only while a stream is received
                 continue
                 
@@ -17880,118 +17884,6 @@ def get_interfaces():
                 known.add(row["name"])
                 interfaces.append(row)
 
-        # Also fetch interfaces from FRR containers (VXLAN bridges and VXLAN interfaces)
-        try:
-            import docker
-            docker_client = docker.from_env()
-            
-            # Get all running FRR containers (both ostg-frr-* and dhcp-frr-*)
-            all_containers = docker_client.containers.list(filters={"status": "running"})
-            frr_containers = [
-                c for c in all_containers 
-                if c.name.startswith("ostg-frr-") or c.name.startswith("dhcp-frr-")
-            ]
-            
-            for container in frr_containers:
-                try:
-                    # Get interfaces from container using ip link show
-                    result = container.exec_run(["ip", "link", "show"], user="root")
-                    if result.exit_code == 0:
-                        output = result.output.decode('utf-8')
-                        # Parse interface names from output
-                        import re
-                        # Match interface names (e.g., "123: br5000: <BROADCAST,MULTICAST,UP>")
-                        interface_pattern = r'^\d+:\s+([^:]+):\s+<([^>]+)>'
-                        vxlan_interfaces_found = []
-                        for line in output.split('\n'):
-                            match = re.match(interface_pattern, line.strip())
-                            if match:
-                                iface_name = match.group(1)
-                                iface_flags = match.group(2)
-                                
-                                # Only include VXLAN bridges (br*) and VXLAN interfaces (vx*)
-                                if iface_name.startswith('br') and not iface_name.startswith('br-'):
-                                    vxlan_interfaces_found.append(iface_name)
-                                    # VXLAN bridge
-                                    is_up = 'UP' in iface_flags or 'LOWER_UP' in iface_flags
-                                    
-                                    # Get IP address from container
-                                    ip_result = container.exec_run(
-                                        ["ip", "-4", "addr", "show", iface_name],
-                                        user="root"
-                                    )
-                                    ip_addresses = []
-                                    if ip_result.exit_code == 0:
-                                        ip_output = ip_result.output.decode('utf-8')
-                                        # Extract IP address
-                                        ip_match = re.search(r'inet\s+([^\s]+)', ip_output)
-                                        if ip_match:
-                                            ip_addresses.append(ip_match.group(1))
-                                    
-                                    # Get MTU
-                                    mtu_result = container.exec_run(
-                                        ["ip", "link", "show", iface_name],
-                                        user="root"
-                                    )
-                                    mtu = 1500  # Default
-                                    if mtu_result.exit_code == 0:
-                                        mtu_output = mtu_result.output.decode('utf-8')
-                                        mtu_match = re.search(r'mtu\s+(\d+)', mtu_output)
-                                        if mtu_match:
-                                            mtu = int(mtu_match.group(1))
-                                    
-                                    interfaces.append({
-                                        "name": iface_name,
-                                        "status": "up" if is_up else "down",
-                                        "mtu": mtu,
-                                        "speed": "Unknown",
-                                        "ip_addresses": ip_addresses,
-                                        "tx": 0,
-                                        "rx": 0,
-                                        "sent_bytes": 0,
-                                        "received_bytes": 0,
-                                        "errors": 0,
-                                        "container": container.name,  # Mark as container interface
-                                    })
-                                elif iface_name.startswith('vx'):
-                                    # VXLAN interface
-                                    vxlan_interfaces_found.append(iface_name)
-                                    is_up = 'UP' in iface_flags or 'LOWER_UP' in iface_flags
-                                    
-                                    # Get MTU
-                                    mtu_result = container.exec_run(
-                                        ["ip", "link", "show", iface_name],
-                                        user="root"
-                                    )
-                                    mtu = 1450  # Default for VXLAN
-                                    if mtu_result.exit_code == 0:
-                                        mtu_output = mtu_result.output.decode('utf-8')
-                                        mtu_match = re.search(r'mtu\s+(\d+)', mtu_output)
-                                        if mtu_match:
-                                            mtu = int(mtu_match.group(1))
-                                    
-                                    interfaces.append({
-                                        "name": iface_name,
-                                        "status": "up" if is_up else "down",
-                                        "mtu": mtu,
-                                        "speed": "Unknown",
-                                        "ip_addresses": [],
-                                        "tx": 0,
-                                        "rx": 0,
-                                        "sent_bytes": 0,
-                                        "received_bytes": 0,
-                                        "errors": 0,
-                                        "container": container.name,  # Mark as container interface
-                                    })
-                        
-                        if vxlan_interfaces_found:
-                            logging.debug(f"[INTERFACES] Found {len(vxlan_interfaces_found)} VXLAN interface(s) in container {container.name}: {', '.join(vxlan_interfaces_found)}")
-                except Exception as e:
-                    logging.warning(f"Error fetching interfaces from container {container.name}: {e}")
-                    continue
-        except Exception as e:
-            logging.warning(f"Error fetching interfaces from FRR containers: {e}")
-        
         return jsonify(interfaces)
     except Exception as e:
         logging.error(f"Error fetching interfaces: {e}")
