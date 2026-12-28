@@ -32422,6 +32422,11 @@ def _rfc2544_why_not(answer):
     return row.get("error") or row.get("loss_not_measured") or said.get("error")
 
 
+# A trial is done again when the receiving server itself lost no more than this.
+_RFC2544_OWN_LOSS_PCT = 0.1
+_RFC2544_TRIES = 3
+
+
 def _rfc2544_lost_in_receiver(row):
     """How many packets of a trial reached the receiver, which had no time or
     no room for them."""
@@ -32477,6 +32482,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
     # got reported at line_pps - resolution_pps instead of line_pps
     # — non-compliant with the spec.
     first_probe = True
+    again = 0       # the rate of the next trial, when this one is repeated
     while hi_pps - lo_pps > resolution_pps:
         # Cooperative cancel check between iterations — /api/rfc2544/stop
         # flips this flag; we bail out cleanly without firing another
@@ -32486,7 +32492,11 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
                 logging.info("[RFC 2544] stop_requested honored — aborting search")
                 break
 
-        if first_probe:
+        why_again = ""
+        if again:
+            trying_pps, again = again, 0
+            why_again = " again: the receiving server itself lost a few packets"
+        elif first_probe:
             trying_pps = hi_pps
             first_probe = False
         else:
@@ -32498,7 +32508,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             _RFC2544_STATE["current_step"] = {
                 "frame_size": frame_size,
                 "trying_pps": trying_pps,
-                "phase": f"testing {trying_pps:,} pps for {duration_s}s",
+                "phase": f"testing {trying_pps:,} pps for {duration_s}s{why_again}",
             }
 
         stream_id = str(_uuid.uuid4())
@@ -32675,6 +32685,13 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             attempts[-1]["latency"] = sampler.stats()
         if tx > rx and _rfc2544_lost_in_receiver(_row) * 2 >= tx - rx:
             attempts[-1]["receiver_too_slow"] = True
+            # Few packets, lost in the server that measures: that says nothing
+            # about the network. One such moment ended the search far too low.
+            if (target_loss_pct < loss_pct <= target_loss_pct + _RFC2544_OWN_LOSS_PCT
+                    and not cancelled_mid_sleep
+                    and sum(one["pps"] == trying_pps for one in attempts) < _RFC2544_TRIES):
+                attempts[-1]["repeated"] = True
+                again = trying_pps
 
         # v0.4.0 live progress: expose the running attempts list +
         # iteration counter so the client's poll loop can render
@@ -32699,6 +32716,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             if diagnosis is None:
                 diagnosis = "cancelled"
             break
+        if again:
+            continue
 
         # v0.4.0 smart-search step. Replaces the naive
         #   if loss<=target: lo=trying else: hi=trying
@@ -32730,7 +32749,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
     # the search actually failed to find any passing rate.
     if diagnosis == "tx_rate_limited" and last_good > 0:
         diagnosis = None
-    failed = [one for one in attempts if one["loss_pct"] > target_loss_pct]
+    failed = [one for one in attempts
+              if one["loss_pct"] > target_loss_pct and not one.get("repeated")]
     if failed and diagnosis is None and min(
             failed, key=lambda one: one["pps"]).get("receiver_too_slow"):
         diagnosis = "receiver_limited"

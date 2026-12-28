@@ -67,6 +67,18 @@ say(old=BOXES[-1][2], stopped=len(asked("/api/rfc2544/stop")), again=d.start_btn
     assert "older netgen" in out["old"]
 
 
+def test_it_says_how_many_trials_were_done_again():
+    out = client("""
+row = {"max_no_drop_pps": 1000, "max_no_drop_gbps": 1, "pct_of_line_rate": 1}
+import json; d = window(); d._on_poll_response(200, "", json.dumps({"running": True, "progress": [
+    {**row, "frame_size": 64, "attempts": [{"repeated": True}, {"repeated": True}, {}]},
+    {**row, "frame_size": 128, "attempts": [{}, {}]}]}))
+say(cells=[d.results_table.item(r, 4).text() for r in (0, 1)], tips=[d.results_table.item(r, 4).toolTip() for r in (0, 1)])
+""", TWO + OPEN)
+    assert out["cells"] == ["3", "2"] and out["tips"][1] == ""
+    assert out["tips"][0].startswith("2 of them were done again")
+
+
 def test_a_destination_that_does_not_answer_a_ping():
     """It said "Unknown error", and the test could not be started at all."""
     out = client("""
@@ -86,7 +98,7 @@ say(boxes=BOXES, sent=[bool(b.get("confirm_unreachable")) for b in bodies("/api/
 def test_the_table_says_when_netgen_was_the_limit():
     out = client("""
 row = lambda size, diagnosis: {"frame_size": size, "max_no_drop_pps": 9000, "max_no_drop_gbps": 1.0,
-                               "pct_of_line_rate": 5.0, "attempts": [1, 2], "diagnosis": diagnosis}
+                               "pct_of_line_rate": 5.0, "attempts": [{}, {}], "diagnosis": diagnosis}
 SERVERS[0].answers["/api/rfc2544/progress"] = {"running": False, "progress": [
     row(64, "receiver_limited"), row(128, None)]}
 d = window(); d._on_start(); wait(lambda: "Done" in d.status_label.text())

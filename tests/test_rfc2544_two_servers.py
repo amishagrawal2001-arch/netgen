@@ -83,6 +83,56 @@ def test_it_says_when_the_receiver_was_the_limit(test, row, limit):
     assert 8000 < row["max_no_drop_pps"] <= 9000 and row["diagnosis"] == limit
 
 
+def loses(at_try, packets=3, limit=10**9):
+    """The rows of trials that lose packets inside the receiver, by the number of
+    the try at one rate."""
+    tries, lost = {}, {}
+
+    def got(rate):
+        tries[rate] = tries.get(rate, 0) + 1
+        lost[rate] = packets if tries[rate] in at_try else 0
+        return min(rate, limit) * 10 - lost[rate]
+    seen = {}
+
+    def rx(rate):       # one trial reads its row several times
+        key = len(trials.sent)
+        return seen[key] if key in seen else seen.setdefault(key, got(rate))
+    trials = Trials(rx_count=rx, rx_left_out=lambda rate: rx(rate) and lost[rate])
+    return trials
+
+
+def test_a_trial_that_the_receiver_spoiled_is_done_again(test):
+    """One moment without time for the receiver ended the search far too low."""
+    trials = loses({1})
+    row, = test(trials, resolution_pps=100)["progress"]
+    rates = [one["stream_pps_rate"] for one in trials.sent]
+    assert len(rates) == 2 and rates[0] == rates[1] == row["max_no_drop_pps"] == row["line_rate_pps"]
+    assert [one.get("repeated") for one in row["attempts"]] == [True, None] and row["diagnosis"] is None
+    trials = loses({1, 2})
+    row, = test(trials)["progress"]
+    assert len(trials.sent) == 3 and row["max_no_drop_pps"] == row["line_rate_pps"]
+
+
+def test_it_is_not_done_again_for_ever(test):
+    trials = loses({1, 2, 3})
+    row, = test(trials, resolution_pps=5000)["progress"]
+    rates = [one["stream_pps_rate"] for one in trials.sent]
+    assert row["max_no_drop_pps"] == 0 and row["diagnosis"] == "receiver_limited"
+    assert rates[:4] == [rates[0]] * 3 + [rates[0] // 2] and max(map(rates.count, rates)) == 3
+
+
+@pytest.mark.parametrize("more, target", [
+    ({"rx_count": lambda rate: rate * 10 - 3}, 0),                      # lost on the way
+    ({"rx_count": lambda rate: rate * 9, "rx_left_out": lambda rate: rate}, 0),     # it is too slow
+    ({"rx_count": lambda rate: rate * 10 - 3, "rx_left_out": 3}, 0.1)])             # which is allowed
+def test_a_trial_with_a_result_is_not_done_again(test, more, target):
+    trials = Trials(**more)
+    row, = test(trials, target_loss_pct=target, resolution_pps=5000)["progress"]
+    rates = [one["stream_pps_rate"] for one in trials.sent]
+    assert len(set(rates)) == len(rates)
+    assert not any(one.get("repeated") for one in row["attempts"])
+
+
 @pytest.mark.parametrize("change, says", [
     ({"rx_iface": None}, "the port that receives"), ({"rx_iface": "eth0"}, "the port that receives"),
     ({"rx_elsewhere": {"url": "x"}}, "not named correctly"),

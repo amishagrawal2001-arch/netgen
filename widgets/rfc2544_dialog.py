@@ -970,6 +970,11 @@ class Rfc2544Dialog(QDialog):
                 self.results_table.item(row, 1).setText(f"⚠ {int(pps):,}")
             for col in range(1, 5):
                 self.results_table.item(row, col).setToolTip(limit)
+            again = sum(bool(one.get("repeated")) for one in entry.get("attempts") or [])
+            if again:
+                self.results_table.item(row, 4).setToolTip(
+                    f"{again} of them {'was' if again == 1 else 'were'} done again: the receiving server "
+                    "itself lost a few packets,\nwhich says nothing about the network.")
             # Latency columns — 0.2.59 added them; pre-0.2.59 servers
             # don't supply the dict, so an "—" fallback keeps the table
             # usable against any server version.
