@@ -56,7 +56,7 @@ _LIMITS = {
 
 def _ports_of(server: dict) -> list:
     return [str(one["name"]) for one in server.get("interfaces") or ()
-            if isinstance(one, dict) and one.get("name")]
+            if isinstance(one, dict) and one.get("name") not in (None, "", "lo")]
 
 
 # v0.5.394 (audit rfc2544 K1): every HTTP call from this dialog used

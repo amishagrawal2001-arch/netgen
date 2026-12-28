@@ -123,3 +123,17 @@ class Said:
 
     def json(self):
         return self.said
+
+
+@pytest.mark.parametrize("speed, rate, says", [
+    (400000, 93984962, None), (0, None, "The speed of eth0 is not known")])
+def test_the_speed_of_a_card_that_dpdk_has(test, monkeypatch, speed, rate, says):
+    """Linux doesn't say it any more; netgen noted it at the bind. The test
+    ended at once, with a text about sysfs."""
+    from utils import dpdk_tx_worker
+    asked = []
+    monkeypatch.setattr(dpdk_tx_worker, "_read_link_speed_mbps", lambda port: asked.append(port) or speed)
+    trials = Trials()
+    state = test(trials, link_speed_mbps=0)
+    assert asked == ["eth0"] and says in str(state["error"]) if says else state["error"] is None
+    assert [one["stream_pps_rate"] for one in trials.sent][:1] == ([rate] if rate else [])

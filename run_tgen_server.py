@@ -32727,21 +32727,12 @@ def _rfc2544_thread(params):
             # Refuse to start the search rather than fabricating a
             # baseline — the operator sees an explicit error and can
             # supply link_speed_mbps in the request body.
-            _sysfs_ok = False
-            try:
-                _v = int(open(f"/sys/class/net/{tx_iface}/speed").read().strip())
-                if _v > 0:
-                    link_mbps = _v
-                    _sysfs_ok = True
-            except Exception:
-                pass
-            if not _sysfs_ok:
+            from utils.dpdk_tx_worker import _read_link_speed_mbps
+            link_mbps = _read_link_speed_mbps(tx_iface)
+            if link_mbps <= 0:
                 raise RuntimeError(
-                    f"Could not determine link speed for {tx_iface} "
-                    f"(sysfs read failed or returned <= 0). Pass "
-                    f"`link_speed_mbps` in the request body — "
-                    f"defaulting to 100 G is misleading."
-                )
+                    f"The speed of {tx_iface} is not known, and the test needs it. "
+                    f"Usually the port has no link then: check its cable.")
 
         for fs in frame_sizes:
             # Stop between frame sizes if the user clicked Stop.
