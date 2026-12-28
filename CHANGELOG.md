@@ -35,6 +35,14 @@ version together.
 
 - The receiver takes small packets at up to 230 Mpps instead of 140, and
   outlasts a short stop of its cores.
+- **New:** on an NVIDIA card the DPDK receiver takes only the packets of its
+  stream. It took the whole port: the devices there lost their sessions while a
+  stream was counted, a stream that Scapy counted on the same port showed 75 %
+  loss without having lost a packet, and a server that is reached over that
+  card could not be reached.
+- Add Stream counts with DPDK what DPDK sends to an NVIDIA card. It chose
+  Scapy, which shows 80 % loss at 400 Gbit/s, and warned in red of DPDK, which
+  counts it all.
 - It leaves the MTU of its port alone. With an MTU above 1500 it set the port
   to 1500 while it ran, and Linux left the VLANs on it with that for good.
 - The sender makes up for a pause little by little, not in one burst.
