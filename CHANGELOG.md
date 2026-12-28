@@ -82,6 +82,7 @@ version together.
 - The fields of all forms fill their row on macOS, and servers can be told
   apart in a narrow list of ports.
 - The DHCP table and the port statistics cover every selected server. The
+  windows for route pools and DHCP pools say of which server they are. The
   tunnel of a device is one port in the lists, not one for each device.
 - Two crashes are gone: a late answer after a window was closed, and a refresh
   of the DHCP tab.
