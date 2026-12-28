@@ -4,6 +4,8 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+## [0.5.432] - 2026-12-28
+
 Fixes from a full regression test through the client: two servers with NVIDIA
 400G cards and three real switches between them. Clients and servers need this
 version together.
