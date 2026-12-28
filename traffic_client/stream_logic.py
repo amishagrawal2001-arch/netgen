@@ -74,6 +74,15 @@ def _restarted_in(resp):
         return []
 
 
+def _started_in(resp) -> set:
+    """The ids of the streams that the server has started."""
+    try:
+        return {row.get("stream_id") for row in resp.json()["started_streams"]
+                if not row.get("error")}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return set()
+
+
 def _split_refused(resp, streams: list) -> tuple:
     """(the streams that the server did not refuse, {why: those it did}), for
     the answer to a start or a restart. A port that DPDK has is a reason."""
@@ -245,7 +254,15 @@ class TrafficGenClientStreamLogic:
         _streams_in_flight() set in start_stream / stop_stream and by
         button.setDisabled() on the Start/Stop-ALL toggle.
         """
-        resp = self._post_async(f"{server_url}/api/traffic/{action}", payload, timeout)
+        sent = self._take_edits(
+            s.get("stream_id") for some in payload["streams"].values() for s in some
+        ) if action == "start" else set()
+        try:
+            resp = self._post_async(f"{server_url}/api/traffic/{action}", payload, timeout)
+            sent -= _started_in(resp)
+        finally:
+            if sent:
+                self._give_back_edits(sent)
         # 409: some streams were refused, others have been restarted.
         if action in ("stop", "restart") and (resp.ok or resp.status_code == 409):
             self.count_ended_runs(server_url, resp)
@@ -2289,7 +2306,8 @@ class TrafficGenClientStreamLogic:
         notes.show()        # it asks the servers, and Stop must work meanwhile
 
     def apply_stream(self):
-        """Apply changes and restart only running streams, including inline-edited values.
+        """Apply changes and restart the running streams that were edited (all
+           of them when none was), including inline-edited values.
            Also normalize & send tx_rate and tx_duration for each restarted stream."""
         # Session save removed - only save on explicit user action (Save Session menu or Apply button)
 
@@ -2488,22 +2506,21 @@ class TrafficGenClientStreamLogic:
             else:
                 logger.warning(f"[INLINE EDIT] Could not find stream '{stream_name}' in port '{port_key}' to sync inline edits")
 
-        # 🚀 Apply changes to ALL streams (not just running ones)
-        # For running streams: restart them on the server
-        # For stopped streams: just update the config locally (will be used when started)
+        # Running streams with edits are restarted, and all of them when there
+        # are no edits. It is enough that a stopped one has them here.
+        edited = self._take_edits()
         not_sent = set()  # edited streams of the servers that are away
         for server in getattr(self, "server_interfaces", []):
             server_addr = server.get("address")
             tg_id = server.get("tg_id")
             if not server.get("online"):
-                dirty = getattr(self, "_dirty_stream_ids", ())
-                edited = [s for label, streams in self.streams.items() for s in streams
-                          if str(label).split(" - ", 1)[0].strip() == f"TG {tg_id}"
-                          and s.get("stream_id") in dirty]
-                if edited:
-                    not_sent.update(s["stream_id"] for s in edited)
+                away = [s for label, streams in self.streams.items() for s in streams
+                        if str(label).split(" - ", 1)[0].strip() == f"TG {tg_id}"
+                        and s.get("stream_id") in edited]
+                if away:
+                    not_sent.update(s["stream_id"] for s in away)
                     names = [s.get("name") or s.get("protocol_selection", {}).get("name", "")
-                             for s in edited]
+                             for s in away]
                     self._apply_errors.append(
                         f"TG {tg_id} is offline, the changes were not sent: "
                         f"{_some(names)}. Click Apply again when it is back.")
@@ -2568,6 +2585,8 @@ class TrafficGenClientStreamLogic:
                     is_currently_enabled = s.get("enabled", ps.get("enabled", False))
                     is_running = s.get("status") == "running"
                     
+                    if is_running and is_currently_enabled and edited and s["stream_id"] not in edited:
+                        continue
                     if is_running and is_currently_enabled:
                         # Stream is running AND enabled - restart it with new config
                         # Ensure enabled flag is consistent
@@ -2803,10 +2822,8 @@ class TrafficGenClientStreamLogic:
                 if stopped_streams:
                     logger.info(f"Applied changes to {len(stopped_streams)} stopped stream(s) on {port_label} (will take effect when started)")
 
-        # The in-memory edits have been pushed to the servers that are online;
-        # drop these from the "unapplied edits" of the Apply button.
-        if hasattr(self, "clear_dirty_streams"):
-            self.clear_dirty_streams(keep=not_sent)
+        # Those that a server did not get stay "unapplied edits".
+        self._give_back_edits(not_sent & edited)
 
         # 🔁 Refresh GUI - this will show all streams with their updated configurations
         self.update_stream_table()

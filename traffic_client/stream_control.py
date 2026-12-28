@@ -267,10 +267,7 @@ class TrafficGenClientStreamControl:
 
         self.apply_stream_button = _action_btn(
             "apply.png",
-            # Clearer description of what Apply actually does (audit found the
-            # previous tooltip only described one of three branches).
-            "Sync your edits to the server. Restarts streams that are currently "
-            "running and still enabled; stops streams you've just disabled.",
+            self.APPLY_TIP,
             self.apply_stream,
             BTN_APPLY,
         )
@@ -497,6 +494,10 @@ class TrafficGenClientStreamControl:
 
     # ---------- dirty-edit tracking (#8) ----------
 
+    APPLY_TIP = ("Sends your edits to the server: a stream that you edited is restarted when it "
+                 "runs,\nand stopped when you disabled it. The others run on. Without an edit, all "
+                 "running\nstreams are restarted.")
+
     def _dirty_streams(self) -> set:
         """Set of stream_ids with unapplied inline edits (lazy-init for mixin safety)."""
         if not hasattr(self, "_dirty_stream_ids"):
@@ -511,9 +512,22 @@ class TrafficGenClientStreamControl:
         self._refresh_apply_button_state()
 
     def clear_dirty_streams(self, keep=()):
-        """Called from apply_stream after a sync. ``keep``: the stream_ids
-        whose server did not get the edits."""
+        """``keep``: the stream_ids that still have edits."""
         self._dirty_streams().intersection_update(keep)
+        self._refresh_apply_button_state()
+
+    def _take_edits(self, stream_ids=None) -> set:
+        """These streams (None: all there are) are sent now. What the user
+        edits meanwhile is new. Returns those that had edits."""
+        dirty = self._dirty_streams()
+        known = {s.get("stream_id") for streams in self.streams.values() for s in streams}
+        taken = dirty & (known if stream_ids is None else set(stream_ids))
+        self.clear_dirty_streams(keep=dirty & known - taken)
+        return taken
+
+    def _give_back_edits(self, stream_ids) -> None:
+        """The server did not take these."""
+        self._dirty_streams().update(stream_ids)
         self._refresh_apply_button_state()
 
     def _refresh_apply_button_state(self):
@@ -533,15 +547,12 @@ class TrafficGenClientStreamControl:
                 "QPushButton:pressed { background-color: #fef3c7; }"
             )
             btn.setToolTip(
-                f"You have {len(self._dirty_streams())} unapplied edit(s). "
-                "Click to sync them to the server."
+                f"{len(self._dirty_streams())} unapplied edit(s): the server does not have "
+                "them yet.\nApply restarts the edited streams that run. The others run on."
             )
         else:
             btn.setStyleSheet(getattr(self, "_apply_button_default_style", ""))
-            btn.setToolTip(
-                "Sync your edits to the server. Restarts streams that are currently "
-                "running and still enabled; stops streams you've just disabled."
-            )
+            btn.setToolTip(self.APPLY_TIP)
 
     # NOTE: an old setup_stream_start_stop_buttons() method used to live
     # here, hand-rolling a Start/Stop/Apply button row. It was orphaned
@@ -767,6 +778,7 @@ class TrafficGenClientStreamControl:
             combo.blockSignals(True)
             combo.setCurrentText("Yes" if val else "No")
             combo.blockSignals(False)
+        self.mark_stream_dirty(stream.get("stream_id"))
 
         # Persist / notify if hooks exist
         if hasattr(self, "send_inline_update_to_server") and resolved_port:

@@ -125,7 +125,7 @@ say(second=[tip(), sent("restart")[1:]], quiet=BOXES, size={
     assert "TG 0" not in text
     assert out["back"] and out["quiet"] == []
     assert "unapplied" not in out["second"][0]
-    assert out["second"][1] == [[0, ["a1"]], [1, ["b1", "b2"]]]
+    assert out["second"][1] == [[1, ["b1", "b2"]]], "the other one runs on"
     assert out["size"] == {"b1": "999", "b2": "555"}
 
 
