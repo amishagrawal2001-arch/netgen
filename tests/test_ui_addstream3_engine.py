@@ -232,8 +232,8 @@ def test_the_window_says_what_0_and_no_flag_mean(request):
 def udp(d):
     got = [d._udp_hint.text()]; d.udp_destination_port_field.setText("0"); pump(.05); got.append(d._udp_hint.text())
     d.udp_source_port_field.setText("0"); pump(.05); got.append(d._udp_hint.text())
-    d.udp_source_port_field.setText("1"); d.udp_destination_port_field.setText("4791"); pump(.05); got.append("RDMA" in d._udp_hint.text())
-    d.udp_source_port_field.setText("0"); d.udp_destination_port_field.setText("0"); return got, ok(d)
+    d.udp_destination_port_field.setText("4791"); pump(.05); got.append("4791. An RX card with RDMA" in d._udp_hint.text())
+    d.udp_destination_port_field.setText("0"); return got, ok(d)
 def tcp(d):
     d.l4_tcp.setChecked(True); pump(.05); got = [d._tcp_hint.text()]; d.flag_ack.setChecked(False); pump(.05); return got + [d._tcp_hint.text()]
 say(udp=new(udp), tcp=new(tcp), added=everything())

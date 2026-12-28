@@ -6316,11 +6316,11 @@ class AddStreamDialog(QDialog):
                                + " Without a flag, SYN is sent." * (not tcp["tcp_flags"]))
         source, destination = (str(udp[f"udp_{end}_port"]).strip().lstrip("0")
                                for end in ("source", "destination"))
-        self._udp_hint.setText(
-            f"0: DPDK sends {source or udp_ports.SOURCE} > {destination or udp_ports.DESTINATION}."
-            if not (source and destination) else
-            "An RX card with RDMA keeps packets to this port to itself: they would look lost."
-            if destination == str(udp_ports.RDMA) else "")
+        self._udp_hint.setText(" ".join(filter(None, (
+            "" if source and destination else
+            f"0: DPDK sends {source or udp_ports.SOURCE} > {destination or udp_ports.DESTINATION}.",
+            destination == str(udp_ports.RDMA) and
+            f"An RX card with RDMA keeps packets to port {destination} to itself: they would look lost."))))
 
     def _rate(self):
         """(rate type, its value, frame size), None for a value that is wrong.
