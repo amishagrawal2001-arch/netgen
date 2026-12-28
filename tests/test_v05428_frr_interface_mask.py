@@ -57,3 +57,58 @@ def test_default_mask_without_a_stored_one(row):
 def test_row_with_a_prefix_in_the_address_column():
     row = dict(ROW, ipv4_address="198.18.2.1/30")
     assert _addresses(row, {"ipv4": "198.18.2.1"}) == {"198.18.2.1/30"}
+
+
+def _interface_step(config, row=None):
+    """What reaches vtysh, and what the step says about it. This FRR knows the
+    commands of an interface and refuses the rest, as the real one does."""
+    manager = FRRDockerManager.__new__(FRRDockerManager)
+    sent = []
+
+    def exec_run(cmd, **_k):
+        text = cmd[-1]
+        if "vtysh" not in text:
+            return MagicMock(exit_code=0, output=b"running")
+        lines = text.split("\n")[1:-1]
+        sent.extend(lines)
+        known = re.compile(r"configure terminal|interface \S+|exit|end|write memory| no shutdown"
+                           r"| ip address [\d.]+/\d+| ipv6 address [\da-f:]+/\d+")
+        return MagicMock(exit_code=0, output="\n".join(
+            f"% Unknown command: {line}" for line in lines if not known.fullmatch(line)).encode())
+    manager.client = MagicMock()
+    manager.client.containers.get.return_value = MagicMock(exec_run=exec_run)
+    db = MagicMock()
+    db.get_device.return_value = row
+    with patch("utils.device_database.DeviceDatabase", return_value=db), patch("time.sleep"):
+        said = manager._configure_interfaces("ostg-frr-x", DEVICE, {"interface": "ngt0", "vlan": "0", **config})
+    return said, sent
+
+
+@pytest.mark.parametrize("config", [
+    {"ipv4": "198.18.2.1", "vrf_name": "vrf-9885f1ca7e8", "mtu": 9000, "loopback_ipv4": "192.0.2.9"},
+    {"dhcp_mode": "client", "vrf_name": "vrf-9885f1ca7e8", "mtu": "1500"},
+], ids=["static", "dhcp-client"])
+def test_frr_takes_every_command_of_the_interface_step(config):
+    """" vrf X" left the interface, so FRR refused all that came after it, and
+    the log had two errors for each device that was applied."""
+    said, sent = _interface_step(config)
+    assert said is True, sent
+
+
+def test_the_loopbacks_are_set_in_the_same_step():
+    said, sent = _interface_step({"ipv4": "198.18.2.1", "loopback_ipv4": "192.0.2.9/32", "loopback_ipv6": "2001:db8::9"})
+    at = sent.index("interface lo")
+    assert said and sent[at + 1:at + 3] == [" ip address 192.0.2.9/32", " ipv6 address 2001:db8::9/128"]
+    assert sent[-1] == "write memory"
+
+
+def test_without_a_loopback_the_servers_own_stays_as_it_is():
+    """The address of the interface was to go there in its place."""
+    said, sent = _interface_step({"ipv4": "198.18.2.1", "router_id": "198.18.2.1",
+                                  "loopback_ipv4": "", "loopback_ipv6": ""}, row={"loopback_ipv4": "192.0.2.7"})
+    assert said and "interface lo" not in sent
+
+
+def test_the_row_is_asked_when_the_caller_does_not_say():
+    said, sent = _interface_step({"ipv4": "198.18.2.1"}, row={"loopback_ipv4": "192.0.2.7"})
+    assert said and " ip address 192.0.2.7/32" in sent

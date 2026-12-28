@@ -4,6 +4,7 @@ Uses isolated bridge networking for network isolation
 """
 
 import docker
+import ipaddress
 import logging
 import json
 import time
@@ -66,6 +67,19 @@ _VTYSH_ERROR_MARKERS = (
     "% Command incomplete",
     "% Error",
 )
+
+
+def _plain_address(value, version: int) -> str:
+    """The address without its mask, "" for none. It becomes part of a shell
+    command in a privileged container, so only a real address gets there."""
+    text = str(value or "").split("/")[0].strip()
+    if not text:
+        return ""
+    try:
+        return str({4: ipaddress.IPv4Address, 6: ipaddress.IPv6Address}[version](text))
+    except ValueError:
+        logger.warning(f"[FRR] {value!r} is no IPv{version} address: no loopback from it")
+        return ""
 
 
 def _vtysh_output_has_error(output: str) -> bool:
@@ -2254,103 +2268,39 @@ class FRRDockerManager:
             
             logger.info(f"[FRR] _configure_interfaces called with loopback_ipv4={loopback_ipv4}, loopback_ipv6={loopback_ipv6} from device_config")
             
-            # If not in device_config, try to get from database
-            if not loopback_ipv4 or not loopback_ipv6:
+            # A caller that does not say: what the row has. Never an address of
+            # the interface: this one goes on the server's own "lo".
+            if not {"loopback_ipv4", "loopback_ipv6"} <= set(device_config or {}):
                 try:
                     from utils.device_database import DeviceDatabase
-                    device_db = DeviceDatabase()
-                    device_data = device_db.get_device(device_id) if device_id else None
-                    if device_data:
-                        if not loopback_ipv4:
-                            loopback_ipv4 = device_data.get('loopback_ipv4', '')
-                            logger.info(f"[FRR] Retrieved loopback_ipv4={loopback_ipv4} from database")
-                        if not loopback_ipv6:
-                            loopback_ipv6 = device_data.get('loopback_ipv6', '')
-                            logger.info(f"[FRR] Retrieved loopback_ipv6={loopback_ipv6} from database")
+                    row = (DeviceDatabase().get_device(device_id) if device_id else None) or {}
+                    if "loopback_ipv4" not in (device_config or {}):
+                        loopback_ipv4 = row.get("loopback_ipv4")
+                    if "loopback_ipv6" not in (device_config or {}):
+                        loopback_ipv6 = row.get("loopback_ipv6")
                 except Exception as e:
                     logger.warning(f"[FRR] Could not retrieve loopback IPs from database: {e}")
-            
-            # Clean loopback IPs
-            router_id = ''
-            if device_config:
-                router_id = (device_config.get('router_id') or '').split('/')[0]
+            loopback_ipv4 = _plain_address(loopback_ipv4, 4)
+            loopback_ipv6 = _plain_address(loopback_ipv6, 6)
 
-            if loopback_ipv4:
-                loopback_ipv4 = loopback_ipv4.split('/')[0]
-            elif ipv4_addr:
-                loopback_ipv4 = ipv4_addr
-                logger.info(f"[FRR] Using interface IPv4 {ipv4_addr} as loopback fallback")
-            elif router_id:
-                loopback_ipv4 = router_id
-                logger.info(f"[FRR] Using router_id {router_id} as loopback fallback")
-            else:
-                # v0.5.419 (audit stream-GG7): NEVER fall back to the
-                # shared hardcoded `1.1.1.1` loopback. Any two devices
-                # that both hit this fallback share the same OSPF/BGP
-                # router-id → OSPF "duplicate router ID" errors, BGP
-                # neighbor stays in Idle/Active forever. Leave the
-                # loopback empty; the subsequent configure block
-                # skips loopback-IP setup when it's empty.
-                logger.warning(
-                    f"[FRR] v0.5.419 GG7: no loopback_ipv4 / ipv4 / "
-                    f"router_id available for {(device_config or {}).get('device_name') or device_id}; NOT "
-                    f"falling back to 1.1.1.1 — leaving loopback "
-                    f"IPv4 unset. Operator must supply loopback_ipv4 "
-                    f"or router_id to get a unique router identifier."
-                )
-                loopback_ipv4 = ''
-            
-            if loopback_ipv6:
-                loopback_ipv6 = loopback_ipv6.split('/')[0]
-            
-            logger.info(f"[FRR] Final loopback values: loopback_ipv4={loopback_ipv4}, loopback_ipv6={loopback_ipv6}")
-            
-            # Get MTU from device_config
-            mtu = device_config.get('mtu', '1500') if device_config else '1500'
-            
-            # Build vtysh commands for interface configuration.
-            # If this device was provisioned into a VRF (multi-device
-            # isolation), bind the interface to that VRF inside FRR
-            # too — FRR needs to mirror the kernel-level VRF master so
-            # protocol daemons resolve neighbors via the right table.
-            vrf_name = (device_config or {}).get('vrf_name') if device_config else None
+            # FRR takes the interface's VRF and MTU from the kernel. " vrf X",
+            # " ip mtu N" and a bare " no ip address" are no commands of an
+            # interface: with them the whole step was reported as failed.
             vtysh_commands = ["configure terminal", f"interface {iface_name}"]
-            if vrf_name:
-                vtysh_commands.append(f" vrf {vrf_name}")
-
             if ipv4_addr:
                 vtysh_commands.append(f" ip address {ipv4_addr}/{ipv4_mask}")
-            else:
-                vtysh_commands.append(" no ip address")
-            
             if ipv6_addr:
                 vtysh_commands.append(f" ipv6 address {ipv6_addr}/{ipv6_mask}")
-            
-            # Set MTU if provided
-            # v0.5.356 (audit frr-mtu-int-coerce): pre-fix
-            # `mtu.isdigit()` assumed str. Some apply paths persist
-            # the mtu column as an integer (device_database
-            # normalization); the AttributeError from `int.isdigit`
-            # was swallowed by the surrounding except → the whole
-            # `_configure_interfaces` returned False and the
-            # container came up with NO ip mtu line, silently. Now:
-            # coerce to str before `.isdigit()` so both str and int
-            # DB shapes work.
-            if mtu and str(mtu).isdigit():
-                vtysh_commands.append(f" ip mtu {mtu}")
-            
-            vtysh_commands.extend([
-                " no shutdown",
-                "exit",
-            ])
-            
-            # Note: Loopback IPs are now configured by OSPF/ISIS protocol configuration, not here
-            # This ensures loopback IPs are only configured when OSPF/ISIS are enabled
-            # Loopback interface will be configured by the protocol-specific functions
-            vtysh_commands.extend([
-                "end"
-            ])
-            
+            vtysh_commands += [" no shutdown", "exit"]
+            if loopback_ipv4 or loopback_ipv6:
+                vtysh_commands.append("interface lo")
+                if loopback_ipv4:
+                    vtysh_commands.append(f" ip address {loopback_ipv4}/32")
+                if loopback_ipv6:
+                    vtysh_commands.append(f" ipv6 address {loopback_ipv6}/128")
+                vtysh_commands.append("exit")
+            vtysh_commands += ["end", "write memory"]
+
             # CRITICAL: Wait for mgmtd to be running before attempting vtysh commands
             # FRR 10.0 with integrated-vtysh-config requires mgmtd to be running
             max_wait = 10  # Wait up to 10 seconds
@@ -2410,218 +2360,6 @@ class FRRDockerManager:
             if _vtysh_output_has_error(output_str):
                 logger.error(f"[FRR] vtysh output for {container_name} interface-configure contained error markers despite rc=0 (GG5); refusing to report success. Output:\n{output_str}")
                 return False
-            else:
-                logger.info(f"[FRR] Loopback configuration command executed successfully (exit_code=0)")
-                if output_str:
-                    logger.info(f"[FRR] vtysh command output: {output_str}")
-                
-                # CRITICAL: Manually update FRR config file to include loopback IPs
-                # FRR 10.0 with integrated-vtysh-config doesn't always persist interface IPs
-                # We need to manually edit /etc/frr/frr.conf to ensure loopback IPs are saved
-                try:
-                    config_file = "/etc/frr/frr.conf"
-                    # v0.5.419 (audit stream-GG6): 5s timeout.
-                    read_result = _exec_run_with_timeout(container, ["bash", "-c", f"cat {config_file}"], timeout_sec=5.0)
-                    if read_result is None:
-                        logger.warning(f"[FRR] cat {config_file} exceeded 5s timeout (GG6); skipping manual frr.conf update")
-                        raise RuntimeError("frr.conf read timeout")
-                    config_content = read_result.output.decode('utf-8') if isinstance(read_result.output, bytes) else str(read_result.output)
-                    
-                    # Check if loopback interface section exists
-                    lines = config_content.split('\n')
-                    new_lines = []
-                    in_loopback_section = False
-                    loopback_has_ipv4 = False
-                    loopback_has_ipv6 = False
-                    loopback_section_found = False
-                    loopback_section_index = -1
-                    
-                    # First pass: find if loopback section exists and check for IPs
-                    for i, line in enumerate(lines):
-                        if line.strip() == "interface lo":
-                            loopback_section_found = True
-                            loopback_section_index = i
-                            in_loopback_section = True
-                            # Check if IPs are already in the next few lines
-                            for j in range(i+1, min(i+20, len(lines))):
-                                if lines[j].strip().startswith("interface ") and "lo" not in lines[j]:
-                                    break
-                                if lines[j].strip() == "!" or lines[j].strip() == "exit":
-                                    if j > i + 1:  # Only break if we've seen at least one line after interface lo
-                                        break
-                                if loopback_ipv4 and f"ip address {loopback_ipv4}/32" in lines[j]:
-                                    loopback_has_ipv4 = True
-                                if loopback_ipv6 and f"ipv6 address {loopback_ipv6}/128" in lines[j]:
-                                    loopback_has_ipv6 = True
-                            break
-                    
-                    # Second pass: build new config
-                    in_loopback_section = False
-                    for i, line in enumerate(lines):
-                        if line.strip() == "interface lo":
-                            in_loopback_section = True
-                            new_lines.append(line)
-                            # Add IPs if not present
-                            if loopback_ipv4 and not loopback_has_ipv4:
-                                new_lines.append(f" ip address {loopback_ipv4}/32")
-                                logger.info(f"[FRR] Manually adding loopback IPv4 {loopback_ipv4}/32 to config file")
-                            if loopback_ipv6 and not loopback_has_ipv6:
-                                new_lines.append(f" ipv6 address {loopback_ipv6}/128")
-                                logger.info(f"[FRR] Manually adding loopback IPv6 {loopback_ipv6}/128 to config file")
-                        elif in_loopback_section and (line.strip().startswith("interface ") or (line.strip() == "!" and i > loopback_section_index + 1)):
-                            in_loopback_section = False
-                            new_lines.append(line)
-                        else:
-                            new_lines.append(line)
-                    
-                    # If loopback section doesn't exist, add it before the first router section
-                    if not loopback_section_found and (loopback_ipv4 or loopback_ipv6):
-                        logger.info(f"[FRR] Loopback interface section not found, creating it")
-                        # Find where to insert (before first router section or at end of interfaces)
-                        insert_index = -1
-                        for i, line in enumerate(new_lines):
-                            if line.strip().startswith("router "):
-                                insert_index = i
-                                break
-                        
-                        if insert_index > 0:
-                            # Insert before router section
-                            loopback_section = ["!"]
-                            if loopback_ipv4:
-                                loopback_section.append("interface lo")
-                                loopback_section.append(f" ip address {loopback_ipv4}/32")
-                            if loopback_ipv6:
-                                if not loopback_ipv4:
-                                    loopback_section.append("interface lo")
-                                loopback_section.append(f" ipv6 address {loopback_ipv6}/128")
-                            loopback_section.append("exit")
-                            loopback_section.append("!")
-                            new_lines = new_lines[:insert_index] + loopback_section + new_lines[insert_index:]
-                            logger.info(f"[FRR] Created new loopback interface section in config file")
-                        else:
-                            # Append at end
-                            new_lines.append("!")
-                            if loopback_ipv4:
-                                new_lines.append("interface lo")
-                                new_lines.append(f" ip address {loopback_ipv4}/32")
-                            if loopback_ipv6:
-                                if not loopback_ipv4:
-                                    new_lines.append("interface lo")
-                                new_lines.append(f" ipv6 address {loopback_ipv6}/128")
-                            new_lines.append("exit")
-                            logger.info(f"[FRR] Appended loopback interface section to config file")
-                    
-                    # Write updated config back
-                    updated_config = '\n'.join(new_lines)
-                    # v0.5.419 (audit stream-GG5 + GG6): timeout + output scan.
-                    write_result = _exec_run_with_timeout(container, ["bash", "-c", f"cat > {config_file} << 'CONFIGEOF'\n{updated_config}\nCONFIGEOF"], timeout_sec=10.0)
-                    if write_result is None:
-                        logger.warning(f"[FRR] frr.conf write to {container_name} exceeded 10s timeout (GG6); skipping reload")
-                    elif write_result.exit_code == 0:
-                        logger.info(f"[FRR] Successfully updated FRR config file with loopback IPs")
-                        # Reload FRR configuration
-                        reload_result = _exec_run_with_timeout(container, ["bash", "-c", "vtysh -c 'configure terminal' -c 'end' -c 'reload' 2>&1 || true"], timeout_sec=15.0)
-                        if reload_result is None:
-                            logger.warning(f"[FRR] vtysh reload in {container_name} exceeded 15s timeout (GG6)")
-                        else:
-                            _rout = reload_result.output.decode('utf-8') if isinstance(reload_result.output, bytes) else str(reload_result.output)
-                            logger.debug(f"[FRR] FRR reload result: {_rout}")
-                            if _vtysh_output_has_error(_rout):
-                                logger.warning(f"[FRR] vtysh reload output for {container_name} contained error markers (GG5): {_rout}")
-                    else:
-                        logger.warning(f"[FRR] Failed to write updated config file: {write_result.output.decode('utf-8') if isinstance(write_result.output, bytes) else str(write_result.output)}")
-                except Exception as e:
-                    logger.warning(f"[FRR] Failed to manually update FRR config file: {e}")
-                
-                # CRITICAL: Also configure loopback IP directly using ip command as a fallback
-                # Sometimes FRR's vtysh doesn't immediately apply the IP to the kernel
-                # This ensures the IP is actually configured on the interface
-                # v0.5.365 (audit frr-loopback-shell-injection, S6):
-                # pre-fix, `loopback_ipv4` / `loopback_ipv6` were
-                # interpolated straight into a `bash -c` string. A
-                # device record with `loopback_ipv4: "1.1.1.1;
-                # ip link del ens2f0"` executed as root INSIDE a
-                # privileged container that mounts host paths
-                # (`/var/log/frr` rw) with cap_add=ALL. Now: strip
-                # the address through `ipaddress.ip_address(...)` —
-                # any shell metachar makes construction raise and
-                # we skip the anchor with a clear log line. Also
-                # switch to argv-list form (`ip addr add …` +
-                # `ip addr replace …` as separate exec_run calls)
-                # so no `bash -c` at all.
-                import ipaddress as _ipa
-                if loopback_ipv4:
-                    try:
-                        _v4 = str(_ipa.IPv4Address(str(loopback_ipv4).split("/")[0].strip()))
-                    except (ValueError, _ipa.AddressValueError):
-                        logger.warning(
-                            f"[FRR] v0.5.365: refusing to configure loopback "
-                            f"IPv4 — value {loopback_ipv4!r} is not a valid "
-                            f"IPv4 address (shell-injection guard)"
-                        )
-                        _v4 = None
-                    if _v4:
-                        # v0.5.419 (audit stream-GG6): 5s timeout — iproute2
-                        # should return in milliseconds; a longer wait is
-                        # a stuck docker exec.
-                        _add = _exec_run_with_timeout(container, ["ip", "addr", "add", f"{_v4}/32", "dev", "lo"], timeout_sec=5.0)
-                        if _add is None:
-                            logger.warning(f"[FRR] ip addr add {_v4}/32 exceeded 5s timeout (GG6)")
-                        elif _add.exit_code != 0:
-                            _rep = _exec_run_with_timeout(container, ["ip", "addr", "replace", f"{_v4}/32", "dev", "lo"], timeout_sec=5.0)
-                            if _rep is None:
-                                logger.warning(f"[FRR] ip addr replace {_v4}/32 exceeded 5s timeout (GG6)")
-                            else:
-                                _out = _rep.output.decode('utf-8') if isinstance(_rep.output, bytes) else str(_rep.output)
-                                if _rep.exit_code == 0:
-                                    logger.info(f"[FRR] Successfully replaced loopback IPv4 {_v4}/32")
-                                else:
-                                    logger.warning(f"[FRR] Failed to configure loopback IPv4 (may already exist): {_out}")
-                        else:
-                            logger.info(f"[FRR] Successfully added loopback IPv4 {_v4}/32")
-
-                if loopback_ipv6:
-                    try:
-                        _v6 = str(_ipa.IPv6Address(str(loopback_ipv6).split("/")[0].strip()))
-                    except (ValueError, _ipa.AddressValueError):
-                        logger.warning(
-                            f"[FRR] v0.5.365: refusing to configure loopback "
-                            f"IPv6 — value {loopback_ipv6!r} is not a valid "
-                            f"IPv6 address (shell-injection guard)"
-                        )
-                        _v6 = None
-                    if _v6:
-                        # v0.5.419 (audit stream-GG6): 5s timeout.
-                        _add6 = _exec_run_with_timeout(container, ["ip", "-6", "addr", "add", f"{_v6}/128", "dev", "lo"], timeout_sec=5.0)
-                        if _add6 is None:
-                            logger.warning(f"[FRR] ip -6 addr add {_v6}/128 exceeded 5s timeout (GG6)")
-                        elif _add6.exit_code != 0:
-                            _rep6 = _exec_run_with_timeout(container, ["ip", "-6", "addr", "replace", f"{_v6}/128", "dev", "lo"], timeout_sec=5.0)
-                            if _rep6 is None:
-                                logger.warning(f"[FRR] ip -6 addr replace {_v6}/128 exceeded 5s timeout (GG6)")
-                            else:
-                                _out6 = _rep6.output.decode('utf-8') if isinstance(_rep6.output, bytes) else str(_rep6.output)
-                                if _rep6.exit_code == 0:
-                                    logger.info(f"[FRR] Successfully replaced loopback IPv6 {_v6}/128")
-                                else:
-                                    logger.warning(f"[FRR] Failed to configure loopback IPv6 (may already exist): {_out6}")
-                        else:
-                            logger.info(f"[FRR] Successfully added loopback IPv6 {_v6}/128")
-            
-            # v0.5.419 (audit stream-GG3): the pre-fix verify/diagnostic
-            # block that lived here (6 `container.exec_run(["bash","-c",
-            # f"... {loopback_ipv4} ..."])` sites) f-string-interpolated
-            # the OPERATOR-SUPPLIED loopback IPs into `bash -c` without
-            # validation — the v0.5.365 S6 fix hardened only the
-            # `ip addr add` argv-list sites above, not these diagnostic
-            # greps. A device DB row with a loopback field containing
-            # `'; rm -rf /;echo '` was accepted at the input layer,
-            # passed through the ip-addr-add path, then injected shell
-            # at the verify step inside a `privileged=True,
-            # cap_add=['ALL']` container with host paths bind-mounted
-            # rw. The block emitted "configured / NOT configured" log
-            # lines that nothing downstream parsed, so deleting it has
-            # no behavioural cost beyond losing those info lines.
             logger.info(f"[FRR] ✅ Successfully configured interfaces (loopback IPv4={loopback_ipv4}, loopback IPv6={loopback_ipv6}) in container {container_name}")
             return True
             

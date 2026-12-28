@@ -71,7 +71,6 @@ def test_all_markers_present():
     assert "v0.5.365 (audit orphans-reap-arbitrary-pid, S7)" in src
     assert "v0.5.365 (audit device-external-execute-no-role, S8)" in src
     assert "v0.5.365 (audit iface-admin-no-role, S9)" in src
-    assert "v0.5.365 (audit frr-loopback-shell-injection, S6)" in _frr_src()
 
 
 # --- Helper: extract a Flask route function's decorator list ---
@@ -183,36 +182,16 @@ def test_capture_helpers_defined_at_module_level():
 # --- S6: frr_docker loopback shell injection ---
 
 
-def test_S6_loopback_uses_ipaddress_validation():
-    """The `bash -c ip addr add {loopback}/32 …` shell-string
-    interpolation must be gone. Post-fix, the value is validated
-    via `ipaddress.IPv{4,6}Address(...)`; malformed input skips
-    the anchor with a warning log."""
-    src = _frr_src()
-    marker_idx = src.index("v0.5.365 (audit frr-loopback-shell-injection, S6)")
-    body = src[marker_idx:marker_idx + 5000]
-    # Validation calls present.
-    assert "_ipa.IPv4Address(" in body
-    assert "_ipa.IPv6Address(" in body
-    # Argv-form exec_run replaces `bash -c` for the anchor add.
-    assert 'container.exec_run(\n                            ["ip", "addr", "add"' in body \
-        or '"ip", "addr", "add", f"{_v4}/32"' in body
-    assert '"ip", "-6", "addr", "add"' in body
-
-
-def test_S6_no_bash_c_shell_interpolation_of_loopback_in_add():
-    """Regression guard: the pre-fix `f"ip addr add {loopback_ipv4}
-    /32 dev lo …"` string must be gone from live code."""
-    src = _frr_src()
-    marker_idx = src.index("v0.5.365 (audit frr-loopback-shell-injection, S6)")
-    body = src[marker_idx:marker_idx + 5000]
-    _code_only = "\n".join(
-        _l for _l in body.splitlines()
-        if not _l.lstrip().startswith("#")
-    )
-    # Live code no longer contains the exploding f-string.
-    assert 'f"ip addr add {loopback_ipv4}/32' not in _code_only
-    assert 'f"ip -6 addr add {loopback_ipv6}/128' not in _code_only
+def test_S6_only_a_real_address_becomes_a_loopback():
+    """The value is part of a shell command in a privileged container."""
+    from utils.frr_docker import _plain_address
+    for bad in ("1.1.1.1; ip link del eth0", "$(reboot)", "1.1.1.1'", "::1", "x"):
+        assert _plain_address(bad, 4) == ""
+    for bad in ("2001:db8::1; reboot", "`id`", "1.1.1.1"):
+        assert _plain_address(bad, 6) == ""
+    assert _plain_address("192.0.2.9/32", 4) == "192.0.2.9"
+    assert _plain_address("2001:db8::9/128", 6) == "2001:db8::9"
+    assert _plain_address(None, 4) == _plain_address("", 6) == ""
 
 
 # --- S7: orphans/reap ---
