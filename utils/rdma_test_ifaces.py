@@ -274,6 +274,7 @@ def probe_device(hca: str, ib_port: int = 1) -> Dict[str, Any]:
         "hca": hca,
         "ib_port": ib_port,
         "kernel_iface": iface,
+        "mtu": int(_read_sys(f"/sys/class/net/{iface}/mtu") or 0) if iface else 0,
         "state": port.get("state"),
         "link_layer": port.get("link_layer"),
         "rate": port.get("rate"),

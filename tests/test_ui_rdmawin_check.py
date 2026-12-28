@@ -302,3 +302,22 @@ start(d); say(status=text(d._status_label), asked=len(A.did("test_ifaces/validat
 """)
     assert "10.142.0.1/24: iface not present" in out["status"] and "No free network" not in out["status"]
     assert out["asked"] == 1
+
+
+@pytest.mark.parametrize("mtus, says, never", [
+    ((9000, 9000), ["Pre-flight OK"], "MTU"),
+    ((1500, 1500), ["Pre-flight OK", "The MTU of mlx5_0 is 1500", "carries 1024 B"], "Different"),
+    ((1500, 9000), ["Different MTU: mlx5_0 has 1500, mlx5_0 has 9000", "can get lost"], "OK"),
+    ((None, None), ["Pre-flight OK"], "MTU"),         # an older server says nothing
+], ids=["9000", "1500", "different", "older server"])
+def test_the_preflight_check_says_what_the_mtu_means(mtus, says, never):
+    out = run_rdma(BEGIN + f"""
+give(A, "mlx5_0", "198.51.100.10/24"); give(B, "mlx5_0", "198.51.100.20/24"); d = blast()
+for server, mtu in zip((A, B), {mtus!r}):
+    server.cards["mlx5_0"]["mtu"] = mtu
+def look(p): wait(lambda: p._config_rows); say(verdict=shown(p)); p.accept()
+modal("RdmaPreflightDialog", look); d._on_preflight_clicked()
+""")
+    for text in says:
+        assert text in out["verdict"], out
+    assert never not in out["verdict"]
