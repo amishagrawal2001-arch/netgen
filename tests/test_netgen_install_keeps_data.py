@@ -1102,7 +1102,7 @@ def test_purge_removes_the_devices_everywhere(tmp_path, monkeypatch):
     monkeypatch.setattr(mod.os, "geteuid", lambda: 0)
     monkeypatch.setattr(sys, "argv", ["netgen-uninstall", "--purge", "--install-root", str(root)])
     monkeypatch.setattr(mod, "Path", lambda p: tmp_path / "x" / str(p).strip("/") if str(p).startswith(
-        ("/etc", "/var", "/usr")) else Path(p))
+        ("/etc", "/var", "/usr", "/opt/")) else Path(p))
     mod.main()
     assert [p.name for p in tmp_path.iterdir()] == ["netgen-server-mine"]
 
