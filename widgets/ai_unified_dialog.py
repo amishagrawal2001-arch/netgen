@@ -2544,31 +2544,6 @@ class AIUnifiedDialog(QDialog):
         except Exception:
             pass
         
-        #region agent log
-        try:
-            import time, json
-            palette_color = ""
-            try:
-                palette_color = self.chat_display.palette().text().color().name()
-            except Exception:
-                palette_color = "unavailable"
-            with open("/Users/surajsharma/OSTG/.cursor/debug.log", "a") as f:
-                f.write(json.dumps({
-                    "id": f"log_{int(time.time()*1000)}_chat_entry",
-                    "timestamp": int(time.time() * 1000),
-                    "location": "ai_unified_dialog.py:send_chat_message",
-                    "message": "entry send_chat_message",
-                    "data": {
-                        "msg_preview": message[:120],
-                        "palette_text_color": palette_color
-                    },
-                    "sessionId": "debug-session",
-                    "runId": "run1",
-                    "hypothesisId": "A"
-                }) + "\n")
-        except Exception:
-            pass
-        #endregion
         
         # Format user message with explicit colors for visibility
         # Use !important to override any QTextEdit default styles
@@ -2580,25 +2555,6 @@ class AIUnifiedDialog(QDialog):
             <p style='margin: 6px 0 0 0; font-size: 14px; line-height: 1.6; color: #000000; font-weight: 500; white-space: pre-wrap; word-break: break-word;'>{escaped_message}</p>
         </div>
         """
-        #region agent log
-        try:
-            import time, json
-            with open("/Users/surajsharma/OSTG/.cursor/debug.log", "a") as f:
-                f.write(json.dumps({
-                    "id": f"log_{int(time.time()*1000)}_chat_user_html",
-                    "timestamp": int(time.time() * 1000),
-                    "location": "ai_unified_dialog.py:send_chat_message",
-                    "message": "user_html constructed",
-                    "data": {
-                        "user_html_preview": user_html[:200]
-                    },
-                    "sessionId": "debug-session",
-                    "runId": "run1",
-                    "hypothesisId": "B"
-                }) + "\n")
-        except Exception:
-            pass
-        #endregion
         # Append user message using insertHtml
         # QTextBrowser respects HTML colors better than QTextEdit
         cursor = self.chat_display.textCursor()
@@ -2611,27 +2567,6 @@ class AIUnifiedDialog(QDialog):
         spacer_cursor.movePosition(spacer_cursor.End)
         spacer_cursor.insertHtml("<div style='margin: 6px 0;'></div>")
         self.chat_display.setTextCursor(spacer_cursor)
-        #region agent log
-        try:
-            import time, json
-            post_html = self.chat_display.toHtml()
-            with open("/Users/surajsharma/OSTG/.cursor/debug.log", "a") as f:
-                f.write(json.dumps({
-                    "id": f"log_{int(time.time()*1000)}_chat_after_set",
-                    "timestamp": int(time.time() * 1000),
-                    "location": "ai_unified_dialog.py:send_chat_message",
-                    "message": "after setHtml",
-                    "data": {
-                        "html_contains_user": "You" in post_html,
-                        "html_snippet": post_html[-300:]
-                    },
-                    "sessionId": "debug-session",
-                    "runId": "run1",
-                    "hypothesisId": "C"
-                }) + "\n")
-        except Exception:
-            pass
-        #endregion
         self.chat_input.clear()
         
         # Show thinking indicator (without AI label) - ensure it's on a new line
@@ -2678,26 +2613,6 @@ class AIUnifiedDialog(QDialog):
             
             # Remove the "Thinking..." message - use a more robust method
             current_html = self.chat_display.toHtml()
-            #region agent log
-            try:
-                import time, json
-                with open("/Users/surajsharma/OSTG/.cursor/debug.log", "a") as f:
-                    f.write(json.dumps({
-                        "id": f"log_{int(time.time()*1000)}_before_thinking_remove",
-                        "timestamp": int(time.time() * 1000),
-                        "location": "ai_unified_dialog.py:_handle_chat_worker_response",
-                        "message": "before thinking removal",
-                        "data": {
-                            "contains_thinking": "Thinking..." in current_html,
-                            "html_snippet": current_html[-300:]
-                        },
-                        "sessionId": "debug-session",
-                        "runId": "run1",
-                        "hypothesisId": "D"
-                    }) + "\n")
-            except Exception:
-                pass
-            #endregion
             if "Thinking..." in current_html:
                 import re
                 # Attempt multiple cleanup patterns (Qt converts div/p to spans)
@@ -2711,26 +2626,6 @@ class AIUnifiedDialog(QDialog):
                 cleaned_html = re.sub(r'<span[^>]*><br /></span>', '', cleaned_html, flags=re.DOTALL)
                 cleaned_html = re.sub(r'<br ?/?>\s*Thinking\.\.\.', '', cleaned_html, flags=re.IGNORECASE)
                 self.chat_display.setHtml(cleaned_html)
-                #region agent log
-                try:
-                    import time, json
-                    with open("/Users/surajsharma/OSTG/.cursor/debug.log", "a") as f:
-                        f.write(json.dumps({
-                            "id": f"log_{int(time.time()*1000)}_after_thinking_remove",
-                            "timestamp": int(time.time() * 1000),
-                            "location": "ai_unified_dialog.py:_handle_chat_worker_response",
-                            "message": "after thinking removal",
-                            "data": {
-                                "contains_thinking": "Thinking..." in self.chat_display.toHtml(),
-                                "html_snippet": self.chat_display.toHtml()[-300:]
-                            },
-                            "sessionId": "debug-session",
-                            "runId": "run1",
-                            "hypothesisId": "E"
-                        }) + "\n")
-                except Exception:
-                    pass
-                #endregion
             
             # If this looks like code, render as plain-code block to preserve spacing
             if self._looks_like_code(ai_response):

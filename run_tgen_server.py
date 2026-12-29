@@ -36126,32 +36126,12 @@ Return only the corrected text, without any explanation."""
         """
         if not text or not isinstance(text, str):
             return text
-        
+        from utils.ai_text import reads_well
+        if reads_well(text):        # what follows would only harm it
+            return text.strip()
+
         import re
-        import json
-        import time
-        
-        # #region agent log
-        try:
-            with open('/Users/surajsharma/OSTG/.cursor/debug.log', 'a') as f:
-                log_entry = {
-                    "id": f"log_{int(time.time() * 1000)}_normalize_before",
-                    "timestamp": int(time.time() * 1000),
-                    "location": "run_tgen_server.py:normalize_ai_response",
-                    "message": "Before normalization",
-                    "data": {
-                        "text_length": len(text),
-                        "text_preview": text[:100] if len(text) > 100 else text,
-                        "has_concatenated": bool(re.search(r'([a-z])([A-Z])', text) or re.search(r'(\w+\')([a-z]{2,})', text))
-                    },
-                    "sessionId": "debug-session",
-                    "runId": "run1",
-                    "hypothesisId": "A"
-                }
-                f.write(json.dumps(log_entry) + "\n")
-        except Exception:
-            pass
-        # #endregion
+
         
         # Comprehensive fix for concatenated words - based on actual observed issues
         common_fixes = [
@@ -36549,28 +36529,6 @@ Return only the corrected text, without any explanation."""
         # Clean up excessive blank lines (more than 2 consecutive newlines)
         normalized = re.sub(r'\n{3,}', '\n\n', normalized)
         
-        # #region agent log
-        try:
-            with open('/Users/surajsharma/OSTG/.cursor/debug.log', 'a') as f:
-                log_entry = {
-                    "id": f"log_{int(time.time() * 1000)}_normalize_after",
-                    "timestamp": int(time.time() * 1000),
-                    "location": "run_tgen_server.py:normalize_ai_response",
-                    "message": "After normalization",
-                    "data": {
-                        "text_length": len(normalized),
-                        "text_preview": normalized[:100] if len(normalized) > 100 else normalized,
-                        "was_changed": text != normalized,
-                        "has_concatenated": bool(re.search(r'([a-z])([A-Z])', normalized) or re.search(r'(\w+\')([a-z]{2,})', normalized))
-                    },
-                    "sessionId": "debug-session",
-                    "runId": "run1",
-                    "hypothesisId": "A"
-                }
-                f.write(json.dumps(log_entry) + "\n")
-        except Exception:
-            pass
-        # #endregion
         
         return normalized
     
