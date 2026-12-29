@@ -574,3 +574,15 @@ def test_without_a_server_each_window_says_so(how):
         assert "Thinking" not in text and "Generating" not in text, window
     assert out["again"] and out["asked"] == [] and not out["train"]
     assert all("There is no server yet" in b[2] for b in out["boxes"])
+
+
+def test_the_button_of_the_devices_tab_needs_no_device():
+    """It said "Please select a device first.", also for a plain question."""
+    out = run('''
+    opened = []
+    AIUnifiedDialog.exec_ = lambda d: opened.append(d.context.get("device_id"))
+    D = w.devices_tab; D.devices_table.clearSelection(); BOXES.clear()
+    D.ai_assistant_button.click(); pump(.1)
+    say(opened=opened, boxes=[str(b) for b in BOXES])
+    ''')
+    assert out["opened"] == [None] and out["boxes"] == []

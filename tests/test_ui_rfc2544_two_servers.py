@@ -109,3 +109,19 @@ say(cells=[T.item(r, 1).text() for r in (0, 1)], tips=[T.item(r, 1).toolTip() fo
     assert out["cells"] == ["⚠ 9,000", "9,000"]
     assert "The receiver was the limit" in out["tips"][0] and not out["tips"][1]
     assert out["status"].endswith("⚠ 1 limited by netgen: see their tooltip")
+
+
+def test_a_limited_rate_fits_into_its_column():
+    """The columns shared the width evenly, and "⚠ 119,047,619" was "⚠ …"."""
+    out = client("""
+row = lambda size, pps: {"frame_size": size, "max_no_drop_pps": pps, "max_no_drop_gbps": 1.0,
+                         "pct_of_line_rate": 5.0, "attempts": [{}], "diagnosis": "receiver_limited"}
+SERVERS[0].answers["/api/rfc2544/progress"] = {"running": False, "progress": [row(64, 1190476190)]}
+d = window(); d.show(); d._on_start(); wait(lambda: "Done" in d.status_label.text()); pump(.2)
+T = d.results_table; head = T.horizontalHeader()
+say(needs=T.fontMetrics().horizontalAdvance(T.item(0, 1).text()), has=T.columnWidth(1), text=T.item(0, 1).text(),
+    all=sum(T.columnWidth(c) for c in range(T.columnCount())), room=T.viewport().width(),
+    titles=[head.sectionSizeHint(c) <= T.columnWidth(c) for c in range(T.columnCount())])
+""", TWO + OPEN)
+    assert out["text"] == "⚠ 1,190,476,190" and out["has"] >= out["needs"]
+    assert out["all"] <= out["room"] + 2 and all(out["titles"])

@@ -121,8 +121,8 @@ class Rfc2544Dialog(QDialog):
         # v0.4.0 compact refresh — tighter geometry now that the form
         # is a 2-column grid instead of a single-column QFormLayout
         # (~150px reclaimed for the results table).
-        self.setGeometry(200, 200, 900, 560)
-        self.setMinimumSize(760, 460)
+        self.setGeometry(200, 200, 920, 560)
+        self.setMinimumSize(920, 460)
         self.server_url = (server_url or "").rstrip("/")
         self.setWindowTitle("RFC 2544 Throughput Test"
                             + (f" — {self.server_url}" if self.server_url else ""))
@@ -349,6 +349,9 @@ class Rfc2544Dialog(QDialog):
         head.setSectionResizeMode(QHeaderView.Stretch)
         head.setMinimumSectionSize(max(
             head.sectionSizeHint(c) for c in range(head.count())))
+        # "⚠ 119,047,619" is wider than an eighth of the window, and was
+        # shown as "⚠ …" in every row that netgen limited.
+        head.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.results_table.verticalHeader().setVisible(False)
         self.results_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.results_table.setRowCount(len(RFC2544_FRAME_SIZES))

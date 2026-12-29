@@ -2082,7 +2082,7 @@ class DevicesTab(QWidget):
         try:
             from traffic_client.ai_menu_actions import TrafficGenClientAIMenuActions
             self.ai_assistant_button = QPushButton("🤖 AI")
-            self.ai_assistant_button.setToolTip("Open NetGenAI for selected device")
+            self.ai_assistant_button.setToolTip("Open NetGenAI, for the selected device if there is one")
             self.ai_assistant_button.setFixedSize(54, BTN_H)
             self.ai_assistant_button.setCursor(Qt.PointingHandCursor)
             self.ai_assistant_button.setStyleSheet("""
@@ -7859,18 +7859,15 @@ class DevicesTab(QWidget):
                                    f"{next_step} to configure on server and save to session.")
 
     def open_ai_assistant_for_selected(self):
-        """Open NetGenAI for selected device"""
+        """Open NetGenAI, with the selected device filled in if there is one"""
         try:
             from widgets.ai_unified_dialog import AIUnifiedDialog
             from PyQt5.QtWidgets import QMessageBox
             
             selected_items = self.devices_table.selectedItems()
             if not selected_items:
-                QMessageBox.information(
-                    self,
-                    "No Selection",
-                    "Please select a device first."
-                )
+                # A question needs no device; it only fills in the fields.
+                AIUnifiedDialog(self.main_window).exec_()
                 return
             
             # Get device from first selected row
