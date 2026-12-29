@@ -127,7 +127,7 @@ say(state=list(state()), status=model("s1")["status"], sent=[what for _, what, _
     (_, title, text), (_, _, leave) = out["boxes"]
     assert title == "Stream Not Moved" and leave == "Discard the changes of this stream?"
     assert text.startswith("The stream still runs on TG 0 - ens1f0np0 and was not moved: ")
-    assert "HTTP 500" in text
+    assert text.endswith(": no")        # the words of the server
 
 
 def test_new_values_for_a_running_stream_now_or_with_apply():

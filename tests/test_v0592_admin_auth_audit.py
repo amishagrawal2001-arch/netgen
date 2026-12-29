@@ -100,8 +100,9 @@ def test_bind_history_post_branches_on_role():
     body = src[idx:idx + 1500]
     # POST branch checks role explicitly.
     assert "_role_for_request()" in body
-    assert "POST requires 'admin'" in body or "admin role required" in body
-    assert "403" in body
+    assert 'return _role_too_low("admin")' in body
+    refusal = src[src.index("def _role_too_low("):][:600]
+    assert "403" in refusal and "insufficient_role" in refusal
 
 
 # ─── H6: [ADMIN] structured audit logging ───
