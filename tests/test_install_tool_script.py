@@ -21,6 +21,7 @@ from tests.test_install_dpdk_unattended import (  # noqa: F401  (fixtures)
 )
 
 UNIT = "etc/systemd/system/ollama.service"
+IPV4 = f"{UNIT}.d/netgen-ipv4.conf"
 
 
 class Model(BaseHTTPRequestHandler):
@@ -67,6 +68,9 @@ def tool(server, ollama):  # noqa: F811
 file=""; for a; do [ "$prev" = -o ] && file="$a"; prev="$a"; done
 case "$*" in
   *api/version*) [ -e "$STATE/runs" ] || exit 7; echo '{"version":"0.40.26"}';;
+  *registry.ollama.ai*) case "$1" in
+     -6) exit "$(cat "$STATE/ipv6" 2>/dev/null || echo 0)";;
+     -4) [ ! -e "$STATE/no_ipv4" ] || exit 28;; esac;;
   *releases/latest*) [ -e "$STATE/no_github" ] && exit 6
      printf 'HTTP/2 302\\r\\nlocation: https://github.com/ollama/ollama/releases/tag/v0.40.26\\r\\n';;
   *sha256sum.txt*) cat "$STATE/sums";;
@@ -83,6 +87,9 @@ esac''',
 case "$*" in
   "cat ollama.service") [ -e "$ROOT/{UNIT}" ]; exit $?;;
   "enable --now ollama.service") [ -e "$STATE/dies" ] || : > "$STATE/runs";;
+  "show ollama.service -p Environment") echo "Environment=PATH=/bin $(cat "$STATE/listens" 2>/dev/null)";;
+  "restart ollama.service") if [ -e "$STATE/needs_ipv6" ] && [ -e "$ROOT/{IPV4}" ]
+     then rm -f "$STATE/runs"; else : > "$STATE/runs"; fi;;
   "enable --now docker.service") [ -e "$STATE/dies" ] || : > "$STATE/docker_runs";;
 esac''',
         "journalctl": 'echo "Error: something is in the way"',
@@ -172,6 +179,51 @@ def test_only_the_language_model_is_missing(tool):
     assert "already" in run.out and not any(
         "releases" in c for c in run.called("curl"))
     assert not (tool.root / UNIT).exists()
+
+
+@pytest.mark.parametrize("rc", ["7", "28"])
+@pytest.mark.parametrize("here", [False, True])
+def test_ollama_uses_ipv4_where_ipv6_leads_nowhere(tool, rc, here):
+    """Seen on a lab server with an IPv6 address and no way out: the model
+    stood at 0 % for ever."""
+    tool.set("ipv6", rc)
+    if here:            # also for an Ollama that a failed install left
+        tool._tool(tool.root / "usr/local/bin/ollama", "")
+        tool.set("runs")
+    run = tool.run("ollama")
+    assert run.rc == 0 and run.last == "OLLAMA-RESULT ok reason=", run
+    assert "\nRestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK\n" in tool.read(IPV4)
+    assert "no way out over IPv6. Ollama will use IPv4 only" in run.out
+    calls = run.called("systemctl")
+    assert calls.index("systemctl daemon-reload") < calls.index(
+        "systemctl restart ollama.service")
+    # The next time everything is as it should be.
+    again = tool.run("ollama")
+    assert again.rc == 0 and "systemctl restart ollama.service" not in (
+        again.called("systemctl")[len(calls):] or [])
+
+
+@pytest.mark.parametrize("change", [
+    lambda t: None,                                     # IPv6 works
+    lambda t: t.set("ipv6", "6"),                       # no IPv6 at all
+    lambda t: (t.set("ipv6", "28"), t.set("no_ipv4")),  # no internet
+    lambda t: (t.set("ipv6", "28"), t.set("proxy", "http://proxy.example:3128/\n")),
+    lambda t: (t.set("ipv6", "28"), t.set("listens", "OLLAMA_HOST=[::]")),
+])
+def test_otherwise_ollama_keeps_ipv6(tool, change):
+    change(tool)
+    run = tool.run("ollama")
+    assert run.rc == 0, run
+    assert not (tool.root / IPV4).exists()
+    assert "systemctl restart ollama.service" not in run.called("systemctl")
+
+
+def test_an_ollama_that_needs_ipv6_runs_as_before(tool, monkeypatch):
+    tool.set("ipv6", "28")
+    tool.set("needs_ipv6")
+    run = tool.run("ollama")
+    assert run.rc == 0 and run.last == "OLLAMA-RESULT ok reason=", run
+    assert not (tool.root / IPV4).exists() and "it runs as before" in run.out
 
 
 @pytest.mark.parametrize("break_it, why", [

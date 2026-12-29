@@ -35,6 +35,7 @@ export HOME
 MODEL="${NETGEN_OLLAMA_MODEL:-llama3.2}"
 OLLAMA_RELEASES="https://github.com/ollama/ollama/releases"
 OLLAMA_ADDRESS="http://127.0.0.1:11434"
+MODEL_STORE="https://registry.ollama.ai/"
 
 log_info()    { echo "[INFO] $1"; }
 log_success() { echo "[✓] $1"; }
@@ -303,6 +304,45 @@ start_ollama() {
     fail "Ollama is installed, but it does not answer. The lines above say why."
 }
 
+# A server can have an IPv6 address and still no way out over IPv6. Ollama then
+# waits for the IPv6 address of its model store for ever and never tries the
+# IPv4 one. So: IPv4 only, where IPv6 leads nowhere and IPv4 works. An Ollama
+# that was told where to listen may be used over IPv6, it stays as it is.
+ipv6_leads_nowhere() {
+    local rc=0
+    curl -6 -sS -o /dev/null -m 6 "$MODEL_STORE" 2>/dev/null || rc=$?
+    # 7: no connection, 28: no answer in time. 6 is a name without IPv6.
+    [[ $rc == 7 || $rc == 28 ]] || return 1
+    curl -4 -sS -o /dev/null -m 10 "$MODEL_STORE" 2>/dev/null
+}
+
+keep_ollama_on_ipv4() {
+    local extra=/etc/systemd/system/ollama.service.d/netgen-ipv4.conf _
+    if [[ -n "$PROXY" || -e "$extra" ]] || ! ipv6_leads_nowhere; then return 0; fi
+    if systemctl show ollama.service -p Environment 2>/dev/null | grep -q OLLAMA_HOST; then
+        log_warning "This server has no way out over IPv6. If the download stands still, that is why."
+        return 0
+    fi
+    log_info "This server has no way out over IPv6. Ollama will use IPv4 only."
+    mkdir -p "${extra%/*}"
+    {
+        echo "# From netgen: IPv6 leads nowhere on this server, downloads would hang."
+        echo "[Service]"
+        echo "RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK"
+    } > "$extra"
+    systemctl daemon-reload
+    systemctl restart ollama.service 2>&1 | tail -3 || true
+    for _ in $(seq 1 60); do
+        if [[ -n "$(ollama_version)" ]]; then return 0; fi
+        sleep 1
+    done
+    # It must not be worse than before.
+    rm -f "$extra"
+    systemctl daemon-reload
+    systemctl restart ollama.service 2>&1 | tail -3 || true
+    log_warning "Ollama did not start with IPv4 only, it runs as before."
+}
+
 # Prints one line for every tenth, and at the end why it did not work.
 get_model() {
     python3 - "$OLLAMA_ADDRESS" "$MODEL" <<'PY'
@@ -366,6 +406,7 @@ install_ollama() {
     fi
     log_success "Ollama $(ollama_version) answers on this server."
     log_step "Part 3 of 3: Language model"
+    keep_ollama_on_ipv4
     log_info "Downloading $MODEL (2 GB)..."
     if ! get_model; then
         done_with "Ollama runs, but its language model $MODEL could not be downloaded. Until it is there the AI assistant can't use Ollama. Try again later, or run on the server: ollama pull $MODEL"

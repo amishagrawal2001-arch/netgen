@@ -627,6 +627,34 @@ def test_docker_that_is_down_is_the_first_problem(ready, monkeypatch):
     assert health["summary"]["text"].endswith(" And 1 more.")
 
 
+@pytest.mark.parametrize("error, here, says", [
+    ("Error while fetching server API version: ('Connection aborted.', "
+     "FileNotFoundError(2, 'No such file or directory'))", False,
+     "It is not installed on this server."),
+    ("Error while fetching server API version: ('Connection aborted.', "
+     "FileNotFoundError(2, 'No such file or directory'))", True,
+     "Its service is not running."),
+    ("Error while fetching server API version: ('Connection aborted.', "
+     "ConnectionRefusedError(111, 'Connection refused'))", True,
+     "Its service is not running."),
+    ("Error while fetching server API version: ('Connection aborted.', "
+     "PermissionError(13, 'Permission denied'))", True,
+     "netgen has no permission to use it."),
+    ("something else\nmore", True, "something else"),
+    ("", True, "no answer"),
+])
+def test_the_console_says_in_words_why_docker_does_not_answer(
+        ready, monkeypatch, error, here, says):
+    """Seen on a fresh server without Docker: Python's own words."""
+    def down():
+        raise RuntimeError(error)
+    monkeypatch.setattr(admin_status, "_docker_client", down)
+    which = admin_status.shutil.which
+    monkeypatch.setattr(admin_status.shutil, "which", lambda name, *a, **k: (
+        "/usr/bin/docker" if here else None) if name == "docker" else which(name, *a, **k))
+    assert get(ready)["engine"]["docker_error"] == says
+
+
 @pytest.mark.parametrize("question", ["containers", "images"])
 def test_docker_that_only_tells_its_version_is_not_healthy(
         ready, monkeypatch, question):

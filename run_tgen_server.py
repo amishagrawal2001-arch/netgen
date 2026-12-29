@@ -29607,7 +29607,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (!shownLog && l) markTab(kind);
       // It runs, or it just ended here and the line below already says how.
       el.hidden = !!follows[kind] || (!l && !!note[kind]);
-      if (!el.hidden) setHtml(el, !l ? (kind === 'upgrade' ? 'No upgrade was started on this page yet.' : `No ${INSTALLS[kind].title} has run here yet.`)
+      if (!el.hidden) setHtml(el, !l ? `No ${kind === 'upgrade' ? 'upgrade' : INSTALLS[kind].title} was started on this page yet.`
         : `${lastPill(l)} ${escapeHtml(l.reason || lastText(l))} <span class="small">${escapeHtml(when(l.ended || l.started))}${l.log_path ? `, <span class="mono">${escapeHtml(l.log_path)}</span>` : ''}</span>
           ${shownLog ? '' : `<button type="button" class="link" data-show-log="${escapeHtml(kind)}">Show its log</button>`}`);
       for (const k of ['dpdk', 'rdma']) {
