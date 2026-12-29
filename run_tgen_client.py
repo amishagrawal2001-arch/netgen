@@ -108,7 +108,13 @@ def launch(server_url: str, fullscreen: bool, server_explicitly_provided: bool =
         else:
             window.show()
 
-        return app.exec_()
+        from utils import client_update
+        client_update.client_started()
+        code = app.exec_()
+        if client_update.wanted:        # Install -> About -> Update
+            from widgets.about_dialog import update_and_restart
+            update_and_restart(client_update.wanted)
+        return code
 
     except Exception as e:
         # Surface the real cause to the user
@@ -158,7 +164,14 @@ def main(argv=None):
              "If -s is provided without value, uses default."
     )
     parser.add_argument("--fullscreen", action="store_true", help="Launch fullscreen")
+    parser.add_argument("--version", action="store_true", help="Print the version and exit")
     args = parser.parse_args(argv)
+    if args.version:
+        # An update asks the new client before it replaces this one.
+        from utils.client_update import running_version
+        if sys.stdout:      # the Windows program has none
+            print("netgen-client", running_version() or "(version not known)")
+        return
     
     # Determine the server URL based on whether it was explicitly provided
     if server_explicitly_provided:

@@ -29,7 +29,6 @@ USER_AGENT = "netgen-client"
 # [0-9], not \d: \d also matches non-ASCII digits. Always fullmatch():
 # "$" would accept a trailing newline.
 _TAG_RX = re.compile(r"v?[0-9]+(?:\.[0-9]+)+")
-_NAME_RX = re.compile(r"netgen-server-([0-9]+(?:\.[0-9]+)+)-linux-x86_64\.tar\.gz")
 _DIGEST_RX = re.compile(r"sha256:([0-9a-f]{64})")
 _MAX_SIZE = 4 * 1024 ** 3
 _MAX_REDIRECTS = 5
@@ -127,11 +126,13 @@ def megabytes(n: int) -> int:
     return max(1, round(n / (1024 * 1024))) if n > 0 else 0
 
 
-def parse_release(data) -> ServerRelease:
-    """Turn GitHub's JSON for one release into a ServerRelease.
+def parse_release(data, before="netgen-server-", after="-linux-x86_64.tar.gz",
+                  missing=NoServerPackage) -> ServerRelease:
+    """Turn GitHub's JSON for one release into a ServerRelease. The file is
+    called ``before`` + its version + ``after``.
 
-    Raises NoServerPackage when the release simply has none (true for
-    many releases: the package is built separately), BadReleaseData when
+    Raises ``missing`` when the release simply has none (true for many
+    releases: the server package is built separately), BadReleaseData when
     any field is not exactly what we expect.
     """
     if not isinstance(data, dict):
@@ -144,15 +145,15 @@ def parse_release(data) -> ServerRelease:
         raise BadReleaseData("unexpected asset list")
 
     version = tag.lstrip("v")
-    found = [a for a in assets if _looks_like_package(a)]
+    found = [a for a in assets if _looks_like_package(a, before, after)]
     if not found:
-        raise NoServerPackage(version)
+        raise missing(version)
     if len(found) > 1:
-        raise BadReleaseData(f"{len(found)} server packages in {tag}")
+        raise BadReleaseData(f"{len(found)} files {before}*{after} in {tag}")
     asset = found[0]
 
     name = asset["name"]
-    m = _NAME_RX.fullmatch(name)
+    m = re.fullmatch(re.escape(before) + r"([0-9]+(?:\.[0-9]+)+)" + re.escape(after), name)
     if not m:
         raise BadReleaseData(f"unexpected package name {name!r}")
     if m.group(1) != version:
@@ -171,17 +172,16 @@ def parse_release(data) -> ServerRelease:
                          sha256=d.group(1), url=url)
 
 
-def _looks_like_package(asset: dict) -> bool:
-    """Looser than _NAME_RX on purpose: a package with a broken name is
-    reported as bad data, not as "no package"."""
+def _looks_like_package(asset: dict, before: str, after: str) -> bool:
+    """Loose on purpose: a package with a broken name is reported as bad
+    data, not as "no package"."""
     name = asset.get("name")
     if not isinstance(name, str):
         return False
     # GitHub lists an asset while it is still being uploaded.
     if asset.get("state", "uploaded") != "uploaded":
         return False
-    return (name.startswith("netgen-server-")
-            and name.endswith("-linux-x86_64.tar.gz"))
+    return name.startswith(before) and name.endswith(after)
 
 
 def _no_auth(request):
@@ -190,7 +190,12 @@ def _no_auth(request):
 
 
 def fetch_latest(timeout=(5, 10)) -> ServerRelease:
-    """Look up the newest release. Blocks: call it off the UI thread."""
+    """Look up the newest server package. Blocks: call it off the UI thread."""
+    return parse_release(ask_github(timeout))
+
+
+def ask_github(timeout=(5, 10)):
+    """What GitHub says about the newest release."""
     import requests
     try:
         r = requests.get(
@@ -205,10 +210,9 @@ def fetch_latest(timeout=(5, 10)) -> ServerRelease:
     if r.status_code != 200:
         raise BadReleaseData(f"HTTP {r.status_code}")
     try:
-        data = r.json()
+        return r.json()
     except ValueError as e:
         raise BadReleaseData(f"not JSON: {e}") from e
-    return parse_release(data)
 
 
 # ───────────────────────────────────────────────── download to this computer

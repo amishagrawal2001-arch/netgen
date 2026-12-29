@@ -209,6 +209,9 @@ SERVER_HOST=lab-box ./deploy.sh -t wheel-only
 ./install_client.sh --upgrade
 ```
 
+Or in the client: **Install → About Netgen Client… → Update and Restart**
+takes the newest one from GitHub.
+
 Both paths auto-detect the wheel version now — no more
 `hardcoded-0.1.52-doesn't-match-actual-build` confusion.
 

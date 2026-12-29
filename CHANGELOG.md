@@ -4,6 +4,11 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+### New
+
+- **Install menu.** Install / Upgrade Server moved there from the Help menu.
+- **The client updates itself.** Install → About Netgen Client shows its version and what GitHub has. Update and Restart gets the newest one, checks that it starts, closes the client the normal way (it asks about unsaved work, and nothing is changed when you stay) and starts the new one. If anything fails, the version you had starts again and says why. It works for a git folder (it takes what is new in the branch that it follows), the Python package, the Mac app, the Windows program and the AppImage. Clients up to 0.5.432 do not have it: they need one last update by hand.
+
 ### Fixed
 
 - Install / Upgrade Server: a typed path that starts with `~` works. The key field suggests `~/.ssh/id_ed25519`, and typing exactly that gave "Pick a valid SSH key file." The same goes for the package and installer fields.
