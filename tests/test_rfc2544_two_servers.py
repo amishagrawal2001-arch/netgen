@@ -197,6 +197,24 @@ def test_it_says_the_rate_that_the_sender_had(test):
     assert (row["max_no_drop_pps"], row["diagnosis"], len(row["attempts"])) == (2000, "sender_limited", 1)
 
 
+def test_it_ends_soon_when_nothing_arrives(test):
+    """The search went on for minutes and said "0" without a reason."""
+    trials = Trials(best=0)
+    row, = test(trials)["progress"]
+    rates = [one["stream_pps_rate"] for one in trials.sent]
+    assert len(rates) == 2 and rates[1] == rates[0] // 100
+    assert (row["max_no_drop_pps"], row["diagnosis"]) == (0, "nothing_arrived")
+
+
+def test_a_network_that_only_gives_up_under_load_is_measured(test):
+    """At the full rate nothing arrives, at a low one all does."""
+    limit = 9000
+    trials = Trials(rx_count=lambda rate: rate * 10 if rate <= limit else 0)
+    row, = test(trials)["progress"]
+    assert limit - 1000 <= row["max_no_drop_pps"] <= limit and row["diagnosis"] is None
+    assert [one["pps"] for one in row["attempts"]].count(row["attempts"][1]["pps"]) == 1
+
+
 def test_the_trials_are_not_what_an_rdma_card_keeps(test):
     """They went to its port, and none was ever counted. One core sent them."""
     test(trials := Trials(), dpdk_enable=True)

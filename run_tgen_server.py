@@ -32377,6 +32377,10 @@ def _rfc2544_why_not(answer):
 _RFC2544_OWN_LOSS_PCT = 0.1
 
 
+# Any port and any network under test can take this.
+_RFC2544_SLOW_PPS = 1000
+
+
 def _rfc2544_tries(seconds):
     """How often one rate is tried at most: long trials would take too long."""
     return 3 if seconds <= 10 else 2
@@ -32438,6 +32442,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
     # — non-compliant with the spec.
     first_probe = True
     again = 0       # the rate of the next trial, when this one is repeated
+    check_path = 0  # a low rate, after a first trial of which nothing arrived
     while hi_pps - lo_pps > resolution_pps:
         # Cooperative cancel check between iterations — /api/rfc2544/stop
         # flips this flag; we bail out cleanly without firing another
@@ -32448,7 +32453,10 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
                 break
 
         why_again = ""
-        if again:
+        if check_path:
+            trying_pps = check_path
+            why_again = ": nothing arrived before, is there a way at all?"
+        elif again:
             trying_pps, again = again, 0
             why_again = " again: the receiving server itself lost a few packets"
         elif first_probe:
@@ -32673,6 +32681,19 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             break
         if again:
             continue
+
+        # Nothing of a full trial arrived: too fast, or no way to the
+        # receiver at all? A slow trial tells it. Without it the search went
+        # on for minutes and ended with "0" and no reason.
+        if tx > 0 and rx == 0:
+            if check_path:
+                diagnosis = "nothing_arrived"
+                break
+            slow = max(1, min(trying_pps // 100, _RFC2544_SLOW_PPS))
+            if len(attempts) == 1 and slow < trying_pps:
+                check_path = slow
+                continue
+        check_path = 0
 
         # v0.4.0 smart-search step. Replaces the naive
         #   if loss<=target: lo=trying else: hi=trying

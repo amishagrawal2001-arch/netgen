@@ -44,6 +44,10 @@ RFC2544_FRAME_SIZES = [64, 128, 256, 512, 1024, 1280, 1518]
 
 # Why a rate is not that of the device under test
 _LIMITS = {
+    "nothing_arrived": (
+        "Nothing arrived, not even at 1,000 packets per second. So this is not the limit of the\n"
+        "network: the packets have no way to the port that receives. Check the destination MAC,\n"
+        "the VLAN, the frame size that the network allows, and the cable."),
     "receiver_limited": (
         "The receiver was the limit, not the network: packets of the next higher rate "
         "reached its server,\nand it had no time or no room for them. DPDK on the card that "
