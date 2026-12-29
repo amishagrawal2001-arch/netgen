@@ -3488,6 +3488,30 @@ def reap_orphan_dhcp_containers(device_db) -> Dict:
     return result
 
 
+def _dhclient_config(interface, dhcp_config, container):
+    """The file for a dhclient that keeps on asking. Without it, it asks for a
+    minute and then sleeps for five: a server that was started after its client
+    was not noticed for so long. The DHCP server also sees the device's name.
+    Only in our container, a host has a file of its own. None: without one."""
+    if not container:
+        return None
+    path = os.path.join(DHCLIENT_LEASE_DIR, f"dhclient-{interface}.conf")
+    lines = ["timeout 60;", "retry 5;", "initial-interval 2;", "backoff-cutoff 10;"]
+    name = re.sub(r"[^A-Za-z0-9]+", "-", str((dhcp_config or {}).get("hostname") or ""))[:63].strip("-")
+    if name:
+        lines.append(f'send host-name "{name}";')
+    text = "\n".join(lines)
+    try:
+        done = _run_command(["/bin/sh", "-c", f"cat <<'EOF' > {shlex.quote(path)}\n{text}\nEOF"],
+                            container=container, timeout=5)
+        if done.returncode == 0:
+            return path
+        logger.warning("[DHCP] %s not written: %s", path, done.stderr.strip())
+    except Exception as exc:
+        logger.warning("[DHCP] %s not written: %s", path, exc)
+    return None
+
+
 def start_dhcp_client(
     device_db,
     device_id: str,
@@ -3622,8 +3646,9 @@ def start_dhcp_client(
         # The script that dhclient runs gives its default route this metric.
         cmd_v4 = ["dhclient", "-4", "-nw", "-pf", pidfile_v4, "-lf", leasefile_v4,
                   "-e", f"IF_METRIC={CLIENT_ROUTE_METRIC}"]
-        if dhcp_config and "timeout" in dhcp_config:
-            cmd_v4.extend(["-timeout", str(lease_timeout)])
+        config = _dhclient_config(interface, dhcp_config, container)
+        if config:
+            cmd_v4 += ["-cf", config]
         cmd_v4.append(interface)
 
         ipv4_exec = _run_command(cmd_v4, timeout=10, container=container)
@@ -3832,10 +3857,7 @@ def start_dhcp_client(
             except Exception as exc:
                 logger.debug("[DHCP] dhclient -6 release error (safe to ignore): %s", exc)
 
-            cmd_v6 = ["dhclient", "-6", "-nw", "-pf", pidfile_v6, "-lf", leasefile_v6]
-            if dhcp_config and "timeout" in dhcp_config:
-                cmd_v6.extend(["-timeout", str(lease_timeout)])
-            cmd_v6.append(interface)
+            cmd_v6 = ["dhclient", "-6", "-nw", "-pf", pidfile_v6, "-lf", leasefile_v6, interface]
 
             dhcp6_exec = _run_command(cmd_v6, timeout=10, container=container)
             if dhcp6_exec.returncode != 0:

@@ -257,6 +257,36 @@ SERVERS[1].answers["/api/devices/import"] = imported
     assert out["boxes"][-1][1] == "Import Complete"
 
 
+def test_an_import_says_in_words_what_did_not_work():
+    out = client("""
+path = os.path.join(TMP, "devices.json")
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (path, ""))
+select(1); said = {}
+def add(name, text):
+    del BOXES[:]; open(path, "w").write(text if isinstance(text, str) else json.dumps(text))
+    w.import_devices_from_file()
+    wait(lambda: any("Import" in b[1] and b[0] != "question" for b in BOXES), 5)
+    said[name] = [b[2].replace(path, "FILE") for b in BOXES]
+for name, text in dict(text="hello", number={"devices": 5}, none={"devices": []}, export=[1],
+                       session={"streams": {}, "devices": {"r1": {}}}, partly={"devices": [1, 2]}).items():
+    add(name, text)
+SERVERS[1].answers["/api/devices/import"] = 400, {"error": "devices must be a list"}
+add("refused", {"devices": [1]})
+say(**said)
+""", TWO + """
+SERVERS[1].answers["/api/devices/import"] = {"imported": 1, "failed": 1, "errors": [
+    "r1: HTTP 409 the port is in use"]}
+""")
+    no_export = "FILE\nis no file of File > Export Devices."
+    assert out["text"] == out["number"] == out["export"] == [no_export]
+    assert out["session"][0].startswith(no_export) and "Load Session From" in out["session"][0]
+    assert out["none"] == ["There is no device in\nFILE"]
+    assert out["partly"][0].startswith("Import 2 devices from\nFILE\nto http")
+    assert out["partly"][1] == ("1 of 2 devices imported.\n\nNot imported, or with a warning:\n"
+                                "• r1: the port is in use")
+    assert out["refused"][1].endswith("did not import the devices: devices must be a list")
+
+
 # ── Edit > Copy and Paste ───────────────────────────────────────────
 
 def test_copy_and_paste_act_on_the_tab_that_is_open():

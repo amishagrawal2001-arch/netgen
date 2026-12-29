@@ -18314,6 +18314,7 @@ def export_devices():
             "dhcp_lease_ip6", "dhcp_lease_prefix6", "dhcp_lease_gateway6",
             "vxlan_state", "vxlan_last_error", "vxlan_updated_at",
             "container_id", "created_at", "updated_at",
+            "dhcp_last_error", "dhcp_left", "dhcp_manual_override", "dhcp_manual_override_time",
             "isis_manual_override", "isis_manual_override_time",
         }
         exported = []
@@ -18351,17 +18352,17 @@ def import_devices():
         payload = request.get_json() or {}
         devices = payload.get("devices") or []
         if not isinstance(devices, list):
-            return jsonify({"error": "expected 'devices' array"}), 400
+            return jsonify({"error": "devices must be a list"}), 400
 
         imported = 0
         failed = 0
         errors = []
 
         auth = request.headers.get("Authorization")
-        for entry in devices:
+        for number, entry in enumerate(devices, 1):
             if not isinstance(entry, dict):
                 failed += 1
-                errors.append("non-dict device entry skipped")
+                errors.append(f"Entry {number} of the file is no device")
                 continue
             # Translate exported field names (some use 'ipv4_address',
             # others 'IPv4') to the /api/device/apply schema. Most
@@ -18391,12 +18392,12 @@ def import_devices():
                                       f"{warning.get('message')}")
                 else:
                     failed += 1
-                    name = entry.get("device_name") or entry.get("device_id") or "?"
+                    name = entry.get("device_name") or entry.get("device_id") or f"Entry {number}"
                     msg = answer.get("error") or r.get_data(as_text=True)[:120]
                     errors.append(f"{name}: HTTP {r.status_code} {msg}")
             except Exception as exc:
                 failed += 1
-                name = entry.get("device_name") or entry.get("device_id") or "?"
+                name = entry.get("device_name") or entry.get("device_id") or f"Entry {number}"
                 errors.append(f"{name}: {exc}")
 
         return jsonify({
