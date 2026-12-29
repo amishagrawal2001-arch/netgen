@@ -13,9 +13,9 @@ _MAGIC = {bytes.fromhex(one) for one in (
 _VLAN = (b"\x81\x00", b"\x88\xa8")
 _TCP, _UDP = 6, 17
 # pcap_rate_mode, as it is stored
-RECORDED, SPEED, RATE, FASTEST = (
-    "Original Timing", "Speed", "Packets Per Second (PPS)", "Line Rate")
-_RECORDED = (RECORDED.lower(), "inter-packet gap", SPEED.lower())
+RECORDED, RATE, FASTEST = "Original Timing", "Packets Per Second (PPS)", "Line Rate"
+_RECORDED = (RECORDED.lower(), "inter-packet gap")
+PREVIEW = 200_000       # frames that the window reads of a file
 
 _ready, _lock = {}, threading.Lock()    # what check() has read, for the sender
 
@@ -35,9 +35,9 @@ def _mode(pcap):
 
 
 def as_recorded(pcap):
-    """Whether the time between the frames is that of the file, or a part of
-    it. Else they are sent at a rate, or as fast as possible. That is also so
-    for "Fixed Delay", which had no delay."""
+    """Whether the time between the frames is that of the file, or in
+    proportion to it. Else they are sent at a rate, or as fast as possible. That
+    is also so for "Fixed Delay", which had no delay."""
     return _mode(pcap) in _RECORDED
 
 
@@ -50,7 +50,7 @@ def _number(pcap, key):
 
 def speed_of(pcap):
     """How many times as fast as it was recorded: 1 is as recorded."""
-    return _mode(pcap) == SPEED.lower() and _number(pcap, "pcap_speed") or 1
+    return as_recorded(pcap) and _number(pcap, "pcap_speed") or 1
 
 
 def rate_of(pcap):
@@ -261,6 +261,39 @@ def mtu_of(interface):
             return int(file.read())
     except (OSError, ValueError):
         return 0
+
+
+def for_today(pcap):
+    """What only servers after 0.5.434 can do, in words, or "". An older one
+    would send as fast as possible instead."""
+    return " and ".join(what for what, uses in (
+        ("send it at another speed", speed_of(pcap) != 1 or rate_of(pcap)),
+        ("change its MAC addresses", pcap.get("pcap_dst_mac") or pcap.get("pcap_src_mac"))) if uses)
+
+
+def what_is_in(path):
+    """What the frames of a file are, for the one who chooses it. Raises
+    ValueError when they can't be sent."""
+    file = Recording(path, only=PREVIEW)
+    count, sizes = len(file.frames), sorted({min(map(len, file.frames)), file.longest})
+    size = " to ".join(f"{one:,}" for one in sizes)
+    said = (f"{'The first ' * file.more}{count:,} frame{'s' * (count != 1)}"
+            f" {'have' if file.more else 'of'} {size} bytes")
+    lasts = file.times[-1]
+    if lasts:
+        said += (f"{' and take' if file.more else ', in'} {lasts:,.{0 if lasts >= 100 else 3 if lasts < 1 else 1}f} s"
+                 f" ({(count - 1) / lasts:,.0f} per second)")
+    lines = [said + "."]
+    if file.filled:
+        lines.append(f"Of {_frames_of(file.filled)}, only the beginning was recorded. The rest is sent as zeros.")
+    if file.longest > 1518:
+        lines.append("Some are larger than a port with an MTU of 1,500 sends. TCP packets are "
+                     "divided there, as a network card does it. Others need a port with a larger MTU.")
+    return " ".join(lines)
+
+
+def _frames_of(count):
+    return f"{count:,} frame{'s' * (count != 1)}"
 
 
 def mac_of(text):

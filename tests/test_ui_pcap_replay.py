@@ -1,6 +1,7 @@
 """PCAP Replay sends the frames of the file and nothing else. It sent one of
 them after each 200 packets of its own, at the rate of the stream, and "Send a
 PCAP file instead" could be saved without a file."""
+import html
 import os
 import struct
 import sys
@@ -127,9 +128,9 @@ def test_as_fast_as_possible(clock, file):
 
 
 def test_faster_or_slower_than_recorded(clock, file):
-    replay(clock, file(), pcap_loop_count=2, pcap_rate_mode="Speed", pcap_speed=2)
+    replay(clock, file(), pcap_loop_count=2, pcap_speed=2)
     assert clock.sent == [(0, 1), (.25, 2), (1, 3), (1.5, 1), (1.75, 2), (2.5, 3)]
-    assert pcap.speed_of({"pcap_rate_mode": "Speed"}) == pcap.speed_of({"pcap_speed": 5}) == 1
+    assert pcap.speed_of({}) == pcap.speed_of({"pcap_speed": 5, "pcap_rate_mode": "Line Rate"}) == 1
 
 
 def test_at_a_fixed_rate(clock, file):
@@ -264,6 +265,8 @@ def test_the_table_says_rate_and_duration():
     assert said(pcap_stream=file) == ("As recorded", "1 loop")
     assert said(pcap_stream={**file, "pcap_loop_count": 0, "pcap_rate_mode": "Line Rate"}) == (
         "Fastest", "Until stopped")
+    assert said(pcap_stream={**file, "pcap_speed": 0.5})[0] == "0.5× as recorded"
+    assert said(pcap_stream={**file, "pcap_rate_mode": pcap.RATE, "pcap_pps": 5000})[0] == "5,000 pps"
     assert said(pcap_stream={**file, "pcap_loop_count": 5}, stream_duration_mode="Seconds",
                 stream_duration_seconds="9")[1] == "5 loops or 9 s"
 
@@ -282,9 +285,10 @@ def look(d):
     d.enable_pcap_checkbox.click(); pump(.4)
     seen.append([d.flow_tracking_checkbox.isEnabled(), wrong(), d._loss_hint.text(), d._rate_hint.text(), said(d)[0]])
     d.pcap_file_path.setText(TMP + "/none"); seen.append([wrong(), d.pcap_metadata_label.text()])
-    d.pcap_file_path.setText(FILE); seen.append([wrong(), d.pcap_metadata_label.text()])
+    d.pcap_file_path.setText(FILE); wait(lambda: "Reading" not in d.pcap_metadata_label.text())
+    seen.append([wrong(), d.pcap_metadata_label.text()])
     use(d, "rdma"); seen.append(wrong()[:1]); use(d, "scapy")
-    d.pcap_loop_count.setValue(0); d.pcap_rate_mode.setCurrentIndex(1)
+    d.pcap_loop_count.setValue(0); d.pcap_rate_mode.setCurrentIndex(3)
     seen.append([d.pcap_loop_count.text(), d.pcap_rate_mode.currentText()]); return seen, ok(d)
 seen, saved = new(look); s = everything()[0]; pump(.3)
 say(seen=seen, saved=saved, stored=s["pcap_stream"], loss=s.get("flow_tracking_enabled"),
@@ -300,6 +304,7 @@ say(again=[one for one in BOXES if len(one) == 3][-1])
     assert "can't send a PCAP file; Scapy sends it" in ticked[4]
     assert gone == [["is not there."], "The file is not there."]
     assert there[0] == [] and "mine.pcap" in there[1]
+    assert there[1].endswith("60 frames of 15 bytes.")
     assert rdma == ["can't be sent by RDMA. Choose Scapy on the tab Engine."]
     assert end == ["Until stopped", "As fast as possible"] and out["saved"]
     assert (out["stored"]["pcap_loop_count"], out["stored"]["pcap_rate_mode"]) == (0, "Line Rate")
@@ -307,3 +312,51 @@ say(again=[one for one in BOXES if len(one) == 3][-1])
     assert out["row"] == ["PCAP file", "—", "—", "—", "Fastest", "—", "—", "Until stopped"]
     assert not out["flow"] and not out["loss"]
     assert out["again"] == [0, "As fast as possible", True]
+
+
+def test_speed_rate_and_mac_addresses_in_the_window():
+    pytest.importorskip("PyQt5")
+    from tests.test_ui_addstream3_engine import WINDOW
+    from tests.ui_stream_ports import run
+    out = run(WINDOW + """
+from scapy.all import Ether, wrpcap
+FILE = TMP + "/mine.pcap"; wrpcap(FILE, [Ether() / b"x" * 60])
+ANY = TMP + "/any.pcap"; wrpcap(ANY, [Ether() / b"x" * 60], linktype=113)
+fields = lambda d: [d.pcap_rate_mode.currentText(), d.pcap_speed.isVisibleTo(d.pcap_tab), d.pcap_pps.isVisibleTo(d.pcap_tab), d.pcap_speed.value(), d.pcap_pps.value(), d.pcap_dst_mac.text(), d.pcap_src_mac.text()]
+def make(number, mac=""):
+    def look(d):
+        use(d, "scapy"); d.enable_pcap_checkbox.click(); d.pcap_file_path.setText(FILE); d.pcap_rate_mode.setCurrentIndex(number)
+        d.pcap_speed.setValue(4); d.pcap_pps.setValue(250); d.pcap_dst_mac.setText("nobody")
+        wrong = [one[:2] for one in d._wrong_fields()]; d.pcap_dst_mac.setText(mac); return wrong, ok(d)
+    made = new(look); s = everything()[-1]; edit(s["stream_id"], lambda d: SEEN.append(fields(d))); return [made, s["pcap_stream"], SEEN[-1]]
+SEEN = []
+say(speed=make(1), pps=make(2, "0a:00:00:00:00:01"))
+def other(d):
+    d.enable_pcap_checkbox.click(); d.pcap_file_path.setText(ANY); wait(lambda: "Reading" not in d.pcap_metadata_label.text())
+    SEEN.append([d.pcap_metadata_label.text(), [one[1] for one in d._wrong_fields()]])
+new(other); say(other=SEEN[-1])
+""")
+    (wrong, saved), stored, seen = out["speed"]
+    assert saved and wrong == [["PCAP destination MAC", wrong[0][1]]] and "'nobody'" in wrong[0][1]
+    assert stored["pcap_speed"] == 4 and stored["pcap_rate_mode"] == "Original Timing"
+    assert not {"pcap_pps", "pcap_dst_mac", "pcap_src_mac"} & set(stored)
+    assert seen == ["Faster or slower", True, False, 4, 1000, "", ""]
+    _, stored, seen = out["pps"]
+    assert (stored["pcap_pps"], stored["pcap_dst_mac"]) == (250, "0a:00:00:00:00:01") and "pcap_speed" not in stored
+    assert seen == ["Frames per second", False, True, 2, 250, "0a:00:00:00:00:01", ""]
+    label, wrong = html.unescape(out["other"][0]), out["other"][1]
+    assert "was not recorded on an Ethernet port (link type 113)" in label and wrong and wrong[0] in label
+
+
+def test_what_is_in_a_file(file, monkeypatch):
+    assert pcap.what_is_in(file()) == "3 frames of 100 bytes, in 2.0 s (1 per second)."
+    assert pcap.what_is_in(file([0])) == "1 frame of 100 bytes."
+    assert "larger than a port with an MTU of 1,500" in pcap.what_is_in(file(size=2000))
+    monkeypatch.setattr(pcap, "PREVIEW", 2)
+    assert pcap.what_is_in(file()) == "The first 2 frames have 100 bytes and take 0.500 s (2 per second)."
+
+
+def test_an_older_server_would_send_it_too_fast():
+    assert pcap.for_today({"pcap_rate_mode": "Line Rate", "pcap_loop_count": 0}) == ""
+    assert pcap.for_today({"pcap_speed": 2, "pcap_dst_mac": "02:00:00:00:00:01"}) == (
+        "send it at another speed and change its MAC addresses")

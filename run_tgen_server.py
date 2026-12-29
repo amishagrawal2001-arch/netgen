@@ -18260,7 +18260,7 @@ def _pcap_name(raw):
     """secure_filename strips path separators and traversal, for example of
     "../../etc/cron.d/pwn"."""
     from werkzeug.utils import secure_filename
-    return secure_filename(str(raw or ""))
+    return raw and (secure_filename(str(raw)) or "file.pcap")   # it takes only ASCII
 
 
 @app.route("/api/pcap/file", methods=["GET"])

@@ -1,6 +1,7 @@
 """The gray texts beside the values in Add and Edit Stream: what the server
 makes of them. No window here."""
 from utils.helpers import increment_gid, increment_ip, increment_mac
+from utils import pcap
 from utils.pcap import as_recorded, settings_of
 
 _L3 = {"ARP": 28, "IPv4": 20, "IPv6": 40}
@@ -40,7 +41,9 @@ def rate_of(stream):
     if _value_of(stream, "engine") == "rdma":
         return "—"      # its test sends as fast as it can
     if recorded:
-        return "As recorded" if as_recorded(recorded) else "Fastest"
+        rate, speed = pcap.rate_of(recorded), pcap.speed_of(recorded)
+        return (f"{rate:,.0f} pps" if rate else "Fastest" if not as_recorded(recorded) else
+                "As recorded" if speed == 1 else f"{speed:g}× as recorded")
     kind = _value_of(stream, "stream_rate_type") or "Packets Per Second (PPS)"
     key, unit = {"Packets Per Second (PPS)": ("stream_pps_rate", "pps"),
                  "Bit Rate (bps)": ("stream_bit_rate", "bit/s"),
