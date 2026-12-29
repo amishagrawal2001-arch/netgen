@@ -264,8 +264,7 @@ PROBLEMS = {
     "401": ((401, {"ok": False, "error": "Missing or invalid bearer token"}),
             "The server asks for a login. Enter its token in Server > Add TGEN Chassis."),
     "403": ((403, {"error": "insufficient role: this endpoint requires 'admin'"}),
-            "Your login is not allowed to do this: Insufficient role: this "
-            "endpoint requires 'admin'."),
+            "Your login may not do this. It needs the role 'admin'."),
     "404": ((404, "<html>Not Found</html>"),
             "This server does not have this AI function. Update the server."),
     "503": ((503, {"error": NO_SKLEARN}),

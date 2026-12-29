@@ -479,7 +479,7 @@ def test_tab_exits_unsupported_mode_when_sessions_returns_again(make_tab):
 def test_tab_auth_failure_surfaces_in_info_label(make_tab):
     tab, _, _ = make_tab
     tab._on_refresh_failed("HTTP 401", 401)
-    assert "auth failed" in tab._info_label.text().lower()
+    assert "asks for a login" in tab._info_label.text()
     # NOT entering unsupported mode — different recovery path (set
     # the token), so the table remains live.
     assert tab._unsupported is False

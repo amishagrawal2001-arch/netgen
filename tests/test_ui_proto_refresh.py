@@ -222,3 +222,24 @@ d._on_sse_event("state_transition", {"protocol": "bgp"}); d._on_sse_event("state
 wait(lambda: "Leased" in shown()); say(shown="Leased" in shown(), checks=count(CHECK))
 ''', 'has(SERVERS[0], row("a1"))')
     assert (out["hidden"], out["other"], out["shown"], out["checks"]) == (0, 0, True, 0)
+
+
+@pytest.mark.parametrize("answer, told", [
+    ('{"status": "restarted", "dhcp_state": "Leased"}', [[], "DHCP restarted: Leased"]),
+    ('(403, {"code": "insufficient_role", "error": "Your login may not do this."})',
+     [[["Restart Failed", "Your login may not do this."]], ""]),
+    ('lambda r: r.connection.close() or 1 / 0',
+     [[["Restart Failed", "DHCP was not restarted: could not reach the server."]], ""]),
+])
+def test_a_dhcp_restart_says_how_it_ended(answer, told):
+    """Qt says "canceled" also when the progress window closes by itself: every
+    result was thrown away."""
+    out = run_devices(f'''
+SERVERS[0].answers["/api/device/dhcp/restart"] = {answer}
+d.dhcp_handler.refresh_dhcp_status = lambda *a, **k: None
+d.dhcp_handler._populate_dhcp_table([dict(device_id="a1", device_name="a1", mode="client", state="Leased",
+    interface="ens1", asked_server=SERVERS[0].url)], SERVERS[0].url)
+d.dhcp_table.selectRow(0); BOXES.clear(); w.statusBar().clearMessage(); d.dhcp_handler.restart_dhcp_service(); pump(.2)
+say(boxes=[b[1:] for b in BOXES], bar=w.statusBar().currentMessage())
+''', 'has(SERVERS[0], row("a1"))')
+    assert [out["boxes"], out["bar"]] == told

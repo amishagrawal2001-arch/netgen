@@ -49,6 +49,7 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.local_time import local_time
+from utils.server_errors import response_reason
 from widgets.l2_emulation_tab import (
     StatusLine, chosen_server, fetch_problem, no_server_text, server_name,
 )
@@ -207,8 +208,7 @@ class _JsonFetchWorker(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}", 0)
             return
         if r.status_code != 200:
-            self.failed.emit(f"HTTP {r.status_code}: {r.text[:200]}",
-                             r.status_code)
+            self.failed.emit(response_reason(r), r.status_code)
             return
         try:
             self.finished_ok.emit(r.json(), r.status_code)

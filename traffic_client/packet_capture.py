@@ -130,7 +130,7 @@ class TrafficGenClientPacketCapture():
         if error and not running:
             self._capture_entries(can_start=True)
             QMessageBox.critical(self, "Capture Failed",
-                                 f"The capture on {port_name} did not start: {error}.")
+                                 f"The capture on {port_name} did not start: {error.rstrip('.')}.")
             return
 
         self.capture_client = client
@@ -165,7 +165,7 @@ class TrafficGenClientPacketCapture():
             self._capture_entries(can_start=True)
             QMessageBox.critical(
                 self, "Stop Failed",
-                f"The capture on {self.capturing_interface} could not be stopped: {error}.")
+                f"The capture on {self.capturing_interface} could not be stopped: {error.rstrip('.')}.")
             return
 
         self.capturing_interface = None

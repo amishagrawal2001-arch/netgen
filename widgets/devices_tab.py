@@ -1204,7 +1204,7 @@ class BgpRouteManagementDialog(QDialog):
                 
                 self.stats_text.setText(stats_text)
             else:
-                self.stats_text.setText(f"Error loading statistics: {response.text}")
+                self.stats_text.setText(f"Error loading statistics: {response_reason(response)}")
                 
         except Exception as e:
             self.stats_text.setText(f"Error loading statistics: {e}")

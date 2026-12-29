@@ -44,6 +44,7 @@ from PyQt5.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from utils.server_errors import login_problem, request_error_reason, response_reason
 from utils.table_look import add_line, set_table_look
 from utils.wide_form import WideForm
 from widgets.empty_state_overlay import EmptyStateOverlay
@@ -282,7 +283,7 @@ class _JsonFetchWorker(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}", 0)
             return
         if r.status_code != 200:
-            self.failed.emit(f"HTTP {r.status_code}", r.status_code)
+            self.failed.emit(response_reason(r), r.status_code)
             return
         try:
             answer = r.json()
@@ -329,20 +330,10 @@ class _JsonPostWorker(QThread):
             r = requests.post(self._url, json=self._json,
                               headers=headers, timeout=self._timeout)
         except Exception as exc:
-            self.failed.emit(f"{type(exc).__name__}: {exc}", 0)
+            self.failed.emit(request_error_reason(exc), 0)
             return
         if r.status_code != 200:
-            # Try to pull the server's structured error message;
-            # fall back to a truncated text body so we don't dump
-            # Flask's HTML 404 page in a QMessageBox.
-            err = ""
-            try:
-                err = r.json().get("error") or ""
-            except Exception:
-                pass
-            if not err:
-                err = (r.text or "")[:200]
-            self.failed.emit(err or f"HTTP {r.status_code}", r.status_code)
+            self.failed.emit(response_reason(r), r.status_code)
             return
         try:
             self.finished_ok.emit(r.json() if r.text else {}, r.status_code)
@@ -2500,10 +2491,7 @@ class L2EmulationTab(QWidget):
             return
         if http_code == 401 or http_code == 403:
             self._info_label.setStyleSheet("color: #b45309; font-size: 11px;")
-            self._info_label.setText(
-                f"Auth failed ({http_code}). Set NETGEN_AUTH_TOKEN "
-                "(operator or admin role) and restart the client."
-            )
+            self._info_label.setText(login_problem(http_code, msg))
             return
         self._info_label.setStyleSheet("color: #b45309; font-size: 11px;")
         self._info_label.setText(fetch_problem(http_code), msg)
@@ -3321,12 +3309,7 @@ class L2EmulationTab(QWidget):
             QMessageBox.information(self, "L2 emulation unavailable", full)
             return
         if http_code in (401, 403):
-            QMessageBox.warning(
-                self, "Authentication failed",
-                f"Server returned {http_code}. Set "
-                f"NETGEN_AUTH_TOKEN with operator-or-admin role and "
-                f"restart the client."
-            )
+            QMessageBox.warning(self, "Not Allowed", login_problem(http_code, msg))
             return
         if ask_again(self, start_problem(msg, http_code)):
             self._ask_and_start(dlg, url)
@@ -3509,7 +3492,6 @@ class L2EmulationTab(QWidget):
         and `stop all` (single body-less request).
         """
         from PyQt5.QtCore import QThread, pyqtSignal
-        from utils.server_errors import request_error_reason, response_reason
         names = {r["sid"]: f"{str(r['session'].get('protocol') or '').upper()} on "
                            f"{r['session'].get('iface') or 'its port'}"
                  for r in self._rows if r["sid"] and r["session"]}

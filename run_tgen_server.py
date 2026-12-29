@@ -712,6 +712,15 @@ def _role_for_request():
     return None
 
 
+def _role_too_low(required: str):
+    """The answer to a login that may not do what it asks for."""
+    return jsonify({
+        "ok": False,
+        "code": "insufficient_role",
+        "error": f"Your login may not do this. It needs the role '{required}'.",
+    }), 403
+
+
 def require_role(required: str):
     """Decorator: 403 if the caller's role is below the required one.
 
@@ -735,10 +744,7 @@ def require_role(required: str):
         def _wrapped(*args, **kwargs):
             role = _role_for_request()
             if role is None or _ROLE_RANK[role] < required_rank:
-                return jsonify({
-                    "ok": False,
-                    "error": f"insufficient role: this endpoint requires '{required}'",
-                }), 403
+                return _role_too_low(required)
             return fn(*args, **kwargs)
 
         _wrapped.required_role = required
@@ -28834,7 +28840,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     // One plain sentence for any refusal or error.
     function reason(data, status) {
       const text = data.error || data.message || data.stderr || data.output || '';
-      if (status === 403 && /insufficient role/.test(text)) return 'Your login may only look, not change this. Sign in with an admin token.';
+      if (data.code === 'insufficient_role') return 'Your login may only look, not change this. Sign in with an admin token.';
       return String(text).replace(/\s*Use force=true to override(?: \([^)]*\))?\.?/i, '').trim()
         || `The server answered with an error (HTTP ${status}).`;
     }
@@ -31915,10 +31921,7 @@ def api_admin_bind_history():
         # helper @require_role uses, so the semantics match.
         _r = _role_for_request()
         if _r != "admin":
-            return jsonify({
-                "ok": False,
-                "error": "insufficient role: POST requires 'admin'",
-            }), 403
+            return _role_too_low("admin")
         data = request.get_json(silent=True) or {}
         pci = data.get("pci")
         if not pci:
