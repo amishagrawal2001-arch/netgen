@@ -57,7 +57,7 @@ def test_h1_update_stream_status_accepts_stream_id():
     # stream_id kwarg
     assert "stream_id=None" in body
     # Re-scans the table to find the row currently holding sid
-    assert "for _r in range(self.stream_table.rowCount()):" in body
+    assert "for _r in (row, *range(self.stream_table.rowCount())):" in body
     assert "if _it.data(Qt.UserRole) == stream_id:" in body
 
 

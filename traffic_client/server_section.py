@@ -1152,6 +1152,12 @@ class TrafficGenClientServerSection():
             import time as _time_rebuild
             _now_rebuild = _time_rebuild.monotonic()
 
+            # All rows at once: with rows added one by one, Qt lays out the
+            # whole table again for each checkbox that is put into it.
+            self.fit_stream_columns(False)
+            self.stream_table.setRowCount(
+                sum(len(some) for some in getattr(self, "streams", {}).values()))
+
             # Step 3: Build table from model
             for port, streams in getattr(self, "streams", {}).items():
                 tg_id = port.split(" - ")[0]
@@ -1205,8 +1211,6 @@ class TrafficGenClientServerSection():
                                         and search_term not in name_lower
                                         and search_term not in l4_lower):
                         continue
-
-                    self.stream_table.insertRow(row_count)
 
                     # (0) Status (read-only) — inline-painted circular dot
                     # via status_dot_icon() instead of the PNG sprite. The
@@ -1550,14 +1554,13 @@ class TrafficGenClientServerSection():
             else:
                 logger.debug("No valid streams to display for selected ports.")
 
-            # Resize-after-fill
-            self.stream_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-
             # Don't sync UI to model during refresh - handlers already update the model
             # sync_ui_to_stream_model() can overwrite user changes if called during refresh
             # It's only needed when explicitly syncing, not during automatic refreshes
 
         finally:
+            self.stream_table.setRowCount(row_count)
+            self.fit_stream_columns()
             # Re-enable signals and clear the population guard
             self.stream_table.blockSignals(False)
             self._populating_table = False

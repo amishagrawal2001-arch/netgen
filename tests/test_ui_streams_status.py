@@ -200,3 +200,24 @@ server_login.install()
 """, rows=0)
     assert out["ports"] and out["number"] == 3
     assert out["again"] == 3 and out["servers"] == 2
+
+
+def test_many_streams_do_not_freeze_the_window():
+    """Each new light made Qt measure all rows again: a minute for 600
+    streams, and four seconds for these."""
+    out = run("""
+import time as clock
+from PyQt5.QtWidgets import QHeaderView
+w.streams = {f"TG 0 - Port: {p}": [stream(f"{p}-{i}", f"s {i}") for i in range(100)] for p in PORTS}
+begin = clock.monotonic(); w._do_update_stream_table(); pump(.01); table = clock.monotonic() - begin
+ids = sids(False); begin = clock.monotonic()
+for r, sid in enumerate(ids): w.update_stream_status(r, "green", stream_id=sid)
+pump(.01); lights = clock.monotonic() - begin
+head = T.horizontalHeader(); modes = [head.sectionResizeMode(c) == QHeaderView.ResizeToContents for c in range(head.count())]
+model(ids[0])["name"] = model(ids[0])["protocol_selection"]["name"] = "a name that is much longer than all others"
+narrow = T.columnWidth(2); w._do_update_stream_table(); pump(.2)
+say(rows=len(ids), table=table, lights=lights, last=dot(ids[-1]), modes=modes, wider=T.columnWidth(2) > narrow + 50, title=T.columnWidth(0) >= head.fontMetrics().width("Status"))
+""")
+    assert out["rows"] == 300 and out["last"] == "Stopped"
+    assert out["lights"] < 1 and out["table"] < 2, (out["lights"], out["table"])
+    assert out["modes"] == [False] + [True] * 16 and out["wider"] and out["title"]
