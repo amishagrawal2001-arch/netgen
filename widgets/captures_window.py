@@ -79,6 +79,7 @@ class CapturesWindow(QDialog):
         self.setWindowTitle("Captures")
         self._window, self._rows, self._answers = window, [], {}
         self._asking = self._busy = False
+        self._said = 0      # until when the line below tells what was done
         known = known_ports(window)
 
         group = QGroupBox("New capture")
@@ -182,8 +183,12 @@ class CapturesWindow(QDialog):
                 for server, answer in self._answers.items() for row in (answer or {}).get("captures") or []]
         self._show(sorted(rows, key=lambda row: self._began(row) or 0, reverse=True))
         self._empty.set_message("No captures yet. Choose the ports above, and Start.")
-        if not self._busy:
+        if not self._busy and time.monotonic() > self._said:
             self.status.setText(self._about_servers())
+
+    def _say(self, text):
+        self._said = time.monotonic() + 10
+        self.status.setText(text)
 
     @staticmethod
     def _began(row):
@@ -344,7 +349,7 @@ class CapturesWindow(QDialog):
                 tg = server_name(self._window, row["server"]).split(" · ")[0].replace(" ", "")
                 jobs.append((row, free_name(folder, f"{tg}_{os.path.basename(row['filepath'])}")))
         if jobs:
-            self._fetch(jobs, lambda: self.status.setText(
+            self._fetch(jobs, lambda: self._say(
                 f"Saved {jobs[0][1]}" if len(jobs) == 1 else f"Saved {len(jobs)} files in {folder}"))
 
     def _where(self, title, row):

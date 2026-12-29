@@ -99,7 +99,7 @@ for port in ("ens1f0np0", "enp160s0f0np0"):
     c.ports.setText("TG 0 - " + port); c.start_button.click(); idle()
 fresh(); pick(0, 1); c.buttons["Stop"].click(); fresh()
 open(os.path.join(TMP, "TG0_ens1f0np0_1.pcap"), "w").write("mine")
-pick(0, 1); c.buttons["Save"].click(); idle(); files = {f: open(os.path.join(TMP, f)).read() for f in sorted(os.listdir(TMP)) if ".pcap" in f}
+pick(0, 1); c.buttons["Save"].click(); idle(); fresh(); saved = c.status.text(); files = {f: open(os.path.join(TMP, f)).read() for f in sorted(os.listdir(TMP)) if ".pcap" in f}
 pick(0); c.buttons["Replay"].click(); cancelled = c._busy
 SAVE_AS[0] = os.path.join(TMP, "again.pcap"); seen = []
 def look(d):
@@ -109,14 +109,14 @@ AddStreamDialog.exec = look
 c.buttons["Replay"].click(); wait(lambda: seen, 5)
 ANSWER[0] = QMessageBox.No; pick(1); c.buttons["Delete"].click(); idle(); no = len(A.rows)
 ANSWER[0] = QMessageBox.Yes; c.buttons["Delete"].click(); fresh()
-say(files=files, cancelled=cancelled, seen=seen, no=no, left=[r["port"] for r in A.rows], shown=shown(), boxes=BOXES)
+say(files=files, saved=saved, cancelled=cancelled, seen=seen, no=no, left=[r["port"] for r in A.rows], shown=shown(), boxes=BOXES)
 """, """
 A = serve(SERVERS[0]); ANSWER = [0]
 QMessageBox.question = staticmethod(lambda _w, title, text, *a: BOXES.append(("question", title, text)) or ANSWER[0])
 """)
     assert out["files"] == {"TG0_ens1f0np0_1.pcap": "mine", "TG0_ens1f0np0_1 (2).pcap": '{"it": "is the file"}',
                             "TG0_enp160s0f0np0_2.pcap": '{"it": "is the file"}'}
-    assert out["cancelled"] is False
+    assert out["saved"].startswith("Saved 2 files in ") and out["cancelled"] is False
     (seen,) = out["seen"]
     assert seen[0] and seen[1].endswith("again.pcap") and seen[2:] == ["again", "PCAP Replay"]
     assert out["no"] == 2 and out["left"] == ["enp160s0f0np0"] and len(out["shown"]) == 1

@@ -95,6 +95,9 @@ def test_the_client_waits_as_long_as_the_receivers_may_take():
     class Client:
         def _post_traffic_async(self, url, action, payload, timeout):
             asked.append((action, payload, timeout))
+
+        def _pcap_time(self, stream):
+            return 0
     _Together(Client(), False).start("one", {"streams": {"p": [{"stream_id": n} for n in range(6)]}})
     (action, payload, (connect, answer)), = asked
     assert action == "start" and "hold" not in payload

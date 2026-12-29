@@ -145,7 +145,7 @@ write_session()
     assert len(lines) == 3
     assert ("TG 1 is offline: 33 stream(s) not started (one, two, three and "
             "30 more)") in out["text"]
-    assert "The PCAP file is missing: 9 stream(s)" in out["text"]
+    assert "The PCAP file did not get to TG 0: /none.pcap is not there: 9 stream(s)" in out["text"]
 
 
 def test_save_in_edit_without_a_change_is_no_unapplied_edit():
