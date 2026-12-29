@@ -116,8 +116,9 @@ def test_streams_wait_for_the_other_servers(api, lab, monkeypatch):     # noqa: 
     assert api("go", {"hold": "one"})[0] == 200
     lab.wait(lambda: ("a", "ngt0") in api.sending)
     assert ("c", "ngt0") not in api.sending and sent_after_stop <= 1
-    for body in ({"hold": "one"}, {}, None, ["one"]):       # only once
+    for body in ({"hold": "one"}, {}, None):       # only once
         assert api("go", body)[0] == 404
+    assert api("go", ["one"])[0] == 400
     # Nobody says go to the second one: the client has gone.
     lab.wait(lambda: ("c", "ngt0") in api.sending)
     assert api("go", {"hold": "two"})[0] == 404 and server._held_starts == {}

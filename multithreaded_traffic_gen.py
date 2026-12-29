@@ -2166,6 +2166,9 @@ def _different(*lists):
     return math.lcm(*(len(one) or 1 for one in lists))
 
 
+MOST_ADDRESSES = 1_000_000      # of one field: Scapy has a list of them
+
+
 def check_packets(stream_data):
     """Build the first and the last packet that Scapy would send for a stream.
     Raises what is wrong with it. Later that would only end the stream."""
@@ -2174,6 +2177,10 @@ def check_packets(stream_data):
     l4 = (stream.get("L4") or chosen.get("L4") or "").strip()
     if l4 == "RoCEv2" and stream.get("use_ibperf"):
         return
+    for part in (stream.get("protocol_data") or {}).values():
+        for name, count in (part.items() if isinstance(part, dict) else ()):
+            if name.endswith("_count") and len(str(count)) > 6 and int(count) > MOST_ADDRESSES:
+                raise ValueError(f"{name} is {str(count)[:20]}, and the most is {MOST_ADDRESSES:,}")
     payload_pattern(stream)
     if l4 not in ("RoCEv2", "UEC") and \
             (stream.get("L3") or chosen.get("L3") or "").strip() == "ARP":

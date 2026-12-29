@@ -299,14 +299,21 @@ def test_a_ticket_opens_nothing_else(there, monkeypatch):
     assert srv.far_receivers.ids() == {"s1"}
 
 
-@pytest.mark.parametrize("body", [None, [], {}, {"stream": "x"}, {"stream": {}, "interface": "eth1"},
-                                  {"stream": {"stream_id": 5}, "interface": "eth1"},
-                                  {"stream": STREAM, "interface": ["eth1"]}])
+@pytest.mark.parametrize("body", [None, {}, {"stream": "x"}, {"stream": {}, "interface": "eth1"},
+                                  {"stream": {"stream_id": 5}, "interface": "eth1"}])
 def test_a_wrong_request_is_answered(there, body):
     status, said = call("post", "/api/receive/by-ticket/start", json=body,
                         headers={far_rx.TICKET: there["ticket"]})
     assert status == 409 and "did not say which stream" in said["error"]
     assert not srv.far_receivers.ids()
+
+
+@pytest.mark.parametrize("body, why", [([], "JSON object"), (
+    {"stream": STREAM, "interface": ["eth1"]}, "interface must be text")])
+def test_a_request_of_another_kind_is_answered(there, body, why):
+    status, said = call("post", "/api/receive/by-ticket/start", json=body,
+                        headers={far_rx.TICKET: there["ticket"]})
+    assert status == 400 and why in said["error"] and not srv.far_receivers.ids()
 
 
 def test_tickets_end(monkeypatch):
