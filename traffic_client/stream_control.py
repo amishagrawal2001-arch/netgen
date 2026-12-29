@@ -1263,6 +1263,14 @@ class TrafficGenClientStreamControl:
         finally:
             self._add_stream_dialog_open = False
 
+    def add_replay_stream(self, path):
+        """Add Stream, with this file to send"""
+        self._replay_file = path
+        try:
+            self.open_add_stream_dialog()
+        finally:
+            self._replay_file = ""
+
     def _open_add_stream_dialog_body(self):
         logger.debug(f"Add stream dialog requested")
         logger.debug(f"Has server_tree: {hasattr(self, 'server_tree')}")
@@ -1280,6 +1288,8 @@ class TrafficGenClientStreamControl:
         dialog = AddStreamDialog(
             self, ports=ports, stream_data={"stream_id": str(uuid.uuid4())},
             names_on=lambda port: names_on(self.streams, port))
+        if getattr(self, "_replay_file", ""):
+            dialog.replay(self._replay_file)
         result = dialog.exec()
         logger.debug(f"Dialog result: {result} (QDialog.Accepted={QDialog.Accepted})")
         if result != QDialog.Accepted:

@@ -7738,6 +7738,13 @@ class AddStreamDialog(QDialog):
             self._ports_changed()       # its loss is not measured
             self._refresh_hints()
 
+    def replay(self, path):
+        """Start with this file"""
+        self.enable_pcap_checkbox.setChecked(True)
+        self.pcap_file_path.setText(path)
+        self.stream_name.setText(os.path.splitext(os.path.basename(path))[0])
+        self._show_field(self.pcap_file_path)
+
     def browse_pcap_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "Select PCAP File", "", "PCAP Files (*.pcap *.pcapng *.cap);;All Files (*)")
         if path:

@@ -134,6 +134,7 @@ def _install_dummy_requests(monkeypatch, capture):
     class _DummyResp:
         def __init__(self):
             self.status_code = 200
+            self.headers = {}
 
         def raise_for_status(self):
             pass

@@ -1,9 +1,12 @@
 # packet_capture.py #
 import os
+from PyQt5 import sip
 from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtWidgets import QMessageBox, QFileDialog, QLabel
 
 from capture_client import PacketCaptureClient
+from widgets.captures_window import CapturesWindow
+from widgets.port_picker import port_key
 
 
 class _CaptureWorker(QThread):
@@ -49,6 +52,17 @@ class TrafficGenClientPacketCapture():
             else "Stop Packet Capture")
         self.save_capture_action.setEnabled(not capturing and bool(self.capture_filepath))
 
+    def open_captures(self, _checked=False, ports=()):
+        """The window with the captures of all servers"""
+        window = getattr(self, "_captures_window", None)
+        if window is None or sip.isdeleted(window):
+            window = self._captures_window = CapturesWindow(self, ports)
+        elif ports:
+            window.ports.choose(ports)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
     def start_packet_capture(self):
         selected_items = self.server_tree.selectedItems()
         if not selected_items:
@@ -57,11 +71,11 @@ class TrafficGenClientPacketCapture():
             return
 
         ports = [item for item in selected_items if item.parent() is not None]
-        if len(ports) != 1:
-            QMessageBox.warning(
-                self, "Select One Port",
-                "A capture has one port. Select one port on the left, not "
-                + ("several." if ports else "a server."))
+        if len(ports) > 1:
+            return self.open_captures(ports=[port_key(self, item) for item in ports])
+        if not ports:
+            QMessageBox.warning(self, "Select a Port",
+                                "Select the port to capture on the left, not a server.")
             return
         selected_item = ports[0]
         parent_item = selected_item.parent()
@@ -172,6 +186,12 @@ class TrafficGenClientPacketCapture():
                 f"Streams that send or receive with DPDK do not pass Linux, so a "
                 f"capture cannot see them.")
         elif self.capture_filepath:
+            if result.get("dropped"):
+                QMessageBox.warning(
+                    self, "Packets Lost",
+                    f"The capture on {self.capture_port} has {result.get('packets') or 0:,} packets. "
+                    f"{result['dropped']:,} more came too fast for the server and are missing.\n\n"
+                    f"Capture → All Captures… can keep only some packets, or only their beginning.")
             if result.get("ended"):
                 QMessageBox.warning(
                     self, "Capture Ended",
@@ -184,7 +204,8 @@ class TrafficGenClientPacketCapture():
         save_path, _ = QFileDialog.getSaveFileName(
             self,
             "Save Capture File",
-            os.path.join(os.path.expanduser("~/Downloads"), f"{self.capture_port}.pcap"),
+            os.path.join(os.path.expanduser("~/Downloads"),
+                         os.path.basename(self.capture_filepath) or f"{self.capture_port}.pcap"),
             "PCAP Files (*.pcap)"
         )
         if not save_path:

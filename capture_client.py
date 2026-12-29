@@ -1,3 +1,5 @@
+import os
+
 import requests
 
 from utils.server_errors import request_error_reason, response_reason
@@ -24,12 +26,14 @@ class PacketCaptureClient:
     def __init__(self, server_url="http://localhost:5000"):
         self.server_url = server_url
 
-    def start_capture(self, interface: str, filename: str = None):
-        """Start a packet capture on the given interface."""
-        payload = {
-            "interface": interface,
-            "filename": filename or f"{interface}_capture.pcap"
-        }
+    def start_capture(self, interface: str, filename: str = None, **options):
+        """Start a packet capture on the given interface. Without a filename
+        the server chooses one with the time, so that no capture replaces the
+        one before. ``options``: filter, max_packets, max_seconds,
+        max_bytes_of_each. Servers up to 0.5.434 ignore them."""
+        payload = {"interface": interface, **options}
+        if filename:
+            payload["filename"] = filename
         try:
             response = requests.post(
                 f"{self.server_url}/api/capture/start",
@@ -56,14 +60,41 @@ class PacketCaptureClient:
         except requests.RequestException as e:
             return _failed(e)
 
-    def download_capture(self, filepath: str, save_as: str):
-        """Download the .pcap file from the server."""
+    def list_captures(self):
+        """{"captures": [...], "free": bytes, "now": the server's time}, or
+        {"error": reason, "older": True for a server that has no list}"""
+        try:
+            response = requests.get(f"{self.server_url}/api/capture/list",
+                                    timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT_QUICK))
+            if response.status_code >= 400:
+                return {"error": response_reason(response),
+                        "older": response.status_code in (404, 405)}
+            return response.json()
+        except (requests.RequestException, ValueError) as e:
+            return _failed(e)
+
+    def delete_captures(self, filepaths):
+        """Delete captures from the server."""
+        try:
+            response = requests.post(f"{self.server_url}/api/capture/delete",
+                                     json={"filepaths": list(filepaths)},
+                                     timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT_QUICK))
+            if response.status_code >= 400:
+                return {"error": response_reason(response)}
+            return response.json()
+        except (requests.RequestException, ValueError) as e:
+            return _failed(e)
+
+    def download_capture(self, filepath: str, save_as: str, got=lambda percent: None):
+        """Download the .pcap file from the server. A file that is there
+        already is replaced only by a complete one."""
         # v0.5.361 (audit capture-client-stream-not-closed): use the
         # response as a context manager so the underlying TCP
         # connection is released even when `iter_content` raises
         # (server drops mid-transfer, `open(save_as)` throws on
         # disk-full, etc.). Pre-fix the socket was orphaned on
         # every exception path.
+        part = save_as + ".part"
         try:
             with requests.get(
                 f"{self.server_url}/api/capture/download",
@@ -73,9 +104,20 @@ class PacketCaptureClient:
             ) as response:
                 if response.status_code >= 400:
                     return {"error": response_reason(response)}
-                with open(save_as, "wb") as f:
-                    for chunk in response.iter_content(chunk_size=1024):
+                whole = int(response.headers.get("Content-Length") or 0)
+                size = 0
+                with open(part, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
                         f.write(chunk)
+                        size += len(chunk)
+                        got(100 * size // max(whole, size))
+            if size < whole:
+                raise OSError(0, "the connection ended before the file was complete")
+            os.replace(part, save_as)
             return {"message": f"Saved to {save_as}"}
         except (requests.RequestException, OSError) as e:
+            try:
+                os.unlink(part)
+            except OSError:
+                pass
             return _failed(e)

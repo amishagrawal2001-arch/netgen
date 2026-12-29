@@ -154,7 +154,8 @@ say(gone=gone, server=w.capture_client.server_url == SERVERS[1].url, entries=ent
 
 
 def test_a_capture_needs_one_port():
-    """Of several selected ports it took one without a word."""
+    """Of several selected ports it took one without a word. Now the window of
+    all captures opens with them."""
     out = client(MENU + """
 def said(*what):
     del BOXES[:]; w.server_tree.clearSelection()
@@ -163,11 +164,11 @@ def said(*what):
     return [b[1] for b in BOXES] + [b[2].split(", ")[-1] for b in BOXES]
 top = w.server_tree.topLevelItem(0)
 say(none=said(), server=said(top), two=said(top.child(0), top.child(1)),
-    asked=asked("/api/capture/start"), entries=entries())
+    ports=w._captures_window.ports.text(), asked=asked("/api/capture/start"), entries=entries())
 """, CAPTURE)
     assert out["none"][0] == "No Port Selected"
-    assert out["server"] == ["Select One Port", "not a server."]
-    assert out["two"] == ["Select One Port", "not several."]
+    assert out["server"] == ["Select a Port", "not a server."]
+    assert out["two"] == [] and out["ports"] == "TG 0 - ens1f0np0, TG 0 - enp160s0f0np0"
     assert out["asked"] == [] and out["entries"] == [True, False, False]
 
 
@@ -191,12 +192,14 @@ def result(**changes):
     stop_capture(); pump(.5); CAPTURING.clear()
     return [b[1:] for b in BOXES], os.path.exists(SAVE_AS[0])
 say(empty=result(), empty_ended=result(ended="the disk is almost full"),
-    ended=result(packets=5), good=result(ended=None))
+    ended=result(packets=5), good=result(ended=None), lost=result(dropped=1200))
 """, CAPTURE)
     (box,), saved = out["empty"]
     assert box[0] == "Nothing Captured" and "DPDK" in box[1] and not saved
     (box,), saved = out["empty_ended"]
     assert "ended by itself: the disk is almost full" in box[1] and not saved
+    boxes, _ = out["lost"]
+    assert boxes[0][0] == "Packets Lost" and "has 5 packets. 1,200 more came too fast" in boxes[0][1]
     boxes, saved = out["ended"]
     assert [b[0] for b in boxes] == ["Capture Ended", "Download Complete"] and saved
     assert [b[0] for b in out["good"][0]] == ["Download Complete"]
