@@ -5,65 +5,67 @@ on:
 concurrency:
   group: self-update-check
   cancel-in-progress: true
-env:
-  PYTHONIOENCODING: utf-8
+permissions:
+  contents: read
 jobs:
-  windows:
-    runs-on: windows-latest
+  build:
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
-      - name: Build the new one
-        shell: pwsh
-        run: |
-          (Get-Content pyproject.toml) -replace '^version = .*', 'version = "0.5.433"' | Set-Content pyproject.toml
-          .\build_windows.ps1
-          New-Item -ItemType Directory -Force trial\new, trial\old | Out-Null
-          Move-Item dist\Netgen-Client-0.5.433-windows.exe trial\new\
-      - name: Build the older one
-        shell: pwsh
-        run: |
-          (Get-Content pyproject.toml) -replace '^version = .*', 'version = "0.5.432"' | Set-Content pyproject.toml
-          Copy-Item .github\self_update\trial_client.py run_tgen_client.py -Force
-          .\build_windows.ps1
-          Move-Item dist\Netgen-Client-0.5.432-windows.exe trial\old\
-      - name: Update
-        shell: pwsh
-        run: |
-          python -m pip install --quiet pillow
-          python .github\self_update\check.py trial\old\Netgen-Client-0.5.432-windows.exe trial\new\Netgen-Client-0.5.433-windows.exe trial\results
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: {name: windows-results, path: trial/results, retention-days: 3}
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with: {python-version: '3.11'}
-      - name: Install Linux build deps
+      - name: Install Linux build deps (as release.yml)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
-              libxcb-render-util0 libxcb-xinerama0 libxcb-xkb1 \
-              libxkbcommon-x11-0 libgl1 libegl1 fuse libfuse2 xvfb
+          sudo apt-get install -y \
+              libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+              libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 \
+              libxkbcommon-x11-0 libgl1 libegl1 fuse libfuse2
       - name: Build both
         run: |
           chmod +x build_appimage.sh; mkdir -p trial/new trial/old
-          sed -i 's/^version = .*/version = "0.5.433"/' pyproject.toml
+          grep -q '^version = "0.5.433"' pyproject.toml
           ./build_appimage.sh
           mv dist/Netgen-Client-0.5.433-linux-x86_64.AppImage trial/new/
           sed -i 's/^version = .*/version = "0.5.432"/' pyproject.toml
           cp .github/self_update/trial_client.py run_tgen_client.py
           ./build_appimage.sh
           mv dist/Netgen-Client-0.5.432-linux-x86_64.AppImage trial/old/
-      - name: Update
+      - uses: actions/upload-artifact@v4
+        with: {name: appimages, path: trial, retention-days: 3}
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix: {os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: appimages, path: trial}
+      - name: What this computer has
         run: |
-          python -m pip install --quiet pillow
-          xvfb-run -a -s "-screen 0 1600x1000x24" python .github/self_update/check.py trial/old/Netgen-Client-0.5.432-linux-x86_64.AppImage trial/new/Netgen-Client-0.5.433-linux-x86_64.AppImage trial/results
+          chmod +x trial/*/*.AppImage
+          ldconfig -p | grep -E 'libfuse|libxcb-(shape|xkb|icccm|xinerama|image|keysyms|render-util)' || true
+          sudo apt-get update -qq; sudo apt-get install -y -qq xvfb > /dev/null
+          echo "== without libfuse2"; trial/new/*.AppImage --version || echo "exit $?"
+          sudo apt-get install -y -qq libfuse2 > /dev/null 2>&1 || sudo apt-get install -y -qq libfuse2t64 > /dev/null
+          echo "== with libfuse2"; trial/new/*.AppImage --version || echo "exit $?"
+      - name: The published 0.5.432 and the new one, started as a user does
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          gh release download v0.5.432 --repo ${{ github.repository }} -p '*.AppImage' -D published; chmod +x published/*
+          for a in published/*.AppImage trial/new/*.AppImage; do
+            echo "== $a"; code=0; timeout 25 xvfb-run -a "$a" > log 2>&1 || code=$?
+            echo "exit $code (124: it ran until it was stopped)"; tail -5 log | cut -c1-300
+          done
+      - name: Update
+        if: always()
+        run: |
+          python3 -m venv .v && .v/bin/pip install --quiet pillow
+          xvfb-run -a -s "-screen 0 1600x1000x24" .v/bin/python .github/self_update/check.py trial/old/Netgen-Client-0.5.432-linux-x86_64.AppImage trial/new/Netgen-Client-0.5.433-linux-x86_64.AppImage trial/results
       - uses: actions/upload-artifact@v4
         if: always()
-        with: {name: linux-results, path: trial/results, retention-days: 3}
+        with: {name: 'results-${{ matrix.os }}', path: trial/results, retention-days: 3}
