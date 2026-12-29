@@ -44,6 +44,8 @@ def launch(server_url: str, fullscreen: bool, server_explicitly_provided: bool =
     # (File → Settings…) and any other key/value preferences.
     from utils import uncaught
     uncaught.install()
+    from utils import long_messages
+    long_messages.install()
     app.setOrganizationName("Netgen")
     app.setOrganizationDomain("netgen.local")
     app.setApplicationName("netgen-client")
