@@ -170,7 +170,9 @@ jobs:
   # ───────────────────────────────────────────────────────────────────
   build-appimage:
     name: Linux .AppImage
-    runs-on: ubuntu-latest
+    # The oldest Ubuntu that netgen supports: a program that is built on a
+    # newer one asks for a newer C library, and does not start on this one.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -184,7 +186,7 @@ jobs:
           # Qt5 plugin deps + fuse for AppImage runtime + libGL for PyQt5
           sudo apt-get install -y \
               libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
-              libxcb-render-util0 libxcb-xinerama0 libxcb-xkb1 \
+              libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 \
               libxkbcommon-x11-0 libgl1 libegl1 fuse libfuse2
 
       - name: Build AppImage

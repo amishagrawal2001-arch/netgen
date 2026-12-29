@@ -129,7 +129,14 @@ coll = COLLECT(exe, a.binaries, a.zipfiles, a.datas,
 PYEOF
 
 log "Running PyInstaller..."
-pyinstaller --clean --noconfirm "$APPIMAGE_SPEC"
+PYI_LOG=".build_appimage.log"
+set -o pipefail
+pyinstaller --clean --noconfirm "$APPIMAGE_SPEC" 2>&1 | tee "$PYI_LOG"
+# PyInstaller only warns, and the client then does not start on a computer
+# that lacks the library. 0.5.432 and earlier went out without libxcb-shape.
+MISSING="$(grep -E "could not resolve '.*PyQt5/Qt5/(lib/libQt5XcbQpa|plugins/platforms/libqxcb)" "$PYI_LOG" \
+    | sed -E "s/.*could not resolve '([^']+)'.*/\1/" | sort -u | paste -sd' ' - || true)"
+[[ -n "$MISSING" ]] && err "Qt needs $MISSING, and this computer does not have it. Install it and build again."
 
 PYI_DIST="dist/netgen-client"
 if [[ ! -d "$PYI_DIST" ]]; then
