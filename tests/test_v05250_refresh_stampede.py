@@ -38,7 +38,7 @@ DHCP = (REPO / "utils" / "devices_tab_dhcp.py").read_text()
 def test_refresh_takes_user_initiated_kwarg():
     """New kwarg defaults to False so every internal auto-caller
     stays silent without editing every call site."""
-    assert "def refresh_dhcp_status(self, user_initiated: bool = False):" in DHCP
+    assert "def refresh_dhcp_status(self, user_initiated: bool = False" in DHCP
 
 
 def test_v05250_marker_in_docstring():

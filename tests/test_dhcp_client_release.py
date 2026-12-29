@@ -95,6 +95,35 @@ def test_the_monitor_leaves_alone_what_apply_starts(monkeypatch, when):
     assert restarted == (["d9"] if when == "never" else [])
 
 
+def test_the_monitor_soon_sees_that_a_waiting_client_has_its_address(monkeypatch):
+    """The address was there after seconds, and shown up to a minute later."""
+    from utils import dhcp_monitor
+    rows = {name: {"device_id": name, "interface": "ens1", "dhcp_mode": "client", "dhcp_state": state,
+                   "dhcp_config": {"mode": "client"}}
+            for name, state in (("waits", "Requesting"), ("gave-up", "Failed"), ("has-one", "Leased"))}
+    real, looked, restarted = {"waits": "Requesting", "gave-up": "No Lease", "has-one": "Leased"}, [], []
+    monitor = dhcp_monitor.DHCPClientMonitor(SimpleNamespace(
+        update_device=lambda name, new: rows[name].update(new), add_state_transition=lambda *a, **kw: None))
+    monkeypatch.setattr(monitor, "_get_dhcp_devices", lambda: list(rows.values()))
+    monkeypatch.setattr(dhcp_monitor, "ensure_dhcp_services", lambda *a, **kw: restarted.append(a) or {})
+    monkeypatch.setattr(dhcp, "move_late_default_route", lambda *a: None)
+    monkeypatch.setattr(dhcp, "get_dhcp_client_snapshot", lambda _db, name, *a: looked.append(name) or {
+        "dhcp_state": real[name], "dhcp_running": real[name] == "Leased"})
+    now = [100.0]
+    monkeypatch.setattr(dhcp_monitor, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
+
+    monitor._check_waiting_clients()
+    assert looked == ["waits", "gave-up"] and rows["waits"]["dhcp_state"] == "Requesting"
+    real["waits"] = "Leased"
+    monitor._check_waiting_clients()
+    assert rows["waits"]["dhcp_state"] == "Leased" and rows["gave-up"]["dhcp_state"] == "Failed"
+    looked.clear(); monitor._check_waiting_clients()
+    assert looked == ["gave-up"] and not restarted       # it only looks
+    now[0] += dhcp_monitor._WAITING_FOR_S + 1
+    looked.clear(); monitor._check_waiting_clients()
+    assert looked == []                                  # the regular check goes on with it
+
+
 @pytest.fixture
 def two_containers(ran, monkeypatch):
     """The FRR container of d1 and one of its own; who was asked to end what"""

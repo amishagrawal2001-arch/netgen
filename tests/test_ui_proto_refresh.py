@@ -185,3 +185,40 @@ sys.stdout.flush()
 del w, d; gc.collect(); sys.exit(0)
 ''', BOTH, timeout=20)
     assert out["took"] < 3
+
+
+def test_an_empty_table_says_how_to_get_the_devices_of_a_server():
+    out = run_devices(HELP + '''
+from PyQt5.QtWidgets import QLabel, QMenu
+w.all_devices.clear(); d.update_device_table()
+hint = next(x for x in d.devices_table.findChildren(QLabel) if "F5" in x.text())
+say(first=[len(devices()), hint.isVisibleTo(d.devices_table)])
+QMenu.exec_ = lambda menu, *a: [one.trigger() for one in menu.actions() if "F5" in one.text()]
+d._on_devices_table_context_menu(d.devices_table.rect().center())
+wait(lambda: d.devices_table.rowCount() == 2); say(after=[ids(), hint.isVisibleTo(d.devices_table)])
+''', '''
+SERVERS[0].answers[DEVICES] = {"devices": [row("a1")]}; SERVERS[1].answers[DEVICES] = {"devices": [row("b2")]}
+''')
+    assert out["first"] == [0, True] and out["after"] == [["a1", "b2"], False]
+
+
+def test_the_dhcp_table_follows_what_the_server_reports():
+    """It said "Requesting" until somebody clicked Refresh."""
+    out = run_devices('''
+CHECK, STATUS = "/api/dhcp/monitor/force-check", "/api/device/dhcp/status"
+one = {"device_id": "a1", "device_name": "a1", "mode": "client", "state": "Requesting", "interface": "ens1"}
+SERVERS[0].answers[CHECK] = {}; SERVERS[0].answers[STATUS] = {"devices": [one]}
+def count(path): return sum(p == path for _, p, _ in SERVERS[0].asked)
+def shown(): return [d.dhcp_table.item(r, c).text() for r in range(d.dhcp_table.rowCount())
+                     for c in range(d.dhcp_table.columnCount()) if d.dhcp_table.item(r, c)]
+d.get_server_urls = lambda *a, **k: [w.server_interfaces[0]["address"]]
+d.dhcp_subtab.isVisible = lambda: False
+pump(.6); SERVERS[0].asked.clear()
+d._on_sse_event("state_transition", {"protocol": "dhcp"}); pump(.8); say(hidden=count(STATUS))
+d.dhcp_subtab.isVisible = lambda: True
+d._on_sse_event("state_transition", {"protocol": "bgp"}); pump(.8); say(other=count(STATUS))
+one["state"] = "Leased"
+d._on_sse_event("state_transition", {"protocol": "bgp"}); d._on_sse_event("state_transition", {"protocol": "dhcp"})
+wait(lambda: "Leased" in shown()); say(shown="Leased" in shown(), checks=count(CHECK))
+''', 'has(SERVERS[0], row("a1"))')
+    assert (out["hidden"], out["other"], out["shown"], out["checks"]) == (0, 0, True, 0)

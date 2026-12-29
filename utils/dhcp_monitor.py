@@ -34,6 +34,12 @@ from .vlan_names import own_name
 
 logger = logging.getLogger(__name__)
 
+# A client that has no address yet is looked at this often, for this long:
+# the regular look alone showed a lease up to a minute late.
+_WAITING_CHECK_S = 5
+_WAITING_FOR_S = 300
+_WAITING_STATES = ("Requesting", "Soliciting", "Failed", "No Lease")
+
 # v0.5.267 (audit DHCP-mon F5): per-device write lock — sibling of
 # v0.5.262 ARP + v0.5.264 BGP/OSPF/ISIS fixes. The DHCP monitor
 # does 1-3 update_device calls plus 1-2 add_state_transition calls
@@ -182,6 +188,7 @@ class DHCPClientMonitor:
         # v0.5.217 (audit fix H): per-device restart attempt tracker.
         # Shape: {device_id: {"count": int, "last_attempt": epoch}}
         self._dhcp_restart_attempts: Dict[str, Dict[str, float]] = {}
+        self._waiting_since: Dict[str, float] = {}      # {device_id: monotonic time}
         logger.info(
             "[DHCP MONITOR] Initialized DHCP monitor (interval=%ss)", self.check_interval
         )
@@ -227,11 +234,42 @@ class DHCPClientMonitor:
         logger.debug("[DHCP MONITOR] Loop started")
         # Run an initial check immediately
         self._check_clients()
+        checked_at, pause = time.monotonic(), _WAITING_CHECK_S
 
-        while not self._stop_event.wait(self.check_interval):
-            self._check_clients()
+        while not self._stop_event.wait(min(pause, self.check_interval)):
+            begun = time.monotonic()
+            if begun - checked_at >= self.check_interval:
+                self._check_clients()
+                checked_at, pause = time.monotonic(), _WAITING_CHECK_S
+                continue
+            self._check_waiting_clients()
+            # Many of them on a busy server: not without a break
+            pause = max(_WAITING_CHECK_S, 2 * (time.monotonic() - begun))
 
         logger.debug("[DHCP MONITOR] Loop exiting")
+
+    def _check_waiting_clients(self) -> None:
+        """Only looks, so nothing is restarted here. A client that has got its
+        address meanwhile goes through the regular check at once."""
+        now, waiting = time.monotonic(), {}
+        for device in self._get_client_devices():
+            device_id = device.get("device_id")
+            if device_id and device.get("dhcp_state") in _WAITING_STATES:
+                waiting[device_id] = self._waiting_since.get(device_id, now)
+                if now - waiting[device_id] > _WAITING_FOR_S or dhcp_utils.being_set_up(device_id):
+                    continue
+                try:
+                    config = device.get("dhcp_config") or {}
+                    config = json.loads(config) if isinstance(config, str) else config
+                    interface = own_name(config.get("interface") or device.get("server_interface")
+                                         or device.get("interface"), device)
+                    snapshot = interface and dhcp_utils.get_dhcp_client_snapshot(
+                        self.device_db, device_id, interface, config)
+                    if snapshot and snapshot.get("dhcp_state") == "Leased":
+                        self._check_clients(only=device_id)
+                except Exception as exc:
+                    logger.debug("[DHCP MONITOR] waiting client %s not checked: %s", device_id, exc)
+        self._waiting_since = waiting
 
     # v0.5.217 (audit fix E): rename + widen to include server-mode
     # devices. Old name preserved as a thin alias so any external
@@ -645,8 +683,10 @@ class DHCPClientMonitor:
                 device_id, restart_exc,
             )
 
-    def _check_clients(self) -> None:
-        devices = self._get_dhcp_devices()
+    def _check_clients(self, only: Optional[str] = None) -> None:
+        """`only`: the id of the one device to check, else all."""
+        devices = [device for device in self._get_dhcp_devices()
+                   if only is None or device.get("device_id") == only]
         if not devices:
             logger.debug("[DHCP MONITOR] No DHCP devices found")
             return

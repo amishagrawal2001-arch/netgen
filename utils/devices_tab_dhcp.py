@@ -1304,8 +1304,10 @@ class DHCPHandler:
         # was empty until Refresh was clicked.
         _WhenShown(self.parent.dhcp_subtab, self.refresh_dhcp_status)
 
-    def refresh_dhcp_status(self, user_initiated: bool = False):
+    def refresh_dhcp_status(self, user_initiated: bool = False, check: bool = True):
         """Fetch DHCP status from server and update table.
+
+        `check=False`: the server has just looked itself, see _on_sse_event.
 
         Kicks a server-side force-check first so the DB picks up live
         DHCP state (lease IP, mode, expiry) before the UI re-reads.
@@ -1353,8 +1355,8 @@ class DHCPHandler:
 
         # v0.5.250: coalesce — skip if a refresh is already in flight.
         if getattr(self, "_dhcp_refresh_in_flight", False):
-            # Another selection since then is asked when this one is done.
-            self._dhcp_refresh_again = server_urls != self._dhcp_servers_asked
+            # Another selection, or a change, since then is asked when this one is done.
+            self._dhcp_refresh_again |= not check or server_urls != self._dhcp_servers_asked
             logging.debug(
                 "[DHCP UI] refresh already in flight — skipping this "
                 "trigger (user_initiated=%s)", user_initiated,
@@ -1399,8 +1401,10 @@ class DHCPHandler:
                     fc = requests.post(
                         f"{url}/api/dhcp/monitor/force-check",
                         timeout=15,
-                    )
-                    if fc.status_code == 200:
+                    ) if check else None
+                    if fc is None:
+                        pass
+                    elif fc.status_code == 200:
                         logging.info("[DHCP UI] force-check OK")
                     else:
                         logging.warning(
