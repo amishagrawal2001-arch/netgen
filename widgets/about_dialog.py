@@ -1,5 +1,5 @@
-"""Install → About Netgen Client…: which version this is, what GitHub has, and
-Update and Restart. The work is in utils/client_update.py."""
+"""Install → About Netgen Client…: which version this is, the newest one that is
+published, and Update and Restart. The work is in utils/client_update.py."""
 from __future__ import annotations
 
 import logging
@@ -50,7 +50,6 @@ class AboutDialog(QDialog):
         self._how = client_update.installed()
         self._newest = None
         self._work = None
-        self._commit = ""
         self._threads = []      # Qt aborts when one goes away that still runs
 
         layout = QVBoxLayout(self)
@@ -68,11 +67,9 @@ class AboutDialog(QDialog):
         grid.setVerticalSpacing(8)
         grid.setColumnStretch(1, 1)
         self.version = QLabel(client_update.running_version() or "Not known")
-        self.place = QLabel(self._how.text())
-        self.on_github = QLabel()
+        self.published = QLabel()
         for row, (name, value) in enumerate((
-                ("Version", self.version), ("Installed as", self.place),
-                ("On GitHub", self.on_github))):
+                ("Version", self.version), ("Newest version", self.published))):
             grid.addWidget(QLabel(name + ":"), row, 0, Qt.AlignTop)
             value.setTextFormat(Qt.PlainText)
             value.setWordWrap(True)
@@ -114,25 +111,18 @@ class AboutDialog(QDialog):
     def look(self):
         self._newest = None
         self.said.clear()
-        self.on_github.setText("Looking…")
-        self._begin(self._see, self._looked)
-
-    def _see(self, _work):
-        self._commit = self._how.commit()
-        return self._how.look()
+        self.published.setText("Looking…")
+        self._begin(lambda _work: self._how.look(), self._looked)
 
     def _looked(self, newest, failed):
         self._newest = newest
-        self.version.setText("\n".join(filter(None, (
-            client_update.running_version() or "Not known", self._commit))))
-        self.on_github.setText(newest.there if newest else failed)
+        self.published.setText(failed)
         if newest:
-            lines = [f"{newest.text} GitHub was asked at {time.strftime('%H:%M')}."]
-            lines += [f"•  {change}" for change in newest.changes]
-            if newest.newer:
-                lines += ["", "The servers are not changed. Upgrade them with Install → "
-                          "Install / Upgrade Server…, so that they fit this client."]
-            self.said.setText("\n".join(lines))
+            self.published.setText(newest.version + (
+                f", published {newest.published}" if newest.published else ""))
+            self.said.setText(f"{newest.text} Checked at {time.strftime('%H:%M')}." + (
+                "\n\nThe servers are not changed. Upgrade them with Install → Install / Upgrade "
+                "Server…, so that they fit this client." if newest.newer else ""))
         self._show_state()
 
     # ----------------------------------------------------------------- update
@@ -184,9 +174,9 @@ class AboutDialog(QDialog):
         busy, newest = self._work is not None, self._newest
         self.bar.setVisible(busy)
         self.again.setEnabled(not busy)
-        self.update_button.setEnabled(bool(not busy and newest and newest.newer))
+        self.update_button.setEnabled(bool(not busy and newest and newest.package))
         self.update_button.setDefault(self.update_button.isEnabled())
-        self.page.setVisible(bool(newest and newest.page))
+        self.page.setVisible(bool(newest and newest.newer))
         self._show_said()
 
     def _say(self, text):
