@@ -1227,6 +1227,8 @@ class TrafficGenClientServerSection():
                     _pin_ts_r = _pinned_rebuild.get(_sid_for_pin) if _sid_for_pin else None
                     if tg_id in offline_tg_ids:
                         dot_color, status_label = "gray", "Server offline"
+                    elif stream.get("stream_id") in (self.__dict__.get("_in_flight_stream_ids") or ()):
+                        dot_color, status_label = "yellow", "Waiting for the server"
                     elif _pin_ts_r is not None and (_now_rebuild - _pin_ts_r) < _GRACE_S_REBUILD:
                         dot_color, status_label = "red", "Stopped"
                     elif status == "running":
@@ -1608,7 +1610,7 @@ class TrafficGenClientServerSection():
     # ──────────────────────────────────────────────────────────────────
     _STATUS_TO_COLOR = {"running": "green", "rx_tracking": "blue"}
     _COLOR_TO_LABEL = {"green": "Running", "blue": "Tracking RX", "red": "Stopped",
-                       "gray": "Server offline"}
+                       "gray": "Server offline", "yellow": "Waiting for the server"}
 
     def _refresh_stream_status_in_place(self):
         """Repaint the col-0 Status icon for every row whose stream's
@@ -1714,6 +1716,8 @@ class TrafficGenClientServerSection():
                     color = "red"
                 if sid in offline_sids:
                     color = "gray"  # nobody knows what it does now
+                elif sid in (self.__dict__.get("_in_flight_stream_ids") or ()):
+                    continue        # yellow until the server has answered
                 # U3 gate: refuse to flip green→red unless the
                 # confirm-count agrees the stream is REALLY stopped.
                 # W4 exception: if we're in the client-stop pin

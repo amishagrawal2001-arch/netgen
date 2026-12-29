@@ -267,10 +267,8 @@ def _resolve_isis_net(area_id: Any, *, device_id: Optional[str] = None,
     _raw = "" if area_id is None else str(area_id).strip()
     if not _raw:
         raise IsisNetError(
-            f"ISIS NET is empty for device {device_id or '<unknown>'}. "
-            f"v0.5.417 (FF5) no longer falls back to the shared "
-            f"`49.0001.0000.0000.0001.00` default — configure a unique "
-            f"NET per device before starting ISIS."
+            f"The IS-IS area (NET) of device {device_id or '<unknown>'} is empty. "
+            f"Enter one that no other device has, such as 49.0001.0000.0000.0001.00."
         )
     _reason = validate_isis_net(_raw)
     if _reason and is_short_area_form(_raw) and validate_isis_net(

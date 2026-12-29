@@ -2001,7 +2001,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         # Detect iBGP vs eBGP from BGP config mode
         # Check if mode is explicitly set to iBGP, or if local_as == neighbor_as
         bgp_mode = bgp_config.get('mode', 'eBGP')
-        is_ibgp = (bgp_mode.upper() == 'IBGP' or str(local_as) == str(neighbor_as))
+        is_ibgp = (str(bgp_mode).upper() == 'IBGP' or str(local_as) == str(neighbor_as))
         vxlan_config = None
         
         if is_ibgp:
@@ -2304,14 +2304,9 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                     # Add route-target import/export for all VNIs (required for Type-3 route generation)
                     # Format: route-target import/export ASN:VNI
                     # Also configure per-VNI advertise-gw-macip and advertise-svi-macip
+                    unique_vnis = {int(tunnel["vni"]) for tunnel in tunnels if str(tunnel.get("vni") or "").isdigit()}
                     try:
                         local_as_int = int(local_as) if local_as else 65000
-                        # Collect unique VNIs from all tunnels
-                        unique_vnis = set()
-                        for tunnel in tunnels:
-                            tunnel_vni = tunnel.get('vni')
-                            if tunnel_vni:
-                                unique_vnis.add(tunnel_vni)
                         
                         # Add route-targets and per-VNI advertise settings for each unique VNI
                         for tunnel_vni in unique_vnis:

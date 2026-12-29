@@ -36,6 +36,32 @@ say(stopped=[model("b1")["status"], dot("b1")], other=model("b2")["status"])
     assert out["other"] == "running"
 
 
+def test_the_light_stays_yellow_until_the_server_has_stopped_a_stream():
+    """It turned green again for two seconds: the last packets came with a poll
+    before the answer to Stop."""
+    out = run("""
+SERVERS[1].answers["/api/streams/stats"] = live("b1")
+T.selectRow(row("b1")); w.start_stream(); wait(lambda: dot("b1") == "Running", 6)
+state = {"n": 90000}
+def last_packets(request):
+    state["n"] += 1000
+    return {"active_streams": [{"stream_id": "b1", "stream_name": "b1", "interface": "ens1f0np0",
+            "status": "stopped", "tx_count": state["n"], "rx_count": 0, "tx_rate": 0.0, "rx_rate": 0.0}]}
+def slow_stop(request):
+    SERVERS[1].answers["/api/streams/stats"] = last_packets
+    time.sleep(4); return {"stopped": [{"stream_id": "b1"}]}
+SERVERS[1].answers["/api/traffic/stop"] = slow_stop
+seen = []
+look = QTimer(); look.timeout.connect(lambda: seen.append(dot("b1")) if seen[-1:] != [dot("b1")] else None); look.start(20)
+def rebuild(): w.update_stream_table()
+QTimer.singleShot(1500, rebuild); QTimer.singleShot(2500, w._refresh_stream_status_in_place)
+T.selectRow(row("b1")); w.stop_stream(); pump(2.5); look.stop()
+say(seen=seen, polls=state["n"] > 90000, left=sorted(w._in_flight_stream_ids))
+""", LIVE)
+    assert out["polls"] and out["left"] == []
+    assert out["seen"] == ["Waiting for the server", "Stopped"]
+
+
 def test_the_tree_shows_a_link_that_goes_down():
     out = run("""
 t = w.server_tree

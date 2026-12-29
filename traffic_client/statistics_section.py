@@ -2629,6 +2629,10 @@ class TrafficGenClientStatisticsSection():
                 # write the WRONG row's status when a rebuild has shifted
                 # the row between capture and paint.
                 sid_for_history = stream_id or stream_id_from_table
+                # Start or Stop is on its way. A poll in that time brought
+                # the last packets, and the yellow light turned green again.
+                if sid_for_history in (self.__dict__.get("_in_flight_stream_ids") or ()):
+                    break
                 prev = getattr(self, "_stream_counter_history", None)
                 if prev is None:
                     prev = {}
