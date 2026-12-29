@@ -1304,7 +1304,8 @@ def test_start_without_net_names_the_reason(rig):
     rig.add_device()
     resp = rig.toggle("start", {"interface": "ngt0", "level": "Level-2"})
     assert resp.status_code == 500
-    assert resp.get_json()["error"].startswith("Failed to start ISIS: ISIS NET is empty")
+    said = resp.get_json()["error"]
+    assert said.startswith("Failed to start ISIS: The IS-IS area (NET)") and "is empty" in said
     assert rig.frr.sessions == []
 
 
