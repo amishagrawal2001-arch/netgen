@@ -3,6 +3,7 @@ Update and Restart. The work is in utils/client_update.py."""
 from __future__ import annotations
 
 import logging
+import time
 
 from PyQt5.QtCore import Qt, QThread, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
@@ -124,13 +125,14 @@ class AboutDialog(QDialog):
         self._newest = newest
         self.version.setText("\n".join(filter(None, (
             client_update.running_version() or "Not known", self._commit))))
-        self.on_github.setText(newest.text if newest else failed)
-        if newest and newest.newer:
-            lines = [f"•  {change}" for change in newest.changes]
-            lines += ["" if lines else None,
-                      "The servers are not changed. Upgrade them with Install → "
-                      "Install / Upgrade Server…, so that they fit this client."]
-            self.said.setText("\n".join(line for line in lines if line is not None))
+        self.on_github.setText(newest.there if newest else failed)
+        if newest:
+            lines = [f"{newest.text} GitHub was asked at {time.strftime('%H:%M')}."]
+            lines += [f"•  {change}" for change in newest.changes]
+            if newest.newer:
+                lines += ["", "The servers are not changed. Upgrade them with Install → "
+                          "Install / Upgrade Server…, so that they fit this client."]
+            self.said.setText("\n".join(lines))
         self._show_state()
 
     # ----------------------------------------------------------------- update

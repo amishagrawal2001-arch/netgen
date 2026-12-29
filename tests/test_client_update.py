@@ -25,6 +25,8 @@ def own_git(monkeypatch, tmp_path):
             GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
             GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t").items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setattr(sr, "ask_github", lambda *_a: {
+        "tag_name": "v0.5.1", "published_at": "2026-12-28T16:28:00Z"})
 
 
 # ─────────────────────────────────────────────────────────── a git folder
@@ -67,16 +69,53 @@ def test_a_git_folder_takes_what_is_new(folders):
     how = cu.SourceFolder(mine)
     assert how.look().newer is False and "branch main" in how.commit()
     push(dev, "Merge pull request #7 from someone/x", pyproject__toml='version = "0.5.2"\n')
-    push(dev, "Better", other__txt="2")
+    push(dev, "Merge pull request #8 from someone/y\n\nA better title\n\nand more", new__txt="1")
+    push(dev, "Better\n\nThis is why", other__txt="2")
     newest = how.look()
-    assert newest.newer and newest.version == "0.5.2" and newest.text == "0.5.2, 2 newer commits"
-    assert newest.changes == ["Better", "Pull request #7"]
+    assert newest.newer and newest.version == "0.5.2"
+    assert newest.text == "There is a newer version, with 3 new commits."
+    assert newest.changes == ["Better", "A better title", "Pull request #7"]
     (mine / "notes.txt").write_text("mine")         # is no reason to refuse
     package = how.prepare(newest)
     assert (mine / "other.txt").read_text() == "1", "nothing is changed before the client is closed"
     how.install(package)
     assert (mine / "other.txt").read_text() == "2" and (mine / "notes.txt").exists()
     assert how.look().text == "You have the newest version."
+
+
+def test_it_shows_what_github_has(folders, monkeypatch):
+    """"You have the newest version" alone looked as if nobody had asked GitHub."""
+    mine, dev = folders
+    how = cu.SourceFolder(mine)
+    push(dev, "two", pyproject__toml='version = "0.5.2"\n')
+    version, commit, release = how.look().there.splitlines()
+    named = f"commit {git(dev, 'rev-parse', '--short', 'HEAD')} of "
+    assert version == "0.5.2" and commit.startswith(named) and named not in how.commit()
+    assert commit.endswith(f", branch main of {mine.parent.name}/github")
+    assert release == "Newest release: 0.5.1, published 28 Dec 2026"
+    git(mine, "pull", "-q")
+    assert how.look().there.splitlines()[1].startswith(how.commit()), "the same words, to compare"
+
+    monkeypatch.setattr(sr, "ask_github", lambda *_a: {"tag_name": "v0.5.3"})
+    assert how.look().there.endswith("\nNewest release: 0.5.3, not in this branch")
+
+    def refuses(*_a):
+        raise sr.GitHubRateLimited("HTTP 403")
+    monkeypatch.setattr(sr, "ask_github", refuses)
+    newest = how.look()         # the branch was asked, and that is what counts
+    assert newest.there.endswith("\nNewest release: not known at the moment")
+    assert newest.text == "You have the newest version."
+
+
+@pytest.mark.parametrize("address", [
+    "git@github.com-work:someone/netgen.git", "https://user:secret@github.com/someone/netgen",
+    "ssh://git@github.com/someone/netgen.git/"])
+def test_the_place_on_github_without_what_else_is_in_the_address(folders, address):
+    mine, _dev = folders
+    how = cu.SourceFolder(mine)
+    git(mine, "remote", "set-url", "origin", address)
+    line = how._there("0.5.1", "HEAD", "origin", "refs/heads/a/b").splitlines()[1]
+    assert line.endswith(", branch a/b of someone/netgen") and "secret" not in line
 
 
 def test_a_git_folder_with_changes_of_its_own(folders):
@@ -131,11 +170,11 @@ def test_a_folder_that_was_pulled_while_the_client_runs(folders, monkeypatch):
     push(dev, "two", pyproject__toml='version = "0.5.2"\n', requirements__txt="x\n")
     git(mine, "pull", "-q")
     newest = how.look()
-    assert newest.newer and newest.text.startswith("0.5.2 is in the folder already")
+    assert newest.newer and newest.version == "0.5.2" and "in the folder already" in newest.text
     how.install(how.prepare(newest))
     assert len(asked) == 1, "what the new one needs is installed"
     push(dev, "three", other__txt="3")
-    assert how.look().text == "0.5.2, 1 newer commit"
+    assert how.look().text == "There is a newer version, with 1 new commit."
 
 
 def test_what_runs_is_told_not_what_is_on_the_disk(monkeypatch):
@@ -216,7 +255,8 @@ def test_a_program_replaces_itself(github, tmp_path):
         how.look()
     github.files["Netgen-Client-0.5.9-linux-x86_64.AppImage"] = program()
     newest = how.look()
-    assert newest.newer and newest.text == "0.5.9, published 28 Dec 2026 (1 MB)"
+    assert newest.newer and newest.there == "0.5.9, published 28 Dec 2026 (1 MB)"
+    assert newest.text == "There is a newer version."
     assert newest.page.endswith("/releases/tag/v0.5.9")
     seen = []
     new = how.prepare(newest, lambda *a: seen.append(a))
@@ -326,12 +366,14 @@ def test_what_github_says_is_not_offered_when_it_is_not_newer(github, tmp_path, 
     github.files["Netgen-Client-0.5.9-windows.exe"] = b"x"
     for mine, newer, text in (("0.5.9", False, "You have the newest version."),
                               ("0.5.10rc1", False, "Yours is newer."),
-                              ("0.5.9rc2", True, "published"), ("", True, "published")):
+                              ("0.5.9rc2", True, "There is a newer version."), ("", True, "There is a newer version.")):
         monkeypatch.setattr(cu, "running_version", lambda mine=mine: mine)
         newest = how.look()
-        assert newest.newer is newer and text in newest.text, mine
+        assert newest.newer is newer and newest.text == text, mine
+        assert newest.there == "0.5.9, published 28 Dec 2026 (1 MB)"
     other = cu.Installed(tmp_path).look()
     assert not other.newer and "can't update itself" in other.text and other.page
+    assert other.there == "0.5.9, published 28 Dec 2026"
 
     def away(*_a):
         raise sr.GitHubUnreachable("dns")

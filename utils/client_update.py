@@ -57,7 +57,8 @@ class Newest:
     """What GitHub has."""
     version: str
     newer: bool
-    text: str                               # for the user
+    there: str                              # what it is, for the user
+    text: str = ""                          # and what that means for this client
     page: str = ""
     changes: List[str] = field(default_factory=list)
     package: object = None                  # what prepare() needs
@@ -96,6 +97,13 @@ def _day(iso: str) -> str:
     except (TypeError, ValueError):
         return ""
     return f"{day.day} {day:%b %Y}"
+
+
+def _published(answer) -> str:
+    """"0.5.9, published 28 Dec 2026", or "" when GitHub's answer has no version."""
+    tag = str(answer.get("tag_name") or "").lstrip("v") if isinstance(answer, dict) else ""
+    day = _day(answer.get("published_at")) if tag else ""
+    return tag + (f", published {day}" if day else "")
 
 
 def _environment() -> dict:
@@ -176,26 +184,20 @@ class Installed:
             answer = server_release.ask_github()
             page = f"{RELEASES}/latest"
             if not self.before:
-                tag = str(answer.get("tag_name") if isinstance(answer, dict) else "").lstrip("v")
-                return Newest(tag, False, f"{tag or 'Not known'}. This copy can't update itself: "
-                              "take it from the page of the release.", page)
+                there = _published(answer)
+                return Newest(there.split(",")[0], False, there or "Not known", "This copy can't "
+                              "update itself: take it from the page of the release.", page)
             release = server_release.parse_release(answer, self.before, self.after, _NoFile)
         except server_release.ServerReleaseError as e:
             logger.warning("[UPDATE] %s %s", e, e.detail)
             raise UpdateError(_WORDS.get(type(e), str(e)))
         now = running_version()
         newer = is_older(now, release.version) or not now
-        text = release.version
-        if newer:
-            day = _day(answer.get("published_at"))
-            text += (f", published {day}" if day else "") + (
-                f" ({server_release.megabytes(release.size)} MB)")
-        elif is_older(release.version, now):
-            text += ". Yours is newer."
-        else:
-            text += ". You have the newest version."
-        return Newest(release.version, newer, text, f"{RELEASES}/tag/v{release.version}",
-                      package=release)
+        text = ("There is a newer version." if newer else "Yours is newer."
+                if is_older(release.version, now) else "You have the newest version.")
+        return Newest(release.version, newer, f"{_published(answer)} "
+                      f"({server_release.megabytes(release.size)} MB)", text,
+                      f"{RELEASES}/tag/v{release.version}", package=release)
 
     def prepare(self, newest: Newest, progress: Callable = None,
                 should_stop: Callable = None):
@@ -267,10 +269,12 @@ class SourceFolder(Installed):
 
     def commit(self) -> str:
         try:
-            branch = self._git("symbolic-ref", "--short", "-q", "HEAD")
-            commit, day = (self._git("log", "-1", "--format=%h %cs") + " ").split(" ")[:2]
+            return self._named("HEAD", self._git("symbolic-ref", "--short", "-q", "HEAD"))
         except UpdateError:         # there is no git
             return ""
+
+    def _named(self, commit, branch) -> str:
+        commit, day = (self._git("log", "-1", "--format=%h %cs", commit) + " ").split(" ")[:2]
         return (f"commit {commit} of {_day(day)}" if commit else "") + (
             f", branch {branch}" if branch else "")
 
@@ -297,6 +301,22 @@ class SourceFolder(Installed):
                 return name, f"refs/heads/{branch}"
         raise UpdateError(f"The branch {branch} follows none on GitHub.")
 
+    def _there(self, version, commit, remote, branch) -> str:
+        """What GitHub has, in the words that the window has for this folder."""
+        named = self._named(commit, re.sub("^refs/heads/", "", branch))
+        # Only its last two parts: an address can hold a password.
+        place = re.search(r"([^/:]+/[^/:]+?)(\.git)?/?$", self._git("remote", "get-url", remote))
+        lines = [version, named + (f" of {place.group(1)}" if place else "")]
+        try:
+            release = _published(server_release.ask_github((5, 5)))
+        except server_release.ServerReleaseError as e:
+            logger.warning("[UPDATE] the newest release: %s %s", e, e.detail)
+            release = ""
+        if release and is_older(version, release.split(",")[0]):
+            release += ", not in this branch"
+        lines.append(f"Newest release: {release or 'not known at the moment'}")
+        return "\n".join(filter(None, lines))
+
     def look(self) -> Newest:
         remote, there = self._followed()
         self._git("fetch", "--quiet", remote, there, timeout=90,
@@ -307,22 +327,28 @@ class SourceFolder(Installed):
         own, more = (int(n) for n in counts.split())
         version = self._version(new)
         head = self.head()
-        if not more and _commit not in ("", head):
-            version = self._version(head)
-            return Newest(version, True, f"{version or 'A newer version'} is in the folder already, "
-                          "and this client was started before that.", package=head)
-        if not more:
-            return Newest(version, False, "You have the newest version" + (
-                f", and {own} commit{'s' * (own != 1)} of your own." if own else "."))
-        if own:
+        if own and more:
             raise UpdateError(
                 f"GitHub has {more} commit{'s' * (more != 1)} more, but this folder has {own} "
                 "of its own. Bring them together with git first.")
-        changes = self._git("log", "--first-parent", "--format=%s", "-n", "6", f"HEAD..{new}")
-        changes = [re.sub(r"^Merge pull request (#\d+) from \S+", r"Pull request \1", line)
-                   for line in changes.splitlines()]
-        return Newest(version, True, f"{version or 'A newer version'}, {more} newer "
-                      f"commit{'s' * (more != 1)}", changes=changes, package=new)
+        there = self._there(version, new, remote, there)
+        if not more and _commit not in ("", head):
+            return Newest(self._version(head), True, there, "The newest version is in the folder "
+                          "already, and this client was started before that.", package=head)
+        if not more:
+            return Newest(version, False, there, "You have the newest version" + (
+                f", and {own} commit{'s' * (own != 1)} of your own." if own else "."))
+        changes = []
+        for entry in self._git("log", "--first-parent", "--format=%s%x1f%b%x1e", "-n", "6",
+                               f"HEAD..{new}").split("\x1e"):
+            subject, _, body = entry.strip("\n").partition("\x1f")
+            merged = re.match(r"Merge pull request (#\d+) from ", subject)
+            if merged:          # GitHub puts its title below that
+                subject = body.strip().split("\n")[0] or f"Pull request {merged.group(1)}"
+            if subject:
+                changes.append(subject)
+        return Newest(version, True, there, f"There is a newer version, with {more} new "
+                      f"commit{'s' * (more != 1)}.", changes=changes, package=new)
 
     def prepare(self, newest, progress=None, should_stop=None):
         new = newest.package
