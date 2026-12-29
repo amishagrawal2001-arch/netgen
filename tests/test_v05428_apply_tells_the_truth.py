@@ -295,7 +295,7 @@ def real(rig, clock):
     client = MagicMock()
     client.containers.get.side_effect = rig.mgr.client.containers.get.side_effect
     client.containers.run.side_effect = AWAY
-    rig.vrfs = []
+    rig.vrfs, rig.client = [], client
 
     def create_vrf(_self, device_id, iface, **_kw):
         frr_docker._VRF_ERRORS.pop(device_id, None)
@@ -808,3 +808,23 @@ def test_a_real_failure_of_route_pool_work_is_still_logged(rig, caplog):
     rig.docker[STATIC] = RuntimeError("disk full")
     assert rig.srv.cleanup_bgp_route_advertisement(DEVICE_ID, DEVICE_NAME, 65001, "10.77.0.2") is False
     assert [r for r in caplog.records if r.levelno == logging.ERROR and "disk full" in r.message and r.exc_info]
+
+
+@pytest.mark.parametrize("name, seen", [
+    ("ce_1", "ce_1"), ("r1.lab", "r1.lab"),
+    ("r1/r2", "r1-r2"),                 # the start script: an empty FRR configuration
+    ("a & b", "a-b"), ("-x-", "x"), ("Büro 1", "B-ro-1"), ("n" * 70, "n" * 63),
+    ("???", f"device-{DEVICE_ID[:8]}"), (None, f"device-{DEVICE_ID[:8]}")])
+def test_a_router_has_the_name_of_its_device(name, seen):
+    assert frr_docker.router_name(name, DEVICE_ID) == seen
+
+
+def test_neighbours_see_the_name_of_the_device_not_of_the_server(real):
+    real.docker.clear()
+    real.client.containers.run.side_effect = None
+    real.client.containers.get.side_effect = frr_docker.docker.errors.NotFound("no such container")
+    REAL_MANAGER().start_frr_container(DEVICE_ID, {
+        "device_name": "r1/r2", "interface": "ngt0", "ipv4": "192.0.2.1/24", "protocols": ["BGP"]})
+    asked = real.client.containers.run.call_args.kwargs
+    assert asked["hostname"] == asked["environment"]["DEVICE_NAME"] == "r1-r2"
+    assert asked["network_mode"] == "host"
