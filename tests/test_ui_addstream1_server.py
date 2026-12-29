@@ -217,13 +217,17 @@ def test_a_restart_on_another_port(api, lab):       # noqa: F811
         "ngt5", "ngt1", True)
 
 
-def test_restarted_streams_wait_for_each_other(api, lab):       # noqa: F811
+@pytest.mark.parametrize("hold", [{}, {"hold": "one"}])
+def test_restarted_streams_wait_for_each_other(api, lab, hold):       # noqa: F811
     api("start", {"streams": {"ngt0": [stream("a"), stream("b")]}})
     lab.wait(lambda: len(api.sending) == 2)
     api.sending.clear()
     api.slow.update(b=0.6)
     began = time.monotonic()
-    assert api("restart", {"port": "ngt0", "streams": [stream("a"), stream("b")]})[0] == 200
+    assert api("restart", {**hold, "port": "ngt0", "streams": [stream("a"), stream("b")]})[0] == 200
+    if hold:
+        assert time.monotonic() - began >= 0.6
+        assert api.sending == [] and api("go", hold)[0] == 200
     lab.wait(lambda: api.sending)
     assert time.monotonic() - began >= 0.6
     lab.wait(lambda: len(api.sending) == 2)

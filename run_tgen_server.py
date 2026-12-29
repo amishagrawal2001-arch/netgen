@@ -3547,7 +3547,7 @@ def restart_stream():
             row["error"] = "The run before has not ended yet. Press Apply again."
         refused.append({
             **row, "ended": (interface, stream_id) not in stream_tracker.active_keys()})
-    together.go_when_ready()
+    _begin(together)
 
     _emit_event(
         "stream_restarted",
@@ -4046,6 +4046,18 @@ _held_starts = {}
 HOLD_AT_MOST_S = 60.0       # when the client never says go
 
 
+def _begin(together):
+    """The answer of this request says that all is ready. Then the client says
+    go, or the streams go by themselves."""
+    data = request.get_json(silent=True)
+    name = data.get("hold") if isinstance(data, dict) else None
+    if isinstance(name, str) and name:
+        together.senders_are_there()
+        _hold(name, together)
+    else:       # an older client does not wait so long for the answer
+        together.go_when_ready()
+
+
 def _hold(name, together):
     """Until /api/traffic/go"""
     def let_go():
@@ -4079,13 +4091,7 @@ def start_traffic():
     try:
         return _start_traffic(together)
     finally:
-        data = request.get_json(silent=True)
-        name = data.get("hold") if isinstance(data, dict) else None
-        if isinstance(name, str) and name:
-            together.senders_are_there()
-            _hold(name, together)
-        else:       # an older client does not wait so long for the answer
-            together.go_when_ready()
+        _begin(together)
 
 
 def _start_traffic(together):

@@ -62,10 +62,28 @@ for n, s in enumerate(SERVERS):
 pump(.5); say(order=order, boxes=[b[2] for b in BOXES]); order.clear()
 w.stop_all_streams(); pump(.4); T.clearSelection(); T.selectRow(row("a1")); w.start_stream(); pump(.4); say(alone=order)
 """)
-    (first, hold), (second, same), *gone = out["order"]
-    assert [first, second] == [0, 1] and hold == same and len(hold) == 32
-    assert gone == [[0, "go " + hold], [1, "go " + hold]] and out["boxes"] == []
+    (first, one), (second, two), *gone = out["order"]
+    assert [first, second] == [0, 1] and len(one) == len(two) == 32
+    assert gone == [[0, "go " + one], [1, "go " + two]] and out["boxes"] == []
     assert out["alone"] == [[0, None]]
+
+
+def test_restarted_streams_send_together():
+    """One server after the other was asked, and the first sent already when the
+    senders of the second started on the card that receives: 0.13 % were lost."""
+    out = run("""
+order = []
+for n, s in enumerate(SERVERS):
+    def ask(request, n=n):
+        order.append((n, request.body.get("hold")))
+        return {"restarted_streams": [{"stream_id": x["stream_id"], "status": "started"} for x in request.body["streams"]]}
+    s.answers["/api/traffic/restart"] = ask
+    s.answers["/api/traffic/go"] = lambda request, n=n: (order.append((n, "go " + request.body["hold"])), {})[1]
+w.start_all_streams(); pump(.5); order.clear(); w.apply_stream(); pump(.5); say(order=order, boxes=[b[2] for b in BOXES])
+""")
+    asked, gone = out["order"][:3], out["order"][3:]      # one has streams on two ports
+    assert [n for n, _hold in asked] == [0, 1, 1] and len({hold for _n, hold in asked}) == 3
+    assert gone == [[n, "go " + hold] for n, hold in asked] and out["boxes"] == []
 
 
 def test_the_client_waits_as_long_as_the_receivers_may_take():
@@ -77,7 +95,7 @@ def test_the_client_waits_as_long_as_the_receivers_may_take():
     class Client:
         def _post_traffic_async(self, url, action, payload, timeout):
             asked.append((action, payload, timeout))
-    _Together(Client(), ["one"]).start("one", {"streams": {"p": [{"stream_id": n} for n in range(6)]}})
+    _Together(Client(), False).start("one", {"streams": {"p": [{"stream_id": n} for n in range(6)]}})
     (action, payload, (connect, answer)), = asked
     assert action == "start" and "hold" not in payload
     assert connect == 10 and answer >= 6 * 10       # READY_WITHIN_S of utils/dpdk_rx_worker.py

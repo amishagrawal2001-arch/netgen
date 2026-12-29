@@ -127,29 +127,35 @@ class _Together:
     """Streams that are started with one click, on one server or on several.
 
     What starts on a card takes some packets from the streams that it counts
-    already. A server has all its receivers ready before it sends, and when
-    there are several, each waits until the others have theirs too. An older
-    server knows nothing of that and sends at once."""
+    already. A server has all its receivers and senders ready before one sends,
+    and when it is asked more than once or there are others, it waits until
+    all of them are ready. An older server knows nothing of that and sends at
+    once."""
 
-    def __init__(self, client, servers):
-        self._client = client
-        self._hold = uuid.uuid4().hex if len(servers) > 1 else None
+    def __init__(self, client, several):
+        self._client, self._several = client, several
         self._asked, self._ids = [], set()
 
     def start(self, server_url, payload):
-        streams = [one for some in payload["streams"].values() for one in some]
+        return self._post(server_url, "start", payload, (10, 15),
+                          [one for some in payload["streams"].values() for one in some])
+
+    def restart(self, server_url, payload):     # it ends them first
+        return self._post(server_url, "restart", payload, (8, 25), payload["streams"])
+
+    def _post(self, server_url, action, payload, timeout, streams):
         self._ids.update(one.get("stream_id") for one in streams)
-        if self._hold:
-            payload["hold"] = self._hold
-            self._asked.append(server_url)
+        if self._several:
+            payload["hold"] = uuid.uuid4().hex
+            self._asked.append((server_url, payload["hold"]))
         # Its receiver takes a stream two seconds, and ten at most.
         return self._client._post_traffic_async(
-            server_url, "start", payload, timeout=(10, 15 + 10 * len(streams)))
+            server_url, action, payload, timeout=(timeout[0], timeout[1] + 10 * len(streams)))
 
     def go(self):
-        for server_url in self._asked:
+        for server_url, hold in self._asked:
             try:
-                self._client._post_async(f"{server_url}/api/traffic/go", {"hold": self._hold}, 5)
+                self._client._post_async(f"{server_url}/api/traffic/go", {"hold": hold}, 5)
             except Exception as e:      # it sends without it, a little later
                 logger.warning(f"[START] {server_url} was not told to send: {e}")
         if self._asked:                 # their time begins now
@@ -1026,7 +1032,7 @@ class TrafficGenClientStreamLogic:
                             except Exception:
                                 pass
 
-        together = _Together(self, server_payload_map.keys() - cancelled_servers)
+        together = _Together(self, len(server_payload_map.keys() - cancelled_servers) > 1)
         for server_url, per_port in server_payload_map.items():
             if server_url in cancelled_servers:
                 continue
@@ -2131,7 +2137,7 @@ class TrafficGenClientStreamLogic:
             except Exception:
                 pass
             notes = StartNotes(self)
-            together = _Together(self, server_payload_map)
+            together = _Together(self, len(server_payload_map) > 1)
             # --- Send to servers & update UI ---
             for server_url, per_port in server_payload_map.items():
                 try:
@@ -2382,6 +2388,7 @@ class TrafficGenClientStreamLogic:
         # "running" locally while their tx_workers may have died.
         self._apply_errors: list[str] = []
         self._apply_notes = StartNotes(self)    # as after Start: which engines the servers took
+        together = _Together(self, several=True)    # one request for each port
         row_count = self.stream_table.rowCount()
 
         # 🔄 Sync inline-edited values from the table into self.streams
@@ -2748,16 +2755,10 @@ class TrafficGenClientStreamLogic:
                                 s["interface"] = interface_name
                         
                         receivers = {}
-                        resp = self._post_traffic_async(
-                            server_addr, "restart",
-                            {"port": port_label,
-                             "streams": [self._for_server(s, port_label, receivers)
-                                         for s in running_streams]},
-                            # To connect, and for the answer: the server first
-                            # ends them all, which may take as long as Stop,
-                            # and then starts one after another.
-                            timeout=(8, 15 + len(running_streams))
-                        )
+                        resp = together.restart(server_addr, {
+                            "port": port_label,
+                            "streams": [self._for_server(s, port_label, receivers)
+                                        for s in running_streams]})
                         running_streams, refused = _split_refused(resp, running_streams)
                         ended = _ended_in(resp)
                         for why, some in refused.items():
@@ -2855,6 +2856,8 @@ class TrafficGenClientStreamLogic:
                 # They will be used when the stream is started later
                 if stopped_streams:
                     logger.info(f"Applied changes to {len(stopped_streams)} stopped stream(s) on {port_label} (will take effect when started)")
+
+        together.go()
 
         # Those that a server did not get stay "unapplied edits".
         self._give_back_edits(not_sent & edited)
