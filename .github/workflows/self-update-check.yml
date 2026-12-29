@@ -7,65 +7,39 @@ concurrency:
   cancel-in-progress: true
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 45
+  why:
+    strategy:
+      fail-fast: false
+      matrix: {os: [ubuntu-22.04, ubuntu-24.04]}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.11'}
-      - name: Install Linux build deps (as release.yml)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-              libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
-              libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 \
-              libxkbcommon-x11-0 libgl1 libegl1 fuse libfuse2
-      - name: Build both
-        run: |
-          chmod +x build_appimage.sh; mkdir -p trial/new trial/old
-          grep -q '^version = "0.5.433"' pyproject.toml
-          ./build_appimage.sh
-          mv dist/Netgen-Client-0.5.433-linux-x86_64.AppImage trial/new/
-          sed -i 's/^version = .*/version = "0.5.432"/' pyproject.toml
-          cp .github/self_update/trial_client.py run_tgen_client.py
-          ./build_appimage.sh
-          mv dist/Netgen-Client-0.5.432-linux-x86_64.AppImage trial/old/
-      - uses: actions/upload-artifact@v4
-        with: {name: appimages, path: trial, retention-days: 3}
-  test:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix: {os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: {name: appimages, path: trial}
-      - name: What this computer has
+        with: {name: appimages, path: trial, run-id: 52471479876, github-token: '${{ github.token }}'}
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb gdb openbox libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+              libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxkbcommon-x11-0 libgl1 libegl1 > /dev/null
+          chmod +x trial/new/*.AppImage; trial/new/*.AppImage --appimage-extract > /dev/null
+      - name: The debugger on the package
         run: |
-          chmod +x trial/*/*.AppImage
-          ldconfig -p | grep -E 'libfuse|libxcb-(shape|xkb|icccm|xinerama|image|keysyms|render-util)' || true
-          sudo apt-get update -qq; sudo apt-get install -y -qq xvfb > /dev/null
-          echo "== without libfuse2"; trial/new/*.AppImage --version || echo "exit $?"
-          sudo apt-get install -y -qq libfuse2 > /dev/null 2>&1 || sudo apt-get install -y -qq libfuse2t64 > /dev/null
-          echo "== with libfuse2"; trial/new/*.AppImage --version || echo "exit $?"
-      - name: The published 0.5.432 and the new one, started as a user does
-        env: {GH_TOKEN: '${{ github.token }}'}
+          export PATH=$PWD/squashfs-root/usr/bin:$PATH
+          timeout 120 xvfb-run -a gdb -batch -ex 'set pagination off' -ex 'handle SIG33 nostop noprint' -ex run -ex 'bt 40' -ex 'info threads' squashfs-root/usr/bin/netgen-client > gdb.log 2>&1 || true
+          grep -vE '^\[New|^\[Thread|qt.glx|debuginfod|^warning' gdb.log | tail -70 | cut -c1-260
+      - name: The source, with both versions of PyQt5
         run: |
-          gh release download v0.5.432 --repo ${{ github.repository }} -p '*.AppImage' -D published; chmod +x published/*
-          for a in published/*.AppImage trial/new/*.AppImage; do
-            echo "== $a"; code=0; timeout 25 xvfb-run -a "$a" > log 2>&1 || code=$?
-            echo "exit $code (124: it ran until it was stopped)"; tail -5 log | cut -c1-300
+          python -m venv .v; .v/bin/pip install --quiet -r requirements.txt
+          for v in 5.15.13 5.15.11; do
+            .v/bin/pip install --quiet "PyQt5==$v"
+            echo "== PyQt5 $v"; code=0; timeout 25 xvfb-run -a .v/bin/python -X faulthandler run_tgen_client.py > log 2>&1 || code=$?
+            echo "exit $code (124: it ran until it was stopped)"; grep -v qt.glx log | tail -40 | cut -c1-240
           done
-      - name: Update
-        if: always()
+      - name: The package with a window manager
         run: |
-          python3 -m venv .v && .v/bin/pip install --quiet pillow
-          xvfb-run -a -s "-screen 0 1600x1000x24" .v/bin/python .github/self_update/check.py trial/old/Netgen-Client-0.5.432-linux-x86_64.AppImage trial/new/Netgen-Client-0.5.433-linux-x86_64.AppImage trial/results
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: {name: 'results-${{ matrix.os }}', path: trial/results, retention-days: 3}
+          code=0; timeout 40 xvfb-run -a bash -c 'openbox & sleep 2; exec timeout 25 squashfs-root/usr/bin/netgen-client' > log 2>&1 || code=$?
+          echo "exit $code"; grep -v qt.glx log | tail -5 | cut -c1-240
