@@ -51,6 +51,12 @@ def test_a_value_can_not_add_lines_to_a_configuration(client, path, body):
     assert answer.status_code == 400 and "line break" in answer.json["error"]
 
 
+def test_a_start_that_starts_nothing_says_so(client):
+    answer = client.post("/api/traffic/start", json={"streams": {"ens1f0": [{"name": "a"}]}})
+    assert answer.status_code == 200 and answer.json["started_streams"] == []
+    assert answer.json["message"].startswith("No stream was started")
+
+
 def test_null_and_numbers_mean_what_a_script_expects():
     from utils import request_answers
     data = {"vlan": 10, "mtu": None, "protocols": None, "ipv4_mask": 24, "device_name": None, "force": True,

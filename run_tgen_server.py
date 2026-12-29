@@ -4369,7 +4369,8 @@ def _start_traffic(together):
         streams=started_streams,
     )
     return _with_refused({
-        "message": "Traffic streams started successfully.",
+        "message": "Traffic streams started successfully." if started_streams else
+                   "No stream was started: each one runs already or is not \"enabled\".",
         "started_streams": started_streams
     }, refused)
 
