@@ -26,6 +26,27 @@ from utils.stream_ports import counted_elsewhere, on_other_server, rx_of, split_
 logger = logging.getLogger(__name__)
 
 
+def latency_tip(lat):
+    """The help text of a latency: what lies behind the one number shown."""
+    def us(key):
+        value = lat.get(key)
+        return f"{value:.2f} µs" if isinstance(value, (int, float)) else "—"
+    lines = [f"Latency of the last {lat.get('window_samples') or 0:,} packets, one way:",
+             f"  lowest   {us('min_us')}",
+             f"  average  {us('avg_us')}",
+             f"  p50      {us('p50_us')}  (shown here: half of them are faster)"]
+    if isinstance(lat.get("p95_us"), (int, float)):      # not from old servers
+        lines.append(f"  p95      {us('p95_us')}")
+    lines += [f"  p99      {us('p99_us')}", f"  highest  {us('max_us')}",
+              "", f"Measured so far: {lat.get('samples_decoded') or 0:,} packets."]
+    if lat.get("samples_skipped"):
+        lines.append(f"{lat['samples_skipped']:,} other packets came without a time.")
+    if lat.get("samples_impossible_latency"):
+        lines.append(f"{lat['samples_impossible_latency']:,} packets had a time that can't be: "
+                     "are the clocks set?")
+    return "\n".join(lines)
+
+
 # v0.5.374 (audit stream-stats-string-sort): numeric-aware
 # QTableWidgetItem subclass. Pre-fix the stream-stats table had
 # setSortingEnabled(True) but cells held format_number ("1,234,567")
@@ -3871,27 +3892,7 @@ class TrafficGenClientStatisticsSection():
                 else:
                     lat_color = QColor("#ef4444")
                 lat_text = f"{p50:.1f}"
-                # p95 was added in 0.2.58 — most SLAs are stated in p95
-                # rather than p50 or p99, so surface it in the tooltip
-                # too. Format defensively in case an old server (no p95
-                # in its snapshot dict) is on the other end.
-                p95 = lat.get("p95_us")
-                p95_line = (f"  p95  = {p95:.2f} us\n"
-                            if isinstance(p95, (int, float)) else "")
-                lat_tip = (
-                    f"One-way latency over last {lat.get('window_samples', 0)} samples:\n"
-                    f"  min  = {lat.get('min_us'):.2f} us\n"
-                    f"  avg  = {lat.get('avg_us'):.2f} us\n"
-                    f"  p50  = {lat.get('p50_us'):.2f} us  (this cell)\n"
-                    f"{p95_line}"
-                    f"  p99  = {lat.get('p99_us'):.2f} us\n"
-                    f"  max  = {lat.get('max_us'):.2f} us\n"
-                    f"\n"
-                    f"Total NLAT-decoded frames seen by sampler: "
-                    f"{lat.get('samples_decoded', 0)}\n"
-                    f"Frames skipped (no NLAT magic / too short): "
-                    f"{lat.get('samples_skipped', 0)}"
-                )
+                lat_tip = latency_tip(lat)
             lat_item = QTableWidgetItem(lat_text)
             lat_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
             lat_item.setFont(QFont("Monaco, Consolas, monospace", 12, QFont.Bold))
