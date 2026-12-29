@@ -2,6 +2,7 @@
 what version 4.99.4 did on a server."""
 import os
 import sys
+import threading
 import time
 
 import pytest
@@ -57,6 +58,7 @@ def tcpdump(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(path.parent), prepend=os.pathsep)
     monkeypatch.setattr(pcap_files, "KEEP_FREE", 1)
     monkeypatch.setattr(pc, "_running", {})
+    monkeypatch.setattr(pc, "_stopped", {})
     yield
     for one in pc._running.values():
         one.proc.kill()
@@ -85,6 +87,24 @@ def test_the_last_second_is_in_the_file(tmp_path):
     assert pc.start("eth0", file) == "Capture already running"
     assert pc.stop("eth0") == {"filepath": file, "packets": 7, "dropped": 2, "ended": ""}
     assert os.path.getsize(file) == 24 + 7
+
+
+def test_a_stop_that_arrives_twice(tmp_path, monkeypatch):
+    """When the network stood still for a moment, the client got only the
+    answer to the second one: nothing is running."""
+    file, said = str(tmp_path / "a.pcap"), []
+    assert pc.start("eth0", file) == ""
+    both = [threading.Thread(target=lambda: said.append(pc.stop("eth0"))) for _ in range(2)]
+    for one in both:
+        one.start()
+    for one in both:
+        one.join()
+    assert said == [{"filepath": file, "packets": 7, "dropped": 2, "ended": ""}] * 2
+    assert pc.stop("eth0") == said[0]
+    assert pc.start("eth0", str(tmp_path / "b.pcap")) == ""
+    assert pc.stop("eth0")["filepath"].endswith("b.pcap")
+    real = time.monotonic
+    monkeypatch.setattr(pc.time, "monotonic", lambda: real() + 61)
     assert pc.stop("eth0") is None
 
 

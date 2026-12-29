@@ -17,6 +17,7 @@ _HOW_MANY = getattr(signal, "SIGINFO", None) or getattr(signal, "SIGUSR1", None)
 _COUNTS = re.compile(r"(\d+) packets? (captured|dropped by kernel|dropped by interface)")
 
 _running = {}           # {port: _Capture}, also one that has ended by itself
+_stopped = {}           # {port: (when, _Capture)}, the last one that stop() ended
 _lock = threading.Lock()
 
 
@@ -193,18 +194,26 @@ def start(port, path, expression="", packets=0, seconds=0, beginning=0):
             return one.reason()
         one.note()
         _running[port] = one
+        _stopped.pop(port, None)
     threading.Thread(target=one.watch, daemon=True).start()
     return ""
 
 
 def stop(port):
     """End the capture of this port. {filepath, packets, dropped, ended}, or
-    None when there is none. ``ended``: why it was over before."""
+    None when there is none. ``ended``: why it was over before.
+
+    When the network stands still for a moment, the same request can arrive
+    twice, and only the second answer: it is the first one again."""
     with _lock:
         one = _running.pop(port, None)
-    if one is None:
-        return None
-    one.stopped = one.runs() and not one.ended
+        if one:
+            one.stopped = one.runs() and not one.ended
+            _stopped[port] = time.monotonic(), one
+        else:
+            when, one = _stopped.get(port, (0, None))
+            if one is None or time.monotonic() - when > 60:
+                return None
     one.end()
     about = one.about()
     return {key: about[key] for key in ("filepath", "packets", "dropped", "ended")}
