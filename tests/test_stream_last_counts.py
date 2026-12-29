@@ -24,6 +24,7 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "stream_db", db)
     monkeypatch.setattr(server.stream_tracker, "active_streams", [])
     monkeypatch.setattr(server.stream_tracker, "_stream_keys", set())
+    monkeypatch.setattr(server.stream_tracker, "_rows", {})
     # Another test file may have loaded the server a second time, which has
     # taken the tracker.
     assert server.stream_tracker.on_ended.__name__ == "_keep_last_counts"

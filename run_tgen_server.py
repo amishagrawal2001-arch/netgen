@@ -4035,7 +4035,7 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
         }
     except Exception as e:
         logging.error(f"❌ Failed to start stream '{stream_name}' on '{interface}': {e}")
-        stream_tracker.remove_stream(interface, stream_name)
+        stream_tracker.remove_stream_by_id(interface, stream_id)
         return {
             "interface": interface,
             "stream_name": stream_name,

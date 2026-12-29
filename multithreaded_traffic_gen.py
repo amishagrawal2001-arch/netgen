@@ -174,7 +174,11 @@ class StreamTracker:
         self.on_ended = None        # called with the row that will be removed
         self.lock = threading.Lock()
         self._sniffers = set()      # {(rx_interface, stream_id)}
-        self.streams = {}           # quick RX lookups
+        # {stream_id: its rows}. Changed only with the lock, and then as a
+        # whole, so that a sender or receiver finds its row without it: with
+        # 30 streams they all stood in line for the lock, for each packet, and
+        # sent less than half of what they should.
+        self._rows = {}
         # v0.5.383 (audit stats-X4): O(1) membership sidecar. Pre-
         # fix, `add_stream` did a full list-comprehension rebuild
         # of `active_streams` on every add to dedup; starting N
@@ -186,6 +190,14 @@ class StreamTracker:
         # full allocation) — measurably cheaper AND holds the
         # lock for shorter windows.
         self._stream_keys = set()   # {(interface, stream_id)}
+
+    def _index(self, stream_id):
+        """Note which rows a stream has. The caller has the lock."""
+        rows = tuple(s for s in self.active_streams if s.get("stream_id") == stream_id)
+        if rows:
+            self._rows[stream_id] = rows
+        else:
+            self._rows.pop(stream_id, None)
 
     # ---- sniffer registry ----
     def register_sniffer(self, rx_interface, stream_id):
@@ -245,16 +257,16 @@ class StreamTracker:
                 # or silently dropped when their tracker row
                 # disappeared.
                 "rx_drained_event": threading.Event(),
+                "rx_lock": threading.Lock(),
             })
+            self._index(sid)
 
     # ----- by-stream_id TX increment -----
     def update_tx_by_id(self, interface, stream_id, count=1):
         """Increment TX counter by count (default 1). Optimized for batch updates."""
-        with self.lock:
-            for s in self.active_streams:
-                if s["interface"] == interface and s["stream_id"] == stream_id:
-                    s["tx_count"] += count
-                    return
+        row = self.find_stream_by_id(interface, stream_id)
+        if row is not None:
+            row["tx_count"] += count        # only its own sender does that
 
     # ----- runtime engine + fallback markers (v0.2.77) -----
     def mark_runtime_engine(self, interface, stream_id, *,
@@ -280,12 +292,10 @@ class StreamTracker:
 
     # ----- RX: count by stream_id (name only for UI map) -----
     def update_rx(self, rx_interface, stream_name, stream_id):
-        with self.lock:
-            for s in self.active_streams:
-                if s["stream_id"] == stream_id:
-                    s["rx_count"] += 1
-                    self.streams.setdefault(rx_interface, {}).setdefault(stream_name, {})["rx_count"] = s["rx_count"]
-                    break
+        rows = self._rows.get(stream_id)
+        if rows:
+            with rows[0]["rx_lock"]:        # it can have two receivers
+                rows[0]["rx_count"] += 1
 
     # ----- getters -----
     def get_tx_count_by_id(self, interface, stream_id):
@@ -352,10 +362,9 @@ class StreamTracker:
         return out
 
     def find_stream_by_id(self, interface, stream_id):
-        with self.lock:
-            for s in self.active_streams:
-                if s["interface"] == interface and s["stream_id"] == stream_id:
-                    return s
+        for s in self._rows.get(stream_id, ()):
+            if s["interface"] == interface:
+                return s
         return None
 
     # v0.5.428 (streams bug 1): snapshot of every tracked
@@ -413,8 +422,10 @@ class StreamTracker:
                 "tx_count": 0,
                 "rx_count": 0,
                 "rx_drained_event": threading.Event(),
+                "rx_lock": threading.Lock(),
             }
             self.active_streams.append(_row)
+            self._index(sid)
             return _row, True
 
     # v0.5.397 (audit stream-gen N5): atomic field setter. Pre-fix,
@@ -534,6 +545,7 @@ class StreamTracker:
                     # where the row IS present exactly once).
                     del self.active_streams[_i]
                     self._stream_keys.discard((interface, stream_id))
+                    self._index(stream_id)
                     break
         row["ended"].set()
 
@@ -628,6 +640,40 @@ def _is_ours(frame: bytes, payload_of, own_starts):
                 return False
             return True if len(mark) > 4 else None
     return None
+
+
+def _plain(frame: bytes):
+    """(flow, payload) of a frame with TCP or UDP right in IPv4 or IPv6. The
+    flow is all that _tuple_match() can look at. None: another frame, which
+    Scapy has to take apart, and that takes twenty times as long."""
+    at = 12
+    while frame[at:at + 2] in (b"\x81\x00", b"\x88\xa8"):
+        at += 4
+    kind, ip, tags = frame[at:at + 2], at + 2, frame[12:at]
+    if kind == b"\x08\x00" and len(frame) >= ip + 20:
+        l4 = ip + 4 * (frame[ip] & 15)
+        end = ip + int.from_bytes(frame[ip + 2:ip + 4], "big")
+        proto, addresses = frame[ip + 9], frame[ip + 12:ip + 20]
+        if l4 < ip + 20 or frame[ip] >> 4 != 4 or frame[ip + 6] & 0x3f or frame[ip + 7]:
+            return None                         # broken, or a part of a packet
+    elif kind == b"\x86\xdd" and len(frame) >= ip + 40:
+        l4 = ip + 40
+        end = l4 + int.from_bytes(frame[ip + 4:ip + 6], "big")
+        proto, addresses = frame[ip + 6], frame[ip + 8:ip + 40]
+    else:
+        return None
+    if end > len(frame) or proto not in (6, 17) or end < l4 + (20 if proto == 6 else 8):
+        return None
+    if proto == 6:
+        start = l4 + 4 * (frame[l4 + 12] >> 4)
+        if not l4 + 20 <= start <= end:
+            return None
+    else:
+        start, long = l4 + 8, int.from_bytes(frame[l4 + 4:l4 + 6], "big")
+        if not 8 <= long <= end - l4:
+            return None
+        end = l4 + long
+    return (frame[:12], tags, proto, addresses, frame[l4:l4 + 4]), frame[start:end]
 
 
 def _start_of(pattern: bytes, load: bytes) -> int:
@@ -775,6 +821,12 @@ def _marked_for_others(stream_id, l4, dport):
                 f"(ip[2:2] >= 20 + {start} + 46 and {l4}[{start}] = 0x5b "
                 f"and ({l4}[{start}+37] = 0x23 or {l4}[{start}+37] = 0x2f) "
                 f"and ({words(f'{l4}[{start}+1', own)}))")
+            # In a frame that is too short for both: "[", the beginning of the
+            # id, and exactly one 0 at the end, see _is_ours().
+            terms.append(
+                f"(ip[2:2] >= 20 + {start} + 6 and ip[2:2] < 20 + {start} + 46 "
+                f"and {l4}[{start}] = 0x5b and ip[ip[2:2]-1] = 0 and ip[ip[2:2]-2] != 0 "
+                f"and ({words(f'{l4}[{start}+1', own[:4])}))")
     return " or ".join(terms)
 
 
@@ -904,7 +956,8 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     from scapy.config import conf
     import subprocess, time, logging
     from scapy.layers.l2 import ARP
-    conf.use_pcap = True  # libpcap for proper BPF
+    if not conf.use_pcap:       # each time it is set, Scapy looks at all cards again
+        conf.use_pcap = True    # libpcap for proper BPF
 
     # ---- single-instance guard ----
     if not tracker.register_sniffer(rx_interface, stream_id):
@@ -975,6 +1028,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     # updates; cost is trivial next to the packet-matching work.
     _counters_lock = threading.Lock()
     this = threading.local()    # what lfilter() found in the packet, for on_pkt()
+    verdicts = {}               # {(flow, relaxed_now): what _tuple_match() said}
 
     # ---- helpers ----
     def _raw(pkt) -> bytes:
@@ -1127,8 +1181,18 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
         # stream counted those of the other.
         by_tuple = False
         if mark is None:
-            ours = _is_ours(frame, lambda: _payload(packet()), own_starts)
-            by_tuple = _tuple_match(packet()) if ours is None else ours
+            flow, payload = _plain(frame) or (None, None)
+            ours = _is_ours(frame, lambda: _payload(packet()) if flow is None else payload, own_starts)
+            by_tuple = ours
+            if ours is None:
+                known = flow is not None and (flow, relaxed_now)
+                by_tuple = verdicts.get(known) if known else None
+                if by_tuple is None:
+                    by_tuple = _tuple_match(packet())
+                    if known:
+                        if len(verdicts) >= 4096:       # addresses that count up
+                            verdicts.clear()
+                        verdicts[known] = by_tuple
 
         # v0.5.397 (audit stream-gen N4): all counter mutations go
         # under _counters_lock so the primary + rescue sniffers'

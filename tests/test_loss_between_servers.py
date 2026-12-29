@@ -83,6 +83,7 @@ def wire(tmp_path, monkeypatch):
     monkeypatch.setattr(srv, "stream_db", db)
     monkeypatch.setattr(srv.stream_tracker, "active_streams", [])
     monkeypatch.setattr(srv.stream_tracker, "_stream_keys", set())
+    monkeypatch.setattr(srv.stream_tracker, "_rows", {})
     monkeypatch.setattr(srv.stream_tracker, "on_ended", srv._keep_last_counts)
     monkeypatch.setattr(srv, "far_receivers", srv._new_far_receivers())
     monkeypatch.setattr(srv, "generate_packets", wire.sends)
