@@ -13,11 +13,17 @@ from tests.test_stream_dpdk_receiver_end import gen, lab, server    # noqa: E402
 
 @pytest.fixture
 def api(lab, monkeypatch):      # noqa: F811
-    """api(path, body) -> (status, answer). The streams send until Stop."""
-    sending = []
+    """api(path, body) -> (status, answer). The streams send until Stop, and
+    need ask.slow seconds on their card before."""
+    sending, slow = [], {}
 
     def sends(data, interface, stop):
-        sending.append((data["stream_id"], interface))
+        sid = data["stream_id"]
+        together = server.stream_tracker.find_stream_by_id(interface, sid)["together"]
+        time.sleep(slow.get(sid, 0))
+        together.is_ready((interface, sid))
+        together.wait(stop)
+        sending.append((sid, interface))
         stop.wait(20)
         gen.on_stream_stopped(interface, data["stream_id"])
     monkeypatch.setattr(server, "generate_packets", sends)
@@ -28,7 +34,7 @@ def api(lab, monkeypatch):      # noqa: F811
         with server.app.test_client() as client:
             answer = client.post(f"/api/traffic/{path}", json=body)
         return answer.status_code, answer.get_json()
-    ask.sending = sending
+    ask.sending, ask.slow = sending, slow
     return ask
 
 
@@ -66,6 +72,35 @@ def test_all_receivers_are_ready_before_anything_is_sent(api, lab, monkeypatch):
     assert status == 200 and len(said["started_streams"]) == 4
     assert ready == [("a", 0), ("b", 0), ("c", 0), ("d", 0)]
     lab.wait(lambda: len(api.sending) == 4)
+
+
+@pytest.mark.parametrize("hold", [{}, {"hold": "one"}])
+def test_all_senders_are_on_their_cards_before_one_sends(api, lab, monkeypatch, hold):     # noqa: F811
+    """At 400G each of them cost the streams that came in there 15 ms."""
+    api.slow.update(b=0.5)
+    began = time.monotonic()
+    assert api("start", {**hold, "streams": {"ngt0": [stream(n) for n in "abc"]}})[0] == 200
+    # An older client gives up after 10 seconds, so it gets its answer at once.
+    assert (time.monotonic() - began >= 0.5) == bool(hold)
+    if hold:
+        assert api.sending == [] and api("go", hold)[0] == 200
+    lab.wait(lambda: api.sending)
+    assert time.monotonic() - began >= 0.5
+    lab.wait(lambda: len(api.sending) == 3)
+
+
+def test_a_sender_that_does_not_come_does_not_hold_up_the_others(api, lab, monkeypatch):     # noqa: F811
+    sends = server.generate_packets
+    monkeypatch.setattr(server, "generate_packets", lambda data, port, stop: (
+        gen.on_stream_stopped(port, "a") if data["stream_id"] == "a" else sends(data, port, stop)))
+    assert api("start", {"streams": {"ngt0": [stream("a"), stream("b")]}})[0] == 200
+    lab.wait(lambda: api.sending == [("b", "ngt0")])
+    # and one that hangs there, not for long
+    monkeypatch.setattr("utils.start_together.SENDERS_AT_MOST_S", 0.3)
+    api.slow.update(c=3)
+    assert api("start", {"streams": {"ngt0": [stream("c"), stream("d")]}})[0] == 200
+    lab.wait(lambda: ("d", "ngt0") in api.sending)
+    assert ("c", "ngt0") not in api.sending
 
 
 def test_streams_wait_for_the_other_servers(api, lab, monkeypatch):     # noqa: F811
@@ -170,6 +205,9 @@ def test_a_request_without_an_id_replaces_by_name(api):
 def test_a_restart_on_another_port(api, lab):       # noqa: F811
     """The run on the old port went on, and nothing could stop it."""
     api("start", {"streams": {"ngt0": [stream("a")]}})
+    lab.wait(lambda: api.sending)
+    api.sending.clear()
+    api.slow.update(a=0.4)
     status, said = api("restart", {"port": "TG 0 - Port: ngt5", "streams": [
         stream("a", rx_port="TG 0 - Port: ngt1", flow_tracking_enabled=True)]})
     assert status == 200 and said["restarted_streams"][0]["status"] == "started"
@@ -177,6 +215,18 @@ def test_a_restart_on_another_port(api, lab):       # noqa: F811
     row = row_of("a")
     assert (row["interface"], row["rx_interface"], bool(row["flow_tracking_enabled"])) == (
         "ngt5", "ngt1", True)
+
+
+def test_restarted_streams_wait_for_each_other(api, lab):       # noqa: F811
+    api("start", {"streams": {"ngt0": [stream("a"), stream("b")]}})
+    lab.wait(lambda: len(api.sending) == 2)
+    api.sending.clear()
+    api.slow.update(b=0.6)
+    began = time.monotonic()
+    assert api("restart", {"port": "ngt0", "streams": [stream("a"), stream("b")]})[0] == 200
+    lab.wait(lambda: api.sending)
+    assert time.monotonic() - began >= 0.6
+    lab.wait(lambda: len(api.sending) == 2)
 
 
 def test_stop_finds_a_stream_on_another_port(api):

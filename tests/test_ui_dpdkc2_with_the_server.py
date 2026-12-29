@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dpdk_workers  # noqa: E402
 import multithreaded_traffic_gen as gen  # noqa: E402
 from utils import dpdk_rx_worker, dpdk_tx_worker, systemd_scope  # noqa: E402
+from utils.start_together import StartTogether  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not dpdk_workers.COMPILER, reason="no C compiler here")
 STREAM = {
@@ -74,6 +75,35 @@ def test_the_sent_packets_are_counted(card, monkeypatch):
 def test_the_count_after_stop_is_that_of_the_card(card):
     rc, kept = _send(until_stopped=True)
     assert rc == 0 and kept == [len(dpdk_workers.read_pcap(card / "tx.pcap"))]
+
+
+@pytest.mark.parametrize("ends", ["go", "stop", "an older program"])
+def test_the_sender_waits_on_its_card_for_the_others(card, monkeypatch, ends):
+    monkeypatch.setenv("CARD_CLOCK", "own")
+    monkeypatch.setenv("CARD_LOG", str(card / "log"))
+    if ends == "an older program":
+        monkeypatch.setattr(dpdk_tx_worker, "_can_wait", lambda program: False)
+    together, stop, ended = StartTogether(), threading.Event(), []
+    together.expect(("ngt0", "real-one"))
+    gen.stream_tracker.add_stream({"stream_id": "real-one", "interface": "ngt0", "stop_event": stop,
+                                   "together": together})
+    sender = threading.Thread(target=lambda: ended.append(dpdk_tx_worker.run_stream(
+        dict(STREAM), "ngt0", stop, gen.stream_tracker,
+        tx_worker_bin=dpdk_tx_worker._resolve_tx_worker_bin())))
+    sender.start()
+    together.senders_are_there()
+    assert not together._on_their_way
+    time.sleep(0.3)
+    log = card / "log"
+    # An older one sends at once, so it is not even started before.
+    assert (log.exists() and "start" in log.read_text().splitlines()) == (ends != "an older program")
+    assert not ended and gen.stream_tracker.get_tx_count_by_id("ngt0", "real-one") == 0
+    stop.set() if ends == "stop" else together.go()
+    sender.join(20)
+    sent = 0 if ends == "stop" else 1000
+    assert ended == [0] and len(dpdk_workers.read_pcap(card / "tx.pcap")) == sent
+    assert gen.stream_tracker.get_tx_count_by_id("ngt0", "real-one") == sent
+    together.go()       # to one that has been stopped
 
 
 def test_the_received_packets_are_counted(card):

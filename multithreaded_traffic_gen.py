@@ -230,6 +230,7 @@ class StreamTracker:
                 "future": stream.get("future"),  # Track Future object to wait for thread completion
                 "frame_size": stream.get("frame_size", 64),  # Store frame_size for statistics
                 "card": stream.get("card"),     # that DPDK holds, see other_user_of()
+                "together": stream.get("together"),     # started with others
                 "tx_count": 0,
                 "rx_count": 0,
                 # v0.5.380 (audit stream-gen T5): RX-drain coordination
@@ -2416,6 +2417,11 @@ def generate_packets(stream_data, interface, stop_event):
             )
         except Exception:
             pass
+
+    together = _row.get("together")
+    if together is not None:
+        together.is_ready((interface, stream_id))
+        together.wait(stop_event)
 
     # ---- Scapy needs a port that Linux has ----
     try:

@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
@@ -125,7 +126,7 @@ static void usage(const char *p){
     fprintf(stderr,
       "Usage: %s EAL... -- --src-mac XX:.. --dst-mac YY:.. --src-ip A.B.C.D --dst-ip E.F.G.H \n"
       "                 [--src-port P] [--dst-port P] [--vlan VID] --size BYTES --pps N --duration SEC \n"
-      "                 --stream-id STR [--burst N] [--no-udp-csum] [--tx-cores N]\n", p);
+      "                 --stream-id STR [--burst N] [--no-udp-csum] [--tx-cores N] [--wait]\n", p);
 }
 
 static int invalid(const char *option, const char *value){
@@ -543,6 +544,20 @@ static int tx_loop(void *arg){
     return 0;
 }
 
+/* The start of this program costs others on the card some packets. So those that
+ * are started together are all here before one sends. */
+static void wait_for_the_others(const char *stream_id){
+    struct pollfd in = { .fd = STDIN_FILENO, .events = POLLIN };
+    printf("READY stream=%s\n", stream_id);
+    fflush(stdout);
+    while (keep_running){
+        char word;
+        if (poll(&in, 1, 100) <= 0) continue;       /* a signal, or nothing yet */
+        if (read(STDIN_FILENO, &word, 1) == 1) return;
+        keep_running = 0;                           /* the server has ended */
+    }
+}
+
 int main(int argc, char **argv){
     int eal_argc = rte_eal_init(argc, argv);
     if (eal_argc < 0){ rte_exit(EXIT_FAILURE, "EAL init failed\n"); }
@@ -567,6 +582,9 @@ int main(int argc, char **argv){
     /* One-way latency timestamping. RX side decodes via NLAT magic. */
     int enable_timestamps = 0;
 
+    /* Send at a line on the standard input */
+    int wait = 0;
+
     static struct option long_opts[] = {
         {"src-mac",   required_argument, 0, 1},
         {"dst-mac",   required_argument, 0, 2},
@@ -589,6 +607,7 @@ int main(int argc, char **argv){
         {"dst-port-count", required_argument, 0, 18},
         /* Latency timestamping */
         {"enable-timestamps", no_argument,    0, 19},
+        {"wait", no_argument, 0, 20},
         {0,0,0,0}
     };
     int opt, idx;
@@ -621,6 +640,7 @@ int main(int argc, char **argv){
             case 17: src_port_count = (uint32_t)number("src-port-count", optarg, 0, UINT32_MAX); break;
             case 18: dst_port_count = (uint32_t)number("dst-port-count", optarg, 0, UINT32_MAX); break;
             case 19: enable_timestamps = 1; break;
+            case 20: wait = 1; break;
             default: usage(argv[0]); return 1;
         }
     }
@@ -837,6 +857,8 @@ int main(int argc, char **argv){
         rte_delay_us_sleep(50000);
         link_down = link_is_down(port_id);
     }
+
+    if (wait) wait_for_the_others(stream_id);
 
     /* Launch workers on worker lcores (skips main lcore) */
     uint32_t launched = 0;

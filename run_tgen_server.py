@@ -35,6 +35,7 @@ from utils.device_manager import DeviceManager
 from utils.generic import mean_frame_size
 from utils.helpers import increment_ip, increment_ipv6, increment_mac, is_interface_up
 from utils.device_database import DeviceDatabase
+from utils.start_together import StartTogether
 from utils.stream_database import StreamDatabase
 from utils.bgp_monitor import BGPStatusManager
 from utils.arp_monitor import ARPStatusMonitor
@@ -3524,13 +3525,14 @@ def restart_stream():
         _wait_for_end_of_stream(row, give_up_at)
         last_counts[row["stream_id"]] = row.get("last_counts", {})
 
+    together = StartTogether()
     for stream_data in to_start:
         stream_id = stream_data["stream_id"]
         # 🚀 Restart using updated data
         rx_interface = stream_data["rx_interface"]
         receiver = _start_receiver(     # the one it had has ended with it
             stream_data, rx_interface, engines[stream_id])
-        result = launch_single_stream(stream_data, interface)
+        result = launch_single_stream(stream_data, interface, together)
         _receiver_in_answer(result, receiver)
         if result.get("status") == "started":
             stream_db.start_again(
@@ -3545,6 +3547,7 @@ def restart_stream():
             row["error"] = "The run before has not ended yet. Press Apply again."
         refused.append({
             **row, "ended": (interface, stream_id) not in stream_tracker.active_keys()})
+    together.go_when_ready()
 
     _emit_event(
         "stream_restarted",
@@ -3559,8 +3562,8 @@ def restart_stream():
 
 
 
-def launch_single_stream(stream_data, interface, gate=None):
-    """``gate``: an Event. Nothing is sent before it is set."""
+def launch_single_stream(stream_data, interface, together=None):
+    """``together``: a StartTogether, for a stream that is started with others."""
     # v0.4.2 fix: top-level "name" key isn't always present — clients
     # sometimes store the name only inside protocol_selection (the
     # operator-reported case from svl-d-ai-srv04 where the stats table
@@ -3636,7 +3639,7 @@ def launch_single_stream(stream_data, interface, gate=None):
                     "stream_id": stream_id}
         return _launch_single_stream_body(
             stream_data, interface, stream_id, stream_name,
-            _launch_key, gate,
+            _launch_key, together,
         )
     finally:
         far = _far_receivers.pop(stream_id, None)
@@ -3960,15 +3963,18 @@ def _rows_of(interface, stream_id):
     return [row for row in rows if row]
 
 
-def _send_after(gate, stream_data, interface, stop_event):
+def _send_with_the_others(together, stream_data, interface, stop_event):
     """The thread of a stream that is started together with others"""
-    while not (gate.wait(0.1) or stop_event.is_set()):
+    while not (together.receivers_are_there.wait(0.1) or stop_event.is_set()):
         pass
-    generate_packets(stream_data, interface, stop_event)
+    try:
+        generate_packets(stream_data, interface, stop_event)
+    finally:        # also when it could not begin
+        together.is_ready((interface, stream_data.get("stream_id")))
 
 
 def _launch_single_stream_body(stream_data, interface, stream_id,
-                               stream_name, _launch_key, gate=None):
+                               stream_name, _launch_key, together=None):
     """v0.5.396 (audit streams M2): body split from
     launch_single_stream so the outer function can hold the
     reservation across the whole spawn + tracker-add cycle."""
@@ -4000,6 +4006,7 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
         "flow_tracking_enabled": flow_tracking,
         "frame_size": frame_size,  # Store frame_size for statistics
         "card": card_of_dpdk(interface),    # no other stream can use it
+        "together": together,
     })
     if stream_data.get("loss_not_measured"):
         stream_tracker.set_stream_field(
@@ -4010,9 +4017,11 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
         far.follow(stream_tracker, interface, stop_event)
     # After the row is there: the thread uses it, and a short stream has ended
     # at once. Track the Future so we can wait for thread completion.
-    future = (executor.submit(generate_packets, stream_data, interface, stop_event)
-              if gate is None else
-              executor.submit(_send_after, gate, stream_data, interface, stop_event))
+    if together is None:
+        future = executor.submit(generate_packets, stream_data, interface, stop_event)
+    else:
+        together.expect((interface, stream_id))
+        future = executor.submit(_send_with_the_others, together, stream_data, interface, stop_event)
     stream_tracker.set_stream_field(interface, stream_id, "future", future)
 
     try:
@@ -4032,21 +4041,18 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
             "error": str(e)
         }
 
-# A DPDK program that starts on an NVIDIA card takes the packets of up to 30 ms
-# from all others there: the card's rules change. Streams that are started with
-# one click lost some because of each other. So all of them get their receivers
-# first, and then they send together: {the "hold" of a client: its gate}.
+# Streams that a client starts on several servers: {its "hold": a StartTogether}
 _held_starts = {}
 HOLD_AT_MOST_S = 60.0       # when the client never says go
 
 
-def _hold(name, gate):
+def _hold(name, together):
     """Until /api/traffic/go"""
     def let_go():
         if _held_starts.pop(name, None):
             logging.warning("[START] nobody said go, the streams are sent now")
-        gate.set()
-    _held_starts[name] = gate
+        together.go()
+    _held_starts[name] = together
     timer = threading.Timer(HOLD_AT_MOST_S, let_go)
     timer.daemon = True
     timer.start()
@@ -4057,31 +4063,32 @@ def _hold(name, gate):
 def go_traffic():
     """For a client that starts streams on several servers at once: the
     receivers of the one are on the other. Each server was asked to start with
-    the same "hold", and has all of them ready now."""
+    the same "hold", and has its receivers and senders ready now."""
     body = request.get_json(silent=True)
-    gate = _held_starts.pop(str((body if isinstance(body, dict) else {}).get("hold")), None)
-    if gate is None:
+    together = _held_starts.pop(str((body if isinstance(body, dict) else {}).get("hold")), None)
+    if together is None:
         return jsonify({"error": "No streams wait here"}), 404
-    gate.set()
+    together.go()
     return jsonify({"message": "The streams are sent now."})
 
 
 @app.route("/api/traffic/start", methods=["POST"])
 @require_role("operator")
 def start_traffic():
-    gate = Event()
+    together = StartTogether()
     try:
-        return _start_traffic(gate)
+        return _start_traffic(together)
     finally:
         data = request.get_json(silent=True)
         name = data.get("hold") if isinstance(data, dict) else None
         if isinstance(name, str) and name:
-            _hold(name, gate)
-        else:
-            gate.set()
+            together.senders_are_there()
+            _hold(name, together)
+        else:       # an older client does not wait so long for the answer
+            together.go_when_ready()
 
 
-def _start_traffic(gate):
+def _start_traffic(together):
     data = request.get_json()
     if not data:
         return jsonify({"error": "Invalid JSON payload"}), 400
@@ -4270,7 +4277,7 @@ def _start_traffic(gate):
             _latency_scapy_gap = _ts_requested and actual_engine == "scapy"
 
             try:
-                result = launch_single_stream(stream_data, interface_name, gate)
+                result = launch_single_stream(stream_data, interface_name, together)
                 # Annotate the start response with the engine decision so
                 # the GUI can render a "DPDK requested but using Scapy"
                 # toast / column tooltip without polling extra endpoints.
