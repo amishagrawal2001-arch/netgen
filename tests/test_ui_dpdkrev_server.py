@@ -483,7 +483,8 @@ def test_a_rate_ends_when_nothing_comes_any_more(tmp_path, monkeypatch):
         """The server looks every 2 seconds."""
         now[0] += later
         with sqlite3.connect(db.db_path) as conn:
-            conn.execute("UPDATE streams SET last_update = datetime('now', '-2 seconds') || '+00:00'")
+            conn.execute("UPDATE streams SET last_update = "
+                         "strftime('%Y-%m-%d %H:%M:%f', 'now', '-2 seconds') || '+00:00'")
         db.update_stream_statistics("s1", tx, rx)
         row = db.get_stream_by_id("s1")
         return round(row["tx_rate"], -1), round(row["rx_rate"], -1)

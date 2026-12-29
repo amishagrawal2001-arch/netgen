@@ -9,12 +9,11 @@ from tests.client_window import run_client  # noqa: E402
 FAKE = """
 from utils import client_update as cu
 class How(cu.Installed):
-    newer, fails, slow, got = True, "", 0, []
-    def commit(self): return "commit abc of 1 Dec 2026"
+    newer, fails, slow, got, package = True, "", 0, [], "x"
     def look(self):
         if self.fails: raise cu.UpdateError(self.fails)
-        return cu.Newest("9.9", self.newer, "9.9\\nNewest release: 9.8", "2 new commits." if self.newer else "You have the newest version.",
-                         "https://example.org/v9.9", ["First", "Second"] if self.newer else [])
+        return cu.Newest("9.9", self.newer, "There is a newer version." if self.newer else "You have the newest version.",
+                         "1 Dec 2026", "https://example.org/v9.9", self.newer and self.package)
     def prepare(self, newest, progress=None, should_stop=None):
         for n in range(10):
             progress((n + 1) * 1024 ** 2, 10 * 1024 ** 2); time.sleep(self.slow)
@@ -29,7 +28,8 @@ def about():
     next(a for a in menu("Install").actions() if "About" in a.text()).trigger()
     d = w._about_window; wait(lambda: d._work is None); pump(.1); return d
 def cut(d):
-    return [l.text()[:30] for l in d.findChildren(QLabel) if l.isVisible() and l.height() < l.heightForWidth(l.width())]
+    return [l.text()[:30] for l in d.findChildren(QLabel) if l.isVisible() and l.height() < l.heightForWidth(l.width())] + [
+        b.text() for b in d.findChildren(QPushButton) if b.isVisible() and b.width() < b.sizeHint().width()]
 """
 
 
@@ -48,22 +48,25 @@ say(opened=w._install_window.isVisible())
 
 def test_about_says_what_there_is():
     out = run_client(FAKE + """
-d = about(); say(version=d.version.text(), place=d.place.text(), there=d.on_github.text(), said=d.said.text(),
-    can=d.update_button.isEnabled(), page=d.page.isVisible(), cut=cut(d))
-How.newer = False; d.again.click(); wait(lambda: d._work is None); say(same=[d.on_github.text(), d.said.text()], can_not=d.update_button.isEnabled())
+def words(d): return [l.text() for l in d.findChildren(QLabel) if l.isVisible()]
+d = about(); say(all=words(d), can=d.update_button.isEnabled(), page=d.page.isVisible(), cut=cut(d))
+How.package = None; d.again.click(); wait(lambda: d._work is None); say(by_hand=[d.update_button.isEnabled(), d.page.isVisible()])
+How.newer = False; d.again.click(); wait(lambda: d._work is None); pump(.1)
+say(same=words(d), can_not=d.update_button.isEnabled(), no_page=d.page.isVisible())
 How.fails = "Can't reach GitHub from this computer. " * 6; d.again.click(); wait(lambda: d._work is None); pump(.1)
-say(away=[d.on_github.text(), d.said.text()], nor=d.update_button.isEnabled(), page2=d.page.isVisible(), cut2=cut(d))
+say(away=[d.published.text(), d.said.text()], nor=d.update_button.isEnabled(), page2=d.page.isVisible(), cut2=cut(d))
 d.close(); How.fails = ""; say(once=about() is d, looks_again=d.said.text())
 """)
     from utils.client_update import running_version
-    assert out["version"].splitlines() == [running_version(), "commit abc of 1 Dec 2026"]
-    assert out["place"] == "Folder /opt/me" and out["there"] == "9.9\nNewest release: 9.8"
-    assert re.match(r"2 new commits. GitHub was asked at \d\d:\d\d.\n•", out["said"])
-    assert "•  First\n•  Second" in out["said"] and "servers are not changed" in out["said"]
+    # Nothing of folders, branches and commits.
+    versions = ["Netgen Client", "Version:", running_version(), "Newest version:", "9.9, published 1 Dec 2026"]
+    assert out["all"][:-1] == out["same"][:-1] == versions
+    assert re.match(r"There is a newer version. Checked at \d\d:\d\d.\n\nThe servers are not changed", out["all"][-1])
+    assert out["by_hand"] == [False, True] and not out["no_page"]
     assert out["can"] and out["page"] and out["cut"] == out["cut2"] == []
     assert not out["can_not"] and not out["nor"] and not out["page2"]
-    same = r"You have the newest version. GitHub was asked at \d\d:\d\d.$"
-    assert out["same"][0] == out["there"] and re.match(same, out["same"][1])
+    same = r"You have the newest version. Checked at \d\d:\d\d.$"
+    assert re.match(same, out["same"][-1])
     assert "Can't reach" in out["away"][0] and out["away"][1] == ""
     assert out["once"] and re.match(same, out["looks_again"])
 
@@ -84,7 +87,7 @@ from widgets.about_dialog import update_and_restart
 update_and_restart(cu.wanted); say(done=How.got, hidden=not w.isVisible(), no_more=cu.wanted is None)
 def bad(self, package): raise cu.UpdateError("The disk is full.")
 How.install = bad; How.got.clear(); BOXES.clear()
-update_and_restart(cu.Update(How("/x"), cu.Newest("9.9", True, ""), "package")); say(failed=How.got, box=BOXES[-1][2])
+update_and_restart(cu.Update(How("/x"), cu.Newest("9.9", True), "package")); say(failed=How.got, box=BOXES[-1][2])
 """)
     assert out["stays"] == [True, True, "Not updated: the client was not closed."]
     assert out["first"] == ["prepared", "forgot package"]

@@ -126,6 +126,16 @@ def megabytes(n: int) -> int:
     return max(1, round(n / (1024 * 1024))) if n > 0 else 0
 
 
+def release_tag(data) -> str:
+    """The tag in GitHub's JSON for one release: "v0.5.428"."""
+    if not isinstance(data, dict):
+        raise BadReleaseData("answer is not an object")
+    tag = data.get("tag_name")
+    if not isinstance(tag, str) or not _TAG_RX.fullmatch(tag):
+        raise BadReleaseData(f"unexpected tag {tag!r}")
+    return tag
+
+
 def parse_release(data, before="netgen-server-", after="-linux-x86_64.tar.gz",
                   missing=NoServerPackage) -> ServerRelease:
     """Turn GitHub's JSON for one release into a ServerRelease. The file is
@@ -135,11 +145,7 @@ def parse_release(data, before="netgen-server-", after="-linux-x86_64.tar.gz",
     releases: the server package is built separately), BadReleaseData when
     any field is not exactly what we expect.
     """
-    if not isinstance(data, dict):
-        raise BadReleaseData("answer is not an object")
-    tag = data.get("tag_name")
-    if not isinstance(tag, str) or not _TAG_RX.fullmatch(tag):
-        raise BadReleaseData(f"unexpected tag {tag!r}")
+    tag = release_tag(data)
     assets = data.get("assets")
     if not isinstance(assets, list) or not all(isinstance(a, dict) for a in assets):
         raise BadReleaseData("unexpected asset list")
