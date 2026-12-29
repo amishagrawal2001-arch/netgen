@@ -11,9 +11,14 @@
 #include <arpa/inet.h>
 #include <endian.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <time.h>
 
 #include <rte_eal.h>
@@ -121,7 +126,7 @@ static void usage(const char *p){
     fprintf(stderr,
       "Usage: %s EAL... -- --src-mac XX:.. --dst-mac YY:.. --src-ip A.B.C.D --dst-ip E.F.G.H \n"
       "                 [--src-port P] [--dst-port P] [--vlan VID] --size BYTES --pps N --duration SEC \n"
-      "                 --stream-id STR [--burst N] [--no-udp-csum] [--tx-cores N]\n", p);
+      "                 --stream-id STR [--burst N] [--no-udp-csum] [--tx-cores N] [--wait]\n", p);
 }
 
 static int invalid(const char *option, const char *value){
@@ -142,29 +147,115 @@ static inline uint16_t csum_udp4(const struct rte_ipv4_hdr *ip, const struct rte
     return sum == 0xffff ? 0xffff : (uint16_t)~sum;
 }
 
-/* The MTU that Linux has for a card which it shares with DPDK (mlx5), else 0. */
-static int linux_mtu(unsigned int if_index){
+/* ---- The MTU of the port. The same text stands in tx_worker.c and rx_worker.c ----
+ *
+ * mlx5 shares its card with Linux and gives it the MTU that we configure. But the
+ * other streams on the port need theirs: with a smaller one, even for the second
+ * that a start takes, the card throws away their long frames. So the driver only
+ * gets it raised, and the last program that needs it so puts the old one back. */
+#ifndef LINUX_IOCTL         /* the tests have their own */
+#define LINUX_IOCTL(fd, request, arg) ((int)syscall(SYS_ioctl, fd, request, arg))
+#define DRIVER_IOCTL ioctl
+#endif
+#ifndef MTU_NOTE
+#define MTU_NOTE "/run/netgen-mtu-"
+#endif
+static int g_mtu_may_fall;
+static int g_told_mtu;      /* what the driver believes to have set, 0 = it has */
+static int g_mtu_note = -1; /* the open file: the old MTU, then those that we set */
+
+static int mtu_of(const char *name, int new_mtu)        /* 0: only tell it */
+{
     struct ifreq req;
     memset(&req, 0, sizeof(req));
-    if (if_index == 0 || !if_indextoname(if_index, req.ifr_name)) return 0;
+    snprintf(req.ifr_name, sizeof(req.ifr_name), "%s", name);
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return 0;
-    int mtu = ioctl(s, SIOCGIFMTU, &req) == 0 ? req.ifr_mtu : 0;
+    req.ifr_mtu = new_mtu;
+    int mtu = LINUX_IOCTL(s, new_mtu ? SIOCSIFMTU : SIOCGIFMTU, &req) == 0 ? req.ifr_mtu : 0;
     close(s);
     return mtu;
 }
+
+/* The MTU that Linux has for a card which it shares with DPDK (mlx5), else 0. */
+static int linux_mtu(unsigned int if_index)
+{
+    char name[IF_NAMESIZE];
+    return if_index && if_indextoname(if_index, name) ? mtu_of(name, 0) : 0;
+}
+
+/* The driver calls this one and not that of the C library. */
+int DRIVER_IOCTL(int fd, unsigned long request, ...)
+{
+    va_list rest;
+    va_start(rest, request);
+    void *arg = va_arg(rest, void *);
+    va_end(rest);
+    struct ifreq *req = arg;
+    if (request == SIOCSIFMTU && req) {
+        g_told_mtu = !g_mtu_may_fall && req->ifr_mtu < mtu_of(req->ifr_name, 0) ? req->ifr_mtu : 0;
+        if (g_told_mtu) return 0;
+    } else if (request == SIOCGIFMTU && req && g_told_mtu) {
+        req->ifr_mtu = g_told_mtu;
+        return 0;
+    }
+    return LINUX_IOCTL(fd, request, arg);
+}
+
+static int noted_mtu(int wanted)        /* is it there? 0: the old one */
+{
+    char text[4096];
+    ssize_t n = pread(g_mtu_note, text, sizeof(text) - 1, 0);
+    text[n > 0 ? n : 0] = 0;
+    if (!wanted) return atoi(text);
+    for (char *line = strchr(text, '\n'); line; line = strchr(line + 1, '\n'))
+        if (atoi(line + 1) == wanted) return 1;
+    return 0;
+}
+
+static void note_mtu(int mtu)
+{
+    if (g_mtu_note >= 0 && !(noted_mtu(0) && noted_mtu(mtu)) && dprintf(g_mtu_note, "%d\n", mtu) < 0)
+        fprintf(stderr, "could not note MTU %d\n", mtu);
+}
+
+/* Before a start for long frames. Whoever needs them holds a lock on the file. */
+static void share_mtu(unsigned int if_index)
+{
+    char name[IF_NAMESIZE], path[sizeof(MTU_NOTE) + IF_NAMESIZE];
+    if (!if_index || !if_indextoname(if_index, name)) return;
+    snprintf(path, sizeof(path), MTU_NOTE "%s", name);
+    g_mtu_note = open(path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (g_mtu_note < 0) return;
+    if (flock(g_mtu_note, LOCK_EX | LOCK_NB) == 0 && ftruncate(g_mtu_note, 0) == 0)
+        note_mtu(linux_mtu(if_index));          /* nobody else is here */
+    flock(g_mtu_note, LOCK_SH);
+}
+
+/* After a start with `port_mtu`, when Linux had `before`. Not when others still
+ * need it, and not when somebody else has changed it since. */
+static void put_mtu_back(uint16_t port_id, unsigned int if_index, int port_mtu, int before)
+{
+    int now = linux_mtu(if_index), ours = now == port_mtu;
+    if (g_mtu_note >= 0) {
+        ours = flock(g_mtu_note, LOCK_EX | LOCK_NB) == 0 && noted_mtu(now);
+        before = noted_mtu(0);
+    }
+    if (ours && before > 0 && before < now) {
+        g_mtu_may_fall = 1;
+        if (rte_eth_dev_set_mtu(port_id, (uint16_t)before) != 0)
+            fprintf(stderr, "could not put back MTU %d\n", before);
+        g_mtu_may_fall = 0;
+    }
+    if (g_mtu_note >= 0) close(g_mtu_note);
+    g_mtu_note = -1;
+}
+/* ---- until here ---- */
 
 /* The card sends no frame that is longer than its MTU: with mlx5 that of Linux. */
 static int mtu_too_small(unsigned int if_index, uint32_t mtu){
     int now = linux_mtu(if_index);
     return mtu > (uint32_t)(now > 0 ? now : RTE_ETHER_MTU);
-}
-
-/* After a start with `port_mtu`. Not when somebody else has changed it since. */
-static void put_mtu_back(uint16_t port_id, unsigned int if_index, uint32_t port_mtu, int mtu_before){
-    if (mtu_before > 0 && mtu_before != (int)port_mtu && linux_mtu(if_index) == (int)port_mtu
-        && rte_eth_dev_set_mtu(port_id, (uint16_t)mtu_before) != 0)
-        fprintf(stderr, "[tx_worker] could not put back MTU %d\n", mtu_before);
 }
 
 /* 0 also when the driver can't tell. */
@@ -453,6 +544,20 @@ static int tx_loop(void *arg){
     return 0;
 }
 
+/* The start of this program costs others on the card some packets. So those that
+ * are started together are all here before one sends. */
+static void wait_for_the_others(const char *stream_id){
+    struct pollfd in = { .fd = STDIN_FILENO, .events = POLLIN };
+    printf("READY stream=%s\n", stream_id);
+    fflush(stdout);
+    while (keep_running){
+        char word;
+        if (poll(&in, 1, 100) <= 0) continue;       /* a signal, or nothing yet */
+        if (read(STDIN_FILENO, &word, 1) == 1) return;
+        keep_running = 0;                           /* the server has ended */
+    }
+}
+
 int main(int argc, char **argv){
     int eal_argc = rte_eal_init(argc, argv);
     if (eal_argc < 0){ rte_exit(EXIT_FAILURE, "EAL init failed\n"); }
@@ -477,6 +582,9 @@ int main(int argc, char **argv){
     /* One-way latency timestamping. RX side decodes via NLAT magic. */
     int enable_timestamps = 0;
 
+    /* Send at a line on the standard input */
+    int wait = 0;
+
     static struct option long_opts[] = {
         {"src-mac",   required_argument, 0, 1},
         {"dst-mac",   required_argument, 0, 2},
@@ -499,6 +607,7 @@ int main(int argc, char **argv){
         {"dst-port-count", required_argument, 0, 18},
         /* Latency timestamping */
         {"enable-timestamps", no_argument,    0, 19},
+        {"wait", no_argument, 0, 20},
         {0,0,0,0}
     };
     int opt, idx;
@@ -531,6 +640,7 @@ int main(int argc, char **argv){
             case 17: src_port_count = (uint32_t)number("src-port-count", optarg, 0, UINT32_MAX); break;
             case 18: dst_port_count = (uint32_t)number("dst-port-count", optarg, 0, UINT32_MAX); break;
             case 19: enable_timestamps = 1; break;
+            case 20: wait = 1; break;
             default: usage(argv[0]); return 1;
         }
     }
@@ -595,6 +705,7 @@ int main(int argc, char **argv){
      * so 1518 bytes, a usual size, change nothing for Linux. */
     const uint32_t l2_room = dev_info.if_index ? sizeof(struct rte_ether_hdr)+sizeof(struct rte_vlan_hdr) : l2_len;
     const uint32_t mtu = frame_size - l2_room;
+    if (mtu > RTE_ETHER_MTU) share_mtu(dev_info.if_index);
     int mtu_before = linux_mtu(dev_info.if_index);
     uint32_t port_mtu = RTE_MAX(mtu, (uint32_t)(mtu_before > 0 ? mtu_before : RTE_ETHER_MTU));
     if (dev_info.max_mtu > 0 && port_mtu > dev_info.max_mtu){
@@ -604,6 +715,7 @@ int main(int argc, char **argv){
         port_mtu = dev_info.max_mtu;
     }
     port_conf.rxmode.mtu = port_mtu;
+    note_mtu((int)port_mtu);
 
     /* Mempool sized for all queues (per-lcore caches reduce contention). A
      * packet has to fit into one buffer; cards count in steps of 1 KB. */
@@ -641,7 +753,7 @@ int main(int argc, char **argv){
     if (rc < 0){
         int refused = !strcmp(step, "set_mtu")
                       || (mtu_before > 0 && mtu_too_small(dev_info.if_index, mtu));
-        put_mtu_back(port_id, dev_info.if_index, port_mtu, mtu_before);
+        put_mtu_back(port_id, dev_info.if_index, (int)port_mtu, mtu_before);
         if (refused) rte_exit(EXIT_FAILURE, "cannot send frames of %u bytes: the card refuses them (%s: %d)\n",
                               frame_size, step, rc);
         rte_exit(EXIT_FAILURE, "%s: %d\n", step, rc);
@@ -746,6 +858,8 @@ int main(int argc, char **argv){
         link_down = link_is_down(port_id);
     }
 
+    if (wait) wait_for_the_others(stream_id);
+
     /* Launch workers on worker lcores (skips main lcore) */
     uint32_t launched = 0;
     unsigned lcore_id;
@@ -788,12 +902,15 @@ int main(int argc, char **argv){
 
         uint64_t now = rte_get_timer_cycles();
         if ((now - last_print) >= tsc_hz){
+            /* The card may answer this only after a second, while another program
+             * starts on it. The count and its line have to be from the same moment. */
+            link_down = link_is_down(port_id);
+            now = rte_get_timer_cycles();
             uint64_t s = 0, d = 0;
             for (uint32_t i=0; i<launched; i++){
                 s += ctxs[i].sent;
                 d += ctxs[i].dropped;
             }
-            link_down = link_is_down(port_id);
             double seconds = (double)(now - start_tsc) / (double)tsc_hz;
             if (duration_sec && seconds > (double)duration_sec) seconds = (double)duration_sec;
             print_stat(stream_id, s, d, frame_size, pps, ctxs[0].burst, launched, tx_off, link_down,
@@ -822,7 +939,7 @@ int main(int argc, char **argv){
 
     rte_delay_us_block(100000);     /* the card still has the last packets */
     rte_eth_dev_stop(port_id);
-    put_mtu_back(port_id, dev_info.if_index, port_mtu, mtu_before);
+    put_mtu_back(port_id, dev_info.if_index, (int)port_mtu, mtu_before);
     rte_eth_dev_close(port_id);
     rte_eal_cleanup();
     return launched > 0 ? 0 : 1;

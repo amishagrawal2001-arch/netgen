@@ -497,9 +497,8 @@ echo "Script placeholder"
     
     def _try_llm_response(self, message: str, context: Optional[Dict] = None) -> Optional[str]:
         """Try to get response from local LLM (Ollama)"""
+        import requests
         try:
-            import os
-            import requests
             
             # Try to use Ollama directly
             base_url = os.environ.get("OLLAMA_URL", "http://localhost:11434")

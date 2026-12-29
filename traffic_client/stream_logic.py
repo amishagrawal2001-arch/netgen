@@ -123,6 +123,47 @@ def _pcap_of(stream: dict) -> dict:
             or stream.get("protocol_selection", {}).get("pcap_stream") or {})
 
 
+class _Together:
+    """Streams that are started with one click, on one server or on several.
+
+    What starts on a card takes some packets from the streams that it counts
+    already. A server has all its receivers and senders ready before one sends,
+    and when it is asked more than once or there are others, it waits until
+    all of them are ready. An older server knows nothing of that and sends at
+    once."""
+
+    def __init__(self, client, several):
+        self._client, self._several = client, several
+        self._asked, self._ids = [], set()
+
+    def start(self, server_url, payload):
+        return self._post(server_url, "start", payload, (10, 15),
+                          [one for some in payload["streams"].values() for one in some])
+
+    def restart(self, server_url, payload):     # it ends them first
+        return self._post(server_url, "restart", payload, (8, 25), payload["streams"])
+
+    def _post(self, server_url, action, payload, timeout, streams):
+        self._ids.update(one.get("stream_id") for one in streams)
+        if self._several:
+            payload["hold"] = uuid.uuid4().hex
+            self._asked.append((server_url, payload["hold"]))
+        # Its receiver takes a stream two seconds, and ten at most.
+        return self._client._post_traffic_async(
+            server_url, action, payload, timeout=(timeout[0], timeout[1] + 10 * len(streams)))
+
+    def go(self):
+        for server_url, hold in self._asked:
+            try:
+                self._client._post_async(f"{server_url}/api/traffic/go", {"hold": hold}, 5)
+            except Exception as e:      # it sends without it, a little later
+                logger.warning(f"[START] {server_url} was not told to send: {e}")
+        if self._asked:                 # their time begins now
+            for stream_id, timer in getattr(self._client, "_stop_timers", {}).items():
+                if stream_id in self._ids:
+                    timer.start()
+
+
 class _TrafficPostWorker(QThread):
     """One-shot QThread that runs requests.post off the UI thread.
 
@@ -991,6 +1032,7 @@ class TrafficGenClientStreamLogic:
                             except Exception:
                                 pass
 
+        together = _Together(self, len(server_payload_map.keys() - cancelled_servers) > 1)
         for server_url, per_port in server_payload_map.items():
             if server_url in cancelled_servers:
                 continue
@@ -1002,7 +1044,7 @@ class TrafficGenClientStreamLogic:
                 for port_label, stream_list in payload.get("streams", {}).items():
                     stream_names = [s.get("name") or s.get("protocol_selection", {}).get("name", "Unknown") for s in stream_list]
                     logger.debug(f"[START] Sending {len(stream_list)} stream(s) for port '{port_label}': {stream_names}")
-                resp = self._post_traffic_async(server_url, "start", payload, timeout=10)
+                resp = together.start(server_url, payload)
                 per_port, refused = self._take_out_refused(resp, per_port)
                 errors_for_user += refused
                 if refused and not per_port:
@@ -1149,6 +1191,8 @@ class TrafficGenClientStreamLogic:
                         self.update_stream_status(r, "red", stream_id=_sid_h7)
                         if _sid_h7:
                             in_flight.discard(_sid_h7)
+
+        together.go()
 
         # Surface HTTP / connection errors to the user in a single dialog so
         # they don't have to read logs to find out the start failed.
@@ -2093,6 +2137,7 @@ class TrafficGenClientStreamLogic:
             except Exception:
                 pass
             notes = StartNotes(self)
+            together = _Together(self, len(server_payload_map) > 1)
             # --- Send to servers & update UI ---
             for server_url, per_port in server_payload_map.items():
                 try:
@@ -2109,7 +2154,7 @@ class TrafficGenClientStreamLogic:
                         f"payload_ports={list(payload.get('streams', {}).keys())} "
                         f"payload_streams={sum(len(v) for v in payload.get('streams', {}).values())}"
                     )
-                    resp = self._post_traffic_async(server_url, "start", payload, timeout=10)
+                    resp = together.start(server_url, payload)
                     logger.debug(
                         f"[STATE-START-ALL] recv server={server_url} "
                         f"http={getattr(resp, 'status_code', '?')} "
@@ -2268,6 +2313,8 @@ class TrafficGenClientStreamLogic:
                             if _sid_h6:
                                 in_flight.discard(_sid_h6)
 
+            together.go()
+
             # Refresh, then sync the single toggle icon (session save removed - only save on explicit user action)
             self.update_stream_table()
             if hasattr(self, "update_all_streams_toggle_ui"):
@@ -2341,6 +2388,7 @@ class TrafficGenClientStreamLogic:
         # "running" locally while their tx_workers may have died.
         self._apply_errors: list[str] = []
         self._apply_notes = StartNotes(self)    # as after Start: which engines the servers took
+        together = _Together(self, several=True)    # one request for each port
         row_count = self.stream_table.rowCount()
 
         # 🔄 Sync inline-edited values from the table into self.streams
@@ -2707,16 +2755,10 @@ class TrafficGenClientStreamLogic:
                                 s["interface"] = interface_name
                         
                         receivers = {}
-                        resp = self._post_traffic_async(
-                            server_addr, "restart",
-                            {"port": port_label,
-                             "streams": [self._for_server(s, port_label, receivers)
-                                         for s in running_streams]},
-                            # To connect, and for the answer: the server first
-                            # ends them all, which may take as long as Stop,
-                            # and then starts one after another.
-                            timeout=(8, 15 + len(running_streams))
-                        )
+                        resp = together.restart(server_addr, {
+                            "port": port_label,
+                            "streams": [self._for_server(s, port_label, receivers)
+                                        for s in running_streams]})
                         running_streams, refused = _split_refused(resp, running_streams)
                         ended = _ended_in(resp)
                         for why, some in refused.items():
@@ -2814,6 +2856,8 @@ class TrafficGenClientStreamLogic:
                 # They will be used when the stream is started later
                 if stopped_streams:
                     logger.info(f"Applied changes to {len(stopped_streams)} stopped stream(s) on {port_label} (will take effect when started)")
+
+        together.go()
 
         # Those that a server did not get stay "unapplied edits".
         self._give_back_edits(not_sent & edited)

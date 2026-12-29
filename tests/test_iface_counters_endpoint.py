@@ -135,3 +135,50 @@ def test_counters_endpoint_handles_reader_exception(client):
     assert r.status_code == 500
     body = r.get_json()
     assert "error" in body
+
+
+def test_the_card_counts_what_dpdk_sends(client, monkeypatch):
+    """Linux has only its own packets of an NVIDIA card: the console said
+    0 packets/s while DPDK sent 291 Gbit/s."""
+    c, srv = client
+    monkeypatch.setattr(srv, "_PHY_CTRS_CACHE", {"ens5f0np0": (7.5, {})})
+    of_card = {"rx_packets_phy": 90, "tx_packets_phy": 5_000_000, "rx_bytes_phy": 9000,
+               "tx_bytes_phy": 7_000_000_000}
+    monkeypatch.setattr(srv, "_mellanox_phy_counters", lambda _iface: of_card)
+
+    def counts(**snap):
+        snap = dict({"source": "kernel", "ts_ns": 1, "rx_packets": 100, "tx_packets": 20,
+                     "rx_bytes": 8000, "tx_bytes": None}, **snap)
+        with mock.patch("utils.nic_counters.read_counters", return_value=snap):
+            return c.get("/api/admin/iface/ens5f0np0/counters").get_json()
+    now = counts()
+    assert [now[n] for n in ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes")] == [
+        100, 5_000_000, 9000, 7_000_000_000]
+    assert now["ts_ns"] == 7_500_000_000 and now["refresh_seconds"] == 0
+    assert counts(source="mellanox-sysfs")["tx_packets"] == 20
+    of_card["refresh_seconds"] = 5
+    assert counts()["refresh_seconds"] == 5
+    monkeypatch.setattr(srv, "_mellanox_phy_counters", lambda _iface: None)
+    assert counts()["tx_packets"] == 20
+
+
+@pytest.mark.parametrize("every, sent, shown", [
+    # A look every 2 seconds
+    (0, [0, 2000, 4000, 4000], ["…", "1,000", "1,000", "0"]),
+    # New counts every 5 seconds only: no 0 in between, and no 2.5 times too much
+    (5, [0, 0, 0, 5000, 5000, 10000, 10000, 10000, 15000], ["…"] * 3 + ["1,000"] * 6),
+    (5, [0, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000], ["…"] + ["1,000"] * 6 + ["0"] * 2),
+])
+def test_the_console_shows_the_rate(every, sent, shown):
+    from tests._admin_page import card, run_page
+    look = [{"json": {"ts_ns": int(2e9 * n), "tx_packets": count, "rx_packets": 0, "tx_bytes": None,
+                      "refresh_seconds": every}} for n, count in enumerate(sent)]
+    said = run_page("""
+        await t.click('button[data-act="details"]');
+        const said = [];
+        for (let n = 0; n < %d; n++) { said.push(t.text('.c-txpps')); await t.advance(2000); }
+        return said;
+    """ % len(sent), cards=[card()], extra={
+        "GET /api/admin/iface/ens2f0/details": {"json": {"sections": {}}},
+        "GET /api/admin/iface/ens2f0/counters": look})
+    assert [one.replace(" packets/s", "") for one in said] == shown

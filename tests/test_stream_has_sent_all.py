@@ -27,12 +27,12 @@ def told(tmp_path, monkeypatch):
     srv.stream_tracker.add_stream({"stream_id": "s1", "stream_name": "web", "interface": "eth0",
                                    "rx_interface": "eth1", "flow_tracking_enabled": True})
 
-    def told(saved, tx, rate, **fields):
+    def told(saved, tx, rate, asked="", **fields):
         srv.stream_db.update_stream_statistics("s1", saved, 0, tx_rate=rate, rx_rate=0.0)
         row = srv.stream_tracker.find_stream_by_id("eth0", "s1")
         row.update(tx_count=tx, **fields)
         with srv.app.test_client() as client:
-            return client.get("/api/streams/stats").get_json()["active_streams"][0]
+            return client.get("/api/streams/stats" + asked).get_json()["active_streams"][0]
     return told
 
 
@@ -98,3 +98,30 @@ def test_the_count_of_the_receiver_is_older_than_that_of_the_sender():
     assert StreamLoss("1").read(row, 11000, 11000)[:2] == (0, True), "all have come"
     lost = StreamLoss("1").read(dict(row, at_once=[9500, 7600, 10]), 11000, 8000)
     assert lost[:2] == (20.0, True)
+
+
+def test_the_vlan_is_named_when_nothing_arrives(told):
+    """A switch that does not carry the VLAN takes all its packets, and that
+    was not among the causes."""
+    def causes(vlan):
+        srv.stream_db.register_stream(
+            "s1", "web", "eth0", rx_interface="eth1", flow_tracking_enabled=True,
+            stream_config={"protocol_selection": {"VLAN": vlan},
+                           "protocol_data": {"vlan": {"vlan_id": "3910"}}})
+        return told(5000, 5000, 1000.0)["wire_delivery_warning"]["summary"].split("causes: ")[1]
+    assert "VLAN" not in causes("Untagged") and causes("Untagged").startswith("(1) switch storm-control")
+    tagged = causes("Tagged")
+    assert tagged.startswith("(1) the switch ports do not carry VLAN 3910") and "(4) destination MAC" in tagged
+
+
+def test_the_console_sees_a_stream_that_another_server_counts(told, monkeypatch):
+    """It asks for what runs. That answer failed, and what came instead did not
+    say "Running": no traffic, said the console, before it stopped five streams."""
+    far = SimpleNamespace(engine="dpdk", came_when=[(9.5, 9500)], clock=SimpleNamespace(unsure=0),
+                          trouble=None, last={}, name="B")
+    monkeypatch.setattr(srv, "_far_of", lambda _row: far)
+    counts = {"sent_when": [(n, n * 1000) for n in range(5, 11)], "asked": "?status=Running"}
+    runs = told(8000, 10000, 1000.0, **counts)
+    assert runs["status"] == "Running" and runs["at_once"] and runs["frame_size"]
+    monkeypatch.setattr(srv.stream_db, "get_all_streams", lambda **_: 1 / 0)
+    assert told(8000, 10000, 1000.0, **counts)["status"] == "Running", "when the database can't be read"

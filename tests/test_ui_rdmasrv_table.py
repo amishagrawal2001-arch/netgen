@@ -32,5 +32,8 @@ def test_an_rdma_test_shows_its_result_and_why_it_failed():
     assert rows["runs"]["TX Rate"][0] == "—" and rows["runs"]["Engine"][0] == "RDMA Send"
     assert rows["bw"]["TX Bit Rate"] == ["95.40 Gbps", "Average of the RDMA test"]
     assert rows["bw"][latency][0] == "off"
+    # Nor was nothing received.
+    assert [rows["bw"][name][0] for name in ("RX Count", "RX Rate", "RX Bit Rate")] == ["—"] * 3
+    assert "one result for both ends" in rows["bw"]["RX Count"][1]
     assert rows["lat"][latency] == ["2.79", "Average of the RDMA test"]
     assert "Couldn't connect" in rows["bad"]["Status"][1] and "⚠" in rows["bad"]["Engine"][0]

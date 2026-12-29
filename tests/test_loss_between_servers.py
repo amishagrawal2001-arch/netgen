@@ -151,6 +151,7 @@ def lost_of(sent):
 def test_the_loss_is_that_of_the_way_between_them(there, wire):
     status, entry, _ = start(there)
     assert status == 200 and entry["status"] == "started" and "loss_not_measured" not in entry
+    assert until(lambda: wire.sent_with)        # it is sent after the answer
     assert wire.sent_with[0]["flow_tracking_enabled"], "else its packets carry no number"
     (port, selector), = wire.selectors
     assert port == "eth1" and selector["dst_ip"] == "192.0.2.2" and selector["dport"] == 2000
@@ -210,6 +211,7 @@ def test_it_is_sent_when_nobody_counts_and_says_why(there, wire, change, why):
     assert until(lambda: row()["tx_count"] > 20)
     now = row()
     assert not now["flow_tracking_enabled"] and why in now["loss_not_measured"]
+    assert until(lambda: wire.sent_with)
     assert not wire.sent_with[0]["flow_tracking_enabled"] and not srv.far_receivers.ids()
     stop()
     assert why in row()["loss_not_measured"], "also when it has ended"
@@ -419,6 +421,9 @@ def test_the_two_counts_of_dpdk_are_those_of_one_moment(there, wire, monkeypatch
     sent, came, unsure = said["at_once"]
     assert sent - came == pytest.approx(sent / 10, abs=unsure + 1) and unsure < sent / 20
     assert said["rx_rate"] == 900
+    # What the console asks. That answer failed and came back without a status.
+    runs = call("get", "/api/streams/stats?status=Running")[1]["active_streams"]
+    assert [(one["status"], bool(one["at_once"])) for one in runs] == [("Running", True)]
     stop()
     assert not row().get("at_once")
 

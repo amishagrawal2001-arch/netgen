@@ -649,6 +649,15 @@ def run_stream(
     if wants_timestamps(stream_data):
         cmd += ["--enable-timestamps"]
 
+    # Started with others: it waits on its card until all of them are there.
+    together = (tracker.find_stream_by_id(interface, stream_id) or {}).get("together")
+    waits = together is not None and _can_wait(bin_path)
+    if waits:
+        cmd += ["--wait"]
+    elif together is not None:
+        together.is_ready((interface, stream_id))
+        together.wait(stop_event)
+
     # Environment (allow caller to inject EAL/PMD paths etc.)
     child_env = os.environ.copy()
     if env:
@@ -723,6 +732,7 @@ def run_stream(
     try:
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.PIPE if waits else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=child_env,
@@ -756,6 +766,13 @@ def run_stream(
     # was stuck waiting on a never-coming-up vfio-pci device, the
     # operator could not stop the stream without restarting the
     # server. See CHANGELOG for the full audit context.
+    def _send():
+        try:
+            proc.stdin.write(b"\n")
+            proc.stdin.close()
+        except (OSError, ValueError):       # it was stopped meanwhile
+            pass
+
     def _process_one_line(raw_line):
         """Inner dispatch — extracted so both the poll-based main
         loop AND the drain-on-exit path can use the same routing
@@ -765,6 +782,9 @@ def run_stream(
         if not line:
             return
         seen_output = True
+        if waits and line.startswith("READY "):
+            together.is_ready((interface, stream_id), _send)
+            return
         if line.startswith("EAL:"):
             if _is_eal_error(line):
                 error_lines.append(line)
@@ -953,6 +973,9 @@ def run_stream(
 
         try:
             _read_until_it_has_ended(1.0)       # when it ended by itself
+            # Its output is closed a moment before it has ended. A killed one
+            # counted as finished, and its run directory stayed.
+            proc.wait(timeout=1.0)
         except Exception as e:
             LOG.debug("[dpdk] last output of stream_id=%s: %s", stream_id, e)
 
@@ -1042,6 +1065,15 @@ def _safe_get_tx(tracker, interface: str, stream_id: str) -> int:
 
 _FIELD_NAMES = {"src_mac": "source MAC address", "dst_mac": "destination MAC address",
                 "src_ip": "source IPv4 address", "dst_ip": "destination IPv4 address"}
+
+
+def _can_wait(program: str) -> bool:
+    """tx_worker has --wait. One from before an upgrade does not."""
+    try:
+        with open(program, "rb") as f:
+            return b"READY stream=" in f.read()
+    except OSError:
+        return False
 
 
 def _tell(tracker, interface: str, stream_id: str, text: Optional[str]) -> None:

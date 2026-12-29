@@ -36,7 +36,7 @@ def test_stop_says_the_last_counts(db):     # noqa: F811
 
 @pytest.mark.parametrize("starts", [True, False])
 def test_restart_says_the_last_counts_of_the_run_before(db, monkeypatch, starts):   # noqa: F811
-    def launch(data, interface):
+    def launch(data, interface, _together):
         if not starts:
             return {"interface": interface, "stream_id": data["stream_id"], "error": "x"}
         new_run(db, data["stream_id"])

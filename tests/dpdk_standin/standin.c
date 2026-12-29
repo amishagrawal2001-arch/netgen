@@ -13,6 +13,7 @@
  *  CARD_OLD_MLX5=1     as before 24.07: rte_eth_dev_configure() leaves that alone
  *  CARD_MTU_LOST=s     after so many seconds another program sets it back
  *  CARD_KEEPS_MTU=1    a change of the MTU fails
+ *  CARD_MTU_FILE=f     holds the MTU of Linux, for several programs on one port
  *  CARD_NEEDS_RXQ=1    it does not start without a receive queue
  *  CARD_MEMORY_MB=n    huge pages for packet buffers
  *  CARD_NO_SHARING=1   it can't put several packets into one buffer
@@ -23,6 +24,7 @@
  *  CARD_FREES=n        it gives back send descriptors in groups of n
  *  CARD_LINK_AFTER=s   the link comes up so many seconds after the start, what
  *                      arrives before that is lost
+ *  CARD_LINK_SLOW=s    the third question for the link takes so many seconds
  *  CARD_FULL_AFTER=s   after so many seconds it takes no more frames to send
  *  CARD_TX=file        gets the sent frames with their times (pcap)
  *  CARD_RX=file        frames that arrive (pcap), CARD_RX_PPS=n of them a second
@@ -330,10 +332,16 @@ static int linux_mtu(int new_mtu)
         lost_after = 0; now = 1500;
         LOG("mtu lost");
     }
+    const char *shared = getenv("CARD_MTU_FILE");
+    FILE *f = shared ? fopen(shared, new_mtu ? "w" : "r") : NULL;
+    if (f && !new_mtu && fscanf(f, "%d", &now) != 1) now = 0;
+    if (f && new_mtu) fprintf(f, "%d", new_mtu);
+    if (f) fclose(f);
     if (new_mtu) now = new_mtu;
     if (vlan_mtu > now) vlan_mtu = now;
     return now;
 }
+static int by_driver;
 char *if_indextoname(unsigned int index, char *name) { return index == 7 ? strcpy(name, "ens1") : NULL; }
 int ioctl(int fd, unsigned long request, ...)
 {
@@ -343,12 +351,34 @@ int ioctl(int fd, unsigned long request, ...)
     va_end(a);
     int is_vlan = !strcmp(r->ifr_name, "vlan7"), sets = request == SIOCSIFMTU;
     if (fd < 0 || (request != SIOCGIFMTU && !sets) || (!is_vlan && strcmp(r->ifr_name, "ens1"))) wrong("ioctl");
-    if (sets) LOG("linux sets mtu %d of %s", r->ifr_mtu, r->ifr_name);
+    if (sets && by_driver) LOG("driver sets mtu %d", r->ifr_mtu);
+    else if (sets) LOG("linux sets mtu %d of %s", r->ifr_mtu, r->ifr_name);
     if (!is_vlan) r->ifr_mtu = linux_mtu(sets ? r->ifr_mtu : 0);
     else if (sets && r->ifr_mtu > linux_mtu(0)) return -1;
     else if (sets) vlan_mtu = r->ifr_mtu;
     else r->ifr_mtu = (linux_mtu(0), vlan_mtu);
     return 0;
+}
+
+/* The driver of the card. Its calls come to the function of the program. */
+int driver_ioctl(int fd, unsigned long request, ...);
+static int driver_sets_mtu(int new_mtu)
+{
+    struct ifreq r;
+    memset(&r, 0, sizeof r);
+    strcpy(r.ifr_name, "ens1");
+    by_driver = 1;
+    int rc = driver_ioctl(0, SIOCGIFMTU, &r);
+    if (rc == 0 && r.ifr_mtu != new_mtu) {
+        if (setting("CARD_KEEPS_MTU", 0) || new_mtu > 9978) rc = -EINVAL;
+        r.ifr_mtu = new_mtu;
+        if (rc == 0) rc = driver_ioctl(0, SIOCSIFMTU, &r);
+        r.ifr_mtu = 0;
+        if (rc == 0) rc = driver_ioctl(0, SIOCGIFMTU, &r);
+        if (rc == 0 && r.ifr_mtu != new_mtu) rc = -EAGAIN;      /* it looks */
+    }
+    by_driver = 0;
+    return rc;
 }
 
 uint16_t rte_eth_dev_count_avail(void) { return 1; }
@@ -386,10 +416,7 @@ int rte_eth_dev_configure(uint16_t port_id, uint16_t rxq, uint16_t txq, const st
     memset(rx_descs, 0, sizeof rx_descs); memset(tx_descs, 0, sizeof tx_descs);
     nb_rxq = rxq; nb_txq = txq; tx_offloads = c->txmode.offloads;
     mtu = c->rxmode.mtu ? c->rxmode.mtu : RTE_ETHER_MTU;
-    if (card()->linux_too && !setting("CARD_OLD_MLX5", 0) && (int)mtu != linux_mtu(0)) {
-        if (setting("CARD_KEEPS_MTU", 0) || mtu > 9978) return -EINVAL;
-        linux_mtu((int)mtu);
-    }
+    if (card()->linux_too && !setting("CARD_OLD_MLX5", 0) && driver_sets_mtu((int)mtu)) return -EINVAL;
     configured = 1;
     return 0;
 }
@@ -421,8 +448,7 @@ int rte_eth_dev_set_mtu(uint16_t port_id, uint16_t new_mtu)
     if (setting("CARD_KEEPS_MTU", 0) || (card()->linux_too && new_mtu > 9978)) return -EINVAL;
     LOG("set_mtu %u", new_mtu);
     mtu = new_mtu;
-    if (card()->linux_too) linux_mtu(new_mtu);
-    return 0;
+    return card()->linux_too ? driver_sets_mtu(new_mtu) : 0;
 }
 
 int rte_eth_rx_queue_setup(uint16_t port_id, uint16_t q, uint16_t n, unsigned int socket_id,
@@ -564,6 +590,8 @@ static int is_ours(const uint8_t *b, uint32_t len)
 int rte_eth_link_get_nowait(uint16_t port_id, struct rte_eth_link *link)
 {
     (void)port_id;
+    static int asked;
+    if (++asked == 3) rte_delay_us_block((unsigned)(setting("CARD_LINK_SLOW", 0) * 1e6));
     memset(link, 0, sizeof *link);
     link->link_status = is_started && rte_get_timer_cycles() >= link_since;
     return 0;

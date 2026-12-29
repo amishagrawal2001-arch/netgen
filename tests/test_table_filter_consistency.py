@@ -165,9 +165,9 @@ def test_stats_dock_filter_lives_above_its_table(stats_src):
     (subtab content) BEFORE `stream_statistics_table` — same
     convention as every other tab. Previously the filter was in the
     bottom action bar next to Export CSV."""
-    # Construction order is the simplest pin: the filter's QLineEdit
-    # is built before the line that adds the table to the subtab.
-    pos_filter = stats_src.find("self.stream_filter_edit = QLineEdit()")
+    # Construction order is the simplest pin: the filter is built
+    # before the line that adds the table to the subtab.
+    pos_filter = stats_src.find("self.stream_filter_edit = self._filter_line(")
     pos_table_add = stats_src.find(
         "stream_stats_layout.addWidget(self.stream_statistics_table)"
     )

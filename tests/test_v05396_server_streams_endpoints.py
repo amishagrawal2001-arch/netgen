@@ -96,7 +96,7 @@ def test_m2_reservation_state_defined():
 
 def test_m2_reservation_used_in_launch():
     src = _read("run_tgen_server.py")
-    _idx = src.index("def launch_single_stream(stream_data, interface):")
+    _idx = src.index("def launch_single_stream(")
     _end = src.index("def _launch_single_stream_body", _idx)
     body = src[_idx:_end]
     # Reserve the slot with lock

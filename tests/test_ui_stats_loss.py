@@ -162,6 +162,7 @@ def test_a_new_run_a_late_answer_and_an_older_server():
     assert says(3, 9500, 9000, "Stopped") == (None, True), "a late answer"
     assert says(5, 1000, 0, run="2") == (None, True)
     assert says(5.5, 3000, 0, run="2") == (100, True), "it counts from 0 again"
+    assert says(5.4, 0, 0, run="2b") == (None, True), "a late answer, but of the next run"
     # The count of a DPDK receiver is gone when the stream has ended.
     last = [says(6 + n, 30000 + 2000 * n, 31900 + 2000 * n, run="3", rx_engine="dpdk")
             for n in range(5)][-1]

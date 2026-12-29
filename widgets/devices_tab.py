@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
 )
 
 from PyQt5.QtGui import QIcon, QPainter, QPixmap, QFont, QPalette, QColor
-from PyQt5.QtCore import QItemSelection, QItemSelectionModel, QSize, Qt, QTimer, pyqtSignal, QThread
+from PyQt5.QtCore import QItemSelection, QItemSelectionModel, QSignalBlocker, QSize, Qt, QTimer, pyqtSignal, QThread
 import contextlib, os, json,logging,re,requests,ipaddress,uuid,copy,time
 import subprocess
 from types import SimpleNamespace
@@ -3538,7 +3538,6 @@ class DevicesTab(QWidget):
             if _expected_id:
                 name_item_at_hint = self.devices_table.item(
                     row, self.COL["Device Name"])
-                from PyQt5.QtCore import Qt
                 _row_id = str(
                     name_item_at_hint.data(Qt.UserRole)
                 ) if name_item_at_hint else ""
@@ -3661,7 +3660,6 @@ class DevicesTab(QWidget):
                         # look like a keyboard edit. Same technique
                         # on_cell_changed uses (~line 2535) for its
                         # revert-on-invalid path.
-                        from PyQt5.QtCore import Qt as _Qt, QSignalBlocker
                         if _lease_now:
                             _desired = f"{_lease_now} (leased)"
                             if _existing != _desired:
@@ -3671,7 +3669,7 @@ class DevicesTab(QWidget):
                                 )
                                 with QSignalBlocker(self.devices_table):
                                     _ipv4_item.setText(_desired)
-                                    _ipv4_item.setData(_Qt.UserRole + 2, _desired)
+                                    _ipv4_item.setData(Qt.UserRole + 2, _desired)
                             else:
                                 logger.debug(
                                     "[DHCP LEASE DISPLAY] cell already matches %r on row %s",
@@ -3681,7 +3679,7 @@ class DevicesTab(QWidget):
                             # Lease released — clear the cell.
                             with QSignalBlocker(self.devices_table):
                                 _ipv4_item.setText("")
-                                _ipv4_item.setData(_Qt.UserRole + 2, "")
+                                _ipv4_item.setData(Qt.UserRole + 2, "")
 
                     # v0.5.313 (audit dhcp-lease-gateway-display-gap):
                     # v0.5.294 populated COL[IPv4] with the leased
@@ -3705,12 +3703,12 @@ class DevicesTab(QWidget):
                             if _existing_gw != _desired_gw:
                                 with QSignalBlocker(self.devices_table):
                                     _gw_item.setText(_desired_gw)
-                                    _gw_item.setData(_Qt.UserRole + 2, _desired_gw)
+                                    _gw_item.setData(Qt.UserRole + 2, _desired_gw)
                         elif _existing_gw.endswith(" (leased)"):
                             # Lease released — clear the gateway cell.
                             with QSignalBlocker(self.devices_table):
                                 _gw_item.setText("")
-                                _gw_item.setData(_Qt.UserRole + 2, "")
+                                _gw_item.setData(Qt.UserRole + 2, "")
             except Exception as _lease_display_exc:
                 logger.debug(
                     f"[DEVICE POLL] v0.5.294 lease-IPv4 refresh for "

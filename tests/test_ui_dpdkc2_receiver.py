@@ -3,13 +3,14 @@ stand-in for DPDK and the card in dpdk_standin/."""
 import json
 import signal
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dpdk_workers  # noqa: E402
-from dpdk_workers import receive, udp_frame  # noqa: E402
+from dpdk_workers import SOURCES, receive, send, udp_frame  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not dpdk_workers.COMPILER, reason="no C compiler here")
 FLOWS = [udp_frame(64, src_port=port) for port in range(1000, 1200)]
@@ -73,16 +74,60 @@ def test_not_when_somebody_else_has_changed_it():
 @pytest.mark.parametrize("more", ({}, NVIDIA))
 @pytest.mark.parametrize("vlan", (9000, 4000, 1500))
 def test_a_card_and_its_vlans_keep_a_large_mtu(more, vlan):
-    """The stream has short frames only. The MTU went to 1500 meanwhile: other
-    streams could not send, and Linux left the VLANs with that for good."""
+    """The stream has short frames only. The MTU went to 1500 while the port
+    started, a second long: the card threw away the long frames of the other
+    streams, two million of them at 200 Gbit/s, and they were shown as lost."""
     run = receive(FLOWS, dict(linux_mtu=9000, vlan_mtu=vlan, **more), queues=2, frame_size=64,
                   rate_pps=FAST).stop(after=0.8)
     assert run.rc == 0 and run.summary["rx_pkts"] == 200 and "again" not in run.err, run.err
-    assert "rx queue size=16384" in run.log
-    back = ["linux sets mtu 9000 of ens1"] + [f"linux sets mtu {vlan} of vlan7"] * (vlan > 1500)
-    at = run.log.index(back[0])
-    assert run.log[at - 1] == "start" and run.log[at:at + len(back)] == back
+    assert "rx queue size=16384" in run.log and " mtu=1500" in configured(run)[0]
+    assert not [line for line in run.log if "sets mtu" in line or "set_mtu" in line]
     assert run.log[-2:] == [f"vlan mtu={vlan}", "cleanup linux_mtu=9000"]
+
+
+@pytest.mark.parametrize("order", ("first ends first", "last ends first"))
+@pytest.mark.parametrize("kinds", (("rx", "rx"), ("tx", "rx"), ("rx", "tx"), ("tx", "tx")))
+def test_long_frames_keep_the_mtu_until_the_last_stream_ends(tmp_path, kinds, order):
+    """The first one put the MTU back when it ended, and from then on the card
+    threw away all frames of the other: 100 % loss, with no reason told."""
+    mtu = tmp_path / "mtu"
+    mtu.write_text("1500")
+    card = dict(mtu_file=mtu)
+    runs = []
+    for kind in kinds:
+        runs.append(receive(LONG, card, frame_size=9000) if kind == "rx" else
+                    send(card, size=9000, pps=100))
+        runs[-1].runs(0.3)
+        assert int(mtu.read_text()) >= 8982
+    # One with short frames comes and goes meanwhile.
+    assert receive(FLOWS, card, frame_size=64).stop(after=0.4).summary["rx_pkts"] == 200
+    if order == "last ends first":
+        runs.reverse()
+    runs[0].stop()
+    time.sleep(0.2)
+    assert int(mtu.read_text()) >= 8982
+    runs[1].stop()
+    assert int(mtu.read_text()) == 1500
+    # The next one does not go by the notes of those before.
+    mtu.write_text("4000")
+    receive(LONG, card, frame_size=9000).stop(after=0.3)
+    assert int(mtu.read_text()) == 4000
+
+
+def test_a_stream_with_short_frames_does_not_put_back_a_mtu(tmp_path):
+    """It came while another one had it at 9216, and stayed longer."""
+    mtu = tmp_path / "mtu"
+    mtu.write_text("9216")
+    run = receive(FLOWS, dict(mtu_file=mtu), frame_size=64)
+    run.runs(0.3)
+    mtu.write_text("1500")
+    assert run.stop().rc == 0 and mtu.read_text() == "1500"
+
+
+def test_both_programs_treat_the_mtu_alike():
+    texts = [(SOURCES / name / f"{name}.c").read_text(encoding="utf-8").split("/* ---- The MTU of the port.")[1]
+             .split("/* ---- until here ---- */")[0] for name in ("rx_worker", "tx_worker")]
+    assert texts[0] == texts[1] and len(texts[0]) > 3000
 
 
 @pytest.mark.parametrize("card, long_ones", (
@@ -115,7 +160,7 @@ def test_long_frames_leave_memory_for_the_sender():
 def test_a_stop_cleans_up_and_gives_the_last_count(sig):
     run = receive(FLOWS).stop(after=0.5, sig=sig)
     assert run.rc == 0 and run.summary["rx_pkts"] == 200
-    assert run.log[-3:] == ["set_mtu 1500", "close", "cleanup linux_mtu=1500"]
+    assert run.log[-4:] == ["set_mtu 1500", "driver sets mtu 1500", "close", "cleanup linux_mtu=1500"]
 
 
 MIXED = [udp_frame(64), udp_frame(64, dst_port=5), udp_frame(9000, vlan=7), udp_frame(64, vlan=8)] * 10

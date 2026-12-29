@@ -176,7 +176,7 @@ def traffic(server, monkeypatch):
     from types import SimpleNamespace
     launched, ended = [], []
 
-    def launch(stream, card):
+    def launch(stream, card, _gate=None):
         launched.append(stream["stream_id"])
         return {"stream_id": stream["stream_id"], "interface": card,
                 "stream_name": stream["stream_name"], "status": "started"}

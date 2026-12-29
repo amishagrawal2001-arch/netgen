@@ -41,7 +41,8 @@ def program(name, flags=("-O1", "-g", "-fsanitize=address,undefined", "-fno-sani
             "#define htobe32 OSSwapHostToBigInt32\n#define htobe64 OSSwapHostToBigInt64\n")
     command = [COMPILER, "-std=c11", "-Wall", "-Werror=implicit-function-declaration",
                "-Werror=unused-result", "-Werror=incompatible-pointer-types",
-               "-Dioctl=standin_ioctl", "-Dif_indextoname=standin_if_indextoname",
+               "-Dioctl=standin_ioctl", "-DLINUX_IOCTL=standin_ioctl", "-DDRIVER_IOCTL=driver_ioctl",
+               '-DMTU_NOTE="notes/mtu-"', "-Dif_indextoname=standin_if_indextoname",
                '-DSYS_NODES="node"', '-DSYS_PCI="pci"', '-DSYS_NET="net"',
                f"-I{folder}", f"-I{HERE / 'dpdk_standin'}", str(source),
                str(HERE / "dpdk_standin" / "standin.c"), "-lpthread", "-o", str(folder / name)]
@@ -65,6 +66,8 @@ class Run:
             write_pcap(self.folder / "rx.pcap", frames)
             env["CARD_RX"] = str(self.folder / "rx.pcap")
         for key, value in card.items():
+            if value is None:
+                continue
             env["CARD" if key == "card" else f"CARD_{key}".upper()] = str(value)
         if "memory_mb" in card:
             pages = self.folder / "node/node0/hugepages/hugepages-2048kB/free_hugepages"
@@ -73,6 +76,10 @@ class Run:
         if "vlan_mtu" in card:
             (self.folder / "net/ens1").mkdir(parents=True)
             (self.folder / "net/ens1/upper_vlan7").symlink_to("../vlan7")
+        # What the programs of one server share
+        shared = Path(card["mtu_file"]).parent if "mtu_file" in card else self.folder / "own"
+        shared.mkdir(exist_ok=True)
+        (self.folder / "notes").symlink_to(shared)
         eal = ["-l", ",".join(str(n) for n in range(lcores))]
         if "driver" in card:
             (self.folder / "pci" / PCI).mkdir(parents=True)

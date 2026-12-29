@@ -26,5 +26,6 @@ say(limits=limits, restart=sent("restart"), boxes=BOXES,
     assert out["restart"] == [[0, ["a1", "a2"]]] and out["boxes"] == []
     assert out["a"] == ["stopped", "running"]
     connect, answer = out["limits"]["restart"]
-    assert answer == out["limits"]["stop"] + 2, "1 s more for each stream"
+    # The receiver of each may take 10 s, all senders together 12.
+    assert answer == out["limits"]["stop"] + 10 + 2 * 10
     assert connect == 8, "a server that is away is told as soon as before"

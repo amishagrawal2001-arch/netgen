@@ -8,6 +8,18 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 - Install / Upgrade Server: a typed path that starts with `~` works. The key field suggests `~/.ssh/id_ed25519`, and typing exactly that gave "Pick a valid SSH key file." The same goes for the package and installer fields.
 - `netgen-uninstall --purge` removes netgen's state, all its logs, its links in `/opt` and its settings of the service too. They stayed behind, and a later install started with the history of the old one. A license, a login token and your own service settings stay, and it says so.
+- Streams with long frames no longer lose packets because other streams start or end on the same port. The DPDK receiver of a stream with short frames set the MTU of an NVIDIA port to 1500 for a second, and the card threw away all longer frames meanwhile. And the first of two streams with long frames put the old MTU back when it ended: the other one showed 100 % loss from then on.
+- Streams that are started or restarted together begin to send only when all their receivers and all their senders are ready, also on several servers and after Apply. Each DPDK program that starts on an NVIDIA card costs the others there up to 30 ms of packets (on 400G about 0.13 % of a 12-second run). A stream that is started later, beside running ones, still costs those that once. Needs this version on the servers and the client.
+- Starting many streams at once no longer says "Some streams could not be started: Read timed out" while all of them run. The client waits as long as their receivers may take.
+- The sending rate of a DPDK stream stays right while another stream starts on the same NVIDIA card. It showed up to 25 % too much for a few seconds, also in the Live Chart.
+- A DPDK sender that had to be ended by force is reported as such, and its run directory is removed. Sometimes it counted as finished.
+- **New:** Interface Statistics has a filter for the ports, as Stream Statistics has for the streams. Two busy ports of two servers were many columns apart. Export CSV writes the ports that are shown.
+- When nothing of a stream with a VLAN arrives, the first cause that is named is a switch that does not carry the VLAN. And a new run no longer shows the loss of the one before for a moment.
+- The server console said "No stream is running" while streams ran that another server counts, also in the question before a restart. It shows them now.
+- The counters of a card in the server console include what DPDK sends and receives. They stood at 0 packets/s on NVIDIA and AMD cards.
+- A device that is started or applied with its settings as text (JSON) keeps them, and more places where a failure had hidden the real reason: Docker problems, a leased gateway, the DPDK version.
+- An RDMA test shows a dash for received packets instead of 0: it has one result for both ends. And its port no longer shows a loss ("93 %") that did not happen: RDMA sends to an address, so the port has nothing to compare.
+- Live Chart: the legend names the server when ports of several servers are shown. Two servers with the same card had two lines of the same name. The numbers of the scale no longer run into the chart.
 
 ## [0.5.432] - 2026-12-28
 

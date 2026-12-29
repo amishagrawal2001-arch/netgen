@@ -95,7 +95,8 @@ SERVERS[0].answers["/api/latency/stats"] = latency
 seen = {}
 from traffic_client import statistics_section as section
 S = w.stream_statistics_table
-wait(lambda: S.rowCount() == 5 and len(set(asked)) == 4, 8)
+def shown(n): return any(c.isdigit() and int(c) >= 4791 for c in (S.item(n, k).text().replace(",", "").split(".")[0].split(" ")[-1] for k in range(S.columnCount()) if S.item(n, k)))
+wait(lambda: S.rowCount() == 5 and len(set(asked)) == 4 and all(map(shown, range(5))), 8)
 from collections import Counter
 say(asked=sorted(set(asked)), most=max(Counter(asked).values()), least=min(Counter(asked).values()), cells={S.item(n, 0).text(): [S.item(n, c).text() for c in range(S.columnCount())] for n in range(S.rowCount())})
 """, """

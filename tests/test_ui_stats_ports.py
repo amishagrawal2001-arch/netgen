@@ -208,6 +208,22 @@ boot[C] = [0, 0]    # so there was no count of it before its stream
     assert out["hidden"][2:] == [DASH, DASH, None] and "hidden" in out["why_hidden"]
 
 
+def test_packets_lost_while_rdma_sends_too():
+    """Its peer is an address: what the port sent was compared with the
+    answers that it received itself, "93.44%" lost for a test without loss."""
+    out = client("""
+look()
+stream_is("b1", "Running", 0, to=A, engine="rdma", run=2); ports_are(a=50000); boot[A][1] += 3000; say(rdma=look(), why=tip(A))
+stream_is("b2", "Running", 1, run=3); ports_are(a=1000, b=1000); say(both=look())
+for sid in rows: rows[sid]["status"] = "Stopped"
+look(); say(ended=look())
+stream_is("b2", "Running", 1, run=9); ports_are(a=1000, b=995); say(new=look())
+""")
+    assert out["rdma"][2:] == [DASH] * 3 and "RDMA" in out["why"]
+    assert out["both"][2:] == out["ended"][2:] == [DASH] * 3
+    assert out["new"][2:] == ["5", "5", DASH]
+
+
 def test_clear_stats_and_then_a_second_stream_on_the_first_server():
     """All its counts are from one look, also when another server is open."""
     out = client("""
@@ -288,3 +304,20 @@ write_session()
     assert out["both"] == ["2,000", "1,900", "100", "100"] and out["clear"] == ""
     assert out["slow"] == ["2,000", "1,900", DASH, DASH]
     assert all("refreshes its counters only every few seconds" in why for why in out["why_slow"])
+
+
+def test_the_filter_puts_two_ports_side_by_side():
+    out = client("""
+tick(0); look()
+def ports(): return [S.horizontalHeaderItem(c).text() for c in range(S.columnCount()) if not S.isColumnHidden(c)]
+say(all=len(ports())); F = w.port_filter_edit
+F.setText("ENS2"); say(two=ports()); look(); say(stays=ports())
+import csv, io
+def exported():
+    out = io.StringIO(); w._dump_table_to_csv(csv.writer(out), "Interface Statistics", S)
+    return [len(row) for row in list(csv.reader(io.StringIO(out.getvalue())))[1:]]
+say(csv=exported()); F.setText("tg 1 - ens1"); say(one=ports()); F.setText("none"); say(none=ports()); F.clear(); say(again=len(ports()))
+""")
+    assert out["all"] == out["again"] == 6
+    assert out["two"] == out["stays"] == ["TG 0 - ens2f0np0", "TG 1 - ens2f0np0"]
+    assert set(out["csv"]) == {3} and out["one"] == ["TG 1 - ens1f0np0"] and out["none"] == []

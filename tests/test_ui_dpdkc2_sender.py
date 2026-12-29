@@ -3,6 +3,7 @@ with the stand-in for DPDK and the card in dpdk_standin/."""
 import re
 import signal
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -252,6 +253,19 @@ def test_it_says_how_many_packets_were_due():
     assert len({sent for sent, _ in lines["full"][1:]}) == 1
     assert all(sent == pytest.approx(due, rel=0.02) for sent, due in lines["free"])
     assert {due for _, due in lines["flood"]} == {0}
+
+
+def test_a_line_has_the_count_of_its_own_moment():
+    """The card answered the question for its link late, because another program
+    started on it, and the count was from before that. The chart showed 357
+    Gbit/s after a start, 291 were sent."""
+    run = send(dict(link_slow=0.8, clock=None), pps=1000)
+    lines = [(int(m[1]), time.monotonic()) for m in (
+        re.match(r"STAT stream=\S+ tx=(\d+)", run.process.stdout.readline()) for _ in range(4)) if m]
+    run.stop()
+    assert len(lines) == 4
+    for (before, began), (sent, now) in zip(lines, lines[1:]):
+        assert (sent - before) / (now - began) == pytest.approx(1000, rel=0.15)
 
 
 def test_no_more_is_due_than_the_duration_allows():

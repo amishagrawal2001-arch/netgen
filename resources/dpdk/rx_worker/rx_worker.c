@@ -58,8 +58,11 @@
 #ifdef __linux__
 #include <linux/if_packet.h>
 #endif
+#include <stdarg.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 
 #include <rte_eal.h>
 #include <rte_ethdev.h>
@@ -251,7 +254,23 @@ static void aggregate(uint64_t *pkts, uint64_t *bytes,
     }
 }
 
-/* The MTU that Linux has for a card which it shares with DPDK (mlx5), else 0. */
+/* ---- The MTU of the port. The same text stands in tx_worker.c and rx_worker.c ----
+ *
+ * mlx5 shares its card with Linux and gives it the MTU that we configure. But the
+ * other streams on the port need theirs: with a smaller one, even for the second
+ * that a start takes, the card throws away their long frames. So the driver only
+ * gets it raised, and the last program that needs it so puts the old one back. */
+#ifndef LINUX_IOCTL         /* the tests have their own */
+#define LINUX_IOCTL(fd, request, arg) ((int)syscall(SYS_ioctl, fd, request, arg))
+#define DRIVER_IOCTL ioctl
+#endif
+#ifndef MTU_NOTE
+#define MTU_NOTE "/run/netgen-mtu-"
+#endif
+static int g_mtu_may_fall;
+static int g_told_mtu;      /* what the driver believes to have set, 0 = it has */
+static int g_mtu_note = -1; /* the open file: the old MTU, then those that we set */
+
 static int mtu_of(const char *name, int new_mtu)        /* 0: only tell it */
 {
     struct ifreq req;
@@ -260,61 +279,88 @@ static int mtu_of(const char *name, int new_mtu)        /* 0: only tell it */
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0) return 0;
     req.ifr_mtu = new_mtu;
-    int mtu = ioctl(s, new_mtu ? SIOCSIFMTU : SIOCGIFMTU, &req) == 0 ? req.ifr_mtu : 0;
+    int mtu = LINUX_IOCTL(s, new_mtu ? SIOCSIFMTU : SIOCGIFMTU, &req) == 0 ? req.ifr_mtu : 0;
     close(s);
     return mtu;
 }
 
+/* The MTU that Linux has for a card which it shares with DPDK (mlx5), else 0. */
 static int linux_mtu(unsigned int if_index)
 {
     char name[IF_NAMESIZE];
     return if_index && if_indextoname(if_index, name) ? mtu_of(name, 0) : 0;
 }
 
+/* The driver calls this one and not that of the C library. */
+int DRIVER_IOCTL(int fd, unsigned long request, ...)
+{
+    va_list rest;
+    va_start(rest, request);
+    void *arg = va_arg(rest, void *);
+    va_end(rest);
+    struct ifreq *req = arg;
+    if (request == SIOCSIFMTU && req) {
+        g_told_mtu = !g_mtu_may_fall && req->ifr_mtu < mtu_of(req->ifr_name, 0) ? req->ifr_mtu : 0;
+        if (g_told_mtu) return 0;
+    } else if (request == SIOCGIFMTU && req && g_told_mtu) {
+        req->ifr_mtu = g_told_mtu;
+        return 0;
+    }
+    return LINUX_IOCTL(fd, request, arg);
+}
+
+static int noted_mtu(int wanted)        /* is it there? 0: the old one */
+{
+    char text[4096];
+    ssize_t n = pread(g_mtu_note, text, sizeof(text) - 1, 0);
+    text[n > 0 ? n : 0] = 0;
+    if (!wanted) return atoi(text);
+    for (char *line = strchr(text, '\n'); line; line = strchr(line + 1, '\n'))
+        if (atoi(line + 1) == wanted) return 1;
+    return 0;
+}
+
+static void note_mtu(int mtu)
+{
+    if (g_mtu_note >= 0 && !(noted_mtu(0) && noted_mtu(mtu)) && dprintf(g_mtu_note, "%d\n", mtu) < 0)
+        fprintf(stderr, "could not note MTU %d\n", mtu);
+}
+
+/* Before a start for long frames. Whoever needs them holds a lock on the file. */
+static void share_mtu(unsigned int if_index)
+{
+    char name[IF_NAMESIZE], path[sizeof(MTU_NOTE) + IF_NAMESIZE];
+    if (!if_index || !if_indextoname(if_index, name)) return;
+    snprintf(path, sizeof(path), MTU_NOTE "%s", name);
+    g_mtu_note = open(path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (g_mtu_note < 0) return;
+    if (flock(g_mtu_note, LOCK_EX | LOCK_NB) == 0 && ftruncate(g_mtu_note, 0) == 0)
+        note_mtu(linux_mtu(if_index));          /* nobody else is here */
+    flock(g_mtu_note, LOCK_SH);
+}
+
+/* After a start with `port_mtu`, when Linux had `before`. Not when others still
+ * need it, and not when somebody else has changed it since. */
+static void put_mtu_back(uint16_t port_id, unsigned int if_index, int port_mtu, int before)
+{
+    int now = linux_mtu(if_index), ours = now == port_mtu;
+    if (g_mtu_note >= 0) {
+        ours = flock(g_mtu_note, LOCK_EX | LOCK_NB) == 0 && noted_mtu(now);
+        before = noted_mtu(0);
+    }
+    if (ours && before > 0 && before < now) {
+        g_mtu_may_fall = 1;
+        if (rte_eth_dev_set_mtu(port_id, (uint16_t)before) != 0)
+            fprintf(stderr, "could not put back MTU %d\n", before);
+        g_mtu_may_fall = 0;
+    }
+    if (g_mtu_note >= 0) close(g_mtu_note);
+    g_mtu_note = -1;
+}
+/* ---- until here ---- */
+
 static int g_linux_mtu;     /* before we came, 0 = Linux does not use the card */
 static int g_port_mtu;      /* what we asked for */
-
-static void put_mtu_back(unsigned int if_index)
-{
-    /* not when somebody else has changed it since */
-    if (g_linux_mtu > 0 && g_linux_mtu != g_port_mtu && linux_mtu(if_index) == g_port_mtu
-        && rte_eth_dev_set_mtu(0, (uint16_t)g_linux_mtu) != 0)
-        fprintf(stderr, "could not put back MTU %d\n", g_linux_mtu);
-}
-
-/* The VLANs on the card */
-static struct { char name[IF_NAMESIZE]; int mtu; } g_above[1024];
-static int g_nb_above;
-
-static void remember_vlans(unsigned int if_index)
-{
-    char name[IF_NAMESIZE], path[256];
-    const int room = (int)(sizeof(g_above) / sizeof(g_above[0]));
-    if (!if_index || !if_indextoname(if_index, name)) return;
-    snprintf(path, sizeof(path), SYS_NET "/%s", name);
-    DIR *dir = opendir(path);
-    if (!dir) return;
-    for (struct dirent *e; g_nb_above < room && (e = readdir(dir));) {
-        if (strncmp(e->d_name, "upper_", 6) != 0 || strlen(e->d_name + 6) >= IF_NAMESIZE) continue;
-        strcpy(g_above[g_nb_above].name, e->d_name + 6);
-        g_above[g_nb_above].mtu = mtu_of(e->d_name + 6, 0);
-        g_nb_above++;
-    }
-    closedir(dir);
-}
-
-/* mlx5 gives the MTU of the port to Linux too. When Linux had a larger one, the
- * other streams and the devices on this card could not send their long frames,
- * and Linux lowers that of the VLANs with it, for good. */
-static void leave_linux_its_mtu(unsigned int if_index)
-{
-    char name[IF_NAMESIZE];
-    if (g_linux_mtu <= g_port_mtu || !if_indextoname(if_index, name)) return;
-    if (mtu_of(name, 0) == g_port_mtu && mtu_of(name, g_linux_mtu) != g_linux_mtu)
-        fprintf(stderr, "could not put back MTU %d\n", g_linux_mtu);
-    for (int i = 0; i < g_nb_above; i++)
-        if (mtu_of(g_above[i].name, 0) < g_above[i].mtu) mtu_of(g_above[i].name, g_above[i].mtu);
-}
 
 /* Is it at most half of the free huge pages here? The other half is for the
  * programs that start after this one, first of all the sender. */
@@ -691,7 +737,6 @@ int main(int argc, char **argv)
      * when the card can take them and there is enough memory. For a stream that
      * has such frames, fewer queues are better than none of it counted. */
     g_linux_mtu = linux_mtu(dev_info.if_index);
-    remember_vlans(dev_info.if_index);
     const int usual_mtu = RTE_MIN((int)dev_info.max_mtu, RTE_ETHER_MTU);
     const uint64_t jumbo_queue = (uint64_t)JUMBO_POOL_SIZE * (JUMBO_ROOM + 512);
     const int is_long = frame_size - 18 - (g_filter.vlan_id >= 0 ? 4 : 0) > RTE_ETHER_MTU;
@@ -744,15 +789,18 @@ int main(int argc, char **argv)
     signal(SIGTERM, on_sig);
 
     /* RX-only, and we see every frame regardless of dst MAC. */
+    if (mtu > usual_mtu) share_mtu(dev_info.if_index);
+    note_mtu(mtu);
     int rc = start_port(&dev_info, num_queues, queue_size, rss_hf, (uint16_t)mtu, mp);
     if (rc < 0 && second_mtu < mtu) {
-        put_mtu_back(dev_info.if_index);
+        put_mtu_back(0, dev_info.if_index, g_port_mtu, g_linux_mtu);
         mtu = second_mtu;
+        if (mtu > usual_mtu) share_mtu(dev_info.if_index);
+        note_mtu(mtu);
         rc = start_port(&dev_info, num_queues, queue_size, rss_hf, (uint16_t)mtu, mp);
     }
-    leave_linux_its_mtu(dev_info.if_index);
     if (rc < 0) {
-        put_mtu_back(dev_info.if_index);
+        put_mtu_back(0, dev_info.if_index, g_port_mtu, g_linux_mtu);
         return g_shared ? with_own_buffers(first_argv) : 1;
     }
     if (mtu <= RTE_ETHER_MTU && !is_short)
@@ -763,7 +811,7 @@ int main(int argc, char **argv)
         hear_every_address(dev_info.if_index);
         if (take_only_ours((uint16_t)num_queues, rss_hf) != 0) {
             rte_eth_dev_stop(0);
-            put_mtu_back(dev_info.if_index);
+            put_mtu_back(0, dev_info.if_index, g_port_mtu, g_linux_mtu);
             return start_again(first_argv, WHOLE_PORT, "all packets of the port");
         }
     }
@@ -868,7 +916,7 @@ int main(int argc, char **argv)
     fflush(stdout);
 
     rte_eth_dev_stop(0);
-    put_mtu_back(dev_info.if_index);
+    put_mtu_back(0, dev_info.if_index, g_port_mtu, g_linux_mtu);
     rte_eth_dev_close(0);
     rte_eal_cleanup();
     return 0;

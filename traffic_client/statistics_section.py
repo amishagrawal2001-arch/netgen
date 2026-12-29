@@ -112,6 +112,10 @@ def compute_iface_pair_loss(own_phy_tx, own_phy_rx, peer_phy_tx, peer_phy_rx):
     return lost, loss_pct
 
 
+# RDMA sends to an address, not to a port that is known here.
+RDMA_PEER = "the peer of an RDMA test"
+
+
 def link_ports(statistics, tx_iface, rx_iface):
     """A stream goes from the one port to the other."""
     for iface, peer in ((tx_iface, rx_iface), (rx_iface, tx_iface)):
@@ -201,8 +205,8 @@ class StreamLoss:
         ``ahead``: see ahead_at_click(). ``start``: see numbers(), ``at_click``:
         the same for at_once()."""
         asked_at = stream.get("_asked_at", 0)
-        if asked_at < self.asked_at:
-            return self._said()         # the late answer of the slower poll
+        if asked_at < self.asked_at:    # the late answer of the slower poll
+            return self._said() if stream.get("started_at") == self.run else self.NOT_YET
         if stream.get("started_at") != self.run or tx < self.tx:
             self.__init__(stream.get("started_at"))
         running = str(stream.get("status") or "running").lower() == "running"
@@ -419,6 +423,7 @@ class ThroughputChart(QWidget):
         QColor("#7c3aed"),  # purple
         QColor("#0891b2"),  # cyan
     ]
+    LEGEND_LINES = 5
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -492,6 +497,15 @@ class ThroughputChart(QWidget):
         return seen
 
     @staticmethod
+    def legend_names(ports):
+        """{port: its name in the legend}. Two servers often have ports of the
+        same name, so the server stands there as soon as there are several."""
+        parts = {port: port.split(" - ", 1) if " - " in port else ["", port]
+                 for port in ports}
+        several = len({tg for tg, _name in parts.values()}) > 1
+        return {port: port if several else name for port, (_tg, name) in parts.items()}
+
+    @staticmethod
     def _format_bps(v):
         if v <= 0:
             return "0"
@@ -512,7 +526,7 @@ class ThroughputChart(QWidget):
 
         # Layout
         margin_l, margin_r = 70, 16
-        margin_t, margin_b = 26, 28
+        margin_t, margin_b = 36, 28
         plot_x0 = margin_l
         plot_y0 = margin_t
         plot_w = max(1, w - margin_l - margin_r)
@@ -524,7 +538,7 @@ class ThroughputChart(QWidget):
         title_font.setPointSize(11)
         title_font.setBold(True)
         p.setFont(title_font)
-        p.drawText(margin_l, 18, self._title)
+        p.drawText(6, 18, self._title)
 
         # No data yet
         if not self._samples:
@@ -560,7 +574,7 @@ class ThroughputChart(QWidget):
                 if v > y_max:
                     y_max = v
         if y_max <= 0:
-            y_max = 1.0  # avoid div-by-zero; chart will be flat
+            y_max = 0.9e9       # nothing is sent: any scale with round numbers
 
         # Round y_max up to a chart-friendly top with ~5% headroom so
         # the line doesn't kiss the top edge.
@@ -587,6 +601,15 @@ class ThroughputChart(QWidget):
                 y_top = candidate
                 break
 
+        # The numbers of the scale, and as much room as they need
+        N_TICKS = 5
+        label_font = QFont(self.font()); label_font.setPointSize(9)
+        p.setFont(label_font)
+        scale = [self._format_bps(y_top * i / N_TICKS) for i in range(N_TICKS + 1)]
+        widths = [p.fontMetrics().horizontalAdvance(text) for text in scale]
+        plot_x0 = max(widths) + 14
+        plot_w = max(1, w - plot_x0 - margin_r)
+
         # Axes
         axis_pen = QPen(QColor("#cbd5e1"))
         axis_pen.setWidth(1)
@@ -599,14 +622,10 @@ class ThroughputChart(QWidget):
         # {1, 2, 2.5, 5, 10} × 10^N y_top picker above this gives clean
         # tick values: top=100→step=20, top=200→step=40, top=250→step=50,
         # top=500→step=100, top=1000→step=200.
-        label_font = QFont(self.font()); label_font.setPointSize(9)
-        p.setFont(label_font)
         p.setPen(QColor("#6b7280"))
-        N_TICKS = 5
         for i in range(N_TICKS + 1):
-            y_val = y_top * i / N_TICKS
             y_px = plot_y0 + plot_h - int(plot_h * i / N_TICKS)
-            p.drawText(4, y_px + 4, self._format_bps(y_val))
+            p.drawText(plot_x0 - 8 - widths[i], y_px + 4, scale[i])
             # Faint grid line
             grid_pen = QPen(QColor("#f3f4f6"))
             grid_pen.setWidth(1)
@@ -640,16 +659,20 @@ class ThroughputChart(QWidget):
                     p.drawLine(points[i], points[i + 1])
 
         # Legend (top-right)
-        legend_x = plot_x0 + plot_w - 200
-        legend_y = plot_y0 + 4
         p.setFont(label_font)
-        for idx, iface in enumerate(iface_order[:5]):  # cap legend at 5
-            color = self.PALETTE[idx % len(self.PALETTE)]
-            p.setPen(QPen(color, 3))
-            p.drawLine(legend_x, legend_y + 6, legend_x + 14, legend_y + 6)
+        names = self.legend_names(iface_order)
+        shown = [names[iface] for iface in iface_order[:self.LEGEND_LINES]]
+        if len(iface_order) > self.LEGEND_LINES:
+            shown.append(f"and {len(iface_order) - self.LEGEND_LINES} more")
+        widest = max((p.fontMetrics().horizontalAdvance(name) for name in shown), default=0)
+        legend_x = max(plot_x0 + 4, plot_x0 + plot_w - widest - 26)
+        legend_y = plot_y0 + 4
+        for idx, name in enumerate(shown):
+            if idx < self.LEGEND_LINES:
+                p.setPen(QPen(self.PALETTE[idx % len(self.PALETTE)], 3))
+                p.drawLine(legend_x, legend_y + 6, legend_x + 14, legend_y + 6)
             p.setPen(QColor("#1f2937"))
-            short = iface.split(" - ")[-1] if " - " in iface else iface
-            p.drawText(legend_x + 18, legend_y + 10, short[:18])
+            p.drawText(legend_x + 18, legend_y + 10, name)
             legend_y += 16
 
         p.end()
@@ -1079,6 +1102,11 @@ class TrafficGenClientStatisticsSection():
         # it taller than the styled padding implies.
         self.statistics_table.horizontalHeader().setFixedHeight(22)
         
+        port_filter_line, self.port_filter_edit = self._filter_line(
+            "Server / port …",
+            "Show only the ports whose name has this text, for example those "
+            "of a test next to each other.", self._show_the_ports_wanted)
+        interface_stats_layout.addLayout(port_filter_line)
         interface_stats_layout.addWidget(self.statistics_table)
         interface_stats_layout.setContentsMargins(0, 0, 0, 0)
         
@@ -1120,35 +1148,11 @@ class TrafficGenClientStatisticsSection():
         # current filter value across construction orders.
         if not hasattr(self, "_stream_filter_needle"):
             self._stream_filter_needle = ""
-        _stream_filter_row = QHBoxLayout()
-        _stream_filter_row.setContentsMargins(0, 0, 0, 2)
-        _stream_filter_row.setSpacing(6)
-        _stream_filter_label = QLabel("Filter:")
-        _stream_filter_label.setStyleSheet(
-            "color: #6b7280; font-size: 11px;"
-        )
-        self.stream_filter_edit = QLineEdit()
-        self.stream_filter_edit.setPlaceholderText(
-            "Stream Name / Interface / Engine …"
-        )
-        self.stream_filter_edit.setClearButtonEnabled(True)
-        self.stream_filter_edit.setFixedHeight(22)
-        self.stream_filter_edit.setMaximumWidth(280)
-        self.stream_filter_edit.setStyleSheet(
-            "QLineEdit { border: 1px solid #cbd5e1; border-radius: 4px;"
-            "  padding: 0 6px; font-size: 12px; background: #ffffff; }"
-            "QLineEdit:focus { border-color: #2563eb; }"
-        )
-        self.stream_filter_edit.setToolTip(
+        _stream_filter_row, self.stream_filter_edit = self._filter_line(
+            "Stream Name / Interface / Engine …",
             "Hide rows in the Stream Statistics table whose name / "
-            "interface / engine don't match. Case-insensitive substring."
-        )
-        self.stream_filter_edit.textChanged.connect(
-            self._on_stream_filter_changed
-        )
-        _stream_filter_row.addWidget(_stream_filter_label)
-        _stream_filter_row.addWidget(self.stream_filter_edit)
-        _stream_filter_row.addStretch(1)
+            "interface / engine don't match. Case-insensitive substring.",
+            self._on_stream_filter_changed)
         stream_stats_layout.addLayout(_stream_filter_row)
 
         stream_stats_layout.addWidget(self.stream_statistics_table)
@@ -1895,6 +1899,8 @@ class TrafficGenClientStatisticsSection():
         for stream in stream_stats:
             listed.add(prefix + str(stream.get("stream_id")))
             new_run, running, rx_port = self._count_run(prefix, stream)
+            if str(stream.get("engine")).lower() == "rdma":
+                rx_port = RDMA_PEER
             if rx_port and (running or new_run):    # or it ended since the last look
                 link_ports(statistics, f"{prefix}{stream.get('interface')}", rx_port)
         if answered:
@@ -2993,6 +2999,7 @@ class TrafficGenClientStatisticsSection():
             # (was +24 — too tight for the 13px body / 12px bold header pair).
             min_width = fm.horizontalAdvance(label) + 36
             self.statistics_table.setColumnWidth(col, max(min_width, 140))
+        self._show_the_ports_wanted()
 
         # Per-interface baselines from the most recent Clear Stats click.
         # Subtract from cumulative columns so they appear to start from 0.
@@ -3154,7 +3161,10 @@ class TrafficGenClientStatisticsSection():
             midway = max((base["look"] for base in bases if base.get("midway")),
                          default=0)
             not_known = ""
-            if any(name not in statistics for name in group):
+            if RDMA_PEER in group:
+                not_known = ("Not known: RDMA sends from this port as well, and its peer counts "
+                             "for itself.\nLoss % in Stream Statistics is that of each stream.")
+            elif any(name not in statistics for name in group):
                 not_known = ("Not known: a stream uses a port that is hidden "
                              "here or gone.")
             elif any(statistics[name].get("status") == "DPDK" for name in group):
@@ -3208,10 +3218,12 @@ class TrafficGenClientStatisticsSection():
 
         # print(f"✅ Traffic statistics updated: {len(statistics)} interfaces, {max_streams} max streams.")
 
-    def _why_not_counted(self, stream_id, told=None):
+    def _why_not_counted(self, stream_id, told=None, rdma=False):
         """Why nothing is counted for a stream without a loss, for the user.
         ``told``: what the server says about it. "" when this client doesn't
         have the stream: then the server's word."""
+        if rdma:
+            return "Not counted: RDMA tells one result for both ends, when the test has ended."
         if told:
             return f"Loss is not measured: {told}."
         for port, streams in (getattr(self, "streams", None) or {}).items():
@@ -3526,7 +3538,7 @@ class TrafficGenClientStatisticsSection():
                 "status": status,
                 "flow_tracking": flow_tracking,
                 "not_counted": "" if flow_tracking or raw_rx else self._why_not_counted(
-                    stream_id, stream.get("loss_not_measured")),
+                    stream_id, stream.get("loss_not_measured"), stream.get("engine") == "rdma"),
                 "dpdk_enable": bool(stream.get("dpdk_enable", False)),
                 "dpdk_tx_cores": int(stream.get("dpdk_tx_cores") or 1),
                 "stream_id": stream_id,
@@ -4026,6 +4038,35 @@ class TrafficGenClientStatisticsSection():
             pass
 
     # ─────────────────────────────────────── v0.2.99 helpers
+    @staticmethod
+    def _filter_line(what, tip, changed):
+        """(line, its field): "Filter:" and a field, to go above a table."""
+        line, label, field = QHBoxLayout(), QLabel("Filter:"), QLineEdit()
+        line.setContentsMargins(0, 0, 0, 2)
+        line.setSpacing(6)
+        label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        field.setPlaceholderText(what)
+        field.setClearButtonEnabled(True)
+        field.setFixedHeight(22)
+        field.setMaximumWidth(280)
+        field.setStyleSheet(
+            "QLineEdit { border: 1px solid #cbd5e1; border-radius: 4px;"
+            "  padding: 0 6px; font-size: 12px; background: #ffffff; }"
+            "QLineEdit:focus { border-color: #2563eb; }")
+        field.setToolTip(tip)
+        field.textChanged.connect(changed)
+        line.addWidget(label)
+        line.addWidget(field)
+        line.addStretch(1)
+        return line, field
+
+    def _show_the_ports_wanted(self, _text=None):
+        """Hide the columns of Interface Statistics that the filter leaves out."""
+        table, wanted = self.statistics_table, self.port_filter_edit.text().strip().lower()
+        for col in range(table.columnCount()):
+            name = table.horizontalHeaderItem(col)
+            table.setColumnHidden(col, name is not None and wanted not in name.text().lower())
+
     def _on_stream_filter_changed(self, text):
         """Cache the needle and re-hide rows. Lower-cased here so the
         per-row walk in `_apply_stream_filter` doesn't have to do it
@@ -4221,7 +4262,7 @@ class TrafficGenClientStatisticsSection():
         """Helper: serialize a QTableWidget to the given csv.writer.
 
         Writes a section comment, the header row, then each visible (not
-        hidden) row as plain cell text. Cell widgets that aren't items
+        hidden) row as plain cell text, without the hidden columns. Cell widgets that aren't items
         (combos, checkboxes) are read via their `currentText()` or
         `isChecked()` if available; otherwise the cell renders as empty.
         """
@@ -4230,7 +4271,8 @@ class TrafficGenClientStatisticsSection():
             writer.writerow([f"# (table not available)"])
             return
         headers = []
-        for c in range(table.columnCount()):
+        columns = [c for c in range(table.columnCount()) if not table.isColumnHidden(c)]
+        for c in columns:
             hi = table.horizontalHeaderItem(c)
             headers.append(hi.text() if hi else f"col{c}")
         # Interface Statistics has its names at the side: "Sent Frames", ...
@@ -4247,7 +4289,7 @@ class TrafficGenClientStatisticsSection():
             if named:
                 side = table.verticalHeaderItem(r)
                 row.append(side.text() if side else "")
-            for c in range(table.columnCount()):
+            for c in columns:
                 item = table.item(r, c)
                 if item is not None:
                     row.append(item.text())
