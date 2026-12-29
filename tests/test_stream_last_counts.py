@@ -155,6 +155,29 @@ def test_stop_of_an_old_run_leaves_the_new_run_alone(db, monkeypatch, ends):
     assert counts(db)["b"] == (7, 0, "Running")
 
 
+@pytest.mark.parametrize("listed", [0, 1])
+def test_the_senders_that_are_left_are_looked_for_once(db, monkeypatch, listed):
+    """Stop All looked for a tx_worker for each stream: 5 s for 100 of them, and
+    more on a busy server. The client had given up by then."""
+    asked = []
+
+    def run(cmd, *a, **kw):
+        asked.append(cmd)
+        lines = "77 /opt/tx_worker --stream-id b --rate 5\n" if cmd[0] == "pgrep" else ""
+        return types.SimpleNamespace(returncode=listed, stderr="", stdout="" if listed else lines)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(server.time, "sleep", lambda s: None)
+    names = "abcdef"
+    for name in names:
+        new_run(db, name)
+    assert [s["stream_id"] for s in stop(*names)["stopped"]] == list(names)
+    looks, kills = ([c for c in asked if c[0] == p] for p in ("pgrep", "pkill"))
+    assert len([c for c in looks if c[1] == "-af"]) == 1
+    assert [c[-1].split()[-1] for c in looks if c[1] == "-f"] == ([] if listed else ["b"])
+    assert [c[1] for c in kills] == ([] if listed else ["-TERM", "-KILL"])
+    assert server.stream_tracker.active_keys() == set()
+
+
 def test_a_stream_cannot_be_started_again_until_its_counts_are_kept(db, monkeypatch):
     seen = []
     monkeypatch.setattr(server.stream_tracker, "on_ended", lambda row: seen.append(
@@ -193,7 +216,8 @@ def test_two_threads_that_end_a_stream_keep_its_counts_once(db, monkeypatch, han
 def test_a_stream_that_hangs_is_removed_and_the_others_do_not_wait_longer(db, monkeypatch):
     asked = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **kw: (
-        asked.append(cmd[0]), types.SimpleNamespace(returncode=0, stdout="123", stderr=""))[1])
+        asked.append(cmd[0]), types.SimpleNamespace(returncode=0, stderr="", stdout="".join(
+            f"123 tx_worker --stream-id {name}\n" for name in "ab")))[1])
     free = threading.Event()
     with ThreadPoolExecutor(3) as pool:
         for name in "ab":

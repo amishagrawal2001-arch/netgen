@@ -3520,10 +3520,10 @@ def restart_stream():
         to_end.extend(rows)
 
     # 🛑 Stop previous stream(s)
-    give_up_at = time.monotonic() + 8.0
+    give_up_at, workers = time.monotonic() + 8.0, []
     for row in to_end:
         logging.info(f"Stopping stream {row['stream_id']} on {row['interface']} to restart it")
-        _wait_for_end_of_stream(row, give_up_at)
+        _wait_for_end_of_stream(row, give_up_at, workers)
         last_counts[row["stream_id"]] = row.get("last_counts", {})
 
     together = StartTogether()
@@ -4379,9 +4379,23 @@ def _tell_to_end(streams):
             stream["future"].cancel()       # one that still waits for a free thread
 
 
-def _wait_for_end_of_stream(stream, give_up_at):
+def _all_tx_workers():
+    """The command lines of all that run. None when that can't be found out."""
+    import subprocess
+    try:
+        found = subprocess.run(["pgrep", "-af", "--", "tx_worker.*--stream-id "],
+                               capture_output=True, text=True, timeout=5)
+        return found.stdout if found.returncode in (0, 1) else None
+    except Exception as e:
+        logging.warning(f"⚠️ Can't look for running tx_workers: {e}")
+        return None
+
+
+def _wait_for_end_of_stream(stream, give_up_at, workers=None):
     """Wait for a stream that was told to stop. When it does not end by
-    itself, end its sender and take it out of the tracker."""
+    itself, end its sender and take it out of the tracker. ``workers``: a list
+    that the callers for several streams share. Looking for a process takes
+    0.05 s, and much longer when the server is busy, and it was done for each."""
     interface, stream_id = stream["interface"], stream["stream_id"]
     future = stream.get("future")
     future_completed = False
@@ -4403,11 +4417,16 @@ def _wait_for_end_of_stream(stream, give_up_at):
     # reap (could be a stuck reader, the launcher already exited,
     # or a previous-server orphan). pkill -TERM by --stream-id
     # pattern; if anything matched, log + escalate to KILL.
+    workers = [] if workers is None else workers
+    if not workers:
+        workers.append(_all_tx_workers())
     try:
         import subprocess as _sp
         pat = f"tx_worker.*--stream-id {stream_id}"
-        check = _sp.run(["pgrep", "-f", "--", pat], capture_output=True, text=True, timeout=3)
-        if check.returncode == 0 and check.stdout.strip():
+        check = None
+        if workers[0] is None or f"--stream-id {stream_id}" in workers[0]:
+            check = _sp.run(["pgrep", "-f", "--", pat], capture_output=True, text=True, timeout=3)
+        if check and check.returncode == 0 and check.stdout.strip():
             pids = check.stdout.strip().split()
             logging.warning(
                 f"⚠️ tx_worker(s) still alive for stream {stream_id} after stop "
@@ -4518,6 +4537,7 @@ def stop_traffic():
         _tell_to_end(rows)
         found.append(rows)
     give_up_at = time.monotonic() + 10.0    # the client waits 15 s for the answer
+    workers = []
 
     for entry, rows in zip(stop_list, found):
         interface = entry.get("interface")
@@ -4530,7 +4550,7 @@ def stop_traffic():
         interface_normalized = normalize_iface(interface)
         for stream in rows:
             actual_stream_id = stream["stream_id"]
-            _wait_for_end_of_stream(stream, give_up_at)
+            _wait_for_end_of_stream(stream, give_up_at, workers)
             logging.info(f"🛑 Stream stopped: {actual_stream_id} on {stream['interface']} (Reason: manual)")
             stopped.append({"interface": stream["interface"], "stream_id": actual_stream_id,
                             **stream.get("last_counts", {})})
