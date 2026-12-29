@@ -31,6 +31,7 @@ from PyQt5.QtWidgets import (
 # v0.3.0: reuse the v0.2.96 Stream-dialog pure-function validators
 # for the MAC + IPv4 fields. Live red-border feedback on textChanged
 # + a backstop check at _on_start time.
+from utils.server_errors import body_reason, login_problem
 from utils.stream_input import validate_mac, validate_ipv4
 from utils.stream_ports import split_port
 
@@ -121,6 +122,7 @@ class Rfc2544Dialog(QDialog):
         self._own_test = False      # this window started the one that runs
         self._starting = False      # the server has not answered yet
         self._closed = False
+        self._cut_short = False     # by Stop
         self._found = ""            # "ens1 → ens2: " of a test that ran already
         # v0.4.0 compact refresh — tighter geometry now that the form
         # is a 2-column grid instead of a single-column QFormLayout
@@ -908,6 +910,7 @@ class Rfc2544Dialog(QDialog):
         self._follow_test()
 
     def _follow_test(self) -> None:
+        self._cut_short = False
         self.stop_btn.setEnabled(True)
         self.export_btn.setEnabled(False)
         self.status_label.setText("Test running…")
@@ -1126,7 +1129,8 @@ class Rfc2544Dialog(QDialog):
                 self.status_label.setStyleSheet("color: #dc2626; font-weight: 600;")
             else:
                 self.status_label.setText(
-                    f"Done — {len(results)}/{len(RFC2544_FRAME_SIZES)} frame sizes"
+                    f"{'Stopped' if self._cut_short else 'Done'} — "
+                    f"{len(results)}/{len(RFC2544_FRAME_SIZES)} frame sizes"
                     + (f". ⚠ {limited} limited by netgen: see their tooltip" if limited else "")
                 )
                 self.status_label.setStyleSheet("color: #15803d; font-weight: 600;")
@@ -1138,6 +1142,7 @@ class Rfc2544Dialog(QDialog):
         poll tick discover that running=False. Disable the button so
         the user can't double-click while the server is processing."""
         self.stop_btn.setEnabled(False)
+        self._cut_short = True
         self.status_label.setText("Stopping…")
         self.status_label.setStyleSheet("color: #b91c1c; font-weight: 600;")
         # v0.5.394 (audit rfc2544 K1): the sync POST here (5 s timeout)
@@ -1156,14 +1161,28 @@ class Rfc2544Dialog(QDialog):
     def _on_stop_response(self, status_code: int, err: str, body: str):
         """Logs the outcome of an /api/rfc2544/stop POST. Kept minimal:
         the operator sees real state from the next poll tick, not from
-        this reply. Don't re-enable Stop — if the test is genuinely
-        stuck, restarting the server is the escape hatch."""
+        this reply. A test that could not be stopped goes on: say why, and
+        let the user try again."""
         if err:
             logger.warning(f"[RFC 2544] stop request failed: {err}")
         elif status_code < 200 or status_code >= 300:
             logger.warning(
                 f"[RFC 2544] stop returned {status_code}: {body[:200]}"
             )
+        else:
+            return
+        if self._closed or not self._is_test_running():
+            return
+        self._cut_short = False
+        self.stop_btn.setEnabled(True)
+        try:
+            answer = json.loads(body) if body else {}
+        except ValueError:
+            answer = {}
+        QMessageBox.warning(self, "Not Stopped", "The test still runs. " + (
+            "The server did not answer." if err else
+            login_problem(status_code, answer.get("error") if isinstance(answer, dict) else "")
+            if status_code in (401, 403) else body_reason(answer, status_code)))
 
     def _on_export_csv(self):
         # Timestamped default filename — operator hits Save without

@@ -58,7 +58,7 @@ d.latency_checkbox.setChecked(True); d._on_start(); pump(.3); say(clocks=BOXES[-
 d.latency_checkbox.setChecked(False)
 SERVERS[1].answers["/api/receive/ticket"] = {"ticket": "t1"}
 say(asked=asked("/api/rfc2544/start"))
-SERVERS[0].answers["/api/rfc2544/start"] = {"ok": True}
+SERVERS[0].answers.update({"/api/rfc2544/start": {"ok": True}, "/api/rfc2544/stop": {"ok": True}})
 d._on_start(); wait(lambda: asked("/api/rfc2544/stop")); pump(.2)
 say(old=BOXES[-1][2], stopped=len(asked("/api/rfc2544/stop")), again=d.start_btn.isEnabled())
 """, TWO + OPEN)
@@ -169,3 +169,19 @@ wait(lambda: d.stop_btn.isEnabled()); say(refused=[BOXES[-1][1], d.stop_btn.isEn
 """, TWO + OPEN + RUNS)
     assert out["early"] == 0 and out["late"] == [1, False, []]
     assert out["looked"] and out["refused"] == ["Start refused", True]
+
+
+def test_a_stop_that_is_refused_says_why_and_can_be_tried_again():
+    """The button stayed off, and nothing was said."""
+    out = client("""
+d = window(rx="enp160s0f0np0"); RUN["on"] = True; d.look_for_a_test(); wait(d.stop_btn.isEnabled)
+SERVERS[0].answers["/api/rfc2544/stop"] = (403, {"ok": False, "code": "insufficient_role", "error": "Your login may not do this."})
+d.stop_btn.click(); off = d.stop_btn.isEnabled(); wait(lambda: BOXES)
+say(refused=[off, BOXES[-1][1:], d.stop_btn.isEnabled()])
+SERVERS[0].answers["/api/rfc2544/stop"] = stop
+d.stop_btn.click(); wait(d.start_btn.isEnabled); say(ended=d.status_label.text())
+RUN["on"] = True; d.look_for_a_test(); wait(d.stop_btn.isEnabled); RUN["on"] = False
+wait(d.start_btn.isEnabled); say(by_itself=d.status_label.text())
+""", TWO + OPEN + RUNS)
+    assert out["refused"] == [False, ["Not Stopped", "The test still runs. Your login may not do this."], True]
+    assert out["ended"].startswith("Stopped — 0/7") and out["by_itself"].startswith("Done — 0/7")
