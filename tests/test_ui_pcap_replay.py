@@ -126,6 +126,19 @@ def test_as_fast_as_possible(clock, file):
     assert clock.sent == [(0, 1), (0, 2), (0, 3)] * 3
 
 
+def test_faster_or_slower_than_recorded(clock, file):
+    replay(clock, file(), pcap_loop_count=2, pcap_rate_mode="Speed", pcap_speed=2)
+    assert clock.sent == [(0, 1), (.25, 2), (1, 3), (1.5, 1), (1.75, 2), (2.5, 3)]
+    assert pcap.speed_of({"pcap_rate_mode": "Speed"}) == pcap.speed_of({"pcap_speed": 5}) == 1
+
+
+def test_at_a_fixed_rate(clock, file):
+    settings = {"pcap_loop_count": 2, "pcap_rate_mode": "Packets Per Second (PPS)", "pcap_pps": 4}
+    replay(clock, file(), **settings)
+    assert clock.sent == [(0, 1), (.25, 2), (.5, 3), (.75, 1), (1, 2), (1.25, 3)]
+    assert not pcap.as_recorded(settings) and pcap.rate_of({"pcap_pps": 4}) == 0
+
+
 def test_until_it_is_stopped(clock, file):
     replay(clock, file([0]), pcap_loop_count=0)
     assert len(clock.sent) == 1000 and clock.sent[999][0] == pytest.approx(999, abs=.1)
@@ -223,11 +236,13 @@ def test_frames_that_could_not_be_sent(cable, file, monkeypatch):
 def test_the_file_is_read_once(file, monkeypatch):
     settings, reads = {"pcap_file_path": file()}, []
     real = pcap.Recording
-    monkeypatch.setattr(pcap, "Recording", lambda path: reads.append(path) or real(path))
+    monkeypatch.setattr(pcap, "Recording", lambda path, *how: reads.append(path) or real(path, *how))
     for _ in range(6):
         pcap.check(settings, "none0")
-    assert pcap.load(settings).frames and len(reads) == 6 and len(pcap._ready) <= 4
-    assert pcap.load(settings).frames and len(reads) == 7
+    assert pcap.load(settings, "none0").frames and len(reads) == 6 and len(pcap._ready) <= 4
+    assert pcap.load(settings, "none0").frames and len(reads) == 7
+    pcap.check(settings, "none0")
+    assert pcap.load({**settings, "pcap_dst_mac": "02:00:00:00:00:09"}, "none0").frames[0][5] == 9
 
 
 # ------------------------------------------------------------ the client

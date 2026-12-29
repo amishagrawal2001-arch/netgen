@@ -2715,7 +2715,7 @@ def generate_packets(stream_data, interface, stop_event):
     if recorded:
         try:
             why = pcap.replay(
-                pcap.load(recorded), recorded,
+                pcap.load(recorded, interface), recorded,
                 lambda frames: _send_batch(_clamp_to_max(frames)), stop_event,
                 lambda: _duration_expired() or _maybe_stop_on_max())
         except ValueError as e:
