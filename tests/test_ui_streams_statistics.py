@@ -179,7 +179,7 @@ tx[0] += 500; rx[0] += 400; running[0] = True
 say(again=shows("100", "20.00%"))
 """)
     out.pop("stderr")
-    assert set(out.values()) == {"ok"}, out
+    assert [v for v in out.values() if v != "ok"] == [], out
 
 
 def test_packets_lost_of_a_stream_that_runs_when_the_client_starts():
@@ -192,7 +192,7 @@ tx[0] += 100; rx[0] += 100
 say(cleared=shows("0", "0.00%"))
 """)
     out.pop("stderr")
-    assert set(out.values()) == {"ok"}, out
+    assert [v for v in out.values() if v != "ok"] == [], out
 
 
 def test_a_stream_of_another_client_does_not_blink():
@@ -318,7 +318,7 @@ say(none=shows("360", "36.00 KB"))
 set_to(b1=("Running", 500)); say(again=shows("860", "86.00 KB"))
 """)
     out.pop("stderr")
-    assert set(out.values()) == {"ok"}, out
+    assert [v for v in out.values() if v != "ok"] == [], out
 
 
 def test_clear_stats_also_clears_a_server_that_is_not_shown():
