@@ -118,6 +118,10 @@ class Rfc2544Dialog(QDialog):
         self._servers = [s for s in servers or () if s.get("online", True)]
         self._receiver_there = receiver_there
         self._params: dict = {}     # of the test that was started last
+        self._own_test = False      # this window started the one that runs
+        self._starting = False      # the server has not answered yet
+        self._closed = False
+        self._found = ""            # "ens1 → ens2: " of a test that ran already
         # v0.4.0 compact refresh — tighter geometry now that the form
         # is a 2-column grid instead of a single-column QFormLayout
         # (~150px reclaimed for the results table).
@@ -460,18 +464,21 @@ class Rfc2544Dialog(QDialog):
     def _stop_test_and_cleanup_timer(self):
         """Tear down everything that needs to die on dialog close:
           * Send /api/rfc2544/stop so the server-side test doesn't
-            orphan and keep churning packets on the line.
+            orphan and keep churning packets on the line. Only for a test
+            that this window started: one of somebody else goes on.
           * Stop the poll timer so it doesn't keep firing after the
             dialog widget is destroyed (the GC eventually cleans it
             up, but the explicit stop avoids leaked polling).
         Safe to call when no test is running — both ops no-op."""
+        self._closed = True         # a start that is on its way: see its answer
         try:
             if self._poll_timer is not None:
                 self._poll_timer.stop()
                 self._poll_timer = None
         except Exception:
             pass
-        if self.server_url:
+        if self.server_url and self._own_test:
+            self._own_test = False
             # v0.5.394 (audit rfc2544 K1): fire-and-forget via a
             # daemon threading.Thread rather than requests.post on
             # the UI thread. Two reasons: (a) the sync POST froze
@@ -592,7 +599,7 @@ class Rfc2544Dialog(QDialog):
         leak the QTimer client-side. Both bad — RFC 2544 tests can
         run for 7 frame sizes × duration_per_step seconds and the
         operator usually wants the result they're waiting for."""
-        if self._is_test_running():
+        if self._own_test and self._is_test_running():
             confirm = QMessageBox.question(
                 self,
                 "Test in progress",
@@ -619,7 +626,7 @@ class Rfc2544Dialog(QDialog):
     def reject(self):
         """Esc key path — route through the same gate as closeEvent
         so the test-in-progress confirmation fires on Esc too."""
-        if self._is_test_running():
+        if self._own_test and self._is_test_running():
             confirm = QMessageBox.question(
                 self,
                 "Test in progress",
@@ -636,7 +643,7 @@ class Rfc2544Dialog(QDialog):
         """Close button path — same gate as Esc. Pre-v0.3.0 the
         Close button connected straight to QDialog.accept and
         silently orphaned any running test."""
-        if self._is_test_running():
+        if self._own_test and self._is_test_running():
             confirm = QMessageBox.question(
                 self,
                 "Test in progress",
@@ -784,8 +791,46 @@ class Rfc2544Dialog(QDialog):
             params["rx_elsewhere"] = there
         self._send_start(params)
 
+    def look_for_a_test(self) -> None:
+        """Show the test that runs on the server already, if there is one: of
+        a window that was closed, or of another client. It could not be seen
+        or stopped, and Start was refused."""
+        _w = _RfcHttpWorker("GET", f"{self.server_url}/api/rfc2544/progress", timeout=5.0)
+        _w.done.connect(self._on_look)
+        _w.finished.connect(lambda w=_w: self._release_worker(w))
+        self._keepalive_worker(_w)
+        _w.start()
+
+    def _on_look(self, status_code: int, err: str, body: str) -> None:
+        try:
+            data = json.loads(body) if body and status_code == 200 else {}
+        except ValueError:
+            data = {}
+        if (not isinstance(data, dict) or not data.get("running") or self._closed
+                or self._starting or self._is_test_running()):
+            return
+        params = data.get("params") or {}
+        for name, field in (("tx_iface", self.tx_iface_field), ("rx_iface", self.rx_iface_field),
+                            ("mac_src", self.mac_src_field), ("mac_dst", self.mac_dst_field),
+                            ("ip_src", self.ip_src_field), ("ip_dst", self.ip_dst_field)):
+            field.setText(str(params.get(name) or field.text()))
+        for name, spin, kind in (("duration_per_step", self.duration_spin, int),
+                                 ("target_loss_pct", self.loss_spin, float),
+                                 ("resolution_pps", self.resolution_spin, int)):
+            try:
+                spin.setValue(kind(params.get(name, spin.value())))
+            except (TypeError, ValueError):
+                pass
+        self.dpdk_checkbox.setChecked(bool(params.get("dpdk_enable", True)))
+        self.latency_checkbox.setChecked(bool(params.get("capture_latency")))
+        self._params = params
+        self._found = "Started before: "
+        self.start_btn.setEnabled(False)
+        self._follow_test()
+
     def _send_start(self, params: dict) -> None:
         self._params = params
+        self._starting, self._found = True, ""
         url = f"{self.server_url}/api/rfc2544/start"
         # v0.5.394 (audit rfc2544 K1): fire the Start POST on a worker
         # thread. Pre-fix, the sync `requests.post(url, timeout=10)`
@@ -808,6 +853,13 @@ class Rfc2544Dialog(QDialog):
 
     def _on_start_response(self, status_code: int, err: str, body: str):
         """Runs on the UI thread when the _on_start POST resolves."""
+        self._starting = False
+        if self._closed:
+            # Nobody sees that test any more, or is there for a question
+            if not err and 200 <= status_code < 300:
+                self._own_test = True
+                self._stop_test_and_cleanup_timer()
+            return
         if err:
             QMessageBox.warning(self, "Start failed", err)
             self.start_btn.setEnabled(True)
@@ -840,7 +892,10 @@ class Rfc2544Dialog(QDialog):
                                 data.get("error") or f"The server answered HTTP {status_code}.")
             self.start_btn.setEnabled(True)
             self.status_label.setText("")
+            if status_code == 409:
+                self.look_for_a_test()
             return
+        self._own_test = True
         if self._params.get("rx_elsewhere") and not data.get("rx_elsewhere"):
             self._on_stop()
             self.start_btn.setEnabled(True)
@@ -850,6 +905,9 @@ class Rfc2544Dialog(QDialog):
                 f"another server. The test was stopped.")
             return
 
+        self._follow_test()
+
+    def _follow_test(self) -> None:
         self.stop_btn.setEnabled(True)
         self.export_btn.setEnabled(False)
         self.status_label.setText("Test running…")
@@ -895,6 +953,8 @@ class Rfc2544Dialog(QDialog):
     def _on_poll_response(self, status_code: int, err: str, body: str):
         """Runs on the UI thread when a /api/rfc2544/progress GET resolves."""
         self._poll_in_flight = False
+        if self._closed:
+            return
         # v0.5.373 (audit rfc2544-poll-swallows-exceptions): pre-fix
         # a broad `except Exception: return` silently swallowed every
         # poll failure. If the server crashed mid-test the 2s timer
@@ -1004,7 +1064,7 @@ class Rfc2544Dialog(QDialog):
         if cs:
             fs = cs.get("frame_size")
             self.status_label.setText(
-                f"Testing {fs}B — {cs.get('phase', '')}"
+                f"{self._found}Testing {fs}B — {cs.get('phase', '')}"
             )
             if fs is not None and fs not in completed_sizes:
                 try:
@@ -1054,6 +1114,7 @@ class Rfc2544Dialog(QDialog):
 
         # Done?
         if not data.get("running"):
+            self._own_test, self._found = False, ""
             if self._poll_timer:
                 self._poll_timer.stop()
                 self._poll_timer = None

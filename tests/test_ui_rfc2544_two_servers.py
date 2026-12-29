@@ -125,3 +125,47 @@ say(needs=T.fontMetrics().horizontalAdvance(T.item(0, 1).text()), has=T.columnWi
 """, TWO + OPEN)
     assert out["text"] == "⚠ 1,190,476,190" and out["has"] >= out["needs"]
     assert out["all"] <= out["room"] + 2 and all(out["titles"])
+
+
+RUNS = """
+RUN = {"on": False, "stops": 0}
+PARAMS = {"tx_iface": "ens9", "rx_iface": "ens8", "duration_per_step": 7, "dpdk_enable": False, "ip_dst": "192.0.2.9"}
+def progress(_r): return {"running": RUN["on"], "params": PARAMS, "progress": [], "current_step": {"frame_size": 64, "phase": "x"}}
+def stop(_r): RUN["on"] = False; RUN["stops"] += 1; return {"ok": True}
+def start(_r):
+    if RUN["on"]: return 409, {"ok": False, "error": "RFC 2544 test already running"}
+    RUN["on"] = True; time.sleep(.4); return {"ok": True}
+SERVERS[0].answers.update({"/api/rfc2544/progress": progress, "/api/rfc2544/stop": stop, "/api/rfc2544/start": start})
+"""
+
+
+def test_a_test_that_runs_already_is_shown_and_goes_on_when_the_window_closes():
+    """Closing the window always stopped the test on the server, also that of
+    somebody else, and without a question."""
+    out = client("""
+d = window(rx="enp160s0f0np0"); pump(.4); d.accept(); pump(.3); say(quiet=[RUN["stops"], BOXES])
+RUN["on"] = True
+select(0); w.show_rfc2544_dialog(); d = MADE[-1]; wait(lambda: "Testing" in d.status_label.text())
+say(shown=[d.tx_iface_field.text(), d.rx_iface_field.text(), d.duration_spin.value(), d.dpdk_checkbox.isChecked(),
+           d.start_btn.isEnabled(), d.stop_btn.isEnabled(), d.status_label.text()])
+d.accept(); pump(.3); say(left=[RUN["stops"], RUN["on"], BOXES])
+select(0); w.show_rfc2544_dialog(); d = MADE[-1]; wait(d.stop_btn.isEnabled); d.stop_btn.click()
+wait(lambda: d.start_btn.isEnabled()); say(stopped=[RUN["stops"], RUN["on"]])
+""", TWO + OPEN + RUNS)
+    assert out["quiet"] == [0, []]
+    assert out["shown"] == ["ens9", "ens8", 7, False, False, True, "Started before: Testing 64B — x"]
+    assert out["left"] == [0, True, []] and out["stopped"] == [1, False]
+
+
+def test_a_start_that_is_answered_after_the_window_closed():
+    """The test ran on, and no window could show or stop it."""
+    out = client("""
+d = window(rx="enp160s0f0np0"); d._on_start(); pump(.1); d.accept(); say(early=RUN["stops"])
+wait(lambda: RUN["stops"]); pump(.2); say(late=[RUN["stops"], RUN["on"], BOXES])
+RUN["on"] = True
+d = window(rx="enp160s0f0np0"); d.look_for_a_test = lambda real=d.look_for_a_test: (say(looked=True), real())
+RUN["on"] = True; d._starting = False; d._on_start_response(409, "", '{"ok": false, "error": "already running"}')
+wait(lambda: d.stop_btn.isEnabled()); say(refused=[BOXES[-1][1], d.stop_btn.isEnabled()])
+""", TWO + OPEN + RUNS)
+    assert out["early"] == 0 and out["late"] == [1, False, []]
+    assert out["looked"] and out["refused"] == ["Start refused", True]
