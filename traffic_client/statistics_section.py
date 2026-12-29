@@ -112,6 +112,10 @@ def compute_iface_pair_loss(own_phy_tx, own_phy_rx, peer_phy_tx, peer_phy_rx):
     return lost, loss_pct
 
 
+# RDMA sends to an address, not to a port that is known here.
+RDMA_PEER = "the peer of an RDMA test"
+
+
 def link_ports(statistics, tx_iface, rx_iface):
     """A stream goes from the one port to the other."""
     for iface, peer in ((tx_iface, rx_iface), (rx_iface, tx_iface)):
@@ -1895,6 +1899,8 @@ class TrafficGenClientStatisticsSection():
         for stream in stream_stats:
             listed.add(prefix + str(stream.get("stream_id")))
             new_run, running, rx_port = self._count_run(prefix, stream)
+            if str(stream.get("engine")).lower() == "rdma":
+                rx_port = RDMA_PEER
             if rx_port and (running or new_run):    # or it ended since the last look
                 link_ports(statistics, f"{prefix}{stream.get('interface')}", rx_port)
         if answered:
@@ -3155,7 +3161,10 @@ class TrafficGenClientStatisticsSection():
             midway = max((base["look"] for base in bases if base.get("midway")),
                          default=0)
             not_known = ""
-            if any(name not in statistics for name in group):
+            if RDMA_PEER in group:
+                not_known = ("Not known: RDMA sends from this port as well, and its peer counts "
+                             "for itself.\nLoss % in Stream Statistics is that of each stream.")
+            elif any(name not in statistics for name in group):
                 not_known = ("Not known: a stream uses a port that is hidden "
                              "here or gone.")
             elif any(statistics[name].get("status") == "DPDK" for name in group):
