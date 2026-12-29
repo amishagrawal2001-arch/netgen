@@ -2,11 +2,15 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
-## [Unreleased]
+## [0.5.434] - 2026-12-29
+
+About Netgen Client shows only your version and the newest published one. The
+servers have nothing new in this version: they can stay on 0.5.433.
 
 ### Changed
 
-- **About Netgen Client shows only two versions:** yours and the newest one that is published on GitHub. Update and Restart is there when the published one is newer. Commits, branches and folders are not shown any more. A client in a git folder goes to exactly the published version now, not to the newest commit of its branch, and needs no key for GitHub.
+- **About Netgen Client shows only two versions:** yours and the newest one that is published on GitHub. Update and Restart can be pressed when the published one is newer. Commits, branches and folders are not shown any more.
+- A client in a git folder goes to exactly the published version now, not to the newest commit of its branch. It needs no key for GitHub and no branch that it follows. It still changes nothing, and says why, when the folder has commits of its own or the same files were changed there.
 
 ## [0.5.433] - 2026-12-29
 
