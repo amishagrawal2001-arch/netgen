@@ -2628,6 +2628,9 @@ def generate_packets(stream_data, interface, stop_event):
         logging.info(f"[Rate] line_rate interval={interval:.6f}, batch_size={batch_size} (requested={requested}, cap={cap})")
     else:
         interval, batch_size = calculate_interval(stream_rate_type, stream_data)
+        if interval > 0 and not recorded:       # a recording has a speed of its own
+            stream_tracker.set_stream_field(
+                interface, stream_id, "rate_wanted", batch_size / interval)
 
 
     # Use perf_counter for better timing precision (monotonic, higher resolution)
@@ -2707,14 +2710,14 @@ def generate_packets(stream_data, interface, stop_event):
         falls behind, a stream sends less instead of losing packets there.
         True: it has waited."""
         nonlocal waits_for_receiver
-        numbers = (stream_tracker.find_stream_by_id(interface, stream_id)
-                   or {}).get("numbers")
-        waited = False
+        row = stream_tracker.find_stream_by_id(interface, stream_id) or {}
+        numbers, waited = row.get("numbers"), False
         if not numbers or not waits_for_receiver:
             return waited
         give_up_at = time.monotonic() + _WAIT_FOR_RECEIVER_S
         while numbers.behind() > _RECEIVER_BEHIND_S and not stop_event.wait(.02):
             waited = True
+            row["held_back"] = time.monotonic()
             if time.monotonic() > give_up_at:
                 # It is busy with packets of others: that does not get better.
                 waits_for_receiver = False

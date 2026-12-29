@@ -922,6 +922,8 @@ class StatisticsFetchWorker(QThread):
 
 
 class TrafficGenClientStatisticsSection():
+    SLOW_AFTER_S = 8        # so long below its rate, then a stream is marked
+
     # v0.5.405 (audit stats-W1 + W2): shared helper for client-side
     # stop paths. Every code path that stops a stream (stop_stream,
     # stop_all_streams, _stop_stream_by_id — all in stream_logic.py)
@@ -3261,6 +3263,23 @@ class TrafficGenClientStatisticsSection():
                         "Not counted: Loss (Flow Tracking) is off for this stream.")
         return ""
 
+    def _why_slower_than_wanted(self, stream):
+        """For a stream that has stayed well below its rate for a while. Else ""."""
+        since = self.__dict__.setdefault("_slow_since", {})
+        key, wanted, rate = (stream.get(k) for k in ("stream_id", "rate_wanted", "tx_rate"))
+        if (not wanted or rate is None or stream.get("all_sent") or stream.get("last_error")
+                or str(stream.get("status")).lower() != "running"
+                or wanted - rate <= max(2, wanted / 10)):
+            since.pop(key, None)
+            return ""
+        if _time.monotonic() - since.setdefault(key, _time.monotonic()) < self.SLOW_AFTER_S:
+            return ""       # it has only begun, or the server was busy for a moment
+        return (f"It should send {wanted:,.0f} packets/s.\n" + (
+            "What counts the received packets does not keep up, and the stream waits for it.\n"
+            "Without \"Measure loss\" it is faster, and with DPDK much faster."
+            if stream.get("held_back") else
+            "Scapy can't send faster on this server now. DPDK can."))
+
     def _stream_stats_column_resized(self, column, _old, _new):
         if not self._stream_stats_sizing:
             self._stream_stats_by_hand.add(column)
@@ -3573,6 +3592,8 @@ class TrafficGenClientStatisticsSection():
                 # the common case.
                 "runtime_engine": stream.get("runtime_engine"),
                 "runtime_fallback_reason": stream.get("runtime_fallback_reason"),
+                "rate_wanted": stream.get("rate_wanted"),
+                "held_back": stream.get("held_back"),
                 # Why its DPDK sender or receiver doesn't work
                 "last_error": stream.get("last_error"),
                 # v0.3.12: forward the requested engine + RDMA config so
@@ -3777,6 +3798,11 @@ class TrafficGenClientStatisticsSection():
                 tx_rate_item.setForeground(QColor("#9ca3af"))  # muted grey — unknown
             else:
                 tx_rate_item.setForeground(QColor("#1d4ed8"))  # Blue for TX
+            slow = self._why_slower_than_wanted(stream)
+            if slow:
+                tx_rate_item.setText(f"{tx_rate_display} ⚠")
+                tx_rate_item.setForeground(QColor("#b45309"))
+                tx_rate_item.setToolTip(slow)
             self.stream_statistics_table.setItem(row, 5, tx_rate_item)
 
             # RX Rate — same monospace as TX but regular weight + darker

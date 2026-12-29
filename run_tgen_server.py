@@ -901,8 +901,10 @@ def _notes_of(row):
     not the one that was asked for, and why its programs don't work."""
     from utils.dpdk_rx_manager import registry as _rx_registry
     notes = {key: row[key] for key in
-             ("runtime_engine", "runtime_fallback_reason", "rdma_result", "loss_not_measured")
-             if row.get(key)}
+             ("runtime_engine", "runtime_fallback_reason", "rdma_result", "loss_not_measured",
+              "rate_wanted") if row.get(key)}
+    if time.monotonic() - row.get("held_back", -99) < 10:
+        notes["held_back"] = True       # it waited for its receiver
     troubles = [row.get("last_error"), _rx_registry().trouble_for(row["stream_id"])]
     far = _far_of(row)
     if far and far.trouble:

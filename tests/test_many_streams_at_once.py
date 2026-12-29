@@ -116,3 +116,25 @@ def test_scapy_looks_at_the_cards_only_once(monkeypatch):
         with pytest.raises(RuntimeError, match="far enough"):
             gen.start_rx_counter("lo0", "s", f"s{n}", gen.StreamTracker(), threading.Event(), selector={})
     assert len(asked) <= 1
+
+
+@pytest.mark.parametrize("rate, wanted", [
+    ({"stream_rate_type": "Packets Per Second (PPS)", "stream_pps_rate": "3000"}, 3000),
+    ({"stream_rate_type": "Line Rate"}, None)])
+def test_a_stream_says_which_rate_it_should_have(monkeypatch, rate, wanted):
+    import run_tgen_server as server
+    sent, stop = [], threading.Event()
+    monkeypatch.setattr(gen, "tx_line", lambda iface: None)
+
+    def sendp(frames, **_kw):
+        list(frames)
+        sent.append(dict(gen.stream_tracker.find_stream_by_id("lo0", "w1")))
+        stop.set()
+    monkeypatch.setattr(gen, "sendp", sendp)
+    gen.stream_tracker.add_stream({**row("w1", "lo0"), "stop_event": stop})
+    gen.generate_packets({"stream_id": "w1", "name": "w1", "L3": "IPv4", "L4": "UDP", "frame_size": 128,
+                          "stream_rate_control": rate, "engine": "scapy"}, "lo0", stop)
+    notes = server._notes_of({"last_error": None, **sent[0]})
+    assert notes.get("rate_wanted") == (pytest.approx(wanted) if wanted else None)
+    assert "held_back" not in notes
+    assert server._notes_of({**sent[0], "held_back": gen.time.monotonic()})["held_back"]
