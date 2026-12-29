@@ -588,7 +588,7 @@ laptop, the client can drive the whole install for you:</p>
     </ul>
 </li>
 <li><b>Launch the client</b> and open
-    <b>Help → Install / Upgrade Server…</b></li>
+    <b>Install → Install / Upgrade Server…</b></li>
 <li>Switch to the <b>Fresh install via SSH</b> tab</li>
 <li>Enter the target Linux host + SSH user + key/password</li>
 <li>Click <b>Install</b>. The dialog SFTPs the bundled tarball
@@ -4136,14 +4136,20 @@ operational, third is the DPDK deep-dive.</p>
       <td>You're reading it.</td></tr>
   <tr><td colspan="2" style="background:#f9fafb; color:#9ca3af;
        font-size:10px; text-align:center;">— separator —</td></tr>
-  <tr><td>Install / Upgrade Server</td>
-      <td>In-app wheel upgrade for a running server, or SSH-based
-          first-install on a fresh Linux host.</td></tr>
-  <tr><td colspan="2" style="background:#f9fafb; color:#9ca3af;
-       font-size:10px; text-align:center;">— separator —</td></tr>
   <tr><td>DPDK Traffic Blast Workflow</td>
       <td>Line-rate DPDK tx_worker walkthrough: TX core sizing,
           calibrated numbers, troubleshooting.</td></tr>
+</table>
+
+<p>The <strong>Install</strong> menu, beside Help:</p>
+<table>
+  <tr><th>Menu entry</th><th>Covers</th></tr>
+  <tr><td>Install / Upgrade Server</td>
+      <td>In-app wheel upgrade for a running server, or SSH-based
+          first-install on a fresh Linux host.</td></tr>
+  <tr><td>About Netgen Client</td>
+      <td>The version of this client and what GitHub has. Update and
+          Restart gets the newest one and starts it.</td></tr>
 </table>
 
 <p class="muted">For the version-by-version detail see
@@ -4569,6 +4575,8 @@ emit per-queue STAT lines, bundled with future C-side work.</p>
   <li><strong>In-app wheel upgrade</strong> — upload a wheel to a
       running server, inline log stream, auto-restart. Falls back to
       SSH-based reinstall on pre-0.2.34 servers.</li>
+  <li><strong>Client update</strong> — Install → About Netgen Client
+      gets the newest client from GitHub and starts it.</li>
 </ul>
 
 <h3>DPDK admin portal (browser)</h3>

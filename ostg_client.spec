@@ -78,6 +78,7 @@ a = Analysis(
         # file manually from the GitHub repo source, which is
         # undocumented and version-skew-prone.
         ('install_ostg_complete.py', '.'),
+        ('pyproject.toml', '.'),        # the version that Install -> About shows
     ] + BUNDLED_WHEEL_DATA,    # ← v0.3.16+: see _discover_bundled_wheel()
     excludes=['backup', 'backup.*', '*.backup.*', '*.tmp', '*.temp'],
     hiddenimports=[

@@ -186,8 +186,8 @@ def test_feature_guide_help_table_matches_menu_order():
 
     Actual menu order (as of v0.2.80):
       Install Guide, API Guide, Supported Features, What's New,
-      [separator], Install / Upgrade Server,
       [separator], DPDK Traffic Blast Workflow.
+    Then the Install menu: Install / Upgrade Server, About Netgen Client.
     """
     from widgets.stream_dialog import _FEATURE_GUIDE_HTML
     # Crude but effective: assert each pair appears in the right
@@ -205,8 +205,8 @@ def test_feature_guide_help_table_matches_menu_order():
         assert positions == sorted(positions), \
             f"out-of-order Help table entries: {labels}"
     order("Install Guide", "API Guide", "Supported Features",
-          "What's New", "Install / Upgrade Server",
-          "DPDK Traffic Blast Workflow")
+          "What's New", "DPDK Traffic Blast Workflow",
+          "Install / Upgrade Server", "About Netgen Client")
 
 
 def test_feature_guide_documents_preflight_bar():

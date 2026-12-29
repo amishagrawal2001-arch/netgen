@@ -10,6 +10,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QFont
+from utils import client_update
 from utils.dpdk_bind_safety import DPDK_DRIVERS
 from utils.dpdk_orchestrator import (
     is_management_card, is_nvidia_card, with_true_iommu,
@@ -425,6 +426,7 @@ class TrafficGenClientDPDKMenuActions():
 
         def stay():
             self._quits_after_flows = None
+            client_update.give_up()
         waits.canceled.connect(stay)
         for flow in flows:
             self.stop_blast_flow(flow)
@@ -447,6 +449,7 @@ class TrafficGenClientDPDKMenuActions():
                     f"It could not be stopped: {left[0]['error']}\n\nIt goes on "
                     f"on the server when you quit. Stop All tries again to "
                     f"stop it.", "Quit Anyway", "Don't Quit"):
+                client_update.give_up()
                 return
             self._quits_with_flows = True
         self._quit_was_agreed = True        # nothing is asked again

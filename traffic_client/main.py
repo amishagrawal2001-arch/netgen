@@ -44,7 +44,7 @@ from traffic_client.stream_control import TrafficGenClientStreamControl
 from traffic_client.dpdk_menu_actions import TrafficGenClientDPDKMenuActions
 from traffic_client.rdma_menu_actions import TrafficGenClientRDMAMenuActions
 from traffic_client.server_retry_workers import ServerRetryWorker, HealthCheckWorker, ConnectionManager
-from utils import server_login
+from utils import client_update, server_login
 from utils.server_manager import ServerManager
 from utils.device_server_migration import DeviceServerMigration
 
@@ -922,6 +922,7 @@ class TrafficGeneratorClient(
         agreed = getattr(self, "_quit_was_agreed", False)
         self._quit_was_agreed = False
         if not agreed and not self._ask_about_unsaved():
+            client_update.give_up()
             event.ignore()
             return
 
@@ -935,8 +936,11 @@ class TrafficGeneratorClient(
         # with the client; it asks. It has no parent, so it has to be told.
         install_window = getattr(self, "_install_window", None)
         if install_window is not None and not install_window.prepare_quit():
+            client_update.give_up()
             event.ignore()
             return
+        if getattr(self, "_about_window", None):
+            self._about_window.stop(3000)
 
         # v0.5.388 (audit devices-tab D4): persist window layout
         # BEFORE the shutdown teardown starts destroying widgets.
@@ -1778,7 +1782,35 @@ class TrafficGeneratorClient(
         except Exception:
             pass
 
-        # Help menu — guides + about
+        # Install menu: the servers, and this client itself.
+        install_menu = QMenu("&Install", self)
+        menu_bar.addMenu(install_menu)
+        install_menu.setToolTipsVisible(True)
+
+        # Install / Upgrade Server — drives the server install + upgrade
+        # paths without leaving the GUI. Tab 1: upload a wheel to a running
+        # server (HTTP). Tab 2: SSH into a bare Linux host and run the
+        # full install_ostg_complete.py provisioning flow.
+        install_server_action = QAction("Install / Upgrade Server...", self)
+        install_server_action.setToolTip(
+            "Upgrade a running netgen server, or install netgen on a "
+            "Linux server over SSH."
+        )
+        install_server_action.triggered.connect(self.show_install_server_dialog)
+        install_menu.addAction(install_server_action)
+        self.addAction(install_server_action)
+
+        install_menu.addSeparator()
+        about_action = QAction("About Netgen Client...", self)
+        about_action.setMenuRole(QAction.NoRole)    # macOS would move it away
+        about_action.setToolTip(
+            "The version of this client, and its update from GitHub."
+        )
+        about_action.triggered.connect(self.show_about_dialog)
+        install_menu.addAction(about_action)
+        self.addAction(about_action)
+
+        # Help menu — guides
         # NOTE: on macOS, a menu literally named "Help" gets absorbed into the
         # OS-managed Help menu (alongside the search box). The action stays
         # accessible via F1 — see the explicit self.addAction below.
@@ -1879,21 +1911,6 @@ class TrafficGeneratorClient(
 
         help_menu.addSeparator()
 
-        # Install / Upgrade Server — drives the server install + upgrade
-        # paths without leaving the GUI. Tab 1: upload a wheel to a running
-        # server (HTTP). Tab 2: SSH into a bare Linux host and run the
-        # full install_ostg_complete.py provisioning flow.
-        install_server_action = QAction("Install / Upgrade Server...", self)
-        install_server_action.setToolTip(
-            "Upgrade a running netgen server, or install netgen on a "
-            "Linux server over SSH."
-        )
-        install_server_action.triggered.connect(self.show_install_server_dialog)
-        help_menu.addAction(install_server_action)
-        self.addAction(install_server_action)
-
-        help_menu.addSeparator()
-
         dpdk_guide_action = QAction("DPDK Traffic Blast Workflow...", self)
         dpdk_guide_action.setShortcut(QKeySequence("F1"))
         dpdk_guide_action.setToolTip(
@@ -1916,7 +1933,7 @@ class TrafficGeneratorClient(
             QMessageBox.warning(self, "Help unavailable", f"Could not open guide: {e}")
 
     def show_install_server_dialog(self):
-        """Open the Install / Upgrade Server window (Help menu), or bring
+        """Open the Install / Upgrade Server window (Install menu), or bring
         it forward. There is one, and it does not block this window: an
         install goes on while it is closed, and is there again here.
 
@@ -1961,6 +1978,18 @@ class TrafficGeneratorClient(
         else:
             window.update_defaults(default_url)
         window.bring_forward()
+
+    def show_about_dialog(self):
+        """The version of this client, and its update (Install menu)."""
+        window = getattr(self, "_about_window", None)
+        if window is None:
+            from widgets.about_dialog import AboutDialog
+            self._about_window = window = AboutDialog(self)
+        elif not window.isVisible():
+            window.look()
+        window.show()
+        window.raise_()
+        window.activateWindow()
 
     def _show_install_state(self, text: str):
         """"Installing netgen on <host>..." in the status bar while an

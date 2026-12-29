@@ -107,6 +107,7 @@ a = Analysis(
         ('traffic_client', 'traffic_client'),
         ('utils', 'utils'),
         ('server', 'server'),
+        ('pyproject.toml', '.'),        # the version that Install -> About shows
     ],
     hiddenimports=[
         'PyQt5.QtCore', 'PyQt5.QtGui', 'PyQt5.QtWidgets',

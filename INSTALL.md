@@ -11,7 +11,7 @@ If you have a Linux box you can SSH into + your operator laptop, the client can 
    - Windows — `Netgen-Client-<v>-windows.exe` (double-click)
    - Linux — `Netgen-Client-<v>-linux-x86_64.AppImage` (`chmod +x` + run)
 2. **Launch the client** and (if prompted) activate the license — see [License activation](#license-activation)
-3. Open **Help → Install / Upgrade Server…**
+3. Open **Install → Install / Upgrade Server…**
 4. Switch to the **Fresh install via SSH** tab
 5. Enter the server's address and the SSH user + password (or key). The user must be `root` or have sudo without a password
 6. Under **Server package**, keep **Automatic (recommended): newest version from GitHub**: the client checks whether the server can reach GitHub, and if it can't, your computer downloads the full package and copies it over. **Copy from this computer** always does the latter. If neither can reach GitHub, pick **File on this computer** and choose a `netgen-server-*.tar.gz` you got some other way. **Install DPDK** is on by default; it takes 10 to 30 minutes and needs internet on the server, so untick it if you don't need line-rate traffic
@@ -126,11 +126,15 @@ First launch → activate the license (see [above](#license-activation)) → **S
 
 ## Upgrades
 
+**The client:** **Install → About Netgen Client…** shows its version and what GitHub has. **Update and Restart** gets the newest one, checks it, closes the client (it asks about unsaved work) and starts the new one. If that fails, the version you had starts again. A git folder takes what is new in the branch that it follows; the Mac app, the Windows program, the AppImage and the Python package take the newest release.
+
+**The servers** are upgraded separately, and should have the same version as the client:
+
 Before you upgrade, look at the login settings: `systemctl cat netgen-server` and the files it names. An empty `NETGEN_AUTH_TOKEN=` used to mean "no login", and `$(openssl ...)` in the systemd file was never a secret token. The server now refuses every call until the line has a real token (see [Auth](#auth-optional)) or is removed.
 
 Once netgen is installed, the wheel of the new version (`ostg_trafficgen-<new-version>-py3-none-any.whl` from the release) is all a server needs. There are three ways, and all do the same:
 
-- in the client: **Help → Install / Upgrade Server…**, tab **Upgrade running server**
+- in the client: **Install → Install / Upgrade Server…**, tab **Upgrade running server**
 - in the admin console: **Upgrade netgen**
 - in a shell on the server:
 

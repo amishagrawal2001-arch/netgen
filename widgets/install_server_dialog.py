@@ -4279,7 +4279,7 @@ class InstallServerDialog(QDialog):
                 self._box_parent(), "Install already started",
                 "The download had just finished, so the install has started "
                 "and goes on without this window. To follow it, open "
-                "Help → Install / Upgrade Server again and click Install."
+                "Install → Install / Upgrade Server again and click Install."
             )
         elif fetching:
             self._set_status("Stopped. Nothing was installed.")
