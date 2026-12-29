@@ -33,7 +33,8 @@ together" needs this version on both.
 
 ### Install and uninstall
 
-- The Linux client (AppImage) starts on every supported Ubuntu. It was built without the library `libxcb-shape`, and did not start on a computer that lacks it. Since GitHub's newest build machine has Ubuntu 26.04, it was also built for that one only; now it is built on 22.04. The build stops when a library of its windows is missing.
+- The Linux client (AppImage) starts on Ubuntu 22.04, 24.04 and 26.04. It was built without the library `libxcb-shape`, and did not start on a computer that lacks it. Since GitHub's newest build machine has Ubuntu 26.04, it was also built for that one only; now it is built on 22.04. The build starts it and stops when no window opens.
+- The client uses PyQt5 5.15.11 again, as up to 0.5.429. With 5.15.13 it crashed on Linux as soon as its first window opened. A server keeps the version it has, and needs no internet for that.
 - Install / Upgrade Server: a typed path that starts with `~` works. The key field suggests `~/.ssh/id_ed25519`, and typing exactly that gave "Pick a valid SSH key file." The same goes for the package and installer fields.
 - `netgen-uninstall --purge` removes netgen's state, all its logs, its links in `/opt` and its settings of the service too. They stayed behind, and a later install started with the history of the old one. A license, a login token and your own service settings stay, and it says so.
 

@@ -435,6 +435,24 @@ def test_no_internet_is_needed_when_everything_is_here(server):
     assert state == "ok" and "127.0.0.1:9" not in out
 
 
+def test_a_server_keeps_the_pyqt5_that_it_has(server):
+    """0.5.430 to 0.5.432 brought 5.15.13, with which the client crashes on Linux."""
+    pyqt5 = make_wheel(server.tmp / "had", "5.15.13", {"PyQt5/__init__.py": ""}, name="pyqt5")
+    subprocess.run([str(server.python), "-m", "pip", "install", "-q", "--no-index",
+                    "--disable-pip-version-check", str(pyqt5)], check=True, timeout=120)
+    needs = [line for line in (SCRIPTS.parents[1] / "requirements.txt").read_text().splitlines()
+             if line.startswith("PyQt5")]
+    env = {"PIP_INDEX_URL": "http://127.0.0.1:9/simple"}
+    state, _, out = server.upgrade(server.wheel("1.1", "second", requires=needs), env=env)
+    assert state == "ok" and "also needs" not in out
+    assert (server.site / "pyqt5-5.15.13.dist-info").is_dir()
+
+
+def test_a_server_without_pyqt5_gets_it(server):
+    refused(server, server.wheel("1.1", "second", requires=["PyQt5<5.15.12"]), "also needs PyQt5<5.15.12",
+            env={"PIP_INDEX_URL": "http://127.0.0.1:9/simple", "PIP_RETRIES": "0"})
+
+
 # ─── what is outside the bundled Python
 
 

@@ -118,7 +118,7 @@ Download the matching client artifact from the same GH release:
 |---|---|
 | macOS | `Netgen-TrafficGenerator-<v>.dmg` — drag to Applications |
 | Windows | `Netgen-Client-<v>-windows.exe` — double-click |
-| Linux | `Netgen-Client-<v>-linux-x86_64.AppImage` — `chmod +x` and run |
+| Linux | `Netgen-Client-<v>-linux-x86_64.AppImage` — `chmod +x` and run. "AppImages require FUSE to run": `sudo apt install libfuse2`, on Ubuntu 24.04 and later `libfuse2t64` |
 
 First launch → activate the license (see [above](#license-activation)) → **Server → Add TGEN Chassis** → enter `http://<server>:5050` → Save. Green LED next to the server name means healthy. Add stream → Apply → Start.
 
