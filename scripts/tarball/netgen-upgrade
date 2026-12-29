@@ -276,6 +276,10 @@ for text in want["requires"]:
         have = md.version(r.name)
     except md.PackageNotFoundError:
         have = None
+    # A server opens no window, so any PyQt5 will do: 0.5.430 to 0.5.432 brought
+    # one that is too new for the client, and a server may have no internet.
+    if have and r.name.lower() == "pyqt5":
+        continue
     if not have or not r.specifier.contains(have, prereleases=True):
         missing.append(text)
 here = platform.python_version()
