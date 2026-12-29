@@ -415,6 +415,8 @@ def headline(run: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if first is None and second is None:
         return None
     tail = [summary_label(summary)]
+    if has_lat and (run.get("params") or {}).get("sweep_sizes"):
+        tail.insert(0, _size_of_sweep(run.get("lat_sweep") or []))
     low, high = (("lat_min_us", "lat_max_us") if has_lat
                  else ("bw_min_gbps", "bw_max_gbps"))
     if (is_number(summary.get(low)) and is_number(summary.get(high))
@@ -436,6 +438,20 @@ def headline(run: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "second_unit": second_unit,
         "tail": tail,
     }
+
+
+def _size_of_sweep(sweep: List[Dict[str, Any]]) -> str:
+    """A sweep has a latency for every size, and the big number is only that of
+    the largest one: 'with 8 MiB messages (2 B: 4.12 µs)'."""
+    sizes = sorted((r for r in sweep if is_number(r.get("bytes"))
+                    and is_number(r.get("lat_avg_us"))), key=lambda r: r["bytes"])
+    if not sizes:
+        return "with the largest messages"
+    small, large = sizes[0], sizes[-1]
+    said = f"with {_fmt_bytes(int(large['bytes']))} messages"
+    if small is not large:
+        said += f" ({_fmt_bytes(int(small['bytes']))}: {small['lat_avg_us']:.2f} µs)"
+    return said
 
 
 def _parts_word(summary: Dict[str, Any]) -> str:
