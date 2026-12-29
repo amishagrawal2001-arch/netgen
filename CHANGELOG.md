@@ -7,7 +7,7 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 ### New
 
 - **Install menu.** Install / Upgrade Server moved there from the Help menu.
-- **The client updates itself.** Install → About Netgen Client shows its version and what GitHub has. Update and Restart gets the newest one, checks that it starts, closes the client the normal way (it asks about unsaved work, and nothing is changed when you stay) and starts the new one. If anything fails, the version you had starts again and says why. It works for a git folder (it takes what is new in the branch that it follows), the Python package, the Mac app, the Windows program and the AppImage. Clients up to 0.5.432 do not have it: they need one last update by hand.
+- **The client updates itself.** Install → About Netgen Client shows its version, what GitHub has (version, commit, branch, the newest release) and when it was asked. Update and Restart gets the newest one, checks that it starts, closes the client the normal way (it asks about unsaved work, and nothing is changed when you stay) and starts the new one. If anything fails, the version you had starts again and says why. It works for a git folder (it takes what is new in the branch that it follows), the Python package, the Mac app, the Windows program and the AppImage. Clients up to 0.5.432 do not have it: they need one last update by hand.
 
 ### Fixed
 

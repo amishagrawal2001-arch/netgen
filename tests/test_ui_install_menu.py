@@ -1,4 +1,6 @@
 """The Install menu, and the window About Netgen Client."""
+import re
+
 import pytest
 
 pytest.importorskip("PyQt5")
@@ -11,7 +13,7 @@ class How(cu.Installed):
     def commit(self): return "commit abc of 1 Dec 2026"
     def look(self):
         if self.fails: raise cu.UpdateError(self.fails)
-        return cu.Newest("9.9", self.newer, "9.9, 2 newer commits" if self.newer else "You have the newest version.",
+        return cu.Newest("9.9", self.newer, "9.9\\nNewest release: 9.8", "2 new commits." if self.newer else "You have the newest version.",
                          "https://example.org/v9.9", ["First", "Second"] if self.newer else [])
     def prepare(self, newest, progress=None, should_stop=None):
         for n in range(10):
@@ -48,19 +50,22 @@ def test_about_says_what_there_is():
     out = run_client(FAKE + """
 d = about(); say(version=d.version.text(), place=d.place.text(), there=d.on_github.text(), said=d.said.text(),
     can=d.update_button.isEnabled(), page=d.page.isVisible(), cut=cut(d))
-How.newer = False; d.again.click(); wait(lambda: d._work is None); say(same=d.on_github.text(), can_not=d.update_button.isEnabled(), quiet=d.said.isVisible())
+How.newer = False; d.again.click(); wait(lambda: d._work is None); say(same=[d.on_github.text(), d.said.text()], can_not=d.update_button.isEnabled())
 How.fails = "Can't reach GitHub from this computer. " * 6; d.again.click(); wait(lambda: d._work is None); pump(.1)
-say(away=d.on_github.text(), nor=d.update_button.isEnabled(), page2=d.page.isVisible(), cut2=cut(d))
-d.close(); How.fails = ""; say(once=about() is d, looks_again=d.on_github.text())
+say(away=[d.on_github.text(), d.said.text()], nor=d.update_button.isEnabled(), page2=d.page.isVisible(), cut2=cut(d))
+d.close(); How.fails = ""; say(once=about() is d, looks_again=d.said.text())
 """)
     from utils.client_update import running_version
     assert out["version"].splitlines() == [running_version(), "commit abc of 1 Dec 2026"]
-    assert out["place"] == "Folder /opt/me" and out["there"] == "9.9, 2 newer commits"
+    assert out["place"] == "Folder /opt/me" and out["there"] == "9.9\nNewest release: 9.8"
+    assert re.match(r"2 new commits. GitHub was asked at \d\d:\d\d.\n•", out["said"])
     assert "•  First\n•  Second" in out["said"] and "servers are not changed" in out["said"]
     assert out["can"] and out["page"] and out["cut"] == out["cut2"] == []
-    assert not out["can_not"] and not out["nor"] and not out["quiet"] and not out["page2"]
-    assert out["same"] == "You have the newest version." and "Can't reach" in out["away"]
-    assert out["once"] and out["looks_again"] == "You have the newest version."
+    assert not out["can_not"] and not out["nor"] and not out["page2"]
+    same = r"You have the newest version. GitHub was asked at \d\d:\d\d.$"
+    assert out["same"][0] == out["there"] and re.match(same, out["same"][1])
+    assert "Can't reach" in out["away"][0] and out["away"][1] == ""
+    assert out["once"] and re.match(same, out["looks_again"])
 
 
 def test_update_and_restart():
