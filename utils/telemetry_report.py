@@ -102,6 +102,8 @@ def facts_of(rows: List[Tuple[Dict[str, Any], Any]], now: Optional[float] = None
             "sent": row.get("tx_count") or 0,
             "received": row.get("rx_count") or 0
             if rdma or row.get("flow_tracking_enabled") else None,
+            # These came to the receiver, which had no time for them.
+            "too_slow": None if rdma else row.get("rx_left_out"),
             "unit": "messages" if rdma else "packets", "frame_size": row.get("frame_size"),
             "began_ago": round(max(0.0, now - began), 2),
             "ended_ago": None if runs else round(max(0.0, now - (ended or began)), 2),
@@ -301,7 +303,7 @@ def _arrived(telemetry, switch: str, moment: float, now: float) -> Tuple[float, 
 
 
 def report(body: Dict[str, Any], telemetry, now: Optional[float] = None) -> Dict[str, Any]:
-    """`body`: {"streams": [{"name", "sent", "received", "began_ago",
+    """`body`: {"streams": [{"name", "sent", "received", "too_slow", "began_ago",
     "ended_ago", "unit"}], "from": {"server", "port", "neighbors"}, "to": the
     same, "beside": [names of other streams on these ports]}. The streams have
     the same ends and are counted together: a switch can't tell them apart.
@@ -406,6 +408,9 @@ class _Report:
         self.sent = sum(s["sent"] for s in streams)
         counts = [_number(s.get("received")) for s in streams]
         self.received = None if None in counts else sum(counts)
+        self.too_slow = 0 if self.received is None or runs or self.unit != "packets" else min(
+            max(0, self.sent - self.received),
+            sum(_number(s.get("too_slow")) or 0 for s in streams))
         self.layers: List[List[Node]] = way["layers"] or []
         self.nodes = [n for layer in self.layers for n in layer]
         self.measured = [n for n in self.nodes if n.switch and (n.into or n.out)]
@@ -433,9 +438,12 @@ class _Report:
                             "port": ports[0] if len(ports) == 1 else
                             f"{len(ports)} ports" if ports else "",
                             "count": None if None in counts else sum(counts)})
-        out.append({"name": f"Received by {self.receiver}",
-                    "port": self.body["to"].get("port") or "", "count": self.received,
-                    "at": len(self.layers) + 0.0, "unit": self.unit})
+        end = {"port": self.body["to"].get("port") or "", "unit": self.unit}
+        if self.too_slow:
+            out.append({**end, "name": f"Into {self.receiver}", "at": len(self.layers) + 0.0,
+                        "count": self.received + self.too_slow})
+        out.append({**end, "name": f"Received by {self.receiver}", "count": self.received,
+                    "at": len(self.layers) + 0.5 * bool(self.too_slow)})
         return out
 
     def dropped(self, node: Node) -> List[Tuple[float, str, str]]:
@@ -493,6 +501,11 @@ class _Report:
             good.append(number)
         for before, after in zip(good, good[1:]):
             gap = steps[before]["count"] - steps[after]["count"]
+            if steps[before]["at"] >= len(self.layers):
+                found.append({"count": self.too_slow, "where": f"in {self.receiver}", "sure": True,
+                              "why": "They came in there, and its receiver was too slow for this "
+                                     "rate.", "after": after})
+                continue
             inside = [(n, node) for n, layer in enumerate(self.layers) for node in layer
                       if steps[before]["at"] <= n and n + 0.5 <= steps[after]["at"]]
             known = [(sum(d[0] for d in self.dropped(node)), n, node) for n, node in inside]
@@ -537,7 +550,7 @@ class _Report:
                    f"{_and(hidden)} {'is' if len(hidden) == 1 else 'are'} not measured." if hidden
                    else "The way between them is not known." if open_way else
                    f"{one} sent them, and {other} did not count them. It may be too slow "
-                   "for this rate." if other == self.receiver else
+                   "for this rate." if other == self.receiver and not self.too_slow else
                    f"{one} sent them, and they did not come in there.")
             out.append({"count": rest, "where": f"between {one} and {other}", "why": why,
                         "after": step, "sure": not hidden and not open_way})
@@ -702,15 +715,14 @@ class _Report:
         rest = total - sum(p["count"] for p in found)
         if len(found) == 1 and abs(rest) <= max(self.slack, total * 0.01):
             return f"{text}, all of them {found[0]['where']}. {found[0]['why']}".strip(), "bad"
-        listed = _and([f"{_n(p['count'])} {p['where']}" for p in found[:4]])
-        text = f"{text}: {listed}. {found[0]['why']}".strip()
+        text += ". " + " ".join(f"{_n(p['count'])} {p['where']}: {p['why']}" for p in found[:4])
         if rest > self.slack:
             text += f" Where the other {_n(rest)} were lost is not known."
         return text, "bad"
 
     def answer(self) -> Dict[str, Any]:
         steps = self.steps()
-        places = self.places(steps) if self.layers and not self.runs else []
+        places = self.places(steps) if (self.layers or self.too_slow) and not self.runs else []
         text, level = self.verdict(places)
         for place in places:
             step = steps[place["after"]]

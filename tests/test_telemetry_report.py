@@ -178,8 +178,8 @@ def test_two_places():
     said = ask(two_switches(out_a=SENT - 300000, in_b=SENT - 300000, out_b=SENT - 400000,
                             drops_a=300000, drops_b=100000), received=SENT - 400000)
     assert said["verdict"].startswith(
-        "400,000 packets lost: 300,000 in switch-a and 100,000 in switch-b. Queue 3 of its port "
-        "to switch-b was full.")
+        "400,000 packets lost. 300,000 in switch-a: Queue 3 of its port to switch-b was full. "
+        "100,000 in switch-b: Queue 3 of its port to tgen-b was full.")
 
 
 def test_a_few_lost_packets_are_found_by_the_drop_counter():
@@ -245,6 +245,29 @@ def test_two_ways_are_added_up():
                                "Queue 4 of its port to leaf-2 was full.")
     assert [(s["name"], s["port"]) for s in said["steps"]][2:4] == [
         ("Out of leaf-1", "2 ports"), ("Into spine-1 and spine-2", "2 ports")]
+
+
+def test_what_the_receiver_missed_was_not_lost_in_the_network():
+    """At 393 Gbit/s its card had got 9240 packets more than it could count.
+    The report blamed the way there."""
+    left = SENT - 57000
+    said = ask(two_switches(out_a=left, in_b=left, out_b=left, drops_a=57000),
+               received=left - 9240, stream={"too_slow": 9240})
+    assert said["verdict"] == (
+        "66,240 packets lost. 57,000 in switch-a: Queue 3 of its port to switch-b was full. "
+        "9,240 in tgen-b: They came in there, and its receiver was too slow for this rate.")
+    assert list(counts(said).items())[-2:] == [("Into tgen-b", left), ("Received by tgen-b", left - 9240)]
+    assert (said["steps"][-1]["fewer"], said["steps"][-1]["why"]) == (9240, "lost in tgen-b")
+    said = ask(two_switches(), received=SENT - 7, stream={"too_slow": 7})
+    assert said["verdict"] == ("7 packets lost, all of them in tgen-b. They came in there, and its "
+                               "receiver was too slow for this rate."), "however few"
+    # Without any switch on the way
+    said = ask(Database(), received=SENT - 7000, stream={"too_slow": 7000}, near="", far="")
+    assert "all of them in tgen-b" in said["verdict"]
+    # Not known, or it says more than there can be
+    for says in (None, 0):
+        assert "Into tgen-b" not in counts(ask(two_switches(), received=SENT - 7, stream={"too_slow": says}))
+    assert counts(ask(two_switches(), stream={"too_slow": 40})) == counts(ask(two_switches()))
 
 
 def one_switch(out=SENT, drops=0, into=SENT):

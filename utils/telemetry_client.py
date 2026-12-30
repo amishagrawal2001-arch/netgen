@@ -758,7 +758,7 @@ def report_body(test: Test, answers: Dict[str, Tuple[float, Dict[str, Any]]],
                      and (s["ends_at"] is None or s["ends_at"] > test.began_at)})
     return {
         "streams": [{"name": s["name"], "sent": s["sent"], "received": s["received"],
-                     "unit": s.get("unit"), "began_ago": round(now - s["began_at"], 2),
+                     "too_slow": s.get("too_slow"), "unit": s.get("unit"), "began_ago": round(now - s["began_at"], 2),
                      "ended_ago": None if s["ends_at"] is None else round(now - s["ends_at"], 2)}
                     for s in test.streams],
         "from": end(test.server, test.port), "to": end(receiver, first.get("to_port") or ""),
