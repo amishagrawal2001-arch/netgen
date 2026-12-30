@@ -2,6 +2,65 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [0.5.435] - 2026-12-30
+
+Packet capture and replay work with several ports, large files and recordings
+of any kind, and many streams at once reach their rate without freezing the
+window. Upgrade the client and the servers: the new capture and replay options
+need this version on both.
+
+### New
+
+- **Capture → All Captures…** starts captures on several ports and servers, with a filter (also for packets in a VLAN) and limits. The list shows packets, lost packets, size and time, also for captures that another client began. Stop, save, replay and delete them from there.
+- **PCAP Replay says what is in the file,** and why it can't be sent. It can be sent faster, slower, at a fixed rate, and to other MAC addresses. Files can have up to 2 GB instead of 200 MB; each goes to the server once, with its progress in the status bar.
+- **A stream that stays below its rate is marked** with ⚠ in the statistics, with the reason and what helps.
+
+### Capture and replay
+
+- Two streams with files of the same name from different folders each send their own file. Both sent the one that was uploaded last.
+- A recording is sent as it was on the wire. TCP packets that the card had joined are divided again, checksums that the card fills in are there, and a frame of which only the beginning was recorded has its full length again.
+- A new capture no longer replaces the one before on the same port, and a download that breaks off no longer replaces a good file.
+- Captures and uploads are in netgen's data folder, not in the root of the server's disk. The server keeps 2 GB of its disk free, and removes uploads that nothing uses any more.
+
+### Streams
+
+- A hundred Scapy streams at once reach their rate. They sent a quarter of it or less, because each packet had to wait for its turn.
+- Stop All with a hundred streams takes seconds instead of most of a minute, and no longer reports a failure that was none.
+- Hundreds of streams no longer freeze the window. The longest pause with 600 streams and 300 devices was a minute; it is half a second now.
+- The light of a stream stays yellow until the server has answered Start or Stop, and a start that starts nothing says so.
+
+### Devices
+
+- A DHCP lease shows within seconds, by itself. A client that was started before its DHCP server kept "Requesting" for up to five minutes. Restart in the DHCP tab shows its result.
+- Neighbours see the name of the device in IS-IS and BGP. Every emulated router had the name of the server. A device that exists already gets its name when it is removed and added again.
+- An empty devices table says how to add devices, or how to load those that the servers have. Import Devices says in plain words what is wrong with a file.
+- IS-IS says when a device has no area. BGP with a large AS number gives route targets to tunnels that were saved with their VNI as text.
+
+### RFC 2544
+
+- The window shows a test that runs on the server already, and can stop it. Start was refused then, and nothing could be seen.
+- Closing the window stops only a test that it started itself, after a question. It used to stop those of others too.
+- When nothing arrives at all, a frame size ends after two trials and says so. The search went on for minutes.
+- A test that was cut short says "Stopped", not "Done", and a refused Stop says why and can be tried again.
+
+### RDMA and AI assistant
+
+- An RDMA latency sweep says which message size its number is for, and that the report has every size. The help text of a latency is in plain words.
+- A good answer of the assistant is no longer "repaired" into a worse one. Its button on the Devices tab works without a selected device.
+- The model of the assistant is downloaded also on a server that has an IPv6 address but no way out over IPv6. The download stood at 0 %.
+
+### Server
+
+- Every request that can't be used gets an answer that says why. A broken one could end in an error page.
+- A line break in a BGP, OSPF or IS-IS value is refused. Such a value could run a command in the container of the device.
+- `/api/bgp/neighbors` works, and route pools can be created and deleted under `/api/ospf/pools`.
+- The console says in words why Docker can't be used.
+
+### Messages
+
+- A login that may not do something is told so in plain words, with the role it needs.
+- A message with hundreds of names fits on the screen. The whole text is under Show Details.
+
 ## [0.5.434] - 2026-12-29
 
 About Netgen Client shows only your version and the newest published one. The
