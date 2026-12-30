@@ -1600,7 +1600,6 @@ MOST_BYTES = 16000 + 4      # MAX_FRAME in tx_worker.c and the checksum
 def wrong_value(stream_data: Dict[str, Any]) -> Optional[str]:
     """Which value of a stream DPDK can't send, for the user, or None.
     tx_worker would end, or something else would be sent instead of it."""
-    from utils.vlan_helpers import _TAGGABLE_MODES
     parts = stream_data.get("protocol_data")
     parts = {name: part for name, part in parts.items() if isinstance(part, dict)} \
         if isinstance(parts, dict) else {}
@@ -1618,10 +1617,7 @@ def wrong_value(stream_data: Dict[str, Any]) -> Optional[str]:
         except ValueError:
             return f"The {name} '{value}' is not valid"
 
-    def out_of_range(value, most):
-        text = str("" if value is None else value).strip()
-        return text and not (text.isascii() and text.isdigit() and int(text) <= most)
-
+    from utils.vlan_helpers import out_of_range, wrong_vlan
     udp = parts.get("udp", {})
     for name, *values in (
             ("source", udp.get("udp_source_port"), stream_data.get("udp_source_port"),
@@ -1632,11 +1628,9 @@ def wrong_value(stream_data: Dict[str, Any]) -> Optional[str]:
         if out_of_range(value, 65535):
             return (f"The UDP {name} port '{value}' can't be used. "
                     f"Enter a number from 1 to 65535")
-    chosen = stream_data.get("protocol_selection") or {}
-    mode = str(chosen.get("VLAN") or stream_data.get("VLAN") or "").strip().lower()
-    vlan = _first_from((parts.get("vlan", {}), "vlan_id"), (stream_data, "vlan_id"))
-    if mode in ("", *_TAGGABLE_MODES) and out_of_range(vlan, 4094):
-        return f"The VLAN ID '{vlan}' can't be used. Enter a number from 1 to 4094"
+    vlan = wrong_vlan({**stream_data, "protocol_data": parts})
+    if vlan:
+        return vlan
     if _frame_size(stream_data) > MOST_BYTES:
         return (f"The frame size {_frame_size(stream_data):,} is too long. DPDK sends "
                 f"up to {MOST_BYTES:,} bytes")
@@ -1892,6 +1886,15 @@ def _resolve_target_pps(stream_data: Dict[str, Any],
         return at_least_one(line_pps * load / 100)
 
     raise ValueError(f"The rate type '{rtype}' is not known.")
+
+
+def wrong_rate(stream_data: Dict[str, Any]) -> Optional[str]:
+    """Why the rate of a stream can't be used, for the user, or None"""
+    try:
+        _resolve_target_pps(stream_data)
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 def _file_prefix(stream_id: str, iface: str) -> str:

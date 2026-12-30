@@ -30,7 +30,7 @@ def test_load_percent_reads_sysfs_speed():
     assert '/sys/class/net/{_iface_for_speed}/speed' in MTG
     # Uses `_line_pps * load / 100` with the L1 overhead of 20 bytes.
     assert "_l1_bytes = max(60, int(_frame_size)) + 20" in MTG
-    assert "pps = int((_line_pps * load) / 100)" in MTG
+    assert "pps = at_least_one((_line_pps * load) / 100)" in MTG
 
 
 def test_load_percent_fallback_is_corrected_baseline():
