@@ -2,6 +2,19 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [Unreleased]
+
+Only the client changes.
+
+### New
+
+- **A server is upgraded from GitHub.** Install → Install / Upgrade Server…, tab Upgrade running server, needs no wheel file any more: the client looks up the newest release, says which version that is, downloads its wheel, checks it and sends it to the server. The server needs no way to GitHub. A file of your own is still there as the second choice. The same goes for Upgrade via SSH.
+- **When the server has the newest version already, it asks first.** So it does before an older version replaces a newer one, now also over SSH.
+
+### Fixed
+
+- Without GitHub, or without a wheel file, the message says what to do. Closing the window while only the download runs asks nothing, as the server knows of nothing yet.
+
 ## [0.5.436] - 2026-12-30
 
 Telemetry: netgen reads the switches under test and says where packets were

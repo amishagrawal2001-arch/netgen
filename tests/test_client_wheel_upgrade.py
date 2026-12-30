@@ -155,3 +155,229 @@ def test_a_log_that_is_cut_at_the_front():
     now = "[...cut...]\n" + "".join(lines[150:950])
     assert _new_part(before, now) == "".join(lines[900:950])
     assert _new_part(before, before) == ""
+
+
+# ───────────────────────────────────────────── no wheel given: from GitHub
+
+_GITHUB = _SERVER + r"""
+import re, html
+WHEEL = sr.ServerRelease(version='1.1.0', name='ostg_trafficgen-1.1.0-py3-none-any.whl',
+                         size=6 << 20, sha256='b' * 64, url='https://github.com/x/w.whl')
+wheel_answers[:] = [WHEEL]
+OLD_AND_LATE = threading.Event(); OLD_AND_LATE.set()
+fetched, fails = [], []
+def download(release, dest, progress=None, should_stop=None, timeout=None):
+    fetched.append(dest)
+    progress(1 << 20, release.size)
+    while not OLD_AND_LATE.wait(0.01):
+        if should_stop():
+            raise sr.DownloadStopped()
+    if fails: raise fails.pop(0)
+    progress(release.size, release.size)
+    open(dest, 'w').write('x')
+sr.download = download
+state['polls'] = [ended('[INFO] NETGEN-RESULT upgrade=ok  reason=\n', 0)]
+def window():
+    boxes.clear()
+    dlg = InstallServerDialog(default_server_url='http://127.0.0.1:%d' % srv.server_port)
+    dlg.show()
+    return dlg
+def says(dlg):
+    return html.unescape(re.sub('<[^>]*>', '', dlg._up_info_lbl.text())).replace('\xa0', ' ')
+def statuses(dlg):
+    seen, real = [], dlg._set_status
+    dlg._set_status = lambda text: (seen.append(text), real(text))
+    return seen
+"""
+
+
+def test_without_a_file_the_newest_release_is_taken():
+    _run(_GITHUB + r"""
+dlg = window()
+assert dlg.up_github_rb.isChecked() and not dlg.up_wheel.isVisible()
+assert spin(lambda: says(dlg).startswith('v1.1.0, 6 MB.'), 5), says(dlg)
+assert wheel_lookups == [False] and lookups == [], 'off the UI thread, and only the wheel'
+# Return in the address field starts nothing.
+QTest.keyClick(dlg.up_server.lineEdit(), Qt.Key_Return); spin()
+assert dlg._worker is None and boxes == []
+seen = statuses(dlg)
+dlg.up_btn.click()
+assert spin(lambda: boxes, 20), dlg.log_view.toPlainText()
+assert boxes[0][1:3] == ('Upgrade complete', 'The server runs netgen 1.1.0 now.'), boxes
+assert len(wheel_lookups) == 2, 'an upgrade looks again'
+assert 'This computer is downloading v1.1.0: 1 of 6 MB' in seen, seen
+assert [os.path.basename(f) for f in fetched] == [WHEEL.name]
+log = dlg.log_view.toPlainText()
+for line in ('The newest release on GitHub is 1.1.0', 'The server runs netgen 1.0.0',
+             'Downloaded ' + WHEEL.name + ', its checksum is right'):
+    assert log.count(line) == 1, (line, log)
+# Nothing stays on this computer.
+folder = os.path.dirname(fetched[0])
+assert os.path.isdir(folder)
+dlg._pending_upgrade = None; dlg._worker = dlg._told_worker = None
+import gc; spin(seconds=0.3); gc.collect()
+assert spin(lambda: not os.path.exists(folder), 5)
+print('OK')
+""")
+
+
+def test_a_server_that_has_the_newest_version_is_asked_about_first():
+    _run(_GITHUB + r"""
+state['running'] = '1.1.0'
+dlg = window()
+dlg.up_btn.click()
+box = question(dlg)
+assert box.text() == 'This server runs netgen 1.1.0 already. That is the newest version. Install it again?'
+button(box, 'Cancel').click()
+assert spin(lambda: dlg.up_btn.isEnabled(), 5) and state['got'] == [] and fetched == []
+assert dlg.status_lbl.text() == 'Not upgraded. Nothing was changed.'
+dlg.up_btn.click()
+button(question(dlg), 'Install it again').click()
+assert spin(lambda: boxes, 20) and boxes[0][1] == 'Upgrade complete', boxes
+# A trial build that is newer than the release
+state['running'] = '1.2.0rc1'
+dlg = window()
+dlg.up_btn.click()
+box = question(dlg)
+assert 'The newest release on GitHub has the older version 1.1.0' in box.text(), box.text()
+button(box, 'Cancel').click()
+assert spin(lambda: dlg.up_btn.isEnabled(), 5) and len(fetched) == 1
+print('OK')
+""")
+
+
+def test_it_is_downloaded_once_when_a_question_comes_after_it():
+    _run(_GITHUB + r"""
+state['refuse'] = {'ok': False, 'can_force': True, 'error': 'This stops 2 running streams.'}
+dlg = window()
+assert spin(lambda: dlg._up_lookup is None, 5)
+dlg.up_btn.click()
+button(question(dlg), 'Upgrade anyway').click()
+assert spin(lambda: boxes, 20) and boxes[0][1] == 'Upgrade complete', boxes
+assert state['got'] == ['ask', 'force'] and len(fetched) == 1 and len(wheel_lookups) == 2
+print('OK')
+""")
+
+
+def test_without_github_it_says_what_to_do():
+    _run(_GITHUB + r"""
+wheel_answers[:] = [sr.GitHubUnreachable('timed out')]
+dlg = window()
+assert spin(lambda: says(dlg).startswith(str(sr.GitHubUnreachable()) + ' The server installs it'), 5), says(dlg)
+dlg.up_btn.click()
+assert spin(lambda: boxes, 20)
+kind, title, text = boxes[0]
+assert (kind, title) == ('critical', 'Upgrade failed')
+assert 'Nothing was changed on the server.' in text and str(sr.GitHubUnreachable()) in text
+assert '/releases' in text and 'File on this computer' in text, text
+assert 'timed out' in dlg.log_view.toPlainText()
+assert dlg.up_btn.isEnabled() and state['got'] == [] and fetched == []
+# It comes back: the line is looked up again when the tab is shown again.
+wheel_answers[:] = [WHEEL]
+dlg.tabs.setCurrentIndex(1); dlg.tabs.setCurrentIndex(0)
+assert spin(lambda: says(dlg).startswith('v1.1.0'), 5), says(dlg)
+n = len(wheel_lookups)
+dlg.tabs.setCurrentIndex(1); dlg.tabs.setCurrentIndex(0); spin()
+assert len(wheel_lookups) == n, 'known for a while'
+# The download breaks off, or something nobody thought of goes wrong
+for error, words in ((sr.DownloadFailed('The download stopped.', 'reset'), 'The download stopped.'),
+                     (ZeroDivisionError('odd'), 'could not get the new version: odd')):
+    boxes.clear(); fails.append(error)
+    dlg.up_btn.click()
+    assert spin(lambda: boxes, 20) and words in boxes[0][2], boxes
+    assert dlg.up_btn.isEnabled() and state['got'] == []
+print('OK')
+""")
+
+
+def test_closing_while_this_computer_downloads_asks_nothing():
+    _run(_GITHUB + r"""
+OLD_AND_LATE.clear()
+dlg = window()
+dlg.up_btn.click()
+assert spin(lambda: fetched, 10)
+worker = dlg._worker
+dlg.close()
+assert not dlg.isVisible() and boxes == [], boxes       # no "may leave the server ..."
+assert spin(lambda: worker.isFinished(), 5) and state['got'] == []
+dlg.show()
+assert dlg.up_btn.isEnabled() and dlg.status_lbl.text() == 'Upgrade stopped.'
+# While the server works on it, closing asks.
+OLD_AND_LATE.set()
+state['polls'] = [running('[INFO] one\n')]
+dlg.up_btn.click()
+assert spin(lambda: 'one' in dlg.log_view.toPlainText(), 20)
+reply[0] = QMessageBox.No
+dlg.close()
+assert dlg.isVisible() and 'mid-flight' in boxes[0][2], boxes
+state['polls'] = [ended('[INFO] NETGEN-RESULT upgrade=ok  reason=\n', 0)]
+assert spin(lambda: boxes[-1][1] == 'Upgrade complete', 20), boxes
+print('OK')
+""")
+
+
+def test_a_file_that_is_picked_is_what_gets_installed():
+    _run(_GITHUB + r"""
+dlg = window()
+wheel = os.path.join(tempfile.mkdtemp(), 'ostg_trafficgen-1.1.0-py3-none-any.whl')
+open(wheel, 'w').write('x')
+dlg.up_wheel.setText(wheel)
+assert dlg.up_file_rb.isChecked() and not dlg.up_wheel.isHidden() and says(dlg).startswith('The server installs it')
+dlg.up_btn.click()
+assert spin(lambda: boxes, 20) and boxes[0][1] == 'Upgrade complete' and fetched == []
+# No file, or one that is not there
+for path, words in (('', 'No wheel file is picked.'), ('/no/such.whl', 'There is no file /no/such.whl.')):
+    dlg.up_file_rb.setChecked(True); dlg.up_wheel.setText(path)
+    for btn in (dlg.up_btn, dlg.up_ssh_manual_btn):
+        boxes.clear(); btn.click()
+        assert words in boxes[0][2] and 'Newest version from GitHub' in boxes[0][2], boxes
+print('OK')
+""")
+
+
+def test_over_ssh_too():
+    """The server gets the same file, once; and the same questions come first."""
+    _run(_GITHUB + r"""
+puts, ran = [], []
+class Channel:
+    def set_combine_stderr(self, on): pass
+    def recv_exit_status(self): return 0
+class Out:
+    channel = Channel()
+    def __init__(self): self.lines = ['[INFO] NETGEN-RESULT upgrade=ok  reason=\n', '']
+    def readline(self): return self.lines.pop(0)
+class Sftp:
+    def put(self, here, there): puts.append((os.path.isfile(here), there))
+    def close(self): pass
+class Client:
+    def set_missing_host_key_policy(self, p): pass
+    def connect(self, **kw): pass
+    def open_sftp(self): return Sftp()
+    def exec_command(self, cmd, **kw): ran.append(cmd); return None, Out(), None
+    def close(self): pass
+paramiko.SSHClient = Client
+dlg = window()
+dlg.up_ssh_enable_cb.setChecked(True)
+dlg.up_ssh_password.setText('pw')
+dlg.up_ssh_manual_btn.click()
+assert spin(lambda: boxes, 20) and boxes[0][1] == 'Upgrade complete', (boxes, dlg.log_view.toPlainText())
+assert puts == [(True, '/tmp/' + WHEEL.name)] and len(ran) == 1 and len(fetched) == 1
+# It has that version already
+state['running'] = '1.1.0'
+boxes.clear()
+dlg.up_ssh_manual_btn.click()
+box = question(dlg)
+assert 'already' in box.text() and len(puts) == 1
+button(box, 'Install it again').click()
+assert spin(lambda: boxes, 20) and boxes[0][1] == 'Upgrade complete' and len(puts) == 2
+# HTTP breaks after the download: the same file goes over SSH, without a second question
+state['refuse'] = {'error': 'broken'}
+real = H.answer
+H.answer = lambda self, body, code=200: real(self, body, 500 if code == 409 else code)
+boxes.clear(); fetched.clear()
+dlg.up_btn.click()
+button(question(dlg), 'Install it again').click()
+assert spin(lambda: boxes, 20) and boxes[0][1] == 'Upgrade complete', (boxes, dlg.log_view.toPlainText())
+assert len(fetched) == 1 and len(puts) == 3 and 'Falling back to SSH' in dlg.log_view.toPlainText()
+print('OK')
+""")

@@ -105,7 +105,107 @@ def _new_part(before: str, now: str) -> str:
     return now[at + len(before[-200:]):] if at >= 0 else now
 
 
-class WheelUploadWorker(QThread):
+class _Upgrades:
+    """What both ways to upgrade a server do first. Their wheel_path may be a
+    NewestWheel: this computer gets it from GitHub, as many a server has no
+    way there."""
+
+    fetching = False        # this computer looks or downloads; the server
+                            # knows of nothing yet
+    not_fetched = False     # there is no wheel, so nothing will be changed
+
+    def _get_ready(self) -> bool:
+        """Ask what must be asked, and have the wheel as a file. False when
+        this ends here: a question, no wheel, or stopped."""
+        newest = None if isinstance(self.wheel_path, str) else self.wheel_path
+        if newest is not None:
+            self.fetching = True
+            if newest.release is None:
+                self.status.emit("Checking the newest release...")
+                if not self._from_github(newest.look_up):
+                    return False
+                self.log_chunk.emit("[client] The newest release on GitHub is "
+                                    f"{newest.release.version}\n")
+        name = newest.release.name if newest else os.path.basename(self.wheel_path)
+        wanted, here = self._parse_wheel_version(name) or "", self._running_version()
+        if self._stop:
+            return False
+        if "older" not in self.agreed and server_probe.is_older(wanted, here):
+            what = "newest release on GitHub" if newest else "wheel"
+            self.question = ("older", f"This server runs netgen {here}. The {what} has the "
+                                      f"older version {wanted}. Install it anyway?")
+        elif newest and here == wanted and "same" not in self.agreed:
+            self.question = ("same", f"This server runs netgen {here} already. That is the "
+                                     f"newest version. Install it again?")
+        if self.question[0]:
+            self.finished_ok.emit(False)
+            return False
+        if here:
+            self.log_chunk.emit(f"[client] The server runs netgen {here}\n")
+        if newest is not None:
+            if not newest.path:
+                self.log_chunk.emit(f"[client] GET {newest.release.url}\n")
+                if not self._from_github(newest.download, self._show_download(newest.release),
+                                         lambda: self._stop):
+                    return False
+                self.log_chunk.emit(f"[client] Downloaded {name}, its checksum is right\n")
+            self.wheel_path, self.fetching = newest.path, False
+        return True
+
+    def _from_github(self, work, *args) -> bool:
+        """work(*args), a call of the NewestWheel. False after saying why it
+        failed, or when the window was closed meanwhile, which says it."""
+        try:
+            work(*args)
+        except Exception as e:  # noqa: BLE001 - one that nobody catches ends the client
+            if not self._stop:
+                self.reason = str(e) if isinstance(e, server_release.ServerReleaseError) else (
+                    f"This computer could not get the new version: {str(e) or repr(e)}")
+                self.not_fetched = True
+                self.log_chunk.emit(f"[client] [ERROR] {self.reason}\n")
+                if getattr(e, "detail", ""):
+                    self.log_chunk.emit(f"[client] {e.detail}\n")
+                self.status.emit("Not upgraded. Nothing was changed.")
+                self.finished_ok.emit(False)
+            return False
+        return not self._stop
+
+    def _show_download(self, release):
+        """progress(done, total): one status update per MB."""
+        shown = [-1]
+
+        def progress(done: int, total: int) -> None:
+            mb = done // (1024 * 1024)
+            if mb != shown[0]:
+                shown[0] = mb
+                self.status.emit(f"This computer is downloading v{release.version}: "
+                                 f"{mb} of {server_release.megabytes(total)} MB")
+        return progress
+
+    def _running_version(self) -> str:
+        """What the server runs now; "" when it does not say."""
+        try:
+            import requests
+            body = requests.get(f"{self.server_url}/api/health", timeout=5).json()
+            return str(body.get("running_version") or body.get("netgen_version") or "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    @staticmethod
+    def _parse_wheel_version(wheel_filename: str):
+        """Extract the version from a wheel filename per PEP 427.
+        Returns None when the filename doesn't follow the pattern.
+
+        Example: ostg_trafficgen-0.5.23-py3-none-any.whl → '0.5.23'
+        """
+        import re as _re
+        # PEP 427: name-version-...-platform.whl
+        # Match the second segment between the first two hyphens.
+        m = _re.match(r"^[A-Za-z0-9_.+]+-([0-9][^-]*)-", wheel_filename)
+        return m.group(1) if m else None
+
+
+class WheelUploadWorker(_Upgrades, QThread):
     """POST /api/admin/upgrade_wheel + poll /log until restart completes."""
 
     log_chunk = pyqtSignal(str)
@@ -125,7 +225,7 @@ class WheelUploadWorker(QThread):
         self.agreed = tuple(agreed)
         self._stop = False
         # For the window, once this has ended. question: nothing was changed,
-        # the user must agree first, and to what ("older" or "running").
+        # the user must agree first, and to what ("older", "same" or "running").
         self.question = ("", "")
         self.reason = ""    # why it failed, or what did not work besides
         self.runs = ""      # the version that runs afterwards
@@ -148,17 +248,10 @@ class WheelUploadWorker(QThread):
             self.finished_ok.emit(False)
             return
 
+        if not self._get_ready():
+            return
         wheel_name = os.path.basename(self.wheel_path)
         wheel_size = os.path.getsize(self.wheel_path)
-
-        wanted, here = self._parse_wheel_version(wheel_name), self._running_version(requests)
-        if "older" not in self.agreed and server_probe.is_older(wanted or "", here):
-            self.question = ("older", f"This server runs netgen {here}. The wheel has the older "
-                                      f"version {wanted}. Install it anyway?")
-            self.finished_ok.emit(False)
-            return
-        if here:
-            self.log_chunk.emit(f"[client] The server runs netgen {here}\n")
 
         # 1. Upload
         self.status.emit(f"Uploading {wheel_name} ({wheel_size/1024:.0f} KB)...")
@@ -408,29 +501,8 @@ class WheelUploadWorker(QThread):
             self.status.emit("Upgrade finished but server is not responding")
         self.finished_ok.emit(False)
 
-    def _running_version(self, requests) -> str:
-        """What the server runs now; "" when it does not say."""
-        try:
-            body = requests.get(f"{self.server_url}/api/health", timeout=5).json()
-            return str(body.get("running_version") or body.get("netgen_version") or "")
-        except Exception:  # noqa: BLE001
-            return ""
 
-    @staticmethod
-    def _parse_wheel_version(wheel_filename: str):
-        """Extract the version from a wheel filename per PEP 427.
-        Returns None when the filename doesn't follow the pattern.
-
-        Example: ostg_trafficgen-0.5.23-py3-none-any.whl → '0.5.23'
-        """
-        import re as _re
-        # PEP 427: name-version-...-platform.whl
-        # Match the second segment between the first two hyphens.
-        m = _re.match(r"^[A-Za-z0-9_.+]+-([0-9][^-]*)-", wheel_filename)
-        return m.group(1) if m else None
-
-
-class SshUpgradeWorker(QThread):
+class SshUpgradeWorker(_Upgrades, QThread):
     """Fallback path for the Upgrade tab when /api/admin/upgrade_wheel is
     broken (v0.2.6-v0.2.10 servers had a latent NameError there).
 
@@ -461,6 +533,7 @@ class SshUpgradeWorker(QThread):
         wheel_path: str,
         port: int = 22,
         server_url: str = "",
+        agreed=(),
     ):
         super().__init__()
         # `host` is the SSH target; `server_url` is the http URL the
@@ -475,7 +548,9 @@ class SshUpgradeWorker(QThread):
         self.wheel_path = wheel_path
         self.server_url = (server_url or f"http://{host}:5050").rstrip("/")
         self._stop = False
-        self.reason = ""    # see WheelUploadWorker
+        self.agreed = tuple(agreed)     # these three: see WheelUploadWorker
+        self.question = ("", "")
+        self.reason = ""
 
     def stop(self) -> None:
         self._stop = True
@@ -492,6 +567,9 @@ class SshUpgradeWorker(QThread):
         except Exception as e:
             self.log_chunk.emit(f"[ssh-upgrade] [ERROR] paramiko import failed: {e}\n")
             self.finished_ok.emit(False)
+            return
+
+        if not self._get_ready():
             return
 
         self.status.emit(f"SSH connect to {self.user}@{self.host}:{self.port}...")
@@ -2071,12 +2149,17 @@ class _ReleaseLookup(QObject):
 
     done = pyqtSignal(object)  # ServerRelease | ServerReleaseError
 
+    def __init__(self, wheel: bool = False):
+        super().__init__()
+        self._wheel = wheel     # for an upgrade, not the full package
+
     def start(self) -> None:
         threading.Thread(target=self._run, name="release-lookup", daemon=True).start()
 
     def _run(self) -> None:
         try:
-            result = server_release.fetch_latest()
+            result = (server_release.fetch_latest_wheel() if self._wheel
+                      else server_release.fetch_latest())
         except server_release.ServerReleaseError as e:
             result = e
         except Exception as e:  # noqa: BLE001 - must always answer
@@ -2212,6 +2295,10 @@ class InstallServerDialog(QDialog):
         self._release_recheck = False
         self._release_lookup: Optional[_ReleaseLookup] = None  # running one
         self._release_looked_up = False
+        # The same for the Upgrade tab, which says what it would install. An
+        # upgrade itself looks again: this window can be open for days.
+        self._up_lookup: Optional[_ReleaseLookup] = None  # running one
+        self._up_looked_up = 0.0                          # when it last worked
         # Install was clicked and waits for the answers about the server and
         # the newest release: what was filled in, and the answers so far.
         self._pending_install: Optional[dict] = None
@@ -2444,25 +2531,53 @@ class InstallServerDialog(QDialog):
         self._offer_token()
         form.addRow("Auth token:", self.up_token)
 
-        wheel_row = QHBoxLayout()
+        # Where the new version comes from, as on the other tab.
+        self.up_grp = QButtonGroup(self)
+        self.up_github_rb = QRadioButton("Newest version from GitHub (recommended)")
+        self.up_github_rb.setToolTip(
+            "This computer downloads the wheel of the newest release, checks "
+            "it and sends it to the server.\nThe server needs internet only when "
+            "the new version needs other packages, too.")
+        self.up_file_rb = QRadioButton("File on this computer")
+        self.up_file_rb.setToolTip(
+            "The wheel (ostg_trafficgen-...-py3-none-any.whl) of a release or "
+            "of your own build.\nThe server needs internet only when the new "
+            "version needs other packages, too.")
+        self.up_github_rb.setChecked(True)
+        from_row = QHBoxLayout()
+        for rb in (self.up_github_rb, self.up_file_rb):
+            self.up_grp.addButton(rb)
+            from_row.addWidget(rb)
+        from_row.addStretch(1)
+        form.addRow("New version:", from_row)
+        self._up_wheel_box = QWidget()
+        wheel_row = QHBoxLayout(self._up_wheel_box)
+        wheel_row.setContentsMargins(0, 0, 0, 0)
         self.up_wheel = QLineEdit()
         self.up_wheel.setPlaceholderText("/path/to/ostg_trafficgen-<v>-py3-none-any.whl")
         wheel_browse = QPushButton("Browse...")
         wheel_browse.clicked.connect(lambda: self._browse_wheel(self.up_wheel))
         wheel_row.addWidget(self.up_wheel, 1)
         wheel_row.addWidget(wheel_browse)
-        form.addRow("Wheel file:", wheel_row)
+        self._up_wheel_lbl = QLabel("Wheel file:")
+        form.addRow(self._up_wheel_lbl, self._up_wheel_box)
+        self.up_wheel.textChanged.connect(
+            lambda text: self.up_file_rb.setChecked(True) if text.strip() else None)
 
-        info = QLabel(
-            "The server installs the wheel and restarts, which takes about a "
+        # What the newest version is, then what an upgrade does.
+        self._up_release_text = ""
+        self._up_info_text = (
+            "The server installs it and restarts, which takes about a "
             "minute. Devices, streams and settings stay; running traffic "
             "stops. If the new version does not start, the one before comes "
-            "back. The server needs internet only when the new version needs "
-            "other packages, too."
-        )
-        info.setWordWrap(True)
-        info.setStyleSheet("color:#475569; font-size:11px;")
-        form.addRow(info)
+            "back.")
+        self._up_info_lbl = QLabel()
+        self._up_info_lbl.setTextFormat(Qt.RichText)
+        self._up_info_lbl.setWordWrap(True)
+        self._up_info_lbl.setStyleSheet("color:#475569; font-size:11px;")
+        form.addRow(self._up_info_lbl)
+        self.up_file_rb.toggled.connect(self._show_upgrade_source)
+        self._show_upgrade_source()
 
         # ──────────── SSH fallback (used only if HTTP fails) ────────────
         #
@@ -2580,14 +2695,14 @@ class InstallServerDialog(QDialog):
         self.up_ssh_box = self.up_ssh_enable_cb
 
         # Two ways to upgrade, side by side:
-        #   • "Upload && Upgrade" — HTTP path (POST /api/admin/upgrade_wheel),
+        #   • "Upgrade" — HTTP path (POST /api/admin/upgrade_wheel),
         #     auto-falls back to SSH on 404/5xx/network when the SSH box is on.
         #   • "Upgrade via SSH (manual)" — skips HTTP entirely and goes
         #     straight to pip-over-SSH. The right choice for OLD servers
         #     that don't have the HTTP endpoint at all (don't wait for a
         #     404 round-trip), or when you just prefer the direct path.
         btn_row = QHBoxLayout()
-        self.up_btn = QPushButton("Upload && Upgrade")
+        self.up_btn = QPushButton("Upgrade")
         self.up_btn.setToolTip(
             "Upgrade via the server's HTTP endpoint (/api/admin/upgrade_wheel). "
             "Falls back to SSH automatically if that endpoint is missing/erroring "
@@ -2873,6 +2988,53 @@ class InstallServerDialog(QDialog):
             except Exception:
                 pass
 
+    def _show_upgrade_source(self, *_args) -> None:
+        """The file field belongs to "File on this computer" only, and what
+        GitHub has to the other choice."""
+        for part in (self._up_wheel_lbl, self._up_wheel_box):
+            part.setVisible(self.up_file_rb.isChecked())
+        first = self._up_release_text if self.up_github_rb.isChecked() else ""
+        self._up_info_lbl.setText(first + (" " if first else "") + self._up_info_text)
+        if hasattr(self, "log_view"):       # not while the window is built
+            QTimer.singleShot(0, self._relayout_for_tab)
+
+    def _look_up_wheel(self) -> None:
+        """What "Newest version" is now, for the line below it. Each time the
+        tab is shown, but not again within ten minutes."""
+        if self._up_lookup is not None or (
+                self._up_looked_up and time.time() - self._up_looked_up < 600):
+            return
+        self._up_lookup = lookup = _ReleaseLookup(wheel=True)
+        self._up_release_text = "Checking the newest release..."
+        self._show_upgrade_source()
+        lookup.done.connect(self._on_wheel_looked_up)
+        lookup.start()
+
+    def _on_wheel_looked_up(self, result) -> None:
+        self._up_lookup = None
+        if isinstance(result, server_release.ServerRelease):
+            self._up_looked_up = time.time()
+            stale = self._stale_artifact_note(result.name)
+            text = (f"<b>{_html.escape(result.label)}.</b> This computer downloads it and "
+                    f"sends it to the server.") + (f" &nbsp;{stale}" if stale else "")
+        else:
+            text = f"<span style='color:#b45309;'>{_html.escape(str(result))}</span>"
+        self._up_release_text = text
+        self._show_upgrade_source()
+
+    def _picked_wheel(self):
+        """What to upgrade with: the path of a file, or a NewestWheel. None
+        after saying what is missing."""
+        if self.up_github_rb.isChecked():
+            return server_release.NewestWheel()
+        wheel = _typed_path(self.up_wheel)
+        if not wheel or not os.path.isfile(wheel):
+            QMessageBox.warning(self, "Missing", (
+                f"There is no file {wheel}." if wheel else "No wheel file is picked.")
+                + "\n\nPick one, or choose \"Newest version from GitHub\".")
+            return None
+        return wheel
+
     def _set_upgrade_busy(self, busy: bool) -> None:
         """Enable/disable BOTH upgrade buttons together so a run can't be
         double-started from the other button."""
@@ -2904,13 +3066,12 @@ class InstallServerDialog(QDialog):
             self._say_busy()
             return
         url = (self.up_server.currentText() or "").strip()
-        wheel = _typed_path(self.up_wheel)
         token = (self.up_token.text() or "").strip()
         if not url:
             QMessageBox.warning(self, "Missing", "Server URL is required (used to derive the SSH host).")
             return
-        if not wheel or not os.path.isfile(wheel):
-            QMessageBox.warning(self, "Missing", "Pick a valid wheel file.")
+        wheel = self._picked_wheel()
+        if wheel is None:
             return
 
         self._new_log()
@@ -2926,13 +3087,12 @@ class InstallServerDialog(QDialog):
             self._say_busy()
             return
         url = (self.up_server.currentText() or "").strip()
-        wheel = _typed_path(self.up_wheel)
         token = (self.up_token.text() or "").strip()
         if not url:
             QMessageBox.warning(self, "Missing", "Server URL is required.")
             return
-        if not wheel or not os.path.isfile(wheel):
-            QMessageBox.warning(self, "Missing", "Pick a valid wheel file.")
+        wheel = self._picked_wheel()
+        if wheel is None:
             return
         fault = server_login.fault_in(token)
         if fault:
@@ -3004,7 +3164,7 @@ class InstallServerDialog(QDialog):
         #   (1) the failure was an HTTP-recoverable one (5xx / network), AND
         #   (2) the operator enabled the SSH fallback group with creds
         if self._http_broken and getattr(self, "up_ssh_box", None) and self.up_ssh_box.isChecked():
-            self._try_ssh_fallback()
+            self._try_ssh_fallback(agreed=getattr(self._worker, "agreed", ()))
             return
 
         # No fallback available — show the captured errors.
@@ -3019,6 +3179,10 @@ class InstallServerDialog(QDialog):
                 f"fall back to a paramiko-based pip install (Install "
                 f"Guide §9a) when this happens.",
             )
+        elif getattr(self._told_worker, "not_fetched", False):
+            self._tell_result("critical", "Upgrade failed",
+                              "The new version could not be downloaded. Nothing was changed on the "
+                              f"server.\n\n{self._told_worker.reason}{self._way_round_github()}")
         elif getattr(self._told_worker, "reason", ""):
             self._tell_result("critical", "Upgrade failed",
                               f"The wheel upgrade did not complete.\n\n{self._told_worker.reason}")
@@ -3028,14 +3192,22 @@ class InstallServerDialog(QDialog):
                 "The wheel upgrade did not complete.",
             )
 
+    @staticmethod
+    def _way_round_github() -> str:
+        """How to upgrade when this computer can't get the wheel."""
+        return ("\n\nOn a computer with internet, download the wheel "
+                "(ostg_trafficgen-...-py3-none-any.whl) from "
+                f"https://github.com/{server_release.REPO}/releases and bring it here. "
+                "Then pick \"File on this computer\".")
+
     def _ask_to_go_on(self, about: str, question: str) -> None:
-        """Nothing was changed yet. The server runs traffic, or the wheel is
-        older than what is there."""
+        """Nothing was changed yet. The server runs traffic, or has this
+        version already, or a newer one."""
         self._told_worker = asked = self._worker
         box = QMessageBox(QMessageBox.Warning, "Upgrade", question, QMessageBox.NoButton, self)
         box.setTextFormat(Qt.PlainText)
-        yes = box.addButton("Install it anyway" if about == "older" else "Upgrade anyway",
-                            QMessageBox.AcceptRole)
+        yes = box.addButton({"older": "Install it anyway", "same": "Install it again"}.get(
+            about, "Upgrade anyway"), QMessageBox.AcceptRole)
         box.setDefaultButton(box.addButton(QMessageBox.Cancel))
 
         def answered(_result: int) -> None:
@@ -3043,13 +3215,17 @@ class InstallServerDialog(QDialog):
                 return
             if box.clickedButton() is yes:
                 self._set_status("Starting upgrade...")
-                self._launch_upgrade((*asked.agreed, about))
+                agreed = (*asked.agreed, about)
+                if isinstance(asked, SshUpgradeWorker):
+                    self._try_ssh_fallback(manual=True, agreed=agreed)
+                else:
+                    self._launch_upgrade(agreed)
             else:
                 self._set_upgrade_busy(False)
                 self._set_status("Not upgraded. Nothing was changed.")
         self._open_question(box, answered)
 
-    def _try_ssh_fallback(self, manual: bool = False) -> None:
+    def _try_ssh_fallback(self, manual: bool = False, agreed=()) -> None:
         """Kick off SshUpgradeWorker against the server the upgrade tab
         was targeting. Reuses host from the http URL, creds from the
         SSH fallback group.
@@ -3114,7 +3290,7 @@ class InstallServerDialog(QDialog):
         self._worker = SshUpgradeWorker(
             host=host_from_url, user=user, port=port,
             password=password, key_path=key_path,
-            wheel_path=wheel, server_url=url,
+            wheel_path=wheel, server_url=url, agreed=agreed,
         )
         self._worker.log_chunk.connect(self._on_worker_log)
         self._worker.status.connect(self._on_worker_status)
@@ -3477,10 +3653,12 @@ class InstallServerDialog(QDialog):
     def _lookup_on_first_view(self, *_args) -> None:
         """Look up the newest release the first time the tab is on screen
         (never just because the dialog was built)."""
-        if (self._release_looked_up or not self.isVisible()
-                or self.tabs.currentIndex() != 1):
+        if not self.isVisible():
             return
-        self._start_release_lookup()
+        if self.tabs.currentIndex() == 0:
+            self._look_up_wheel()
+        elif not self._release_looked_up:
+            self._start_release_lookup()
 
     def showEvent(self, e):  # noqa: N802 - Qt override
         super().showEvent(e)
@@ -4214,7 +4392,7 @@ class InstallServerDialog(QDialog):
         else:
             # Tab 1: the upload is a request of this client; it can't go on
             # without it.
-            answer = "stop" if self._confirm_abort_upgrade() else "stay"
+            answer = "stop" if self._may_stop_upgrade(worker) else "stay"
         if answer == "stay":
             return False
         # The question may have been on the screen for long: an upload that
@@ -4230,6 +4408,10 @@ class InstallServerDialog(QDialog):
         if worker.dpdk_only:
             return f"The DPDK install on {worker.host} has not started yet."
         return f"The package for {worker.host} is still being downloaded or copied."
+
+    def _may_stop_upgrade(self, worker) -> bool:
+        """While this computer only downloads, the server knows of nothing."""
+        return getattr(worker, "fetching", False) or self._confirm_abort_upgrade()
 
     def _confirm_abort_upgrade(self) -> bool:
         ret = QMessageBox.question(
@@ -4327,7 +4509,7 @@ class InstallServerDialog(QDialog):
                 if answer != "quit":
                     return False
             elif not isinstance(worker, SshInstallWorker):
-                if not self._confirm_abort_upgrade():
+                if not self._may_stop_upgrade(worker):
                     return False
             self._quitting = True
             worker = self._busy_worker()  # may have changed meanwhile

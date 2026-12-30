@@ -48,7 +48,7 @@ from widgets.install_server_dialog import InstallServerDialog
 from utils import server_release
 def _no_lookup(*a, **k):
     raise server_release.GitHubUnreachable()
-server_release.fetch_latest = _no_lookup
+server_release.fetch_latest = server_release.fetch_latest_wheel = _no_lookup
 
 def fully_visible(dlg, w):
     # Clip the widget's rect by every ancestor up to the dialog: a

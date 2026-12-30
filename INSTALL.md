@@ -134,7 +134,7 @@ Before you upgrade, look at the login settings: `systemctl cat netgen-server` an
 
 Once netgen is installed, the wheel of the new version (`ostg_trafficgen-<new-version>-py3-none-any.whl` from the release) is all a server needs. There are three ways, and all do the same:
 
-- in the client: **Install → Install / Upgrade Server…**, tab **Upgrade running server**
+- in the client: **Install → Install / Upgrade Server…**, tab **Upgrade running server**. It gets the wheel of the newest release from GitHub by itself; the server needs no way there. **File on this computer** takes one that you have
 - in the admin console: **Upgrade netgen**
 - in a shell on the server:
 
