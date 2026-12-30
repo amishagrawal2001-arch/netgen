@@ -300,6 +300,23 @@ def test_no_switch_in_the_list():
     assert said["verdict"] == "5,000 packets lost. Where is not known."
 
 
+@pytest.mark.parametrize("db", [Database(), two_switches()])
+def test_ports_that_are_connected_directly(db):
+    """The neighbour is the other server: that is no switch to add."""
+    here = {"server": "tgen-a", "port": "ens5", "neighbors": [
+        {"sys_name": "tgen-a.example", "port_descr": "ens6", "port_id": "aa:bb"}]}
+    body = {"streams": [{"name": "s", "sent": SENT, "received": SENT - 5000, "began_ago": 200,
+                         "ended_ago": 100}],
+            "from": here, "to": {"server": "tgen-a", "port": "ens6", "neighbors": []}}
+    said = telemetry_report.report(body, db, NOW)
+    assert said["state"] == "ready" and len(said["steps"]) == 2
+    assert said["verdict"].startswith("5,000 packets lost. The two ports are connected directly")
+    assert said["notes"] == ["The two ports are connected directly: no switch is between them."]
+    # Another port of that server is a different way.
+    body["to"]["port"] = "ens7"
+    assert "directly" not in telemetry_report.report(body, db, NOW)["verdict"]
+
+
 def test_waits_for_the_last_counts():
     said = ask(two_switches(), now=ENDED + 3)
     assert said["state"] == "waiting" and 5 <= said["seconds"] <= 15
@@ -307,7 +324,7 @@ def test_waits_for_the_last_counts():
 
 def test_while_it_runs():
     said = ask(two_switches(drops_a=57000), now=BEGAN + 60, ended=None)
-    assert said["runs"] is True
+    assert said["runs"] is True and not any(f["name"] == "Lost" for f in said["facts"])
     assert re.fullmatch(r"The test still runs\. So far switch-a has dropped 3\d,\d{3} packets\. "
                         r"Queue 3 of its port to switch-b was full\.", said["verdict"])
     assert not any(s["fewer"] for s in said["steps"])

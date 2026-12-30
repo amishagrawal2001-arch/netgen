@@ -30261,7 +30261,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       let d;
       try {
         const r = await api('/api/telemetry/status');
-        if (r.status === 404) { card.hidden = true; return; }     // an older server
+        if (r.status === 404) { setText($('p-tele'), 'Not installed'); card.hidden = true; return; }     // an older server
         d = await readJson(r);
         if (!r.ok) throw new Error(reason(d, r.status));
       } catch (e) {
@@ -30284,7 +30284,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       setText($('btn-tele-run'), d.state === 'stopped' ? 'Start' : d.state === 'ready' ? 'Stop' : 'Start again');
       setHtml($('tele-collector'), d.state === 'stopped' ? 'Stopped' : teleRuns(d.collector || {}));
       setHtml($('tele-database'), d.state === 'stopped' ? 'Stopped' : teleRuns(d.database || {}));
-      setText($('tele-stored'), `${sizeMb(d.stored / 1048576)}${d.oldest ? `, the oldest value is ${duration(Math.max(0, d.now - d.oldest))} old` : ''}, ${sizeMb(d.free / 1048576)} free on the disk`);
+      setText($('tele-stored'), `${d.stored < 1048576 ? 'Less than 1 MB' : sizeMb(d.stored / 1048576)}${d.oldest ? `, the oldest value is ${duration(Math.max(0, d.now - d.oldest))} old` : ''}, ${sizeMb(d.free / 1048576)} free on the disk`);
       setText($('tele-address'), teleAddress());
       setText($('tele-user'), d.user);
       for (const [id, v] of [['tele-days', d.keep_days], ['tele-gb', d.keep_gb]]) if (document.activeElement !== $(id) && !$(id).dataset.edited) $(id).value = v;

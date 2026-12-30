@@ -6,7 +6,8 @@
                                  # (a license, a login token and your own service settings stay)
 
 Both also end what netgen set for the next starts of the server: cards bound
-to DPDK, memory pages set aside, drivers loaded for DPDK.
+to DPDK, memory pages set aside, drivers loaded for DPDK. Telemetry stops;
+--purge removes its programs and all that it stored.
 
 By default the install tree at /opt/netgen-server/ is left in
 place — `netgen-install` from the same tarball will pick up where
@@ -50,11 +51,17 @@ LOGS = ("netgen-install.log", "netgen-install-dpdk.log",
         "netgen-auto-install.log", "netgen-upgrade.log")
 STATE_DIR = "/var/lib/netgen-server"
 SETTINGS_DIR = "/etc/netgen"
-SETTINGS = ("rdma-test-ifaces.json",)
+SETTINGS = ("rdma-test-ifaces.json", "metrics-token")
 DROP_IN_DIR = "/etc/systemd/system/netgen-server.service.d"
 DROP_INS = ("10-netgen-rlimits.conf", "50-netgen-workdir-safe.conf",
             "netgen-caps.conf")
 LINKS = ("/opt/OSTG", "/opt/netgen")
+
+# Telegraf and Prometheus, which run as a user of their own.
+TELEMETRY_UNITS = ("netgen-telegraf.service", "netgen-prometheus.service")
+TELEMETRY_USER = "netgen-telemetry"
+TELEMETRY_TREES = ("/opt/netgen-telemetry", "/etc/netgen-telemetry",
+                   "/var/lib/netgen-telemetry", "/var/tmp/netgen-telemetry-files")
 
 
 logger = logging.getLogger("netgen-uninstall")
@@ -160,6 +167,26 @@ def _remove_what_is_outside(install_root: Path) -> list[str]:
     return stays
 
 
+def _end_telemetry(purge: bool) -> list[str]:
+    """Stop the collector and its database. Returns what stays."""
+    units = [u for u in TELEMETRY_UNITS if Path(f"/etc/systemd/system/{u}").exists()]
+    if units:
+        _run(["systemctl", "disable", "--now", *units])
+    if not purge:
+        there = [t for t in TELEMETRY_TREES if Path(t).exists()]
+        return [f"Telemetry with all that it stored, in {', '.join(there)}. It is stopped."] \
+            if there else []
+    for unit in units:
+        _remove(Path(f"/etc/systemd/system/{unit}"), "TELEMETRY")
+    if units:
+        _run(["systemctl", "daemon-reload"])
+    for tree in map(Path, TELEMETRY_TREES):
+        _remove(tree, "TELEMETRY")
+    if re.search(rf"^{TELEMETRY_USER}:", _read("/etc/passwd"), re.M):
+        _run(["userdel", TELEMETRY_USER])
+    return []
+
+
 def _resolve_install_root(argv: list[str]) -> Path:
     if "--install-root" in argv:
         i = argv.index("--install-root")
@@ -189,7 +216,7 @@ def main() -> int:
     else:
         logger.info(f"[SYSTEMD] {SYSTEMD_UNIT_PATH} not present — skipping")
 
-    stays = _give_dpdk_back()
+    stays = _give_dpdk_back() + _end_telemetry(purge)
 
     # 2. Remove PATH symlinks.
     for name in ("netgen-install", "netgen-upgrade", "netgen-uninstall"):

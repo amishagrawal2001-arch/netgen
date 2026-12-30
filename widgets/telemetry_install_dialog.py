@@ -2,6 +2,7 @@
 server without internet gets the programs through this computer."""
 from __future__ import annotations
 
+import html
 import threading
 from typing import Any, Dict, List
 
@@ -37,6 +38,8 @@ class TelemetryInstallDialog(QDialog):
         self._step = "check"        # what the button does: "check", "bring", "install", "close"
         self._turn = 0              # an answer for the server chosen before is not for this one
         self._missed = 0
+        self._asks_log = False
+        self._following = ""
         self.installed = False
 
         self.server_box = QComboBox()
@@ -93,7 +96,6 @@ class TelemetryInstallDialog(QDialog):
         return self.server_box.currentData()
 
     def _say(self, text: str, kind: str = "note") -> None:
-        import html
         self.status.setText(colored(kind, html.escape(text), self))
 
     def _in_turn(self, work, then) -> None:
@@ -112,6 +114,7 @@ class TelemetryInstallDialog(QDialog):
 
     def _other_server(self, *_args) -> None:
         self._turn += 1
+        self._asks_log = False
         self._check()
 
     def _check(self) -> None:
@@ -235,7 +238,7 @@ class TelemetryInstallDialog(QDialog):
         self._ask_log()
 
     def _ask_log(self) -> None:
-        if getattr(self, "_asks_log", False):
+        if self._asks_log:
             return
         self._asks_log = True
         server = self.server

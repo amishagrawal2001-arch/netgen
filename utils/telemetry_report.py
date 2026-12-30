@@ -285,6 +285,8 @@ def _way(telemetry, body: Dict[str, Any], switches: List[Dict[str, Any]], at: fl
          ) -> Dict[str, Any]:
     """{"layers": [[Node]] or None, "why": what is missing}"""
     sender, receiver = body["from"], body["to"]
+    if _direct(sender, receiver) or _direct(receiver, sender):
+        return {"layers": None, "why": "", "direct": True}
     if not switches:
         return {"layers": None, "why": "No switch is in the Telemetry tab yet."}
     net = Map(telemetry, switches, at)
@@ -314,6 +316,14 @@ def _way(telemetry, body: Dict[str, Any], switches: List[Dict[str, Any]], at: fl
     return {"layers": layers, "why": "" if known else
             f"How {first} and {last} are connected is not known: a switch between them is not "
             "in the Telemetry tab, or sends no LLDP."}
+
+
+def _direct(end: Dict[str, Any], other: Dict[str, Any]) -> bool:
+    """Whether a cable goes from the one port to the other one"""
+    return bool(other.get("port")) and any(
+        _same(str(one.get("sys_name") or ""), str(other.get("server") or ""))
+        and other["port"] in (one.get("port_descr"), one.get("port_id"))
+        for one in end.get("neighbors") or ())
 
 
 class _Report:
@@ -497,7 +507,7 @@ class _Report:
 
         def add(name, text, level=""):
             out.append({"name": name, "text": text, "level": level})
-        if self.received is not None and self.sent:
+        if self.received is not None and self.sent and not self.runs:
             lost = max(0.0, self.sent - self.received)
             share = 100 * lost / self.sent
             add("Lost", f"{_n(lost)} of {_n(self.sent)} {self.unit}" + (
@@ -606,6 +616,9 @@ class _Report:
         if not found or self.unit != "packets":
             if self.unit != "packets" and any(self.dropped(n) for n in self.measured):
                 return f"{text}. The switches dropped packets, see below.", "bad"
+            if self.way.get("direct"):
+                return (f"{text}. The two ports are connected directly, so they were lost on the "
+                        f"cable or in {self.receiver}, which may be too slow for this rate."), "bad"
             return (f"{text}. Where is not known." if not self.measured else
                     f"{text}. The counts of the switches don't show where."), "bad"
         rest = total - sum(p["count"] for p in found)
@@ -644,6 +657,8 @@ class _Report:
 
     def _notes(self, steps: List[Dict[str, Any]]) -> None:
         add = self.notes.append
+        if self.way.get("direct"):
+            add("The two ports are connected directly: no switch is between them.")
         if self.runs:
             add("The counts are from different moments while the test runs, so they can't be "
                 "compared yet.")

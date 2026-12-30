@@ -41,7 +41,8 @@ next(a for a in menu("Install").actions() if "Server" in a.text()).trigger(); pu
 say(opened=w._install_window.isVisible())
 """)
     assert out["bar"][-3:] == ["Tools", "Install", "Help"]
-    assert out["install"] == ["Install / Upgrade Server...", "About Netgen Client..."]
+    assert out["install"] == ["Install / Upgrade Server...", "Install Telemetry...",
+                              "About Netgen Client..."]
     assert not [entry for entry in out["help"] if "Server" in entry or "About" in entry]
     assert out["roles"] == [True] and out["opened"]
 

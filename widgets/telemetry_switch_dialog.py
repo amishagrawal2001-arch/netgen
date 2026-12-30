@@ -2,6 +2,7 @@
 before anything is saved."""
 from __future__ import annotations
 
+import html
 from typing import Any, Dict, Optional
 
 from PyQt5.QtCore import Qt
@@ -192,7 +193,6 @@ class SwitchDialog(QDialog):
     # ---------------------------------------------------------------- the test
 
     def _say(self, kind: str, text: str) -> None:
-        import html
         self.said.setText(colored(kind, html.escape(text), self))
 
     def _ask(self, path: str, body: Any, method: str, then, seconds: float) -> None:
