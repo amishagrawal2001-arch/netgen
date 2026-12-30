@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs
 
 import pytest
-from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import (
     QApplication, QFileDialog, QMainWindow, QMessageBox, QStyle, QStyleOptionComboBox)
@@ -89,6 +89,9 @@ def window(qapp):
             child.close()
     made.close()
     made.deleteLater()
+    # Only a loop of events deletes it, and the tests have none: its windows went
+    # on asking a server that doesn't exist, and later tests waited for that.
+    QCoreApplication.sendPostedEvents(made, QEvent.DeferredDelete)
 
 
 def until(true, what="", seconds=5):

@@ -126,7 +126,8 @@ class _Env:
     def answered(self):
         """Wait until the server has answered a Delete, and that is told."""
         from utils import devices_tab_background as background
-        assert self.spin(lambda: not background.busy())
+        # A name that doesn't exist can take 5 s to look up, for a window of an earlier test
+        assert self.spin(lambda: not background.busy(), timeout=20)
 
 
 @pytest.fixture
