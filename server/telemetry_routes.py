@@ -129,14 +129,15 @@ def _told(what: str, work: Callable[[], None]):
         _audit(f"telemetry_{what}", rc="fail")
         raise
     _audit(f"telemetry_{what}", rc="ok")
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "port": telemetry.settings()["port"]})
 
 
 @telemetry_bp.route("/api/telemetry/run", methods=["POST"])
 @require_role("operator")       # like starting a switch
 def run():
     """{"do": "start" | "stop"}: the database and the collector. Nothing
-    starts by itself after an install."""
+    starts by itself after an install. The answer has the port for queries:
+    it is another one when a program has taken the old one meanwhile."""
     _installed()
     do = _body().get("do")
     if do not in ("start", "stop"):

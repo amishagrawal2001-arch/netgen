@@ -180,10 +180,12 @@ def test_nothing_runs_before_start(tab, servers, monkeypatch):
         ("PUT", "/api/telemetry/switches/s11", {"started": True}),
         ("POST", "/api/telemetry/run", {"do": "start"})]
     assert tab.status.text() == "TG 0 · tgen-a, switch-a: started."
-    # Both chosen: no question.
+    # Both chosen: no question. Another program took the port meanwhile.
+    servers.set(A, "/api/telemetry/run", {"ok": True, "port": 9091})
     choose(tab, "TG 0 · tgen-a", "switch-a")
     tab.start_button.click()
     until(lambda: not tab._busy)
+    assert tab.status.text().endswith("Another program has port 9090: queries go to port 9091 now.")
     assert len(asked) == 2 and len(servers.sent("POST")) == 2
 
 
@@ -475,9 +477,11 @@ def test_an_install_that_runs_already_is_followed(window, servers):
     made.show()
     until(lambda: "Step 1" in made.log.toPlainText())
     assert not made.go.isEnabled() and not servers.sent("POST")
-    finish(servers, "[INFO] Step 1\nTELEMETRY-RESULT ok reason=\n", 0)
+    finish(servers, "[INFO] Step 1\n[✓] Telegraf and Prometheus run again.\n"
+           "TELEMETRY-RESULT ok reason=\n", 0)
     made._ask_log()
     until(lambda: made.go.text() == "Done")
+    assert "installed again and runs" in made.status.text()
 
 
 def test_a_server_without_internet_gets_the_files(window, servers, monkeypatch):
@@ -830,8 +834,10 @@ def test_a_file_that_can_not_be_saved(window, tmp_path, monkeypatch):
 
 
 def test_settings_for_each_client(window, tmp_path, monkeypatch):
-    made = ConnectDialog(window, "http://tgen-a:9090", {"user": "netgen", "password": "db-Secret-2"})
+    made = ConnectDialog(window, "http://tgen-a:9090", {"user": "netgen", "password": "db-Secret-2"},
+                         stopped=True)
     made.show()
+    assert "it answers after Start" in made.note.text()
     assert not made.text.isVisible() and made.fields["Address"].isVisible()
     monkeypatch.setattr(QMessageBox, "information", lambda *_a, **_k: None)
     for key, words in (("prometheus", ("/federate", "honor_labels", "password: 'db-Secret-2'")),

@@ -280,8 +280,9 @@ class TelemetryInstallDialog(QDialog):
             return
         self.installed = True
         self._working(False)
-        self._say("Telemetry is installed. Add your switches in the Telemetry tab, and press Start "
-                  "there." + (f" {tc.sentence(reason)}" if reason else ""),
+        runs = "Telegraf and Prometheus run again" in str(said.get("log"))
+        self._say(("Telemetry is installed again and runs." if runs else "Telemetry is installed. Add "
+                   "your switches in the Telemetry tab, and press Start there.") + (f" {tc.sentence(reason)}" if reason else ""),
                   "warn" if reason else "ok")
         self.close_button.hide()
         self._show_step("close", "Done")

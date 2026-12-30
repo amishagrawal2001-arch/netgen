@@ -341,7 +341,7 @@ def test_a_service_that_does_not_run(server):
         telemetry.query("up")
 
 
-def test_stop_start_and_delete(server):
+def test_stop_start_and_delete(server, monkeypatch):
     data = server.root / "var/lib/netgen-telemetry/prometheus"
     (data / "01BLOCK").mkdir()
     (data / "01BLOCK/chunks").write_text("x" * 5000)
@@ -358,6 +358,13 @@ def test_stop_start_and_delete(server):
     assert not server.runs
     telemetry.start(wait=5)
     assert len(server.runs) == 2 and telemetry.status()["state"] == "ready"
+    telemetry.stop()
+    with monkeypatch.context() as taken:
+        taken.setattr(telemetry, "port_free", lambda port: port != server.port)
+        with pytest.raises(telemetry.NotThere):     # the make-believe one is not at the next port
+            telemetry.start(wait=0)
+    assert telemetry.settings()["port"] == server.port + 1
+    assert f"PORT={server.port + 1}" in server.read("etc/netgen-telemetry/service.env")
     server.fails["restart"] = "Unit is masked."
     with pytest.raises(telemetry.NotThere, match="masked"):
         telemetry.start(wait=1)

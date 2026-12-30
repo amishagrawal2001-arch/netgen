@@ -218,6 +218,10 @@ class TelemetryTab(QWidget):
             return self._chosen_collector
         return have[0] if have else ""
 
+    def stopped(self) -> bool:
+        look = self.looks().get(self.collector()) or {}
+        return (look.get("status") or {}).get("state") == "stopped"
+
     def title_of(self, server: str) -> str:
         return server_name(self.main_window, server)
 
@@ -325,7 +329,7 @@ class TelemetryTab(QWidget):
         self.query_box.setVisible(bool(can))
         self.query_title.setText(
             "<b>Your own telemetry server</b>" if not collector else "<b>Query this server</b>"
-            + (" (stopped)" if status.get("state") == "stopped" else ""))
+            + (" (stopped)" if self.stopped() else ""))
         for one in (self.address, self.copy_button, self.login_button, self.connect_button):
             one.setVisible(bool(collector))
         if collector:
@@ -460,15 +464,16 @@ class TelemetryTab(QWidget):
 
     # ------------------------------------------------------------ what it does
 
-    def _do(self, work, done: str) -> None:
-        """work() returns a sentence why it failed, or "". In the background."""
+    def _do(self, work, done: str, more=lambda: "") -> None:
+        """work() returns a sentence why it failed, or "". In the background.
+        more() is asked when it is done: what there is to say besides."""
         self._busy = True
         self._show_buttons()
 
         def answered(why, error):
             self._busy = False
             why = why or (tc.sentence(str(error)) if error else "")
-            self._say(why or done, bool(why))
+            self._say(why or " ".join(filter(None, (done, more()))), bool(why))
             self._show_buttons()
             self.refresh()
         in_background(self, work, answered)
@@ -605,6 +610,8 @@ class TelemetryTab(QWidget):
         collector = self.collector()
         own = [r for r in rows if r.kind == "collector"]
         servers = {str(r.about["address"]).rstrip("/"): start for r in rows if r.kind == "server"}
+        port = ((self.looks().get(collector) or {}).get("status") or {}).get("port")
+        moved: List[str] = []
 
         def work():
             for row in rows:
@@ -614,14 +621,17 @@ class TelemetryTab(QWidget):
                         return f"{row.name}: {tc.sentence(said.error)}"
             why = tc.read_servers(collector, started=servers) if servers else ""
             if own and not why:     # last: then it starts with all of them at once
-                why = tc.ask(collector, "/api/telemetry/run",
-                             {"do": "start" if start else "stop"}, seconds=180).error
-                why = f"{own[0].name}: {tc.sentence(why)}" if why else ""
+                said = tc.ask(collector, "/api/telemetry/run",
+                              {"do": "start" if start else "stop"}, seconds=180)
+                why = f"{own[0].name}: {tc.sentence(said.error)}" if said.error else ""
+                now = (said.data or {}).get("port") or port
+                if not why and now != port:
+                    moved.append(f"Another program has port {port}: queries go to port {now} now.")
             return why
         if rows:
             names = ", ".join(r.name for r in rows)
             self._say(f"{'Starts' if start else 'Stops'} {names}…")
-            self._do(work, f"{names}: {'started' if start else 'stopped'}.")
+            self._do(work, f"{names}: {'started' if start else 'stopped'}.", lambda: " ".join(moved))
 
     def remove(self) -> None:
         collector = self.collector()
@@ -706,7 +716,8 @@ class TelemetryTab(QWidget):
     def show_connect(self) -> None:
         from widgets.telemetry_connect_dialog import ConnectDialog
         address = self.address.text()
-        self.fetch_login(lambda login: ConnectDialog(self.main_window, address, login).show())
+        self.fetch_login(lambda login: ConnectDialog(
+            self.main_window, address, login, stopped=self.stopped()).show())
 
     def _connect_directly(self) -> None:
         """No telemetry is installed: the user's client reads each server."""

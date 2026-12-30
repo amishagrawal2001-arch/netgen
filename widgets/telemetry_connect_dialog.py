@@ -62,12 +62,13 @@ class ConnectDialog(QDialog):
     """With `login` the client reads the database at `address`. Without one it
     reads the netgen servers `sources` directly: that needs no telemetry."""
 
-    def __init__(self, window, address: str = "", login=None, sources=()):
+    def __init__(self, window, address: str = "", login=None, sources=(), stopped=False):
         super().__init__(window)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setWindowTitle("Connect a Client")
         self.setMinimumWidth(640)
         self.source, self.login, self.sources = address, login, list(sources)
+        self.stopped = stopped
         self.client = QComboBox()
         for key, name in CLIENTS:
             if login or key in ("prometheus", "telegraf"):
@@ -163,7 +164,8 @@ class ConnectDialog(QDialog):
                     "computer that it runs on has to reach these addresses. For the counters of "
                     "your switches and for the test report, install telemetry on one server.")
         secret = " The password is in these settings." if client != "grafana" else ""
-        return f"The computer that runs your client has to reach {self.source}.{secret}"
+        stopped = " The telemetry server is stopped: it answers after Start." if self.stopped else ""
+        return f"The computer that runs your client has to reach {self.source}.{secret}{stopped}"
 
     def save(self) -> None:
         client = self.client.currentData()
