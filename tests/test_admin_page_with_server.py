@@ -169,7 +169,7 @@ def test_all_that_is_missing_has_a_button(server, monkeypatch):
     kinds = {r["name"]: r["install"] for r in rows if not r["installed"]}
     assert {n: k for n, k in kinds.items() if k != "package"} == {
         "FRR image": "", "Docker": "docker", "DPDK": "dpdk",
-        "RDMA tools": "rdma", "Ollama": "ollama"}
+        "RDMA tools": "rdma", "Ollama": "ollama", "Telemetry": "telemetry"}
     out = _tools(rows)
     assert set(out["buttons"]) == set(kinds) - {"FRR image"}
     # Without Docker nobody can make the image.

@@ -266,7 +266,7 @@ def test_the_table_has_what_netgen_needs_most(server, tools, monkeypatch):
     assert {name: rows[name]["criticality"] for name in rows
             if not rows[name]["installable"]} == {
         "Docker": "critical", "FRR image": "recommended", "DPDK": "optional",
-        "RDMA tools": "optional", "Ollama": "optional"}
+        "RDMA tools": "optional", "Ollama": "optional", "Telemetry": "optional"}
     # Docker is installed, but it is down.
     assert rows["Docker"]["installed"] is True
     assert rows["Docker"]["note"] == "It does not answer."
@@ -293,7 +293,7 @@ def test_all_that_is_missing_can_be_installed(server, tools, monkeypatch):
         return {n: row["install"] for n, row in table(server).items()
                 if row["install"]}
     assert install() == {"ethtool": "package", "DPDK": "dpdk",
-                         "Ollama": "ollama"}
+                         "Ollama": "ollama", "Telemetry": "telemetry"}
     # It runs, but without a model it can't answer.
     assert install(version="0.40", models=0)["Ollama"] == "ollama"
     assert "no language model" in table(server)["Ollama"]["note"]

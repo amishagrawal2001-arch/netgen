@@ -1,0 +1,1128 @@
+"""The collector on a netgen server.
+
+Telegraf reads the switches, Prometheus stores what comes, together with the
+numbers of netgen itself (utils/telemetry_metrics.py). Users query Prometheus
+with their own client. One server collects for all others.
+
+Both programs run as the user netgen-telemetry in services of their own, so
+they go on while netgen restarts. This module writes their settings and says
+how they are. The installer calls it as well:
+
+    python -m utils.telemetry files        what to download, one line for each
+    python -m utils.telemetry prepare      user, folders, settings, services
+    python -m utils.telemetry start        starts both and waits for an answer
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
+
+from utils import telemetry_gnmi as gnmi
+from utils.telemetry_gnmi import Wrong
+
+logger = logging.getLogger(__name__)
+
+ROOT = ""                   # the tests work in a folder
+PROGRAMS = "/opt/netgen-telemetry"
+SETTINGS = "/etc/netgen-telemetry"
+DATA = "/var/lib/netgen-telemetry"
+BROUGHT = "/var/tmp/netgen-telemetry-files"     # by the client, for a server without internet
+UNITS = "/etc/systemd/system"
+USER = "netgen-telemetry"
+COLLECTOR, DATABASE = "netgen-telegraf.service", "netgen-prometheus.service"
+QUERY_USER = "netgen"
+
+GB, MB = 1024 ** 3, 1024 ** 2
+KEEP_FREE = 2 * GB          # of the disk
+FULL = 500 * MB             # with less than this the database stops
+KEEP_DAYS, KEEP_GB = 7, 10
+PORT, INNER_PORT = 9090, 9273
+SCRAPE = 5                  # seconds
+
+# The versions that netgen is tested with, with the checksums of their files.
+VERSIONS = {"telegraf": "1.41.0", "prometheus": "3.17.0"}
+_TELEGRAF = "https://dl.influxdata.com/telegraf/releases/"
+_PROMETHEUS = "https://github.com/prometheus/prometheus/releases/download/v3.17.0/"
+FILES = {
+    "x86_64": (
+        {"program": "telegraf", "name": "telegraf-1.41.0_linux_amd64.tar.gz",
+         "from": _TELEGRAF, "size": 91809530,
+         "sha256": "8e10ad9f5e9fec08050bdefb435fb34618cc86fde6d0fabb0eae1ace3192ccdd"},
+        {"program": "prometheus", "name": "prometheus-3.17.0.linux-amd64.tar.gz",
+         "from": _PROMETHEUS, "size": 116601677,
+         "sha256": "9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427"}),
+    "aarch64": (
+        {"program": "telegraf", "name": "telegraf-1.41.0_linux_arm64.tar.gz",
+         "from": _TELEGRAF, "size": 0,
+         "sha256": "c7cc404ac022246f6a1d02b697954013a902366296943237b828b286602e1b5c"},
+        {"program": "prometheus", "name": "prometheus-3.17.0.linux-arm64.tar.gz",
+         "from": _PROMETHEUS, "size": 106473632,
+         "sha256": "149efa3659ecb9b656f49ed1c3f6527e5d069730a0f7f54e072afa8f2377ae04"}),
+}
+
+_LOCK = threading.RLock()
+
+
+class NotThere(Exception):
+    """The database does not answer; the text is for the user."""
+
+
+def _path(*parts: str) -> str:
+    return ROOT + os.path.join(*parts)
+
+
+# ─── files ───────────────────────────────────────────────────────────────────
+
+def files() -> List[Dict[str, Any]]:
+    """What this server needs, and if the client has brought it already."""
+    found = []
+    for entry in FILES.get(os.uname().machine, ()):
+        path = _path(BROUGHT, entry["name"])
+        found.append({**entry, "url": entry["from"] + entry["name"],
+                      "here": os.path.isfile(path)})
+    return found
+
+
+def take_file(name: str, stream, size: int = 0) -> Dict[str, Any]:
+    """Keep a program that the client brings. It has to be the one that netgen
+    knows: nothing else can get onto the server this way."""
+    entry = next((e for e in files() if e["name"] == name), None)
+    if entry is None:
+        raise Wrong(f"{name[:100]} is not a file that this server needs.")
+    folder = _path(BROUGHT)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    free = shutil.disk_usage(folder).free
+    if free < (size or entry["size"]) + FULL:
+        raise Wrong(f"There is no room for the file: {free // MB} MB are free in {BROUGHT}.")
+    digest, done = hashlib.sha256(), 0
+    fd, path = tempfile.mkstemp(dir=folder, prefix=".coming-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            while True:
+                part = stream.read(1 << 20)
+                if not part:
+                    break
+                done += len(part)
+                if done > 400 * MB:
+                    raise Wrong("The file is larger than the one that belongs here.")
+                digest.update(part)
+                f.write(part)
+        if digest.hexdigest() != entry["sha256"]:
+            raise Wrong(f"{name} did not arrive as it should: its checksum is wrong. Try again.")
+        os.replace(path, os.path.join(folder, name))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+    return {"name": name, "size": done}
+
+
+def _write(path: str, text: str, mode: int = 0o640) -> bool:
+    """True if the file changed. It is there whole or not at all, also when the
+    server is switched off meanwhile."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == text:
+                return False
+    except (OSError, UnicodeDecodeError):
+        pass
+    fd, new = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".new-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(new, mode)
+        os.replace(new, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(new)
+        raise
+    return True
+
+
+# ─── settings ────────────────────────────────────────────────────────────────
+
+def _settings_file() -> str:
+    return _path(SETTINGS, "settings.json")
+
+
+def installed() -> bool:
+    return (os.path.isfile(_settings_file())
+            and all(os.access(_path(PROGRAMS, "bin", p), os.X_OK) for p in VERSIONS))
+
+
+def settings() -> Dict[str, Any]:
+    with _LOCK:
+        try:
+            with open(_settings_file(), encoding="utf-8") as f:
+                found = json.load(f)
+        except OSError:
+            found = {}
+        except ValueError:
+            logger.error("[TELEMETRY] %s can't be read; starting with new settings",
+                         _settings_file())
+            with contextlib.suppress(OSError):
+                os.replace(_settings_file(), _settings_file() + ".unreadable")
+            found = {}
+    return {"port": PORT, "inner_port": INNER_PORT, "password": "", "hash": "",
+            "keep_days": KEEP_DAYS, "keep_gb": KEEP_GB, "switches": [], "servers": [],
+            "stopped": False, **found}
+
+
+def _save(new: Dict[str, Any]) -> None:
+    _write(_settings_file(), json.dumps(new, indent=1), 0o600)
+
+
+def _hash(password: str) -> str:
+    import bcrypt
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt(10)).decode()
+
+
+def new_password() -> str:
+    """Prometheus takes it at once, without a restart."""
+    with _LOCK:
+        new = settings()
+        new["password"] = secrets.token_urlsafe(12)
+        new["hash"] = _hash(new["password"])
+        _save(new)
+        _write_web(new)
+    return new["password"]
+
+
+def set_storage(days: Any, gb: Any) -> Dict[str, Any]:
+    try:
+        days, gb = int(days), int(gb)
+    except (TypeError, ValueError):
+        raise Wrong("Days and GB have to be numbers.") from None
+    if not 1 <= days <= 3650:
+        raise Wrong("Keep the data for 1 to 3650 days.")
+    if not 1 <= gb <= 100000:
+        raise Wrong("Keep 1 to 100000 GB at most.")
+    with _LOCK:
+        new = settings()
+        new.update(keep_days=days, keep_gb=gb)
+        _save(new)
+        write_all()
+    return new
+
+
+# ─── the settings of both programs ───────────────────────────────────────────
+
+def own_name() -> str:
+    return socket.gethostname().split(".")[0]
+
+
+def room(new: Dict[str, Any]) -> Tuple[int, bool]:
+    """(bytes that the data may take, True if that is less than the user said
+    because the disk is too full)"""
+    wanted = new["keep_gb"] * GB
+    try:
+        free = shutil.disk_usage(_path(DATA)).free
+    except OSError:
+        return wanted, False
+    possible = max(stored() + free - KEEP_FREE, GB // 2)
+    return min(wanted, possible), possible < wanted
+
+
+def stored() -> int:
+    """Bytes that the database takes."""
+    total = 0
+    for folder, _folders, names in os.walk(_path(DATA, "prometheus")):
+        for name in names:
+            with contextlib.suppress(OSError):
+                total += os.stat(os.path.join(folder, name)).st_blocks * 512
+    return total
+
+
+def _prometheus_yml(new: Dict[str, Any]) -> str:
+    size, _less = room(new)
+    targets = [{"targets": [f"127.0.0.1:{new.get('netgen_port') or 5050}"],
+                "token": _own_metrics_token(), "scheme": "http"}]
+    for server in new["servers"]:
+        address = urllib.parse.urlsplit(server["address"])
+        targets.append({"targets": [address.netloc], "scheme": address.scheme,
+                        "token": server.get("token") or ""})
+    jobs: List[Dict[str, Any]] = [{
+        "job_name": "switches", "honor_labels": True,
+        "static_configs": [{"targets": [f"127.0.0.1:{new['inner_port']}"]}]}]
+    for n, target in enumerate(targets):
+        job = {"job_name": "netgen" if not n else f"netgen-{n}", "honor_labels": True,
+               "scheme": target["scheme"], "metrics_path": "/metrics",
+               "static_configs": [{"targets": target["targets"]}]}
+        if target["token"]:
+            job["authorization"] = {"credentials": target["token"]}
+        jobs.append(job)
+    # JSON is YAML too, and needs no care with special characters.
+    return json.dumps({
+        "global": {"scrape_interval": f"{SCRAPE}s", "scrape_timeout": f"{SCRAPE - 1}s"},
+        # Steps of 100 MB: a file that grows does not change this all the time.
+        "storage": {"tsdb": {"retention": {
+            "time": f"{new['keep_days']}d", "size": f"{max(size // (100 * MB), 5) * 100}MB"}}},
+        "scrape_configs": jobs}, indent=1) + "\n"
+
+
+def _telegraf_conf(new: Dict[str, Any]) -> str:
+    running = [s for s in new["switches"] if not s.get("paused")]
+    slowest = max([s["every"] for s in running] or [0])
+    return "\n".join([
+        "# Written by netgen, which writes it again after every change.",
+        "[agent]",
+        '  interval = "10s"',
+        '  flush_interval = "1s"',
+        "  omit_hostname = true",
+        "  metric_batch_size = 5000",
+        "  metric_buffer_limit = 200000",
+        f"  logfile = {gnmi.quoted(DATA + '/telegraf.log')}",
+        '  logfile_rotation_max_size = "5MB"',
+        "  logfile_rotation_max_archives = 1",
+        "",
+        "# Telegraf does not start without any input.",
+        "[[inputs.internal]]",
+        "  collect_memstats = false",
+        '  namepass = ["internal_gnmi*"]',
+        "",
+        "[[outputs.prometheus_client]]",
+        f'  listen = "127.0.0.1:{new["inner_port"]}"',
+        '  path = "/metrics"',
+        # Longer than the pause between two values, or they come and go.
+        f'  expiration_interval = "{max(60, 3 * slowest + 10)}s"',
+        '  collectors_exclude = ["gocollector", "process"]',
+        "  string_as_label = false",
+        "",
+        *(gnmi.input_for(s, switch_paths(s)) for s in running),
+        gnmi.normalizer()])
+
+
+def switch_paths(switch: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """Those that the switch had in its last test; without one, all."""
+    return [tuple(p) for p in switch.get("paths") or ()] or \
+        gnmi.paths_for(switch["data"], switch["own_paths"])
+
+
+def _write_web(new: Dict[str, Any]) -> bool:
+    return _write(_path(SETTINGS, "web.yml"), json.dumps(
+        {"basic_auth_users": {QUERY_USER: new["hash"]}}, indent=1) + "\n")
+
+
+def write_all(reload: bool = True) -> None:
+    """The files of both programs from the settings, and tell the programs."""
+    with _LOCK:
+        new = settings()
+        _write_web(new)
+        database = _write(_path(SETTINGS, "prometheus.yml"), _prometheus_yml(new))
+        collector = _write(_path(SETTINGS, "telegraf.conf"), _telegraf_conf(new))
+    if not reload or new["stopped"]:
+        return
+    changed = [unit for unit, wrote in ((DATABASE, database and not new.get("full")),
+                                        (COLLECTOR, collector)) if wrote]
+    if changed:
+        code, said = _systemctl("reload-or-restart", *changed)
+        if code:
+            logger.error("[TELEMETRY] new settings not taken over: %s", said)
+
+
+# ─── services ────────────────────────────────────────────────────────────────
+
+def _systemctl(*args: str, seconds: int = 90) -> Tuple[Optional[int], str]:
+    try:
+        done = subprocess.run(["systemctl", *args], capture_output=True, text=True,
+                              timeout=seconds, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, str(exc)
+    return done.returncode, (done.stdout + done.stderr).strip()
+
+
+def _unit(what: str, command: str, extra: str = "") -> str:
+    return f"""[Unit]
+Description={what}
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User={USER}
+Group={USER}
+{extra}ExecStart={command}
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=5
+TimeoutStopSec=120
+# Traffic tests come first: a card at line rate needs its processors.
+Environment=GOMAXPROCS=4
+Nice=5
+CPUWeight=20
+IOWeight=20
+MemoryMax=4G
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths={DATA}
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def _write_units() -> bool:
+    prometheus = (
+        f"{PROGRAMS}/bin/prometheus --config.file={SETTINGS}/prometheus.yml "
+        f"--web.config.file={SETTINGS}/web.yml --web.listen-address=:${{PORT}} "
+        f"--storage.tsdb.path={DATA}/prometheus --log.level=warn")
+    changed = [
+        _write(_path(UNITS, DATABASE), _unit(
+            "Telemetry database of netgen (Prometheus)", prometheus,
+            f"EnvironmentFile={SETTINGS}/service.env\n"), 0o644),
+        _write(_path(UNITS, COLLECTOR), _unit(
+            "Telemetry collector of netgen (Telegraf)",
+            f"{PROGRAMS}/bin/telegraf --config {SETTINGS}/telegraf.conf"), 0o644)]
+    return any(changed)
+
+
+def prepare(netgen_port: int = 0) -> None:
+    """Everything but the programs. Needs all rights of root: the installer
+    runs outside of the service of netgen, which has only some."""
+    if not ROOT and subprocess.run(["id", USER], capture_output=True).returncode:
+        subprocess.run(["useradd", "--system", "--user-group", "--no-create-home",
+                        "--home-dir", DATA, "--shell", "/usr/sbin/nologin", USER], check=True)
+    for path, owner, mode in ((SETTINGS, "root", 0o2750), (DATA, USER, 0o750),
+                              (DATA + "/prometheus", USER, 0o750)):
+        os.makedirs(_path(path), exist_ok=True)
+        if not ROOT:
+            shutil.chown(_path(path), owner, USER)
+        os.chmod(_path(path), mode)     # after the owner, which would take the group's bit away
+    with _LOCK:
+        new = settings()
+        if not new["password"]:
+            new["password"] = secrets.token_urlsafe(12)
+        if not new["hash"]:
+            new["hash"] = _hash(new["password"])
+        if netgen_port:
+            new["netgen_port"] = netgen_port
+        for key, unit in (("port", DATABASE), ("inner_port", COLLECTOR)):
+            new[key] = free_port(new[key], unit)
+        new["stopped"] = False
+        _save(new)
+        _write(_path(SETTINGS, "service.env"), f"PORT={new['port']}\n", 0o644)
+        write_all(reload=False)
+        if _write_units() and not ROOT:
+            _systemctl("daemon-reload")
+
+
+def free_port(wanted: int, unit: str = "") -> int:
+    """The port, or the next one that nobody uses. Cockpit has 9090 too."""
+    if unit and _unit_state([unit])[unit]["running"]:
+        return wanted           # it is ours already
+    for port in range(wanted, wanted + 20):
+        if port_free(port):
+            return port
+    return wanted
+
+
+def port_free(port: int) -> bool:
+    for family, address in ((socket.AF_INET, ""), (socket.AF_INET6, "::")):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if family == socket.AF_INET6:
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                s.bind((address, port))
+        except OSError as exc:
+            import errno
+            if exc.errno == errno.EADDRINUSE:
+                return False
+    return True
+
+
+def start(wait: float = 60.0) -> None:
+    """Start both; they also come up with the server. Raises NotThere."""
+    with _LOCK:
+        new = settings()
+        if new["stopped"]:
+            new["stopped"] = False
+            _save(new)
+        write_all(reload=False)
+    _systemctl("enable", DATABASE, COLLECTOR)
+    _systemctl("reset-failed", DATABASE, COLLECTOR)
+    code, said = _systemctl("restart", DATABASE, COLLECTOR)
+    if code:
+        raise NotThere(f"The services did not start: {said[:300]}")
+    until = time.monotonic() + wait
+    while True:
+        try:
+            query("vector(1)")
+            break
+        except NotThere as exc:
+            if time.monotonic() > until:
+                raise NotThere(last_words(DATABASE) or str(exc)) from None
+        time.sleep(1)
+    while not _unit_state([COLLECTOR])[COLLECTOR]["running"]:
+        if time.monotonic() > until:
+            raise NotThere(last_words(COLLECTOR) or "Telegraf does not keep running.")
+        time.sleep(1)
+
+
+def stop() -> None:
+    with _LOCK:
+        new = settings()
+        new["stopped"] = True
+        _save(new)
+    code, said = _systemctl("disable", "--now", COLLECTOR, DATABASE, seconds=150)
+    if code:
+        raise NotThere(f"The services could not be stopped: {said[:300]}")
+
+
+def delete_data() -> None:
+    """Everything that was stored. The settings and the switches stay."""
+    running = not settings()["stopped"]
+    code, said = _systemctl("stop", DATABASE, seconds=150)
+    if code:
+        raise NotThere(f"The database could not be stopped: {said[:300]}")
+    folder = _path(DATA, "prometheus")
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+    if running:
+        _systemctl("start", DATABASE)
+
+
+def last_words(unit: str) -> str:
+    """The last error of a service that does not run."""
+    lines = []
+    if unit == COLLECTOR:
+        lines = _log().splitlines()[-40:]
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        lines += subprocess.run(
+            ["journalctl", "-u", unit, "-n", "30", "-o", "cat", "--no-pager"],
+            capture_output=True, text=True, timeout=10).stdout.splitlines()
+    for line in reversed(lines):
+        found = re.search(r'level=ERROR.*?(?:err=|msg=)"?([^"]+)', line) or \
+            re.search(r"E! (.*)", line) or re.search(r"([^:]*(?:error|failed).*)", line, re.I)
+        if found and "systemd" not in line and "Main process exited" not in line \
+                and "Failed with result" not in line:
+            return found[1].strip()[:300]
+    return ""
+
+
+def _unit_state(units: List[str]) -> Dict[str, Dict[str, Any]]:
+    found = {unit: {"running": False, "since": None, "restarts": 0} for unit in units}
+    code, said = _systemctl(
+        "show", "-p", "Id,ActiveState,SubState,NRestarts,ActiveEnterTimestampMonotonic",
+        *units, seconds=10)
+    if code != 0:
+        return found
+    for part in said.split("\n\n"):
+        facts = dict(line.split("=", 1) for line in part.splitlines() if "=" in line)
+        entry = found.get(facts.get("Id", ""))
+        if entry is None:
+            continue
+        entry["running"] = facts.get("ActiveState") == "active" and \
+            facts.get("SubState") == "running"
+        entry["restarts"] = int(facts.get("NRestarts") or 0)
+        with contextlib.suppress(ValueError):
+            began = int(facts.get("ActiveEnterTimestampMonotonic") or 0) / 1e6
+            if began and entry["running"]:
+                entry["since"] = max(0.0, time.monotonic() - began)
+    return found
+
+
+# ─── the database ────────────────────────────────────────────────────────────
+
+def _ask(path: str, arguments: Dict[str, Any], seconds: float = 10.0) -> Any:
+    now = settings()
+    if now["stopped"]:
+        raise NotThere("Telemetry is stopped on this server.")
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{now['port']}{path}",
+        urllib.parse.urlencode(arguments).encode() if arguments else None)
+    request.add_header("Authorization", "Basic " + base64.b64encode(
+        f"{QUERY_USER}:{now['password']}".encode()).decode())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=seconds) as answer:
+            return json.load(answer)["data"]
+    except urllib.error.HTTPError as exc:
+        with contextlib.suppress(Exception):
+            raise NotThere(str(json.load(exc)["error"])[:300]) from None
+        raise NotThere(f"The database answered with an error (HTTP {exc.code}).") from None
+    except (OSError, ValueError, KeyError) as exc:
+        raise NotThere(f"The database does not answer: {getattr(exc, 'reason', exc)}") from None
+
+
+def query(text: str, at: Optional[float] = None) -> List[Tuple[Dict[str, str], float]]:
+    """[(labels, value)] of a query at one time."""
+    said = _ask("/api/v1/query", {"query": text, **({"time": f"{at:.3f}"} if at else {})})
+    if said["resultType"] == "scalar":
+        return [({}, float(said["result"][1]))]
+    return [(row["metric"], float(row["value"][1])) for row in said["result"]]
+
+
+def query_range(text: str, start: float, end: float, step: float
+                ) -> List[Tuple[Dict[str, str], List[Tuple[float, float]]]]:
+    """[(labels, [(time, value)])]"""
+    said = _ask("/api/v1/query_range", {
+        "query": text, "start": f"{start:.3f}", "end": f"{end:.3f}", "step": f"{step:g}"}, 30.0)
+    return [(row["metric"], [(float(at), float(v)) for at, v in row["values"]])
+            for row in said["result"]]
+
+
+def _oldest() -> Optional[float]:
+    """When the oldest value was stored."""
+    times = []
+    folder = _path(DATA, "prometheus")
+    with contextlib.suppress(OSError):
+        for name in os.listdir(folder):
+            with contextlib.suppress(OSError, ValueError, KeyError):
+                with open(os.path.join(folder, name, "meta.json"), encoding="utf-8") as f:
+                    times.append(json.load(f)["minTime"] / 1000)
+    with contextlib.suppress(NotThere, KeyError, TypeError):
+        first = _ask("/api/v1/status/tsdb", {}, 5.0)["headStats"]["minTime"] / 1000
+        if 0 < first <= time.time():        # an empty one says a time far away
+            times.append(first)
+    return min(times) if times else None
+
+
+# ─── switches ────────────────────────────────────────────────────────────────
+
+def _fingerprint(switch: Dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps([switch[k] for k in (
+        "address", "port", "user", "password", "encryption", "data", "own_paths")]
+    ).encode()).hexdigest()
+
+
+_TESTED: Dict[str, Dict[str, Any]] = {}      # {fingerprint: what the last test found}
+
+
+def _find(new: Dict[str, Any], switch_id: str) -> Dict[str, Any]:
+    for switch in new["switches"]:
+        if switch["id"] == switch_id:
+            return switch
+    raise KeyError(switch_id)
+
+
+def _with_test(switch: Dict[str, Any], before: Dict[str, Any]) -> Dict[str, Any]:
+    """The switch with what its test found: the paths that it has."""
+    found = _TESTED.get(_fingerprint(switch))
+    if found is None and before.get("fingerprint") == _fingerprint(switch):
+        found = {k: before.get(k) for k in ("paths", "encoding", "hostname", "missing")}
+    found = found or {}
+    return {**switch, "fingerprint": _fingerprint(switch),
+            "paths": found.get("paths") or [], "encoding": found.get("encoding") or "proto",
+            "hostname": found.get("hostname") or before.get("hostname") or "",
+            "missing": found.get("missing") or []}
+
+
+def save_switch(given: Dict[str, Any], switch_id: str = "") -> Dict[str, Any]:
+    """Add a switch, or change the one with this id."""
+    with _LOCK:
+        new = settings()
+        before = _find(new, switch_id) if switch_id else {}
+        switch = gnmi.checked_switch(given, before)
+        for other in new["switches"]:
+            if other["id"] == switch_id:
+                continue
+            if other["name"].lower() == switch["name"].lower():
+                raise Wrong(f"There is a switch with the name {other['name']} already.")
+            if (other["address"], other["port"]) == (switch["address"], switch["port"]):
+                raise Wrong(f"{other['name']} has this address and port already.")
+        switch = {**_with_test(switch, before), "id": switch_id or "s" + secrets.token_hex(4)}
+        if before:
+            new["switches"][new["switches"].index(before)] = switch
+        else:
+            new["switches"].append(switch)
+        _save(new)
+        write_all()
+    return shown(switch)
+
+
+def remove_switch(switch_id: str) -> None:
+    """What was stored of it stays until it is too old."""
+    with _LOCK:
+        new = settings()
+        new["switches"].remove(_find(new, switch_id))
+        _save(new)
+        write_all()
+
+
+def shown(switch: Dict[str, Any]) -> Dict[str, Any]:
+    """A switch for an answer: without its password."""
+    return {**{k: v for k, v in switch.items() if k not in (
+        "password", "fingerprint", "paths", "encoding")},
+        "has_password": bool(switch.get("password"))}
+
+
+def _telegraf_try(conf: str, seconds: int) -> str:
+    """What Telegraf prints when it runs with these settings for a moment."""
+    folder = _path(SETTINGS)
+    fd, path = tempfile.mkstemp(dir=folder, prefix=".try-", suffix=".conf")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(conf)
+        os.chmod(path, 0o640)       # the folder gives it the group of the programs
+        as_user: Dict[str, Any] = {}
+        if os.geteuid() == 0 and not ROOT:
+            import grp
+            import pwd
+            as_user = {"user": pwd.getpwnam(USER).pw_uid, "group": grp.getgrnam(USER).gr_gid,
+                       "extra_groups": []}
+        done = subprocess.run(
+            [_path(PROGRAMS, "bin", "telegraf"), "--config", path, "--test",
+             "--test-wait", str(seconds)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+            timeout=seconds + 20, stdin=subprocess.DEVNULL, cwd="/",
+            env={"PATH": "/usr/bin:/bin", "HOME": "/", "GOMAXPROCS": "4"}, **as_user)
+        return done.stdout
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout or b""
+        return out.decode("utf-8", "replace") if isinstance(out, bytes) else out
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+
+
+_TEST_AGENT = "[agent]\n  omit_hostname = true\n"
+_ONE_TEST = threading.Semaphore(3)
+
+
+def test_switch(given: Dict[str, Any], switch_id: str = "") -> Dict[str, Any]:
+    """Ask a switch before it is saved. {"ok", "code", "text", "have",
+    "missing", "hostname", "ports"}: `ok` says that the login works and values
+    come."""
+    before = _find(settings(), switch_id) if switch_id else {}
+    switch = {**gnmi.checked_switch({"name": "test", **given}, before), "id": "test"}
+    if not installed():
+        raise Wrong("Telemetry is not installed on this server yet.")
+    trouble = gnmi.reach(switch["address"], switch["port"])
+    if trouble:
+        return {"ok": False, **trouble}
+    with _ONE_TEST:
+        return _test_reached(switch)
+
+
+def _test_reached(switch: Dict[str, Any]) -> Dict[str, Any]:
+    def ask(paths, seconds=8):
+        out = _telegraf_try(_TEST_AGENT + gnmi.input_for(switch, paths, every=2)
+                            + gnmi.normalizer(), seconds)
+        said = [e for errors in gnmi.errors_of(out).values() for e in errors]
+        return gnmi.values_of(out), \
+            gnmi.explain(said[-1], switch["address"], switch["port"]) if said else None
+
+    paths = gnmi.paths_for(switch["data"], switch["own_paths"])
+    values, trouble = ask(paths)
+    if trouble and trouble["code"] == "encoding":
+        switch["encoding"] = "json_ietf"
+        values, trouble = ask(paths)
+    if trouble and trouble["code"] in ("no_such_data", "other", "lost") and not values:
+        # One path that a switch does not have can end the whole request.
+        paths = _paths_that_work(switch, paths)
+        values, trouble = ask(paths) if paths else (values, trouble)
+    if not values:
+        return {"ok": False, **(trouble or gnmi.explain(""))}
+    names = {name for name, _labels, _value in values}
+    have = [k for k in gnmi.kinds_in(names) if k in switch["data"]]
+    missing = [k for k in switch["data"] if k not in have]
+    own_missing = bool(switch["own_paths"]) and not any(n.startswith("switch_own_")
+                                                        for n in names)
+    hostname = next((labels.get("hostname", "") for name, labels, _value in values
+                     if name == "switch_host_info"), "")
+    found = {"ok": bool(have) or bool(switch["own_paths"]) and not own_missing, "code": "",
+             "have": have, "missing": missing, "own_missing": own_missing,
+             "hostname": hostname, "paths": paths,
+             "encoding": switch.get("encoding") or "proto",
+             "ports": len({labels.get("port") for name, labels, _value in values
+                           if name.startswith("switch_port_")})}
+    found["text"] = _test_text(found)
+    if found["ok"]:
+        if len(_TESTED) > 200:
+            _TESTED.clear()
+        _TESTED[_fingerprint(switch)] = found
+    return {k: v for k, v in found.items() if k not in ("paths", "encoding")}
+
+
+def _paths_that_work(switch: Dict[str, Any], paths: List[Tuple[str, str]]
+                     ) -> List[Tuple[str, str]]:
+    """Each path on a connection of its own, three at a time: a switch allows
+    only a few."""
+    good = []
+    for at in range(0, len(paths), 3):
+        some = paths[at:at + 3]
+        out = _telegraf_try(_TEST_AGENT + "".join(
+            gnmi.input_for(switch, [path], every=2, alias=f"p{n}")
+            for n, path in enumerate(some)) + gnmi.normalizer(), 4)
+        refused = gnmi.errors_of(out)
+        good += [path for n, path in enumerate(some) if f"p{n}" not in refused]
+    return good
+
+
+def _names(kinds: List[str]) -> str:
+    return "; ".join(gnmi.KIND_NAMES[k] for k in kinds)
+
+
+def _test_text(found: Dict[str, Any]) -> str:
+    lost = _names(found["missing"])
+    if found["own_missing"]:
+        lost = "; ".join(filter(None, [lost, "your own path"]))
+    if not found["ok"]:
+        return ("The switch accepts the login, but it sends nothing of what you chose: "
+                f"{lost}.")
+    if lost:
+        return f"The switch answers. It doesn't have: {lost}."
+    count = len(found["have"])
+    return ("The switch answers and has the data." if count < 2 else
+            f"The switch answers and has all {count}.")
+
+
+# ─── how it is ───────────────────────────────────────────────────────────────
+
+def _log() -> str:
+    """The end of Telegraf's log, since its last start."""
+    try:
+        with open(_path(DATA, "telegraf.log"), "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 262144))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    return text[max(0, text.rfind("Starting Telegraf")):]
+
+
+_REACHED: Dict[Tuple[str, int], Tuple[float, Optional[Dict[str, str]]]] = {}
+
+
+def _reach_now_and_then(address: str, port: int) -> Optional[Dict[str, str]]:
+    at, found = _REACHED.get((address, port), (0.0, None))
+    if time.monotonic() - at > 15 or not at:
+        found = gnmi.reach(address, port, 2.0)
+        _REACHED[(address, port)] = (time.monotonic(), found)
+    return found
+
+
+_LABELS = {
+    "receiving": "Receiving", "paused": "Paused", "connecting": "Connecting",
+    "stopped": "Not collected", "login_refused": "Login refused", "not_allowed": "Not allowed",
+    "no_tls": "No encryption", "certificate": "Certificate", "needs_tls": "Needs encryption",
+    "no_such_data": "Data refused", "silent": "Not reachable", "refused": "Not reachable",
+    "unknown_name": "Unknown name", "no_route": "Not reachable", "not_gnmi": "No gNMI",
+    "too_many": "No room", "lost": "Connection lost", "no_data": "No data"}
+
+
+def _state_of(switch: Dict[str, Any], seen: Optional[float], errors: Dict[str, List[str]],
+              running: Optional[float], why_not: str) -> Dict[str, Any]:
+    """{"state", "label", "text", "ago"} of a switch. `running`: for how many
+    seconds the collector has run with these settings."""
+    ago = None if seen is None else max(0.0, time.time() - seen)
+    found: Dict[str, Any] = {"ago": ago}
+    if switch.get("paused"):
+        found.update(state="paused", text="No values are read from this switch now.")
+    elif running is None:
+        found.update(state="stopped", text=why_not or "The collector does not run.")
+    elif ago is not None and ago <= max(3 * switch["every"], 15) + SCRAPE:
+        lost = _names(switch.get("missing") or [])
+        found.update(state="receiving",
+                     text=f"The switch doesn't have: {lost}." if lost else "")
+    else:
+        trouble = _reach_now_and_then(switch["address"], switch["port"])
+        if trouble is None and errors.get(switch["id"]):
+            trouble = gnmi.explain(errors[switch["id"]][-1], switch["address"], switch["port"])
+        if trouble:
+            found.update(state=trouble["code"], text=trouble["text"],
+                         said=trouble.get("said", ""))
+        elif running < 25:
+            found.update(state="connecting", text="The first values come in some seconds.")
+        else:
+            found.update(state="no_data", text="The switch takes the connection, but sends "
+                         "nothing. Select it, press Edit… and then Test Connection.")
+    found["label"] = _LABELS.get(found["state"], "Error")
+    return found
+
+
+def versions() -> Dict[str, str]:
+    """Those that are installed."""
+    with contextlib.suppress(OSError, ValueError):
+        with open(_path(PROGRAMS, "versions.json"), encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def status() -> Dict[str, Any]:
+    """For the console and the Telemetry tab. Never raises."""
+    if not installed():
+        return {"installed": False, "state": "not_installed", "text": "Not installed.",
+                "switches": [], "servers": []}
+    now = settings()
+    units = _unit_state([COLLECTOR, DATABASE])
+    problems, answers = [], False
+    if not now["stopped"]:
+        for unit, name in ((DATABASE, "The database"), (COLLECTOR, "The collector")):
+            if not units[unit]["running"]:
+                why = last_words(unit)
+                problems.append(f"{name} does not run" + (f": {why}" if why else "."))
+    seen: Dict[str, float] = {}
+    up: Dict[str, float] = {}
+    if not now["stopped"] and units[DATABASE]["running"]:
+        try:
+            seen = {labels.get("switch", ""): value for labels, value in
+                    query("switch_seen_time_seconds")}
+            up = {labels.get("instance", ""): value for labels, value in
+                  query('up{job=~"netgen.*"}')}
+            answers = True
+        except NotThere as exc:
+            if (units[DATABASE]["since"] or 0) > 30:
+                problems.append(str(exc))
+    log = _log()
+    began = units[COLLECTOR]["since"]
+    # A reload does not start the service again, but all connections.
+    match = re.findall(r"^(\S+) .*Loaded inputs", log, re.M)
+    if match and began is not None:
+        with contextlib.suppress(ValueError):
+            from datetime import datetime, timezone
+            loaded = datetime.strptime(match[-1], "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc).timestamp()
+            began = min(began, max(0.0, time.time() - loaded))
+    errors = gnmi.errors_of(log)
+    why_not = "Telemetry is stopped on this server." if now["stopped"] else \
+        " ".join(problems)
+    switches = [{**shown(s), **_state_of(
+        s, seen.get(s["name"]), errors, began if answers else None, why_not)}
+        for s in now["switches"]]
+    servers = [{"name": s["name"], "address": s["address"],
+                "up": up.get(urllib.parse.urlsplit(s["address"]).netloc) == 1.0}
+               for s in now["servers"]]
+    size, less = room(now)
+    try:
+        free = shutil.disk_usage(_path(DATA)).free
+    except OSError:
+        free = 0
+    if now.get("full"):
+        problems.insert(0, f"The disk is full: {free // MB} MB are free. The database is stopped "
+                           f"until {KEEP_FREE // GB} GB are free again.")
+    receiving = sum(s["state"] == "receiving" for s in switches)
+    state = "stopped" if now["stopped"] else "problem" if problems else "ready"
+    here = versions()
+    return {
+        "installed": True, "state": state,
+        "text": "Telemetry is stopped." if now["stopped"] else " ".join(problems) or
+        _summary(switches, receiving, servers),
+        "collector": {"running": units[COLLECTOR]["running"], "version": here.get("telegraf", ""),
+                      "since": units[COLLECTOR]["since"]},
+        "database": {"running": units[DATABASE]["running"],
+                     "version": here.get("prometheus", ""), "since": units[DATABASE]["since"]},
+        "newer": {p: v for p, v in VERSIONS.items() if here.get(p) and here[p] != v},
+        "port": now["port"], "user": QUERY_USER, "keep_days": now["keep_days"],
+        "keep_gb": now["keep_gb"], "limited_to": size if less else None,
+        "stored": stored(), "free": free, "oldest": _oldest() if answers else None,
+        "switches": switches, "receiving": receiving, "servers": servers, "now": time.time()}
+
+
+def _summary(switches: List[Dict[str, Any]], receiving: int, servers: List[Dict[str, Any]]) -> str:
+    wanted = [s for s in switches if s["state"] != "paused"]
+    if not switches:
+        text = "No switch was added yet: that is done in the client, in the Telemetry tab."
+    elif receiving == len(wanted) and wanted:
+        text = f"{receiving} switch{'es send' if receiving > 1 else ' sends'} data."
+    else:
+        text = f"{receiving} of {len(wanted)} switches send data."
+    good = sum(s["up"] for s in servers)
+    if servers:
+        text += f" {good} of {len(servers)} other netgen servers answer." if good < len(servers) \
+            else f" {good} more netgen server{'s are' if good > 1 else ' is'} read as well."
+    return text
+
+
+def values(switch_id: str) -> Dict[str, Any]:
+    """All values of a switch now, and how fast the counters rise."""
+    switch = _find(settings(), switch_id)
+    label = json.dumps(switch["name"], ensure_ascii=False)
+    rows = []
+    names = {}
+    for labels, value in query(f"{{switch={label}}}"):
+        name = labels.pop("__name__", "")
+        if name in ("switch_seen_time_seconds", "switch_host_info") or name.startswith("scrape_"):
+            continue
+        for key in ("switch", "instance", "job"):
+            labels.pop(key, None)
+        names.setdefault(name, []).append((labels, value))
+    window = max(30, 4 * switch["every"])
+    for name in sorted(names):
+        rates = {}
+        if name.endswith("_total"):
+            for labels, value in query(f"rate({name}{{switch={label}}}[{window}s])"):
+                rates[_key(labels)] = value
+        for labels, value in names[name]:
+            rows.append({"name": name, "labels": labels, "value": value,
+                         "rate": rates.get(_key(labels))})
+    return {"switch": switch["name"], "values": rows, "now": time.time()}
+
+
+def _key(labels: Dict[str, str]) -> str:
+    return json.dumps(sorted((k, v) for k, v in labels.items()
+                             if k not in ("switch", "instance", "job", "__name__")))
+
+
+# ─── other netgen servers ────────────────────────────────────────────────────
+
+METRICS_TOKEN = "/etc/netgen/metrics-token"
+
+
+def _own_metrics_token() -> str:
+    """What reads /metrics of this server, and nothing else. It is there so
+    that no login of a person has to be stored on another server."""
+    path = _path(METRICS_TOKEN)
+    with _LOCK:
+        try:
+            with open(path, encoding="ascii") as f:
+                token = f.read().strip()
+                if len(token) >= 20:
+                    return token
+        except (OSError, UnicodeDecodeError):
+            pass
+        token = secrets.token_urlsafe(24)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            _write(path, token + "\n", 0o600)
+        except OSError as exc:
+            logger.warning("[TELEMETRY] no token for /metrics: %s", exc)
+            return ""
+        return token
+
+
+def metrics_token() -> str:
+    return _own_metrics_token()
+
+
+def reads_metrics(authorization: str) -> bool:
+    """Is this the header of a collector that may read /metrics?"""
+    import hmac
+    kind, _space, given = authorization.partition(" ")
+    if kind != "Bearer" or not given.strip():
+        return False
+    return hmac.compare_digest(given.strip().encode("utf-8", "replace"),
+                               (_own_metrics_token() or secrets.token_urlsafe()).encode())
+
+
+def set_servers(given: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The other netgen servers whose numbers are stored here as well."""
+    found, seen = [], set()
+    for server in given:
+        address = str(server.get("address") or "").strip().rstrip("/")
+        parts = urllib.parse.urlsplit(address)
+        try:
+            good = parts.scheme in ("http", "https") and parts.hostname and \
+                (parts.port or 1) and not parts.path and "@" not in address
+        except ValueError:
+            good = False
+        if not good:
+            raise Wrong(f"{address[:100]} is not the address of a netgen server.")
+        if parts.netloc in seen:
+            continue
+        seen.add(parts.netloc)
+        found.append({"name": gnmi._text(server.get("name") or parts.hostname, "The name", 100),
+                      "address": address,
+                      "token": gnmi._text(server.get("token"), "The token", 200)})
+    with _LOCK:
+        new = settings()
+        # A server that is only named keeps its token.
+        known = {s["address"]: s.get("token") for s in new["servers"]}
+        for server in found:
+            server["token"] = server["token"] or known.get(server["address"]) or ""
+        new["servers"] = found
+        _save(new)
+        write_all()
+    return [{"name": s["name"], "address": s["address"]} for s in found]
+
+
+# ─── while netgen runs ───────────────────────────────────────────────────────
+
+def watch_disk() -> None:
+    """Once a minute: the oldest data goes before the disk is full, and with
+    nothing left the database stops instead of taking the server down."""
+    now = settings()
+    if now["stopped"]:
+        return
+    free = shutil.disk_usage(_path(DATA)).free
+    if free < FULL and not now.get("full"):
+        logger.error("[TELEMETRY] the disk has only %d MB free: the database stops", free // MB)
+        with _LOCK:
+            new = settings()
+            new["full"] = True
+            _save(new)
+        _systemctl("stop", DATABASE, seconds=150)
+        return
+    if now.get("full"):
+        if free < KEEP_FREE:
+            return
+        with _LOCK:
+            new = settings()
+            new.pop("full", None)
+            _save(new)
+        write_all(reload=False)
+        _systemctl("start", DATABASE)
+        return
+    write_all()
+
+
+def begin(netgen_port: int) -> threading.Thread:
+    """At the start of netgen: a new version can have new settings for both
+    programs. Then watches the disk."""
+    def run():
+        while True:
+            try:
+                if installed():
+                    now = settings()
+                    if now.get("netgen_port") != netgen_port:
+                        with _LOCK:
+                            new = settings()
+                            new["netgen_port"] = netgen_port
+                            _save(new)
+                    watch_disk()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[TELEMETRY] %s", exc)
+            time.sleep(60)
+    thread = threading.Thread(target=run, name="telemetry", daemon=True)
+    thread.start()
+    return thread
+
+
+def main(args: List[str]) -> int:
+    if args == ["files"]:
+        for entry in files():
+            print(entry["program"], entry["name"], entry["url"], entry["sha256"])
+        return 0 if files() else 1
+    if args == ["prepare"]:
+        prepare(int(os.environ.get("NETGEN_SERVER_PORT") or 0))
+        print(settings()["port"])
+        return 0
+    if args == ["start"]:
+        try:
+            start()
+        except NotThere as exc:
+            print(exc)
+            return 1
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
