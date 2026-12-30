@@ -1,0 +1,561 @@
+"""What the client knows of telemetry: which server collects, which switches
+are there or were found, and what a test report needs. No windows in here:
+those are in widgets/telemetry_*.py."""
+from __future__ import annotations
+
+import html
+import re
+import time
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
+from urllib.parse import quote, urlsplit
+
+import requests
+
+from utils.server_errors import body_reason, request_error_reason
+from utils.telemetry_gnmi import KINDS
+
+# How a kind of data is called in the table
+SHORT = {"ports": "ports", "drops": "drops", "queues": "queues",
+         "sessions": "BGP, OSPF, IS-IS", "optics": "optics", "system": "CPU, memory"}
+SERVER_DATA = "Streams, loss, ports, devices"
+FOUND_TEXT = "Select it and press Add Switch…"
+OLDER = "runs an older netgen without telemetry"
+# A computer sends LLDP as well. SONiC and others name their Linux too.
+_COMPUTER = re.compile(r"\b(ubuntu|debian|red ?hat|rhel|rocky|alma|centos|fedora|suse|esxi|vmware|"
+                       r"windows|proxmox|raspbian)\b", re.I)
+_SWITCH = re.compile(r"sonic|cumulus|dent\b|switch|arista|onos|openswitch", re.I)
+
+
+class Answer(NamedTuple):
+    data: Any           # what the server sent, None without a usable answer
+    error: str          # why not, "" when all is good
+    code: int           # of HTTP, 0 when there was no answer
+
+    @property
+    def older(self) -> bool:
+        """This server has no telemetry: its netgen is too old."""
+        return self.code == 404 and not isinstance(self.data, dict)
+
+
+def ask(server: str, path: str, body: Any = None, method: str = "",
+        seconds: float = 8, **more) -> Answer:
+    """One request to a netgen server. Not in the window's thread. The login
+    is added by utils.server_login. Never raises."""
+    try:
+        said = requests.request(
+            method or ("GET" if body is None else "POST"), server.rstrip("/") + path,
+            timeout=(min(seconds, 5), seconds),
+            **({} if body is None else {"json": body}), **more)
+    except requests.RequestException as exc:
+        return Answer(None, request_error_reason(exc), 0)
+    try:
+        data = said.json()
+    except ValueError:
+        data = None
+    if said.status_code >= 400:
+        return Answer(data, body_reason(data, said.status_code), said.status_code)
+    if not isinstance(data, dict):
+        return Answer(None, "the answer can't be read", said.status_code)
+    return Answer(data, "", said.status_code)
+
+
+def sentence(reason: str) -> str:
+    """A reason as a sentence of its own"""
+    reason = reason.strip()
+    return reason[:1].upper() + reason[1:] + ("" if reason.endswith((".", "…", "?", "!")) else ".")
+
+
+def host_of(address: str) -> str:
+    return urlsplit(address if "://" in address else f"//{address}").hostname or address
+
+
+# ─── the servers ─────────────────────────────────────────────────────────────
+
+def look(server: str) -> Dict[str, Any]:
+    """What a server says of its telemetry and of its neighbours."""
+    status = ask(server, "/api/telemetry/status", seconds=15)
+    beside = ask(server, "/api/telemetry/neighbors") if status.code == 200 else Answer(None, "", 0)
+    return {"status": status.data if status.code == 200 else None,
+            "older": status.older, "error": "" if status.older else status.error,
+            "code": status.code, "at": time.monotonic(),
+            "own_name": (status.data or {}).get("server") or "" if status.code == 200 else "",
+            "ports": (beside.data or {}).get("ports") or {}}
+
+
+def collectors(looks: Dict[str, Dict[str, Any]]) -> List[str]:
+    """The servers where telemetry is installed, the one with the most
+    switches first."""
+    have = [s for s, look_ in looks.items() if (look_["status"] or {}).get("installed")]
+    return sorted(have, key=lambda s: -len(looks[s]["status"].get("switches") or ()))
+
+
+def query_address(server: str, status: Dict[str, Any]) -> str:
+    host = host_of(server)
+    return f"http://{f'[{host}]' if ':' in host else host}:{status.get('port') or 9090}"
+
+
+# ─── the table ───────────────────────────────────────────────────────────────
+
+def _bare(name: Any) -> str:
+    return str(name or "").strip().split(".")[0].lower()
+
+
+def is_switch(neighbor: Dict[str, Any]) -> bool:
+    about = str(neighbor.get("sys_descr") or neighbor.get("about") or "")
+    return bool(neighbor.get("sys_name") or neighbor.get("name")) and (
+        not _COMPUTER.search(about) or bool(_SWITCH.search(about)))
+
+
+def data_text(switch: Dict[str, Any]) -> str:
+    words = [SHORT.get(k, k) for k in switch.get("data") or ()]
+    own = len(switch.get("own_paths") or ())
+    if own:
+        words.append("own path" if own == 1 else f"{own} own paths")
+    text = ", ".join(words)
+    return text[:1].upper() + text[1:]
+
+
+def ago_text(seconds: Optional[float]) -> str:
+    if seconds is None:
+        return "never"
+    seconds = int(seconds)
+    if seconds < 120:
+        return f"{seconds} s ago"
+    if seconds < 7200:
+        return f"{seconds // 60} min ago"
+    return f"{seconds // 3600} h ago" if seconds < 172800 else f"{seconds // 86400} days ago"
+
+
+class Row(NamedTuple):
+    key: str            # stays the same from one look to the next
+    kind: str           # "switch", "server" (a netgen one), "found", "found_server"
+    label: str
+    level: str          # "good", "bad", "wait", "off", "found"
+    name: str
+    address: str
+    beside: str
+    data: str
+    every: str
+    last: str
+    text: str           # why it is so
+    about: Dict[str, Any]
+
+
+def _level(state: str) -> str:
+    return {"receiving": "good", "paused": "off", "stopped": "off",
+            "connecting": "wait"}.get(state, "bad")
+
+
+def _beside_servers(looks, names) -> Dict[str, List[Tuple[str, str, Dict[str, Any]]]]:
+    """{switch: [(server, its port, what LLDP says)]}. A switch is known by its
+    name; one that sends none, by its address."""
+    found: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = {}
+    for server, seen in looks.items():
+        for port, some in seen["ports"].items():
+            for one in some:
+                key = _bare(one.get("sys_name")) or next(iter(one.get("mgmt_ips") or ()), "")
+                if key:
+                    found.setdefault(key, []).append((names.get(server, server), port, one))
+    return found
+
+
+def _is_it(switch: Dict[str, Any], key: str, neighbor: Dict[str, Any]) -> bool:
+    """Whether this neighbour is the switch of the list"""
+    return key in {_bare(switch.get("name")), _bare(switch.get("hostname")),
+                   _bare(switch.get("address"))} \
+        or switch.get("address") in (neighbor.get("mgmt_ips") or [neighbor.get("address")])
+
+
+def rows_of(collector: str, looks: Dict[str, Dict[str, Any]], names: Dict[str, str]) -> List[Row]:
+    """The table of the Telemetry tab. `names`: {server: "TG 0"}."""
+    status = (looks.get(collector) or {}).get("status") or {}
+    switches = status.get("switches") or []
+    beside = _beside_servers(looks, names)
+    rows, used = [], set()
+    for switch in switches:
+        places = []
+        for key, seen in beside.items():
+            if any(_is_it(switch, key, one) for _server, _port, one in seen):
+                used.add(key)
+                places += [f"{server}, {port}" for server, port, _one in seen]
+        if not places:      # it is behind other switches
+            places = sorted({s["name"] for s in switches if s is not switch and any(
+                _is_it(switch, _bare(n.get("name")), n) for n in s.get("beside") or ())} | {
+                s["name"] for n in switch.get("beside") or () for s in switches
+                if s is not switch and _is_it(s, _bare(n.get("name")), n)})
+        every = switch.get("every") or 0
+        rows.append(Row(
+            f"switch {switch['id']}", "switch", switch.get("label") or "",
+            _level(switch.get("state") or ""), switch["name"],
+            switch["address"],
+            " · ".join(places), data_text(switch), f"{every} s" if every else "",
+            ago_text(switch.get("ago")), switch.get("text") or "", switch))
+    rows += _server_rows(collector, looks, names, status)
+    own = {_bare(s["own_name"]) for s in looks.values() if s["own_name"]}
+    own |= {_bare(host_of(s)) for s in looks}
+    for key, seen in beside.items():
+        one = seen[0][2]
+        if key in used or key in own or not is_switch(one):
+            continue
+        used.add(key)
+        address = next(iter(one.get("mgmt_ips") or ()), "")
+        rows.append(_found(one.get("sys_name") or address, address, one, " · ".join(
+            f"{server}, {port}" for server, port, _one in seen)))
+    for switch in switches:     # what is behind them
+        for one in switch.get("beside") or ():
+            key = _bare(one.get("name"))
+            if not key or key in used | own or not is_switch(one) \
+                    or any(_is_it(s, key, one) for s in switches):
+                continue
+            used.add(key)
+            by = [s["name"] for s in switches
+                  if any(_bare(n.get("name")) == key for n in s.get("beside") or ())]
+            rows.append(_found(one["name"], one.get("address") or "", one, " · ".join(by)))
+    return rows
+
+
+def _found(name: str, address: str, said: Dict[str, Any], beside: str) -> Row:
+    return Row(f"found {_bare(name) or address}", "found", "Found", "found", name, address, beside,
+               FOUND_TEXT, "", "", "", {
+                   "name": name, "address": address, "port": said.get("gnmi_port") or 0,
+                   "about": said.get("sys_descr") or said.get("about") or ""})
+
+
+def _server_rows(collector, looks, names, status) -> List[Row]:
+    """The other netgen servers, whose numbers the collector can store too"""
+    rows, read = [], {}
+    for one in status.get("servers") or ():
+        read[one["address"].rstrip("/")] = one
+    rest = dict(read)
+    for server, seen in looks.items():
+        if server == collector or not seen["status"]:
+            continue
+        one = next((rest.pop(a) for a in list(rest) if a == server.rstrip("/")
+                    or _bare(rest[a]["name"]) == _bare(seen["own_name"])), None)
+        title = f"{names.get(server, server)} · {seen['own_name'] or host_of(server)}"
+        about = {"server": server, "own_name": seen["own_name"], "address": (one or {}).get("address")}
+        rows.append(_read(title, one, about) if one else Row(
+            f"server {server}", "found_server", "Found", "found", title, host_of(server), "",
+            "A netgen server. Select it and press Add.", "", "", "", about))
+    return rows + [_read(one["name"], one, {"server": "", "own_name": one["name"],
+                                            "address": address})
+                   for address, one in rest.items()]
+
+
+def _read(title, one, about) -> Row:
+    up = one.get("up")
+    return Row(f"server {about['server'] or one['address']}", "server",
+               "Receiving" if up else "Not reachable", "good" if up else "bad", title,
+               one["address"].split("://")[-1], "", SERVER_DATA, "5 s", "",
+               "" if up else f"The collector gets no answer from {one['address']}.", about)
+
+
+def summary(rows: Iterable[Row]) -> Tuple[str, str]:
+    """(text, "good", "bad" or "off") for the count above the table"""
+    rows = list(rows)
+    wanted = [r for r in rows if r.kind == "switch" and r.level != "off"]
+    good = sum(r.level == "good" for r in wanted)
+    more = sum(r.kind == "found" for r in rows)
+    text = f"{good} of {len(wanted)} receiving" if wanted else \
+        "none receiving" if any(r.kind == "switch" for r in rows) else "no switch yet"
+    if more:
+        text += f", {more} more found" if any(r.kind == "switch" for r in rows) \
+            else f", {more} found"
+    return text, "bad" if good < len(wanted) else "good" if good else "off"
+
+
+def why_line(rows: List[Row], chosen: List[str]) -> Tuple[str, bool]:
+    """(the reason below the table, whether it is a fault): that of the
+    selected row, else of the first one with a fault."""
+    picked = [r for r in rows if r.key in chosen and r.text]
+    for row in picked or [r for r in rows if r.level == "bad" and r.text]:
+        text = f"{row.name}: {row.text}"
+        if row.kind == "switch" and row.about.get("state") in ("login_refused", "not_allowed"):
+            text += " Select it and press Edit… to change them."
+        return text, row.level == "bad"
+    return "", False
+
+
+# ─── the other netgen servers ────────────────────────────────────────────────
+
+def read_servers(collector: str, add: Iterable[str] = (), leave_out: Iterable[str] = ()) -> str:
+    """Let the collector store the numbers of these netgen servers as well, or
+    not any more. Returns why that failed, or ""."""
+    now = ask(collector, "/api/telemetry/status", seconds=15)
+    if now.error:
+        return now.error
+    leave_out = {a.rstrip("/") for a in leave_out if a}
+    servers = [{"name": s["name"], "address": s["address"]} for s in now.data.get("servers") or ()
+               if s["address"].rstrip("/") not in leave_out]
+    for server in add:
+        said = ask(server, "/api/telemetry/metrics_token")
+        if said.error:
+            return f"{host_of(server)}: {OLDER if said.older else said.error}"
+        servers = [s for s in servers if _bare(s["name"]) != _bare(said.data.get("server"))]
+        servers.append({"name": said.data.get("server") or host_of(server),
+                        "address": reachable(server), "token": said.data.get("token") or ""})
+    return ask(collector, "/api/telemetry/servers", {"servers": servers}, "PUT").error
+
+
+def reachable(server: str) -> str:
+    """The address for another server: this computer can know the name when the
+    other one does not. A certificate is for the name, so that stays then."""
+    import socket
+    parts = urlsplit(server.rstrip("/"))
+    if parts.scheme != "http" or not parts.hostname:
+        return server.rstrip("/")
+    try:
+        ip = socket.getaddrinfo(parts.hostname, parts.port or 80, type=socket.SOCK_STREAM)[0][4][0]
+    except OSError:
+        return server.rstrip("/")
+    if ip.startswith("127.") or ip == "::1" or "%" in ip:
+        return server.rstrip("/")
+    return f"http://{f'[{ip}]' if ':' in ip else ip}:{parts.port or 80}"
+
+
+# ─── latest values ───────────────────────────────────────────────────────────
+
+_UNITS = (("_bytes_total", "bytes"), ("_packets_total", "packets"), ("_frames_total", "frames"),
+          ("_errors_total", "errors"), ("_discards_total", "packets"), ("_dbm", "dBm"),
+          ("_celsius", "°C"), ("_percent", "%"), ("_volts", "V"), ("_ma", "mA"), ("_bytes", "bytes"))
+_WORDS = {"in": "in,", "out": "out,", "pfc": "PFC", "ecn": "ECN", "cpu": "CPU", "fcs": "FCS",
+          "ifindex": "number of the port (ifIndex)"}
+
+
+def value_name(name: str) -> str:
+    """"Port in, packets" of switch_port_in_packets_total"""
+    if name.startswith("switch_own_"):
+        return "Own path: " + name[len("switch_own_"):]
+    words = re.sub(r"_(total|dbm|celsius|percent|volts|ma)$", "", name)
+    words = re.sub(r"^switch_", "", words).split("_")
+    words = [w for n, w in enumerate(words) if not (w == "info" and n == len(words) - 1)]
+    text = " ".join(_WORDS.get(w, w) for w in words)
+    return text[:1].upper() + text[1:]
+
+
+def number_text(value: Any) -> str:
+    if not isinstance(value, (int, float)) or value != value:
+        return "—"
+    if abs(value) >= 1000 or value == int(value):
+        return f"{value:,.0f}"
+    return f"{value:.2f}".rstrip("0").rstrip(".")
+
+
+def value_rows(said: Dict[str, Any]) -> List[Tuple[str, str, str, str, str]]:
+    """[(what, where, value, per second, name in the database)]"""
+    out = []
+    for row in said.get("values") or ():
+        name, labels = row.get("name") or "", dict(row.get("labels") or {})
+        if name.endswith("_up"):
+            value = "up" if row.get("value") else "down"
+        elif name.endswith("_info"):
+            value = ""
+        else:
+            unit = next((u for end, u in _UNITS if name.endswith(end)), "")
+            value = " ".join(filter(None, (number_text(row.get("value")), unit)))
+        out.append((value_name(name),
+                    ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in labels.items() if v), value,
+                    number_text(row["rate"]) if row.get("rate") is not None else "", name))
+    return out
+
+
+# ─── the report of a test ────────────────────────────────────────────────────
+
+class Test(NamedTuple):
+    """Streams with the same ends that ran at the same time. A switch can't
+    tell them apart, so they are counted together."""
+    server: str
+    port: str
+    streams: List[Dict[str, Any]]
+    ends_at: Optional[float]        # time.monotonic(), None while it runs
+    began_at: float
+
+    @property
+    def title(self) -> str:
+        names = list(dict.fromkeys(str(s["name"]) for s in self.streams))
+        if len(names) == 1:
+            return f'Stream "{names[0]}"'
+        return f'{len(names)} streams: ' + ", ".join(names[:3]) + ("…" if len(names) > 3 else "")
+
+
+def tests_of(answers: Dict[str, Tuple[float, Dict[str, Any]]]) -> List[Test]:
+    """The tests of all servers, the newest first. `answers`: {server: (when
+    it answered, its answer of /api/telemetry/tests)}."""
+    found = []
+    for server, (at, said) in answers.items():
+        groups: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+        for one in said.get("tests") or ():
+            one = {**one, "began_at": at - one["began_ago"],
+                   "ends_at": None if one.get("ended_ago") is None else at - one["ended_ago"]}
+            groups.setdefault((one["port"], one.get("to_url") or "", one.get("to_port") or "",
+                               one.get("unit") or ""), []).append(one)
+        for (port, _url, _to, _unit), streams in groups.items():
+            together: List[Dict[str, Any]] = []
+            until: Optional[float] = None
+            for one in sorted(streams, key=lambda s: s["began_at"]):
+                if together and until is not None and one["began_at"] >= until:
+                    found.append(_test(server, port, together))
+                    together = []
+                ends = one["ends_at"]
+                until = ends if not together else \
+                    None if ends is None or until is None else max(until, ends)
+                together.append(one)
+            if together:
+                found.append(_test(server, port, together))
+    return sorted(found, key=lambda t: -t.began_at)
+
+
+def _test(server: str, port: str, streams: List[Dict[str, Any]]) -> Test:
+    ends = [s["ends_at"] for s in streams]
+    return Test(server, port, list(streams), None if None in ends else max(ends),
+                min(s["began_at"] for s in streams))
+
+
+def report_body(test: Test, answers: Dict[str, Tuple[float, Dict[str, Any]]],
+                names: Dict[str, str], everything: Iterable[Test] = ()) -> Dict[str, Any]:
+    """What the collector has to know for the report."""
+    from utils.server_login import same_server
+    now = time.monotonic()
+    first = test.streams[0]
+    to_url = first.get("to_url") or test.server
+    receiver = next((s for s in answers if s == to_url or same_server(s, to_url)), "")
+    own = {s: said.get("server") or names.get(s) or host_of(s) for s, (_at, said) in answers.items()}
+
+    def end(server: str, port: str) -> Dict[str, Any]:
+        said = answers.get(server, (0, {}))[1]
+        return {"server": own.get(server) or host_of(to_url), "port": port,
+                "neighbors": (said.get("neighbors") or {}).get(port) or []}
+    ends = {(test.server, test.port), (receiver, first.get("to_port") or "")}
+    beside = sorted({str(s["name"]) for other in everything if other is not test
+                     for s in other.streams
+                     if ends & {(other.server, other.port), (_receiver(s, other, answers),
+                                                             s.get("to_port") or "")}
+                     and (test.ends_at is None or s["began_at"] < test.ends_at)
+                     and (s["ends_at"] is None or s["ends_at"] > test.began_at)})
+    return {
+        "streams": [{"name": s["name"], "sent": s["sent"], "received": s["received"],
+                     "unit": s.get("unit"), "began_ago": round(now - s["began_at"], 2),
+                     "ended_ago": None if s["ends_at"] is None else round(now - s["ends_at"], 2)}
+                    for s in test.streams],
+        "from": end(test.server, test.port), "to": end(receiver, first.get("to_port") or ""),
+        "beside": beside}
+
+
+def _receiver(stream, test, answers) -> str:
+    from utils.server_login import same_server
+    url = stream.get("to_url") or test.server
+    return next((s for s in answers if s == url or same_server(s, url)), "")
+
+
+def span_text(seconds: float) -> str:
+    seconds = int(round(seconds))
+    if seconds < 60:
+        return f"{seconds} second{'s' * (seconds != 1)}"
+    minutes, rest = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes} minute{'s' * (minutes != 1)}" if not rest else f"{minutes} min {rest} s"
+    return f"{minutes // 60} h {minutes % 60} min"
+
+
+def test_title(test: Test, now: Optional[float] = None) -> str:
+    """'Stream "storage", 10 minutes'"""
+    now = time.monotonic() if now is None else now
+    ends = now if test.ends_at is None else test.ends_at
+    return f"{test.title}, {span_text(max(0, ends - test.began_at))}"
+
+
+def ended_text(test: Test, now: Optional[float] = None) -> str:
+    now = time.monotonic() if now is None else now
+    return "runs now" if test.ends_at is None else f"ended {ago_text(max(0, now - test.ends_at))}"
+
+
+def count_text(count: Optional[float]) -> str:
+    return "not measured" if count is None else f"{count:,.0f}"
+
+
+def report_text(title: str, when: str, report: Dict[str, Any]) -> str:
+    """For the clipboard"""
+    lines = [title, when, "", report.get("verdict") or "", ""]
+    for step in report.get("steps") or ():
+        line = f"{step['name']}: {count_text(step['count'])}" + (
+            f" {step['unit']}" if step["count"] is not None else "")
+        if step.get("port"):
+            line += f" ({step['port']})"
+        if step.get("fewer"):
+            line += f", {step['fewer']:,.0f} fewer: {step.get('why') or ''}"
+        elif step.get("other"):
+            line += ", with other traffic"
+        lines.append(line.rstrip(": "))
+    lines.append("")
+    lines += [f"{f['name']}: {f['text']}" for f in report.get("facts") or ()]
+    lines += [str(n) for n in report.get("notes") or ()]
+    return "\n".join(line for line in lines if line is not None).strip() + "\n"
+
+
+_FILE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{title}</title><style>
+body{{font:15px/1.5 -apple-system,"Segoe UI",Roboto,Arial,sans-serif;color:#111827;background:#fff;
+margin:32px auto;max-width:1080px;padding:0 20px}}h1{{font-size:24px;margin:0}}h2{{font-size:17px;
+margin:28px 0 8px}}p.when{{color:#4b5563;margin:4px 0 18px}}.verdict{{border:1px solid #cbd5e1;
+border-radius:8px;padding:12px 16px;font-size:17px;font-weight:600}}.bad{{background:#fef3f2;
+border-color:#f4c7c3;color:#b42318}}.ok{{background:#f0fdf4;border-color:#bbf7d0;color:#166534}}
+.warn{{background:#fffbeb;border-color:#fde68a;color:#92600a}}table{{border-collapse:collapse;
+width:100%}}td,th{{text-align:left;padding:6px 12px 6px 0;border-bottom:1px solid #e5e7eb;
+vertical-align:top}}td.n,th.n{{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}}
+</style></head><body>
+"""
+
+
+def report_file(title: str, when: str, report: Dict[str, Any], body: Dict[str, Any],
+                streams: List[Dict[str, Any]], made: str) -> str:
+    """The report as one HTML file: counts, times, settings of the streams."""
+    def e(text):
+        return html.escape(str(text))
+
+    def table(rows, head=()):
+        out = "<table>"
+        if head:
+            out += "<tr>" + "".join(f"<th{' class=n' if h in _NUMBERS else ''}>{e(h)}</th>"
+                                    for h in head) + "</tr>"
+        for row in rows:
+            out += "<tr>" + "".join(
+                f"<td{' class=n' if head and head[n] in _NUMBERS else ''}>{e(cell)}</td>"
+                for n, cell in enumerate(row)) + "</tr>"
+        return out + "</table>"
+    level = report.get("level") if report.get("level") in ("ok", "warn", "bad") else ""
+    out = [_FILE.format(title=e(title)), f"<h1>{e(title)}</h1><p class=when>{e(when)}</p>",
+           f"<div class='verdict {level}'>{e(report.get('verdict') or '')}</div>",
+           "<h2>The way of the packets</h2>", table([(
+               s["name"], s.get("port") or "", count_text(s["count"]) + (
+                   f" {s['unit']}" if s["count"] is not None and s["unit"] != "packets" else ""),
+               f"{s['fewer']:,.0f}" if s.get("fewer") else "",
+               s.get("why") or ("With other traffic" if s.get("other") else ""))
+               for s in report.get("steps") or ()], ("", "Port", "Count", "Fewer", "Why")),
+           "<h2>More</h2>", table([(f["name"], f["text"]) for f in report.get("facts") or ()])]
+    out += [f"<p>{e(n)}</p>" for n in report.get("notes") or ()]
+    out += ["<h2>Counts of netgen</h2>", table([(
+        s["name"], f"{s['sent']:,.0f}",
+        "not counted" if s["received"] is None else f"{s['received']:,.0f}", s.get("unit") or "",
+        span_text(s["began_ago"] - (s["ended_ago"] or 0))) for s in body["streams"]],
+        ("Stream", "Sent", "Received", "Unit", "Ran for")),
+        table([(f"Sent from {body['from'].get('server')}", body["from"].get("port") or ""),
+               (f"Received by {body['to'].get('server')}", body["to"].get("port") or "not chosen")])]
+    for one in streams:
+        if one.get("settings"):
+            out += [f"<h2>Settings of {e(one['name'])}</h2>",
+                    table([(k.replace("_", " "), v) for k, v in sorted(one["settings"].items())])]
+    return "".join(out) + f"<p class=when>{e(made)}</p></body></html>\n"
+
+
+_NUMBERS = ("Count", "Fewer", "Sent", "Received")
+
+
+def file_name(test: Test) -> str:
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(test.streams[0]["name"])).strip("-.") or "test"
+    return f"netgen-report-{name[:60]}-{time.strftime('%Y%m%d-%H%M')}.html"
+
+
+def values_path(switch_id: str) -> str:
+    return f"/api/telemetry/switches/{quote(switch_id, safe='')}/values"
+
+
+KIND_NAMES = [(key, name) for key, name, _values in KINDS]

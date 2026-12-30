@@ -86,6 +86,10 @@ def test_neighbours_that_come_in_parts(named):
     assert named("neighbor", tags, {"port_id": "531"}) == {}
     assert named("neighbor", tags, {"system_name": "switch-b"}) == {
         "switch_neighbor_info{neighbor=switch-b,neighbor_port=531,port=p1}": 1}
+    assert named("neighbor", tags, {"management_address": "192.0.2.7",
+                                    "system_description": "Maker\n1.0"}) == {
+        "switch_neighbor_info{neighbor=switch-b,neighbor_about=Maker,"
+        "neighbor_address=192.0.2.7,neighbor_port=531,port=p1}": 1}
 
 
 @pytest.mark.parametrize("path, tags, value, said", [

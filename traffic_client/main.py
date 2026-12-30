@@ -316,6 +316,12 @@ class TrafficGeneratorClient(
         except Exception as _tcp_imp_err:
             logger.warning(f"Stateful TCP tab unavailable: {_tcp_imp_err}")
             self.stateful_tcp_tab = None
+        try:
+            from widgets.telemetry_tab import TelemetryTab
+            self.telemetry_tab = TelemetryTab(self)
+        except Exception as _tele_err:
+            logger.warning(f"Telemetry tab unavailable: {_tele_err}")
+            self.telemetry_tab = None
         self.tab_widget.addTab(self.streams_tab, "Streams")
         self.tab_widget.addTab(self.devices_tab, "Devices")
         self.tab_widget.addTab(self.topology_tab, "Topology")
@@ -323,6 +329,8 @@ class TrafficGeneratorClient(
             self.tab_widget.addTab(self.l2_emulation_tab, "L2 Emulation")
         if self.stateful_tcp_tab is not None:
             self.tab_widget.addTab(self.stateful_tcp_tab, "Stateful TCP")
+        if self.telemetry_tab is not None:
+            self.tab_widget.addTab(self.telemetry_tab, "Telemetry")
         self.tab_widget.tabBar().setExpanding(False)
         self.tab_widget.setStyleSheet("""
             QTabWidget::pane {
@@ -975,6 +983,9 @@ class TrafficGeneratorClient(
                 self.stateful_tcp_tab.cleanup_threads()
         except Exception as _exc:
             logger.debug(f"[CLEANUP] stateful_tcp_tab cleanup: {_exc}")
+
+        if getattr(self, "telemetry_tab", None):
+            self.telemetry_tab.cleanup_threads()
         
         # CRITICAL: Clean up save worker before closing
         if hasattr(self, '_save_worker') and self._save_worker is not None:
@@ -1781,6 +1792,14 @@ class TrafficGeneratorClient(
         # v0.5.183: license-gated.
         self._rfc2544_action = rfc2544_action
 
+        report_action = QAction("Test Report...", self)
+        report_action.setToolTip(
+            "Where the packets of a test were lost: sent, into and out of "
+            "each switch on the way, received. Needs the Telemetry tab."
+        )
+        report_action.triggered.connect(lambda _checked=False: self.show_test_report())
+        tools_menu.addAction(report_action)
+
         # v0.5.183: gate the licensed menu items based on the
         # currently-loaded license. Runs at menu-build time.
         try:
@@ -1805,6 +1824,15 @@ class TrafficGeneratorClient(
         install_server_action.triggered.connect(self.show_install_server_dialog)
         install_menu.addAction(install_server_action)
         self.addAction(install_server_action)
+
+        install_telemetry_action = QAction("Install Telemetry...", self)
+        install_telemetry_action.setToolTip(
+            "Telegraf and Prometheus on one of your netgen servers: they "
+            "store the counters of your switches and of netgen."
+        )
+        install_telemetry_action.triggered.connect(
+            lambda _checked=False: self.show_install_telemetry())
+        install_menu.addAction(install_telemetry_action)
 
         install_menu.addSeparator()
         about_action = QAction("About Netgen Client...", self)
@@ -1984,6 +2012,17 @@ class TrafficGeneratorClient(
         else:
             window.update_defaults(default_url)
         window.bring_forward()
+
+    def show_test_report(self, stream=""):
+        if self.telemetry_tab is not None:
+            self.telemetry_tab.show_report(stream)
+
+    def show_install_telemetry(self):
+        """Its window needs to know which servers can have it."""
+        if self.telemetry_tab is None:
+            return
+        self.tab_widget.setCurrentWidget(self.telemetry_tab)
+        self.telemetry_tab.install()
 
     def show_about_dialog(self):
         """The version of this client, and its update (Install menu)."""

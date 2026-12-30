@@ -104,6 +104,7 @@ class Switch:
         self.name, self.lock = name, threading.Lock()
         self.silent, self.hide, self.refuse = False, set(), set()
         self.asked, self.neighbors, self.bgp = [], {}, {"192.0.2.1": "ESTABLISHED"}
+        self.addresses = {}         # {neighbour: its management address}
         self.at = time.time()
         self.ports = {f"et-0/0/{n}": {
             "ifindex": 500 + n, "up": True, "in_pps": 0.0, "out_pps": 0.0,
@@ -187,7 +188,9 @@ class Switch:
                 out.append(([("lldp", {}), ("interfaces", {}),
                              ("interface", {"name": name}), ("neighbors", {}),
                              ("neighbor", {"id": "1"}), ("state", {})], {
-                    "system-name": who, "port-id": port}))
+                    "system-name": who, "port-id": port,
+                    "management-address": self.addresses.get(who, "192.0.2.250"),
+                    "system-description": "A switch"}))
         for address, state in self.bgp.items():
             out.append(([("network-instances", {}),
                          ("network-instance", {"name": "default"}), ("protocols", {}),

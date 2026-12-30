@@ -1,0 +1,217 @@
+"""What the client makes of the answers about telemetry: the table, what was
+found, the values, and the request for a report."""
+import time
+
+import pytest
+
+from utils import telemetry_client as tc
+
+A, B = "http://tgen-a:5050", "http://tgen-b:5050"
+NAMES = {A: "TG 0", B: "TG 1"}
+
+
+def seen(own="", ports=None, switches=None, servers=(), installed=False, **more):
+    return {"status": {"installed": installed, "switches": switches or [], "servers": list(servers),
+                       "port": 9090, "server": own}, "ports": ports or {}, "own_name": own,
+            "older": False, "error": "", "code": 200, "at": time.monotonic(), **more}
+
+
+def switch(name, n, state="receiving", **more):
+    return {"id": f"s{n}", "name": name, "address": f"198.51.100.{n}", "port": 32767, "every": 10,
+            "data": ["ports", "drops"], "own_paths": [], "state": state, "label": state.title(),
+            "text": "", "ago": 2.2, "hostname": "", "beside": [], **more}
+
+
+def lldp(name, address="", about="A switch", port=6030):
+    return {"sys_name": name, "mgmt_ips": [address] if address else [], "sys_descr": about,
+            "gnmi_port": port, "port_id": "7", "port_descr": ""}
+
+
+def rows(looks):
+    return {r.name: r for r in tc.rows_of(A, looks, NAMES)}
+
+
+def test_the_table_of_the_plan():
+    looks = {
+        A: seen("tgen-a", {"ens5f0np0": [lldp("switch-a.lab.example", "198.51.100.11")]}, [
+            switch("switch-a", 11), switch("switch-b", 12, data=["ports", "queues", "sessions"]),
+            switch("switch-c", 13, "login_refused", ago=None,
+                   text="The switch refused the user name or the password.",
+                   beside=[{"port": "e1", "name": "switch-a"}, {"port": "e2", "name": "switch-b"}]),
+        ], installed=True),
+        B: seen("tgen-b", {"ens5f0np0": [lldp("SWITCH-B", "198.51.100.12")],
+                           "ens22f0": [lldp("switch-d", "198.51.100.14")]})}
+    said = rows(looks)
+    assert said["switch-a"][2:4] == ("Receiving", "good")
+    assert said["switch-a"].beside == "TG 0, ens5f0np0" and said["switch-a"].last == "2 s ago"
+    assert said["switch-b"].beside == "TG 1, ens5f0np0"
+    assert said["switch-b"].data == "Ports, queues, BGP, OSPF, IS-IS"
+    assert (said["switch-c"].beside, said["switch-c"].last) == ("switch-a · switch-b", "never")
+    assert said["switch-d"].kind == "found" and said["switch-d"].about["port"] == 6030
+    assert said["TG 1 · tgen-b"].kind == "found_server"
+    everything = list(said.values())
+    assert tc.summary(everything) == ("2 of 3 receiving, 1 more found", "bad")
+    text, fault = tc.why_line(everything, [])
+    assert fault and text == ("switch-c: The switch refused the user name or the password. "
+                              "Select it and press Edit… to change them.")
+    assert tc.why_line(everything, [said["switch-a"].key])[0] == text
+
+
+def test_computers_and_own_servers_are_no_switches():
+    looks = {A: seen("tgen-a", {"e1": [
+        lldp("tgen-b", "198.51.100.2", "Ubuntu 24.04.1 LTS Linux 6.8.0"),
+        lldp("some-host", about="Ubuntu 24.04.1 LTS Linux 6.8.0"),
+        lldp("sonic-1", about="SONiC Software Version: 4 - Debian GNU/Linux 12"),
+        lldp("", "198.51.100.77")]}, installed=True),
+        B: seen("tgen-b", {"e1": [lldp("tgen-a", about="")]})}
+    assert sorted(n for n, r in rows(looks).items() if r.kind == "found") == ["sonic-1"]
+
+
+def test_a_switch_behind_another_one_is_found():
+    beside = [{"port": "e1", "name": "tgen-a", "address": "", "about": "", "gnmi_port": 32767},
+              {"port": "e2", "name": "switch-z", "address": "198.51.100.9", "about": "arista",
+               "gnmi_port": 6030}]
+    looks = {A: seen("tgen-a", switches=[switch("switch-a", 11, beside=beside)], installed=True)}
+    found = rows(looks)["switch-z"]
+    assert (found.kind, found.beside, found.address) == ("found", "switch-a", "198.51.100.9")
+    # Once it is in the list, under another name, it is not found again.
+    looks[A]["status"]["switches"].append(switch("spine", 9))
+    assert "switch-z" not in rows(looks)
+
+
+def test_the_other_netgen_servers():
+    looks = {A: seen("tgen-a", installed=True, servers=[
+        {"name": "tgen-b", "address": "http://198.51.100.2:5050", "up": True},
+        {"name": "tgen-x", "address": "http://198.51.100.3:5050", "up": False}]), B: seen("tgen-b")}
+    said = rows(looks)
+    assert said["TG 1 · tgen-b"][1:4] == ("server", "Receiving", "good")
+    assert said["tgen-x"].level == "bad" and "no answer" in said["tgen-x"].text
+    assert tc.summary(said.values()) == ("no switch yet", "off")
+
+
+def test_which_server_collects():
+    looks = {A: seen(installed=True), B: seen(installed=True, switches=[switch("x", 1)]),
+             "http://c": {**seen(), "status": None, "older": True}}
+    assert tc.collectors(looks) == [B, A]
+    assert tc.query_address(B, {"port": 9091}) == "http://tgen-b:9091"
+    assert tc.query_address("http://[2001:db8::1]:5050", {}) == "http://[2001:db8::1]:9090"
+
+
+def test_reading_another_server(monkeypatch):
+    asked = []
+
+    def ask(server, path, body=None, method="", seconds=8, **more):
+        asked.append((server, path, body))
+        if path.endswith("status"):
+            return tc.Answer({"servers": [{"name": "old", "address": "http://198.51.100.8:5050"},
+                                          {"name": "gone", "address": "http://198.51.100.9:5050"}]}, "", 200)
+        if path.endswith("metrics_token"):
+            return tc.Answer({"token": "t0ken", "server": "tgen-b"}, "", 200)
+        return tc.Answer({"servers": []}, "", 200)
+    monkeypatch.setattr(tc, "ask", ask)
+    monkeypatch.setattr(tc, "reachable", lambda server: "http://198.51.100.2:5050")
+    assert tc.read_servers(A, [B], ["http://198.51.100.9:5050"]) == ""
+    assert asked[-1] == (A, "/api/telemetry/servers", {"servers": [
+        {"name": "old", "address": "http://198.51.100.8:5050"},
+        {"name": "tgen-b", "address": "http://198.51.100.2:5050", "token": "t0ken"}]})
+    monkeypatch.setattr(tc, "ask", lambda server, path, *a, **k: tc.Answer(
+        {"servers": []}, "", 200) if "status" in path else tc.Answer(None, "HTTP 404", 404))
+    assert tc.read_servers(A, [B]) == "tgen-b: runs an older netgen without telemetry"
+
+
+def test_the_address_for_another_server(monkeypatch):
+    import socket
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(0, 0, 0, "", ("198.51.100.2", 1))])
+    assert tc.reachable("http://tgen-b:5050/") == "http://198.51.100.2:5050"
+    assert tc.reachable("https://tgen-b") == "https://tgen-b"
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(0, 0, 0, "", ("127.0.0.1", 1))])
+    assert tc.reachable("http://tgen-b:5050") == "http://tgen-b:5050"
+
+
+def test_values_in_words():
+    said = {"values": [
+        {"name": "switch_port_in_packets_total", "labels": {"port": "e1"}, "value": 1234567, "rate": 10.5},
+        {"name": "switch_port_up", "labels": {"port": "e1"}, "value": 0, "rate": None},
+        {"name": "switch_optic_in_power_dbm", "labels": {"component": "e1", "channel": "0"},
+         "value": -1.234, "rate": None},
+        {"name": "switch_neighbor_info", "labels": {"neighbor": "switch-b"}, "value": 1, "rate": None}]}
+    assert [r[:4] for r in tc.value_rows(said)] == [
+        ("Port in, packets", "port e1", "1,234,567 packets", "10.5"),
+        ("Port up", "port e1", "down", ""),
+        ("Optic in, power", "component e1, channel 0", "-1.23 dBm", ""),
+        ("Neighbor", "neighbor switch-b", "", "")]
+
+
+# ─── tests and their report ──────────────────────────────────────────────────
+
+def one(name, began, ended, port="ens5", to="ens6", url=B, **more):
+    return {"id": name, "name": name, "port": port, "to_port": to, "to_url": url, "sent": 100,
+            "received": 90, "unit": "packets", "began_ago": began, "ended_ago": ended,
+            "settings": {"frame_size": 1500}, **more}
+
+
+@pytest.fixture
+def answers():
+    now = time.monotonic()
+    return {A: (now, {"server": "tgen-a", "neighbors": {"ens5": [lldp("switch-a")]}, "tests": [
+        one("storage", 700, 100), one("storage-2", 650, 90), one("before", 5000, 4000),
+        one("other", 300, 200, to="ens9"), one("later", 80, None)]}),
+        B: (now, {"server": "tgen-b", "neighbors": {"ens6": [lldp("switch-b")]}, "tests": []})}
+
+
+def test_streams_that_ran_together_are_one_test(answers):
+    tests = tc.tests_of(answers)
+    assert [[s["name"] for s in t.streams] for t in tests] == [
+        ["later"], ["other"], ["storage", "storage-2"], ["before"]]
+    assert tests[0].ends_at is None and tc.ended_text(tests[0]) == "runs now"
+    assert tc.test_title(tests[3]) == 'Stream "before", 16 min 40 s'
+    assert tests[2].title == "2 streams: storage, storage-2"
+    assert "ended 90 s ago" == tc.ended_text(tests[2])
+
+
+def test_the_request_for_a_report(answers):
+    tests = tc.tests_of(answers)
+    body = tc.report_body(tests[2], answers, NAMES, tests)
+    assert body["from"] == {"server": "tgen-a", "port": "ens5", "neighbors": [lldp("switch-a")]}
+    assert body["to"] == {"server": "tgen-b", "port": "ens6", "neighbors": [lldp("switch-b")]}
+    assert body["beside"] == ["other"]      # it was sent from the same port meanwhile
+    assert [round(s["began_ago"]) for s in body["streams"]] == [700, 650]
+    assert tc.report_body(tests[0], answers, NAMES, tests)["streams"][0]["ended_ago"] is None
+
+
+def test_a_receiver_that_is_not_in_the_client(answers):
+    answers.pop(B)
+    tests = tc.tests_of(answers)
+    assert tc.report_body(tests[0], answers, NAMES, tests)["to"] == {
+        "server": "tgen-b", "port": "ens6", "neighbors": []}
+
+
+REPORT = {"verdict": "10 packets lost, all of them in <switch-a>.", "level": "bad", "steps": [
+    {"name": "Sent by tgen-a", "port": "ens5", "count": 100, "unit": "packets"},
+    {"name": "Into switch-a", "port": "", "count": None, "unit": "packets"},
+    {"name": "Out of switch-a", "port": "e2", "count": 90, "unit": "packets", "fewer": 10,
+     "why": "Queue 3 was full."}],
+    "facts": [{"name": "Lost", "text": "10 of 100 packets (10.00%)", "level": ""}],
+    "notes": ["A note."]}
+
+
+def test_the_report_as_text_and_as_a_file(answers):
+    test = tc.tests_of(answers)[2]
+    text = tc.report_text("Stream", "ended now", REPORT)
+    assert "Into switch-a: not measured\n" in text
+    assert "Out of switch-a: 90 packets (e2), 10 fewer: Queue 3 was full." in text
+    body = tc.report_body(test, answers, NAMES)
+    page = tc.report_file("Stream", "ended now", REPORT, body, test.streams, "Made by netgen")
+    for part in ("&lt;switch-a&gt;", "not measured", "Queue 3 was full.", "frame size", "1500",
+                 "10 minutes", "A note."):
+        assert part in page, part
+    assert "<switch-a>" not in page
+    assert tc.file_name(test).startswith("netgen-report-storage-2")
+    odd = tc.file_name(test._replace(streams=[{"name": "../a b"}]))
+    assert odd.startswith("netgen-report-a-b-")
+
+
+def test_no_answer_of_a_server():
+    said = tc.ask("http://127.0.0.1:9", "/x", seconds=2)
+    assert said.data is None and said.code == 0 and said.error == "could not reach the server"
+    assert tc.sentence(said.error) == "Could not reach the server."

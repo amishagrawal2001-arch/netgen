@@ -70,7 +70,7 @@ FILES = {
          "sha256": "9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427"}),
     "aarch64": (
         {"program": "telegraf", "name": "telegraf-1.41.0_linux_arm64.tar.gz",
-         "from": _TELEGRAF, "size": 0,
+         "from": _TELEGRAF, "size": 81057565,
          "sha256": "c7cc404ac022246f6a1d02b697954013a902366296943237b828b286602e1b5c"},
         {"program": "prometheus", "name": "prometheus-3.17.0.linux-arm64.tar.gz",
          "from": _PROMETHEUS, "size": 106473632,
@@ -910,6 +910,9 @@ def status() -> Dict[str, Any]:
     servers = [{"name": s["name"], "address": s["address"],
                 "up": up.get(urllib.parse.urlsplit(s["address"]).netloc) == 1.0}
                for s in now["servers"]]
+    beside = _beside() if answers else {}
+    for switch in switches:
+        switch["beside"] = beside.get(switch["name"], [])
     size, less = room(now)
     try:
         free = shutil.disk_usage(_path(DATA)).free
@@ -934,6 +937,21 @@ def status() -> Dict[str, Any]:
         "keep_gb": now["keep_gb"], "limited_to": size if less else None,
         "stored": stored(), "free": free, "oldest": _oldest() if answers else None,
         "switches": switches, "receiving": receiving, "servers": servers, "now": time.time()}
+
+
+def _beside() -> Dict[str, List[Dict[str, Any]]]:
+    """{switch: what it sees at its ports}, from the LLDP of the switches"""
+    found: Dict[str, Dict[Tuple[str, str], Dict[str, Any]]] = {}
+    with contextlib.suppress(NotThere):
+        for labels, _value in query("switch_neighbor_info"):
+            port, name = labels.get("port", ""), labels.get("neighbor", "")
+            one = found.setdefault(labels.get("switch", ""), {}).setdefault(
+                (port, name), {"port": port, "name": name, "address": "", "about": ""})
+            # It comes in parts: for a minute there is one with less as well.
+            one["address"] = one["address"] or labels.get("neighbor_address", "")
+            one["about"] = one["about"] or labels.get("neighbor_about", "")
+            one["gnmi_port"] = gnmi.guess_port(one["about"])
+    return {switch: [ports[key] for key in sorted(ports)] for switch, ports in found.items()}
 
 
 def _summary(switches: List[Dict[str, Any]], receiving: int, servers: List[Dict[str, Any]]) -> str:

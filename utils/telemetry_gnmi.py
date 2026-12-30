@@ -251,6 +251,8 @@ def neighbor(metric, switch):
         "neighbor": known.get("system_name") or known.get("chassis_id"),
         "neighbor_port": known.get("port_id", ""),
         "neighbor_port_name": known.get("port_description", ""),
+        "neighbor_address": known.get("management_address", ""),
+        "neighbor_about": known.get("system_description", "").strip().split("\n")[0][:120],
     }, {"info": 1}, metric.time)
 
 
@@ -446,6 +448,11 @@ def checked_switch(given: Dict[str, Any], before: Optional[Dict[str, Any]] = Non
     password = given.get("password")
     if password is None:
         password = before.get("password", "")
+        # Else somebody could have it sent to a computer of their own.
+        if password and ((address, port) != (before.get("address"), before.get("port"))
+                         or encryption != "tls" and encryption != before.get("encryption")):
+            raise Wrong("Type the password again: a stored one is not sent to another address, "
+                        "nor with less encryption.")
     password = _text(password, "The password", 256)
     if re.search(r"@\{\w+:\w+\}", password):
         raise Wrong("This password has @{…:…} in it. Telegraf would take that as the "

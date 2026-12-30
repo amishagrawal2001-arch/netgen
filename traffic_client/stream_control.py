@@ -1021,6 +1021,8 @@ class TrafficGenClientStreamControl:
             ("Copy", self.copy_selected_stream, True),
             ("Paste", self.paste_stream_to_interface, False),
             (None, None, None),
+            ("Test Report...", self.show_report_of_stream, True),
+            (None, None, None),
             ("Delete...", self.remove_selected_stream, True),
         ):
             if text is None:
@@ -1034,6 +1036,12 @@ class TrafficGenClientStreamControl:
         menu.deleteLater()
         if chosen is not None:
             slots[chosen.text()]()
+
+    def show_report_of_stream(self):
+        """Where the packets of the selected stream were lost."""
+        rows = self._collect_selected_table_rows()
+        name = self.stream_table.item(rows[0], 2) if rows else None
+        self.show_test_report(str(name.data(Qt.UserRole) or "") if name else "")
 
     def _on_stream_table_double_click(self, row, column):
         """A double-click opens Edit, except on a cell that can be typed in."""
