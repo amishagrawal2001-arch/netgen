@@ -17,12 +17,14 @@ telemetry_bp = Blueprint("telemetry", __name__)
 
 _require_role: Optional[Callable] = None
 _neighbors: Callable[[], dict] = dict
+_streams: Callable[[], list] = list
 _audit: Callable[..., None] = lambda *a, **k: None
 
 
-def configure(*, check_role, lldp_neighbors=dict, audit=lambda *a, **k: None) -> None:
-    global _require_role, _neighbors, _audit
-    _require_role, _neighbors, _audit = check_role, lldp_neighbors, audit
+def configure(*, check_role, lldp_neighbors=dict, streams=list,
+              audit=lambda *a, **k: None) -> None:
+    global _require_role, _neighbors, _streams, _audit
+    _require_role, _neighbors, _streams, _audit = check_role, lldp_neighbors, streams, audit
 
 
 def require_role(role: str):
@@ -217,6 +219,16 @@ def servers():
 
 
 # ─── the report of a test ────────────────────────────────────────────────────
+
+@telemetry_bp.route("/api/telemetry/tests", methods=["GET"])
+@require_role("viewer")
+def tests():
+    """What this server knows of its streams of the last 24 hours, and what is
+    beside its ports. The client asks the collector for the report with it."""
+    from utils import telemetry_report
+    return jsonify({"server": telemetry.own_name(), "neighbors": _neighbors() or {},
+                    "tests": telemetry_report.facts_of(_streams())})
+
 
 @telemetry_bp.route("/api/telemetry/report", methods=["POST"])
 @require_role("viewer")

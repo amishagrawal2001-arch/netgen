@@ -3072,6 +3072,7 @@ def stream_stats():
                 "rx_left_out": stream.get("rx_left_out"),
                 "started_at": stream.get("started_at"),
                 "updated_at": stream.get("updated_at"),
+                "stopped_at": stream.get("stopped_at"),
                 "frame_size": frame_size,  # Add frame_size for accurate byte calculations
                 # Engine surface (so the client can render a multi-queue badge)
                 "dpdk_enable": dpdk_enable,
@@ -3902,8 +3903,10 @@ def _set_receiver(stream_data, interface):
         _far_receivers[stream_id] = far
         # Not only the port: this server can have one of the same name.
         stream_data["rx_port"] = stream_data["rx_interface"] = far.label
+        stream_data["received_on"] = {"url": far.url, "interface": far.interface}
         stream_data["flow_tracking_enabled"] = True
         return None
+    stream_data.pop("received_on", None)
     rx_interface = stream_data["rx_interface"] = _rx_interface_of(stream_data, interface)
     stream_data["flow_tracking_enabled"] = (
         bool(stream_data.get("flow_tracking_enabled")) and rx_interface != interface
@@ -18721,12 +18724,24 @@ try:
     )
     _configure_telemetry_bp(
         check_role=require_role,
-        # Both are defined further down.
+        # All are defined further down.
         lldp_neighbors=lambda: _lldp_neighbors_by_port(),
+        streams=lambda: _streams_of_a_day(),
         audit=lambda *args, **fields: _admin_audit(*args, **fields))
     app.register_blueprint(telemetry_bp)
 except Exception as _bp_err:
     logging.error(f"[TELEMETRY] Blueprint registration failed: {_bp_err}")
+
+
+def _streams_of_a_day():
+    """[(row of /api/streams/stats, its settings)] of the streams that run or
+    have ended in the last 24 hours, with their last counts."""
+    with app.test_request_context("/api/streams/stats?status=all"):
+        answer, code = stream_stats.__wrapped__()
+    if code != 200:
+        raise RuntimeError(answer.get_json().get("error"))
+    settings = {s.get("stream_id"): s.get("stream_config") for s in stream_db.get_all_streams()}
+    return [(row, settings.get(row["stream_id"])) for row in answer.get_json()["active_streams"]]
 
 
 @app.route("/metrics", methods=["GET"])

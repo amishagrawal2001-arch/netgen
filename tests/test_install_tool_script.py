@@ -379,8 +379,9 @@ def telemetry(tool):
     tool._tool(tool.bin / "curl", """
 file=""; for a; do [ "$prev" = -o ] && file="$a"; prev="$a"; done
 [ -e "$STATE/no_internet" ] && { echo "curl: (6) Could not resolve host" >&2; exit 6; }
+case "$*" in *fsSIL*) printf 'HTTP/2 200\\r\\ncontent-length: 500\\r\\n'; exit 0;; esac
 for a; do case "$a" in https://example/*) cp "$STATE/${a##*/}" "$file"; exit 0;; esac; done
-printf 'HTTP/2 200\\r\\ncontent-length: 500\\r\\n'""")
+exit 22""")
     tool._tool(tool.bin / "netgen-python", """
 [ "$1 $2" = "-m utils.telemetry" ] || exit 9
 case "$3" in

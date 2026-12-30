@@ -5,7 +5,7 @@ that several servers can be stored in one database.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 HELP = {
@@ -65,13 +65,15 @@ class Page:
         return "\n".join(out) + "\n"
 
 
-def _seconds(stamp: Any) -> Optional[float]:
+def seconds_of(stamp: Any) -> Optional[float]:
+    """The time of a stamp of the database, which are all in UTC."""
     if isinstance(stamp, (int, float)):
         return float(stamp)
     try:
-        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+        when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
     except ValueError:
         return None
+    return (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).timestamp()
 
 
 def add_streams(page: Page, rows: Iterable[Dict[str, Any]]) -> None:
@@ -81,7 +83,7 @@ def add_streams(page: Page, rows: Iterable[Dict[str, Any]]) -> None:
                   "rx_port": row.get("rx_interface")}
         sent, received = row.get("tx_count") or 0, row.get("rx_count") or 0
         page.add("netgen_stream_running", row.get("status") == "Running", **labels)
-        page.add("netgen_stream_start_time_seconds", _seconds(row.get("started_at")), **labels)
+        page.add("netgen_stream_start_time_seconds", seconds_of(row.get("started_at")), **labels)
         if row.get("engine") == "rdma":
             page.add("netgen_stream_sent_messages_total", sent, **labels)
             page.add("netgen_stream_received_messages_total", received, **labels)

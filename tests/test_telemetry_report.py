@@ -369,3 +369,34 @@ def test_the_port_by_its_number():
 def test_a_request_that_says_too_little(body):
     with pytest.raises(Wrong):
         telemetry_report.report(body, Database("switch-a"), NOW)
+
+
+# ─── what the sending server says ────────────────────────────────────────────
+
+def test_the_facts_of_a_stream():
+    row = {"stream_id": "1", "stream_name": "storage", "interface": "ens5", "status": "Stopped",
+           "rx_interface": "ens6 on TG 1", "tx_count": 10, "rx_count": 9,
+           "started_at": "2026-12-30T04:00:00+00:00", "stopped_at": "2026-12-30T04:01:00+00:00",
+           "updated_at": "2026-12-30T05:00:00+00:00", "flow_tracking_enabled": True}
+    config = {"received_on": {"url": "http://b:5050", "interface": "ens6"}, "ticket": "s3cret",
+              "protocol_selection": {"name": "storage", "frame_size": "1500", "empty": ""},
+              "ipv4": {"tos": 26}}
+    from datetime import datetime, timezone
+    now = datetime(2026, 12, 30, 4, 2, tzinfo=timezone.utc).timestamp()
+    (said,) = telemetry_report.facts_of([(row, config)], now)
+    assert (said["began_ago"], said["ended_ago"], said["runs"]) == (120, 60, False)
+    assert (said["to_port"], said["to_url"], said["received"]) == ("ens6", "http://b:5050", 9)
+    assert said["settings"] == {"protocol_selection.name": "storage", "ipv4.tos": 26,
+                                "protocol_selection.frame_size": "1500"}
+    # A stamp without a zone is UTC as well.
+    row["started_at"] = "2026-12-30 04:00:00"
+    assert telemetry_report.facts_of([(row, config)], now)[0]["began_ago"] == 120
+
+
+def test_a_stream_that_nobody_counts():
+    row = {"stream_id": "1", "interface": "ens5", "status": "Running", "rx_interface": "ens5",
+           "tx_count": 10, "rx_count": 0, "started_at": "2026-12-30T04:00:00+00:00"}
+    (said,) = telemetry_report.facts_of([(row, None), ({**row, "started_at": None}, None)])
+    assert said["received"] is None and said["to_port"] == "" and said["ended_ago"] is None
+    (said,) = telemetry_report.facts_of([({**row, "engine": "rdma", "rx_count": 7}, {})])
+    assert (said["unit"], said["received"]) == ("messages", 7)

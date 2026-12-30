@@ -84,6 +84,24 @@ def test_neighbors_come_with_the_usual_port(client, monkeypatch):
     assert [n["gnmi_port"] for n in said] == [6030, 32767]
 
 
+def test_the_tests_of_a_day(client, monkeypatch):
+    import server.telemetry_routes as routes
+    monkeypatch.setattr(routes, "_neighbors", lambda: {"ens5": [{"sys_name": "switch-a"}]})
+    srv.stream_db.register_stream("tele-1", "storage", "ens5", rx_interface="ens6",
+                                  flow_tracking_enabled=True,
+                                  stream_config={"protocol_selection": {"frame_size": "900"}})
+    srv.stream_db.set_last_counts("tele-1", 1000, 990)
+    try:
+        said = client.get("/api/telemetry/tests", headers=PAGE).get_json()
+    finally:
+        srv.stream_db.delete_stream("tele-1")
+    (one,) = [t for t in said["tests"] if t["id"] == "tele-1"]
+    assert (one["sent"], one["received"], one["to_port"]) == (1000, 990, "ens6")
+    assert one["ended_ago"] is not None and one["ended_ago"] <= one["began_ago"] < 30
+    assert one["settings"] == {"protocol_selection.frame_size": "900"}
+    assert said["neighbors"]["ens5"][0]["sys_name"] == "switch-a"
+
+
 # ─── /metrics ────────────────────────────────────────────────────────────────
 
 def bearer(token):

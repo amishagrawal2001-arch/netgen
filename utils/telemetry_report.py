@@ -16,6 +16,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from utils.telemetry_gnmi import Wrong
+from utils.telemetry_metrics import seconds_of
 
 BEFORE = 3.0        # seconds before the start: the first packets must not be missed
 AFTER = 2.0         # more than a counter needs to get into the database
@@ -52,6 +53,57 @@ def _same(one: str, other: str) -> bool:
     one, other = str(one or "").lower(), str(other or "").lower()
     return bool(one and other) and (one == other or one.split(".")[0] == other.split(".")[0]
                                     and not one.replace(".", "").isdigit())
+
+
+# ─── what a server knows of its streams ──────────────────────────────────────
+
+_PRIVATE = re.compile(r"ticket|token|password|secret|_id$|^tg_|elsewhere|received_on", re.I)
+
+
+def settings_of(config: Any, before: str = "") -> Dict[str, Any]:
+    """{"ipv4.ipv4_source": "10.0.0.1", …} of the settings of a stream, for
+    the file of a report."""
+    out: Dict[str, Any] = {}
+    for key, value in (config.items() if isinstance(config, dict) else ()):
+        if _PRIVATE.search(str(key)) or value in (None, "", [], {}):
+            continue
+        if isinstance(value, dict):
+            out.update(settings_of(value, f"{before}{key}."))
+        elif isinstance(value, (str, int, float, bool)):
+            out[f"{before}{key}"] = value if not isinstance(value, str) else value[:300]
+    return out
+
+
+def facts_of(rows: List[Tuple[Dict[str, Any], Any]], now: Optional[float] = None
+             ) -> List[Dict[str, Any]]:
+    """The streams as the client needs them for a report, the newest first.
+    Times are in seconds before now: no clock of another server is needed."""
+    now = time.time() if now is None else now
+    out = []
+    for row, config in rows:
+        began = seconds_of(row.get("started_at"))
+        if began is None:
+            continue
+        runs = row.get("status") == "Running"
+        ended = None if runs else seconds_of(row.get("stopped_at") or row.get("updated_at"))
+        config = config if isinstance(config, dict) else {}
+        rdma = row.get("engine") == "rdma"
+        there = config.get("received_on") or {}
+        to = there.get("interface") or row.get("rx_interface") or ""
+        out.append({
+            "id": row.get("stream_id"), "name": row.get("stream_name") or row.get("stream_id"),
+            "port": row.get("interface"), "runs": runs,
+            # A stream that nobody counts names its own port as the receiver.
+            "to_port": "" if to == row.get("interface") and not there else to,
+            "to_url": there.get("url") or "",
+            "sent": row.get("tx_count") or 0,
+            "received": row.get("rx_count") or 0
+            if rdma or row.get("flow_tracking_enabled") else None,
+            "unit": "messages" if rdma else "packets", "frame_size": row.get("frame_size"),
+            "began_ago": round(max(0.0, now - began), 2),
+            "ended_ago": None if runs else round(max(0.0, now - (ended or began)), 2),
+            "settings": settings_of(config)})
+    return sorted(out, key=lambda t: t["began_ago"])
 
 
 # ─── the way of the packets ──────────────────────────────────────────────────
