@@ -44,6 +44,10 @@ RFC2544_FRAME_SIZES = [64, 128, 256, 512, 1024, 1280, 1518]
 
 # Why a rate is not that of the device under test
 _LIMITS = {
+    "nothing_arrived": (
+        "Nothing arrived, not even at 1,000 packets per second. So this is not the limit of the\n"
+        "network: the packets have no way to the port that receives. Check the destination MAC,\n"
+        "the VLAN, the frame size that the network allows, and the cable."),
     "receiver_limited": (
         "The receiver was the limit, not the network: packets of the next higher rate "
         "reached its server,\nand it had no time or no room for them. DPDK on the card that "
@@ -117,8 +121,8 @@ class Rfc2544Dialog(QDialog):
         # v0.4.0 compact refresh — tighter geometry now that the form
         # is a 2-column grid instead of a single-column QFormLayout
         # (~150px reclaimed for the results table).
-        self.setGeometry(200, 200, 900, 560)
-        self.setMinimumSize(760, 460)
+        self.setGeometry(200, 200, 920, 560)
+        self.setMinimumSize(920, 460)
         self.server_url = (server_url or "").rstrip("/")
         self.setWindowTitle("RFC 2544 Throughput Test"
                             + (f" — {self.server_url}" if self.server_url else ""))
@@ -345,6 +349,9 @@ class Rfc2544Dialog(QDialog):
         head.setSectionResizeMode(QHeaderView.Stretch)
         head.setMinimumSectionSize(max(
             head.sectionSizeHint(c) for c in range(head.count())))
+        # "⚠ 119,047,619" is wider than an eighth of the window, and was
+        # shown as "⚠ …" in every row that netgen limited.
+        head.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.results_table.verticalHeader().setVisible(False)
         self.results_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.results_table.setRowCount(len(RFC2544_FRAME_SIZES))

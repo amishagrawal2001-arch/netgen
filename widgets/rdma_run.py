@@ -462,6 +462,8 @@ class RdmaRunWindow(Tinted):
         """What was not as the user asked for it."""
         params = entry.get("params") or {}
         notes = [f"MTU {params['mtu']}"] if "asked for" in str(params.get("mtu")) else []
+        if entry.get("lat_sweep"):
+            notes.append("Export report… has every size")
         return notes + ([params["note"]] if params.get("note") else [])
 
     def _peer_addr(self, server: Half, data: Dict[str, Any]) -> str:

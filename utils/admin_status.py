@@ -343,6 +343,21 @@ def docker_root():
     return _docker_root or DEFAULT_DOCKER_ROOT
 
 
+def _why_no_docker(exc):
+    """One sentence. Docker's library puts Python's own words in its text:
+    ('Connection aborted.', FileNotFoundError(2, 'No such file or directory'))
+    """
+    text = str(exc)
+    if "FileNotFoundError" in text or "No such file" in text:
+        return ("Its service is not running." if shutil.which("docker")
+                else "It is not installed on this server.")
+    if "ConnectionRefusedError" in text:
+        return "Its service is not running."
+    if "PermissionError" in text or "Permission denied" in text:
+        return "netgen has no permission to use it."
+    return (text.splitlines() or ["no answer"])[0][:200]
+
+
 def engine_state():
     """Docker, the FRR image and netgen's containers.
 
@@ -359,7 +374,7 @@ def engine_state():
         out["docker_ok"] = True
         _ask_docker_root(client)
     except Exception as exc:
-        out["docker_error"] = (str(exc).splitlines() or ["no answer"])[0][:200]
+        out["docker_error"] = _why_no_docker(exc)
     finally:
         try:
             client.close()

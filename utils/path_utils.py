@@ -43,8 +43,6 @@ def get_ostg_data_directory():
         possible_dirs = [
             os.getcwd(),  # Current working directory
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),  # Two levels up from this file
-            os.path.expanduser("~/FLASK/OSTG"),  # Common project location
-            "/Users/surajsharma/FLASK/OSTG"  # Absolute path
         ]
         
         data_dir = None

@@ -374,7 +374,7 @@ wait(lambda: S.rowCount() == 5 and paths()); asked = rounds(3)
 say(cells=cells(), asked=asked)
 """)
     assert out["cells"] == {"scapy": ["off", "Scapy"], "fell back": ["off", "Scapy"],
-                            "rdma": ["off", "RDMA"], "dpdk": ["12.3", "One-way"],
+                            "rdma": ["off", "RDMA"], "dpdk": ["12.3", "Latency"],
                             "beside it": ["off", "Scapy"]}
     assert 2 <= len(out["asked"]) <= 4, "one port, not three"
 
@@ -393,4 +393,4 @@ streams(stream("dpdk", "ens1f0np0", dpdk_enable=True)); say(again=rounds(2))
 """)
     assert out["first"] == "stats" and out["stops"] == 1 and out["last"] == "stop"
     assert out["after"] == [] and "stats" in out["again"]
-    assert out["cells"] == {"dpdk": ["12.3", "One-way"], "scapy": ["off", "Scapy"]}
+    assert out["cells"] == {"dpdk": ["12.3", "Latency"], "scapy": ["off", "Scapy"]}

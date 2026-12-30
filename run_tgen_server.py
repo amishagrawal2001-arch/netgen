@@ -29607,7 +29607,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (!shownLog && l) markTab(kind);
       // It runs, or it just ended here and the line below already says how.
       el.hidden = !!follows[kind] || (!l && !!note[kind]);
-      if (!el.hidden) setHtml(el, !l ? (kind === 'upgrade' ? 'No upgrade was started on this page yet.' : `No ${INSTALLS[kind].title} has run here yet.`)
+      if (!el.hidden) setHtml(el, !l ? `No ${kind === 'upgrade' ? 'upgrade' : INSTALLS[kind].title} was started on this page yet.`
         : `${lastPill(l)} ${escapeHtml(l.reason || lastText(l))} <span class="small">${escapeHtml(when(l.ended || l.started))}${l.log_path ? `, <span class="mono">${escapeHtml(l.log_path)}</span>` : ''}</span>
           ${shownLog ? '' : `<button type="button" class="link" data-show-log="${escapeHtml(kind)}">Show its log</button>`}`);
       for (const k of ['dpdk', 'rdma']) {
@@ -32377,6 +32377,10 @@ def _rfc2544_why_not(answer):
 _RFC2544_OWN_LOSS_PCT = 0.1
 
 
+# Any port and any network under test can take this.
+_RFC2544_SLOW_PPS = 1000
+
+
 def _rfc2544_tries(seconds):
     """How often one rate is tried at most: long trials would take too long."""
     return 3 if seconds <= 10 else 2
@@ -32438,6 +32442,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
     # — non-compliant with the spec.
     first_probe = True
     again = 0       # the rate of the next trial, when this one is repeated
+    check_path = 0  # a low rate, after a first trial of which nothing arrived
     while hi_pps - lo_pps > resolution_pps:
         # Cooperative cancel check between iterations — /api/rfc2544/stop
         # flips this flag; we bail out cleanly without firing another
@@ -32448,7 +32453,10 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
                 break
 
         why_again = ""
-        if again:
+        if check_path:
+            trying_pps = check_path
+            why_again = ": nothing arrived before, is there a way at all?"
+        elif again:
             trying_pps, again = again, 0
             why_again = " again: the receiving server itself lost a few packets"
         elif first_probe:
@@ -32673,6 +32681,19 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             break
         if again:
             continue
+
+        # Nothing of a full trial arrived: too fast, or no way to the
+        # receiver at all? A slow trial tells it. Without it the search went
+        # on for minutes and ended with "0" and no reason.
+        if tx > 0 and rx == 0:
+            if check_path:
+                diagnosis = "nothing_arrived"
+                break
+            slow = max(1, min(trying_pps // 100, _RFC2544_SLOW_PPS))
+            if len(attempts) == 1 and slow < trying_pps:
+                check_path = slow
+                continue
+        check_path = 0
 
         # v0.4.0 smart-search step. Replaces the naive
         #   if loss<=target: lo=trying else: hi=trying
@@ -36105,32 +36126,12 @@ Return only the corrected text, without any explanation."""
         """
         if not text or not isinstance(text, str):
             return text
-        
+        from utils.ai_text import reads_well
+        if reads_well(text):        # what follows would only harm it
+            return text.strip()
+
         import re
-        import json
-        import time
-        
-        # #region agent log
-        try:
-            with open('/Users/surajsharma/OSTG/.cursor/debug.log', 'a') as f:
-                log_entry = {
-                    "id": f"log_{int(time.time() * 1000)}_normalize_before",
-                    "timestamp": int(time.time() * 1000),
-                    "location": "run_tgen_server.py:normalize_ai_response",
-                    "message": "Before normalization",
-                    "data": {
-                        "text_length": len(text),
-                        "text_preview": text[:100] if len(text) > 100 else text,
-                        "has_concatenated": bool(re.search(r'([a-z])([A-Z])', text) or re.search(r'(\w+\')([a-z]{2,})', text))
-                    },
-                    "sessionId": "debug-session",
-                    "runId": "run1",
-                    "hypothesisId": "A"
-                }
-                f.write(json.dumps(log_entry) + "\n")
-        except Exception:
-            pass
-        # #endregion
+
         
         # Comprehensive fix for concatenated words - based on actual observed issues
         common_fixes = [
@@ -36528,28 +36529,6 @@ Return only the corrected text, without any explanation."""
         # Clean up excessive blank lines (more than 2 consecutive newlines)
         normalized = re.sub(r'\n{3,}', '\n\n', normalized)
         
-        # #region agent log
-        try:
-            with open('/Users/surajsharma/OSTG/.cursor/debug.log', 'a') as f:
-                log_entry = {
-                    "id": f"log_{int(time.time() * 1000)}_normalize_after",
-                    "timestamp": int(time.time() * 1000),
-                    "location": "run_tgen_server.py:normalize_ai_response",
-                    "message": "After normalization",
-                    "data": {
-                        "text_length": len(normalized),
-                        "text_preview": normalized[:100] if len(normalized) > 100 else normalized,
-                        "was_changed": text != normalized,
-                        "has_concatenated": bool(re.search(r'([a-z])([A-Z])', normalized) or re.search(r'(\w+\')([a-z]{2,})', normalized))
-                    },
-                    "sessionId": "debug-session",
-                    "runId": "run1",
-                    "hypothesisId": "A"
-                }
-                f.write(json.dumps(log_entry) + "\n")
-        except Exception:
-            pass
-        # #endregion
         
         return normalized
     

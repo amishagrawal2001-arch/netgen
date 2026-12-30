@@ -263,3 +263,33 @@ Rdma.do_perftest_start = do_start
     for place in ("lat", "lat_report"):
         assert "80.00" in out[place] and "48.47" not in out[place], place
         assert "worst of 3 workers" in out[place], place
+
+
+def test_a_sweep_says_which_size_its_number_is_for():
+    """The bar showed the latency of the 8 MiB messages as if it were the
+    latency: 178.59 µs, where a small message takes 4.12 µs."""
+    out = run_rdma(REPORT + """
+ONE = lambda size, us: {"bytes": size, "iters": 1000, "lat_min_us": us, "lat_max_us": us,
+                        "lat_typ_us": us, "lat_avg_us": us, "lat_stdev_us": 0.0,
+                        "lat_p99_us": us, "lat_p999_us": us}
+A.result = B.result = lambda job: {"final_lat_avg_us": 178.59, "final_lat_p99_us": 178.65,
+    "final_lat_sweep": [ONE(2, 4.12), ONE(65536, 6.68), ONE(8388608, 178.59)]}
+d = blast(); d._test_combo.setCurrentIndex(d._test_combo.findData("write_lat")); pump(.1)
+d._sweep_sizes_check.setChecked(True); go(d)
+sweep = text(d._results_card), report(d)
+A.result = B.result = lambda job: {"final_lat_avg_us": 4.12, "final_lat_p99_us": 4.2}
+d._sweep_sizes_check.setChecked(False); go(d, 2)
+say(bar=sweep[0], report=sweep[1], single=text(d._results_card))
+""")
+    for said in (out["bar"], out["report"]):
+        assert "178.59 µs avg" in said and "with 8 MiB messages (2 B: 4.12 µs)" in said
+    assert "Export report… has every size" in out["bar"]
+    assert "4.12 µs avg" in out["single"] and "messages" not in out["single"]
+
+
+def test_a_sweep_of_several_workers_has_no_curve_but_says_the_size():
+    from utils.rdma_report import headline
+    run = {"params": {"sweep_sizes": True}, "summary": {"lat_avg_us": 180.0},
+           "rows": [{"lat_avg_us": 180.0, "lat_p99_us": 181.0}]}
+    assert headline(run)["tail"][0] == "with the largest messages"
+    assert headline({**run, "params": {}})["tail"][0] != "with the largest messages"
