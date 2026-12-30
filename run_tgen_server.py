@@ -28583,6 +28583,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         <div class="row"><span class="label">Collector (Telegraf)</span><span class="value" id="tele-collector">…</span></div>
         <div class="row"><span class="label">Database (Prometheus)</span><span class="value" id="tele-database">…</span></div>
         <div class="row"><span class="label">Stored</span><span class="value" id="tele-stored">…</span></div>
+        <div class="row" id="tele-sends" hidden><span class="label">Sends to</span><span class="value" id="tele-sends-to"></span></div>
         <div class="row"><span class="label">Query address</span><span class="value"><span class="mono" id="tele-address"></span> <button type="button" class="link" id="btn-tele-copy">Copy</button></span></div>
         <div class="row"><span class="label">Login</span><span class="value">User <span class="mono" id="tele-user"></span> <span class="mono" id="tele-password"></span> <button type="button" class="link" id="btn-tele-show">Show password</button> <button type="button" class="link" id="btn-tele-new" data-change>New password</button></span></div>
         <form class="row" id="tele-storage"><span class="label">Keep data for</span>
@@ -30285,6 +30286,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       setHtml($('tele-collector'), d.state === 'stopped' ? 'Stopped' : teleRuns(d.collector || {}));
       setHtml($('tele-database'), d.state === 'stopped' ? 'Stopped' : teleRuns(d.database || {}));
       setText($('tele-stored'), `${d.stored < 1048576 ? 'Less than 1 MB' : sizeMb(d.stored / 1048576)}${d.oldest ? `, the oldest value is ${duration(Math.max(0, d.now - d.oldest))} old` : ''}, ${sizeMb(d.free / 1048576)} free on the disk`);
+      const sends = d.destinations || [];
+      $('tele-sends').hidden = !sends.length;
+      setText($('tele-sends-to'), sends.map((s) => `${s.name}: ${s.label}${s.text ? `. ${s.text}` : ''}`).join(' · '));
       setText($('tele-address'), teleAddress());
       setText($('tele-user'), d.user);
       for (const [id, v] of [['tele-days', d.keep_days], ['tele-gb', d.keep_gb]]) if (document.activeElement !== $(id) && !$(id).dataset.edited) $(id).value = v;

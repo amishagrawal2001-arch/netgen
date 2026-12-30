@@ -18,6 +18,7 @@ from utils.telemetry_gnmi import KINDS
 SHORT = {"ports": "ports", "drops": "drops", "queues": "queues",
          "sessions": "BGP, OSPF, IS-IS", "optics": "optics", "system": "CPU, memory"}
 SERVER_DATA = "Streams, loss, ports, devices"
+DESTINATION_DATA = "Telemetry server, gets all values"
 FOUND_TEXT = "Select it and press Add Switch…"
 OLDER = "runs an older netgen without telemetry"
 # A computer sends LLDP as well. SONiC and others name their Linux too.
@@ -130,7 +131,9 @@ def ago_text(seconds: Optional[float]) -> str:
 
 class Row(NamedTuple):
     key: str            # stays the same from one look to the next
-    kind: str           # "switch", "server" (a netgen one), "found", "found_server"
+    # "switch", "server" (a netgen one), "destination" (gets the numbers),
+    # "found", "found_server"
+    kind: str
     label: str
     level: str          # "good", "bad", "wait", "off", "found"
     name: str
@@ -144,8 +147,8 @@ class Row(NamedTuple):
 
 
 def _level(state: str) -> str:
-    return {"receiving": "good", "paused": "off", "stopped": "off",
-            "connecting": "wait"}.get(state, "bad")
+    return {"receiving": "good", "sending": "good", "paused": "off", "stopped": "off",
+            "connecting": "wait", "behind": "wait"}.get(state, "bad")
 
 
 def _beside_servers(looks, names) -> Dict[str, List[Tuple[str, str, Dict[str, Any]]]]:
@@ -196,6 +199,11 @@ def rows_of(collector: str, looks: Dict[str, Dict[str, Any]], names: Dict[str, s
             ago_text(None if switch.get("ago") is None else switch["ago"] + old),
             switch.get("text") or "", switch))
     rows += _server_rows(collector, looks, names, status)
+    rows += [Row(
+        f"destination {one['id']}", "destination", one.get("label") or "",
+        _level(one.get("state") or ""), one["name"], urlsplit(one["address"]).netloc, "",
+        DESTINATION_DATA, "", ago_text(None if one.get("ago") is None else one["ago"] + old),
+        one.get("text") or "", one) for one in status.get("destinations") or ()]
     if seen_there.get("error"):     # all of this is from before
         rows = [r if r.kind == "found_server" else r._replace(label="Not known", level="off", text="")
                 for r in rows]
@@ -269,7 +277,10 @@ def summary(rows: Iterable[Row]) -> Tuple[str, str]:
     if more:
         text += f", {more} more found" if any(r.kind == "switch" for r in rows) \
             else f", {more} found"
-    return text, "bad" if good < len(wanted) else "good" if good else "off"
+    away = sum(r.kind == "destination" and r.level == "bad" for r in rows)
+    if away:
+        text += f", {away} not sending"
+    return text, "bad" if good < len(wanted) or away else "good" if good else "off"
 
 
 def why_line(rows: List[Row], chosen: List[str]) -> Tuple[str, bool]:
@@ -278,7 +289,8 @@ def why_line(rows: List[Row], chosen: List[str]) -> Tuple[str, bool]:
     picked = [r for r in rows if r.key in chosen and r.text]
     for row in picked or [r for r in rows if r.level == "bad" and r.text]:
         text = f"{row.name}: {row.text}"
-        if row.kind == "switch" and row.about.get("state") in ("login_refused", "not_allowed"):
+        if row.kind in ("switch", "destination") and \
+                row.about.get("state") in ("login_refused", "not_allowed"):
             text += " Select it and press Edit… to change them."
         return text, row.level == "bad"
     return "", False
@@ -309,6 +321,19 @@ def read_servers(collector: str, add: Iterable[str] = (), leave_out: Iterable[st
                         "addresses": [f"{urlsplit(server).scheme}://{at}"] if at else []})
     why = ask(collector, "/api/telemetry/servers", {"servers": servers}, "PUT", 30).error
     return sentence(why) if why else ""
+
+
+def read_directly(servers: Dict[str, str]) -> Tuple[List[Tuple[str, str, str]], str]:
+    """([(name, address, token)], why not) for a client of the user that reads
+    the netgen servers themselves. `servers`: {address: "TG 0"}"""
+    found = []
+    for server, title in servers.items():
+        said = ask(server, "/api/telemetry/metrics_token")
+        if said.error:
+            return [], f"{title} {OLDER}." if said.older else f"{title}: {sentence(said.error)}"
+        found.append((said.data.get("server") or host_of(server), server,
+                      said.data.get("token") or ""))
+    return found, ""
 
 
 # ─── latest values ───────────────────────────────────────────────────────────

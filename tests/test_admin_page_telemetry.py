@@ -50,6 +50,16 @@ def test_when_it_runs():
     assert out[6] == ""             # not before it is asked for
 
 
+def test_where_it_sends():
+    out = card("return t.$('#tele-sends').hidden;")
+    assert out is True
+    out = card("return [t.$('#tele-sends').hidden, t.text('#tele-sends-to')];", {
+        **READY, "destinations": [
+            {"name": "central", "label": "Sending", "text": ""},
+            {"name": "<b>x", "label": "Login refused", "text": "x refused the login."}]})
+    assert out == [False, "central: Sending · <b>x: Login refused. x refused the login."]
+
+
 def test_the_password_is_shown_and_hidden():
     out = card("""await t.click('#btn-tele-show'); const one = t.text('#tele-password');
                   await t.click('#btn-tele-show'); return [one, t.text('#tele-password')];""")

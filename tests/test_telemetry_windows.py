@@ -12,10 +12,10 @@ from PyQt5.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox
 
 from tests.test_telemetry_client import A, B, lldp, switch
 from utils import telemetry_bring, telemetry_client as tc
-from widgets import telemetry_switch_dialog
-from widgets.telemetry_grafana_dialog import GrafanaDialog
+from widgets.telemetry_connect_dialog import ConnectDialog
 from widgets.telemetry_install_dialog import TelemetryInstallDialog
 from widgets.telemetry_report_window import ReportWindow
+from widgets.telemetry_server_dialog import TelemetryServerDialog
 from widgets.telemetry_switch_dialog import SwitchDialog
 from widgets.telemetry_tab import TelemetryTab
 from widgets.telemetry_values_window import ValuesWindow
@@ -65,7 +65,6 @@ class Servers:
 def servers(monkeypatch):
     made = Servers()
     monkeypatch.setattr(tc, "ask", made.ask)
-    monkeypatch.setattr(telemetry_switch_dialog, "ask", made.ask)
     return made
 
 
@@ -209,7 +208,8 @@ def test_not_installed_and_older_servers(tab, servers):
     tab.refresh()
     until(lambda: not tab._asking)
     assert tab.install_button.isVisible() and not tab.add_button.isVisible()
-    assert not tab.query_box.isVisible() and "Install Telemetry" in tab.why.text()
+    assert not tab.address.isVisible() and not tab.connect_button.isVisible()
+    assert tab.server_button.isVisible() and "Install Telemetry" in tab.why.text()
     assert set(texts(tab)) == {"switch-a", "switch-d"}
     for server in (A, B):
         servers.set(server, "/api/telemetry/status", {"error": "The requested URL was not found"},
@@ -550,7 +550,156 @@ def test_no_test_and_a_fault(tab, servers):
     until(lambda: "timed out" in made.status.text())
 
 
-# ----------------------------------------------------- values, Grafana, the menu
+# ------------------------------------------ telemetry servers somewhere else
+
+SECRET = "central-Secret-3"
+WRITE = "/api/v1/write"
+CENTRAL = {"id": "d1", "name": "central", "address": "http://metrics.example:9090" + WRITE,
+           "login": "password", "user": "me", "has_secret": True, "any_certificate": False,
+           "state": "sending", "label": "Sending", "text": "", "ago": 2.0}
+
+
+def with_servers(tab, servers, *destinations):
+    status = servers.answers[A, "", "/api/telemetry/status"].data
+    servers.set(A, "/api/telemetry/status", {**status, "destinations": list(destinations)})
+    tab.refresh()
+    until(lambda: not tab._asking)
+
+
+def test_a_telemetry_server_in_the_table(tab, servers, monkeypatch):
+    with_servers(tab, servers, CENTRAL, {**CENTRAL, "id": "d2", "name": "lab", "ago": None,
+                                         "state": "login_refused", "label": "Login refused",
+                                         "text": "lab.example refused the login."})
+    said = texts(tab)
+    assert said["central"][0] == "● Sending" and said["central"][2] == "metrics.example:9090"
+    assert said["central"][6] in ("2 s ago", "3 s ago")
+    assert said["lab"][0] == "■ Login refused" and tab.count.text().endswith(", 1 not sending")
+    choose(tab, "lab")
+    assert tab.why.text() == ("lab: lab.example refused the login. Select it and press Edit… to "
+                              "change them.")
+    assert tab.edit_button.isEnabled() and not tab.values_button.isEnabled()
+    choose(tab, "central", "switch-a")
+    assert not tab.edit_button.isEnabled() and tab.pause_button.isEnabled()
+    for path in ("destinations/d1", "switches/s11"):
+        servers.set(A, f"/api/telemetry/{path}", {}, method="PUT")
+        servers.set(A, f"/api/telemetry/{path}", {}, method="DELETE")
+    tab.pause()
+    until(lambda: not tab._busy)
+    assert {(p, b["paused"]) for _s, p, b in servers.sent("PUT")} == {
+        ("/api/telemetry/destinations/d1", True), ("/api/telemetry/switches/s11", True)}
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **_k: asked.append(a[2]) or QMessageBox.Yes)
+    choose(tab, "central", "switch-a")
+    tab.remove()
+    until(lambda: not tab._busy)
+    assert "Read switch-a no longer?" in asked[0] and "Send nothing more to central?" in asked[0]
+    assert "stored login is deleted" in asked[0] and len(servers.sent("DELETE")) == 2
+
+
+def test_add_a_telemetry_server(tab, servers, monkeypatch):
+    with_servers(tab, servers)
+    servers.set(A, "/api/telemetry/destinations/test", {"ok": True, "text": "It took a test value."})
+    servers.set(A, "/api/telemetry/destinations", {"id": "d1", "name": "central"})
+    seen = []
+
+    def use(dialog):
+        dialog.show()
+        assert not dialog.user.isVisible() and not dialog.secret.isVisible()
+        dialog.save()
+        seen.append(dialog.said.text())
+        dialog.address.setText("metrics.example:9090")
+        assert dialog.sends_to.text() == "http://metrics.example:9090" + WRITE
+        dialog.name.setText("central")
+        dialog.login.setCurrentIndex(1)
+        assert dialog.user.isVisible() and "unencrypted" in dialog.login_note.text()
+        dialog.save()
+        seen.append(dialog.said.text())
+        dialog.user.setText("me")
+        dialog.save()
+        seen.append(dialog.said.text())
+        dialog.secret.setText(SECRET)
+        dialog.save()
+        until(lambda: dialog.saved)
+        return 1
+    monkeypatch.setattr(TelemetryServerDialog, "exec_", use)
+    tab.server_button.click()
+    for text, word in zip(seen, ("Give the address", "Give the user name", "Give the password")):
+        assert word in text
+    assert [p.rsplit("/", 1)[1] for _s, p, _b in servers.sent("POST")] == ["test", "destinations"]
+    assert servers.sent("POST")[1][2] == {
+        "name": "central", "address": "http://metrics.example:9090" + WRITE, "login": "password",
+        "user": "me", "secret": SECRET, "any_certificate": False}
+
+
+def test_a_certificate_is_only_asked_about_with_https(window, servers):
+    made = TelemetryServerDialog(window, A, "TG 0")
+    made.show()
+    before = made.height()
+    made.address.setText("https://metrics.example")
+    made.login.setCurrentIndex(2)
+    assert made.any_certificate.isVisible() and made.secret_label.text() == "Token:"
+    assert made.login_note.text() == "" and made.height() >= before
+    made.any_certificate.setChecked(True)
+    assert made.settings()["any_certificate"] is True
+    made.address.setText("http://metrics.example")
+    assert made.settings()["any_certificate"] is False
+    made.address.setText("ftp://metrics.example")
+    made.name.setText("x")
+    made.secret.setText("t")
+    assert "not an address" in made._missing()
+    made.close()
+
+
+def test_a_stored_login_is_only_sent_when_it_was_typed(window, servers):
+    made = TelemetryServerDialog(window, A, "TG 0", CENTRAL)
+    assert made.windowTitle() == "Edit Telemetry Server"
+    assert made.secret.placeholderText() == "Not changed" and "secret" not in made.settings()
+    assert not made._needs_test()
+    made.name.setText("other")
+    assert not made._needs_test()
+    made.user.setText("you")
+    assert made._needs_test()
+    made.login.setCurrentIndex(2)           # another kind of login needs its own
+    assert made._missing() == "Give the token."
+
+
+def test_an_older_netgen_can_not_send(tab, monkeypatch):
+    said = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **_k: said.append(a[2]))
+    tab.add_server()
+    assert "older netgen" in said[0] and "Upgrade" in said[0]
+
+
+@pytest.mark.parametrize("pressed", ["Install Telemetry…", "Let Mine Read netgen…", ""])
+def test_a_telemetry_server_without_telemetry_here(tab, servers, monkeypatch, pressed):
+    servers.set(A, "/api/telemetry/status", servers.answers[B, "", "/api/telemetry/status"].data)
+    for server, token in ((A, "tok-a"), (B, "")):
+        servers.set(server, "/api/telemetry/metrics_token",
+                    {"server": server[7:13], "token": token})
+    tab.refresh()
+    until(lambda: not tab._asking)
+    installs = []
+    monkeypatch.setattr(tab, "install", lambda: installs.append(1))
+    monkeypatch.setattr(QMessageBox, "exec_", lambda box: 0)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: next(
+        (b for b in box.buttons() if b.text() == pressed), None))
+    tab.server_button.click()
+
+    def opened():
+        return [w for w in QApplication.topLevelWidgets()
+                if isinstance(w, ConnectDialog) and w.isVisible()]
+    if pressed.startswith("Let"):
+        until(opened)
+        text = opened()[0].text.toPlainText()
+        assert "targets: ['tgen-a:5050']" in text and "credentials: 'tok-a'" in text
+        assert text.count("credentials") == 1 and "/metrics" in text
+        assert opened()[0].client.count() == 2
+        opened()[0].close()
+    else:
+        assert bool(installs) == bool(pressed) and not opened()
+
+
+# ----------------------------------------------------- values, clients, the menu
 
 def test_the_values_with_a_filter(window, servers):
     servers.set(A, "/api/telemetry/switches/s11/values", {"values": [
@@ -578,7 +727,7 @@ def test_the_dashboard_file_has_no_login(window, tmp_path, monkeypatch):
     path = tmp_path / "board.json"
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a, **_k: (str(path), ""))
     monkeypatch.setattr(QMessageBox, "information", lambda *_a, **_k: None)
-    made = GrafanaDialog(window, "http://tgen-a:9090", {"user": "netgen", "password": "db-Secret-2"})
+    made = ConnectDialog(window, "http://tgen-a:9090", {"user": "netgen", "password": "db-Secret-2"})
     made.show()
     made.save()
     assert json.loads(path.read_text())["panels"]
@@ -591,5 +740,29 @@ def test_a_file_that_can_not_be_saved(window, tmp_path, monkeypatch):
     monkeypatch.setattr(QFileDialog, "getSaveFileName",
                         lambda *_a, **_k: (os.path.join(str(tmp_path), "no", "x.json"), ""))
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **_k: said.append(a[2]))
-    GrafanaDialog(window, "http://x", {"user": "u", "password": "p"}).save()
+    ConnectDialog(window, "http://x", {"user": "u", "password": "p"}).save()
     assert "could not be saved" in said[0]
+
+
+def test_settings_for_each_client(window, tmp_path, monkeypatch):
+    made = ConnectDialog(window, "http://tgen-a:9090", {"user": "netgen", "password": "db-Secret-2"})
+    made.show()
+    assert not made.text.isVisible() and made.fields["Address"].isVisible()
+    monkeypatch.setattr(QMessageBox, "information", lambda *_a, **_k: None)
+    for key, words in (("prometheus", ("/federate", "honor_labels", "password: 'db-Secret-2'")),
+                       ("telegraf", ("inputs.prometheus", "/federate?match[]=%7Bjob", '"db-Secret-2"')),
+                       ("other", ("curl -G -u 'netgen:db-Secret-2'", "/api/v1/query"))):
+        made.client.setCurrentIndex(made.client.findData(key))
+        text = made.text.toPlainText()
+        assert made.text.isVisible() and all(w in text for w in words), key
+        made.copy_button.click()
+        assert QApplication.clipboard().text() == text
+        assert made.save_button.isVisible() == (key != "other")
+        if key == "other":
+            continue
+        path = tmp_path / key
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a, _p=path, **_k: (str(_p), ""))
+        made.save()
+        assert path.read_text() == text
+        assert path.stat().st_mode & 0o077 == 0, "a password is in it"
+    made.close()

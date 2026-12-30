@@ -1,6 +1,7 @@
 """Telemetry tab: which switches send their counters to the collector on a
-netgen server, which were found beside the servers, and where the user's own
-client can query all of it. The answers are read by utils/telemetry_client.py.
+netgen server, which were found beside the servers, which telemetry servers of
+the user get everything too, and where the user's own client can query it. The
+answers are read by utils/telemetry_client.py.
 """
 from __future__ import annotations
 
@@ -36,7 +37,8 @@ LEVELS = {"good": ("●", "#15803d"), "bad": ("■", "#b91c1c"), "wait": ("●",
           "off": ("●", "#64748b"), "found": ("○", "#1d4ed8")}
 NOT_INSTALLED = ("Telemetry is not installed yet.\n\nIt reads the counters of your switches and of "
                  "netgen into one database, which you query with your own client.\n"
-                 "One netgen server is enough: press Install Telemetry…")
+                 "One netgen server is enough: press Install Telemetry…\n\nYou have a Prometheus "
+                 "or another telemetry server already? Press Add Telemetry Server…")
 NO_SWITCH = ("No switch yet.\n\nPress Add Switch… and give its address and login. "
              "Switches that send LLDP to a netgen server are found by themselves.")
 
@@ -55,7 +57,7 @@ def button(name: str, what, tip: str = "", look: str = NEUTRAL) -> QPushButton:
 class TelemetryTab(QWidget):
     POLL_MS = 3000
     EVERYTHING = 30     # seconds: how often all servers are asked, not only the collector
-    COLUMNS = ("Status", "Switch", "Address", "Connected to", "Data", "Every", "Last value")
+    COLUMNS = ("Status", "Name", "Address", "Connected to", "Data", "Every", "Last value")
 
     def __init__(self, parent_window):
         super().__init__(parent_window)
@@ -83,10 +85,10 @@ class TelemetryTab(QWidget):
         self.install_button = button(
             "Install Telemetry…", self.install, "Telegraf and Prometheus on one of your netgen "
             "servers, for all of them.", GREEN)
-        self.edit_button = button("Edit…", self.edit, "Address, login and data of the switch.")
+        self.edit_button = button("Edit…", self.edit, "Address, login and data.")
         self.pause_button = button("Pause", self.pause)
-        self.remove_button = button("Remove", self.remove, "The switch is not read any more. "
-                                    "What is stored stays until it is too old.")
+        self.remove_button = button("Remove", self.remove, "It is not read any more, or gets "
+                                    "nothing more. What is stored stays until it is too old.")
         self.values_button = button("Latest Values…", self.show_values,
                                     "Everything that this switch sent last.")
         self.report_button = button("Test Report…", self.show_report, "Where the packets of a "
@@ -143,14 +145,21 @@ class TelemetryTab(QWidget):
         self._show()
 
     def _query_box(self) -> QFrame:
+        """What leaves this server: to a client that asks, or to a telemetry
+        server that gets everything"""
         self.query_box = frame = QFrame()
         frame.setObjectName("query")
         frame.setStyleSheet("#query { background: #f8fafc; border: 1px solid #cbd5e1; "
                             "border-radius: 6px; }")
-        line = QHBoxLayout(frame)
-        line.setContentsMargins(12, 7, 8, 7)
-        title = QLabel("<b>Query this server</b>")
-        title.setToolTip("With Grafana, or any other client that can query Prometheus.")
+        page = QVBoxLayout(frame)
+        page.setContentsMargins(12, 7, 8, 7)
+        line, self.login_line = QHBoxLayout(), QWidget()
+        page.addLayout(line)
+        page.addWidget(self.login_line)
+        below = QHBoxLayout(self.login_line)
+        below.setContentsMargins(0, 0, 0, 0)
+        self.query_title = QLabel()
+        self.query_title.setToolTip("With Grafana, or any other client that can query Prometheus.")
         self.address = QLabel()
         self.login_text = QLabel()
         for one in (self.address, self.login_text):
@@ -162,12 +171,20 @@ class TelemetryTab(QWidget):
         self.login_button = button("Show Login", self._toggle_login, "The user name and the "
                                    "password that the database asks for.")
         self.password_button = button("Copy Password", self._copy_password)
-        self.grafana_button = button("Set Up Grafana…", self.show_grafana, "The steps, and a "
-                                     "ready-made dashboard as a file.")
-        for one in (title, self.address, self.copy_button, self.login_button, self.login_text,
-                    self.password_button, self.grafana_button):
+        self.connect_button = button(
+            "Connect a Client…", self.show_connect, "The steps and ready-made settings for "
+            "Grafana, your own Prometheus or Telegraf, or a script.")
+        self.server_button = button(
+            "Add Telemetry Server…", self.add_server, "You have a Prometheus or another telemetry "
+            "server somewhere else: it gets everything that is stored here.")
+        for one in (self.query_title, self.address, self.copy_button, self.login_button,
+                    self.connect_button):
             line.addWidget(one)
         line.addStretch(1)
+        line.addWidget(self.server_button)
+        below.addWidget(self.login_text)
+        below.addWidget(self.password_button)
+        below.addStretch(1)
         return frame
 
     # ------------------------------------------------------------ the servers
@@ -303,7 +320,11 @@ class TelemetryTab(QWidget):
         self._show_count(rows, looks.get(collector))
         self._show_why()
         status = (looks.get(collector) or {}).get("status") or {}
-        self.query_box.setVisible(bool(collector))
+        self.query_box.setVisible(bool(can))
+        self.query_title.setText("<b>Query this server</b>" if collector else
+                                 "<b>Your own telemetry server</b>")
+        for one in (self.address, self.copy_button, self.login_button, self.connect_button):
+            one.setVisible(bool(collector))
         if collector:
             self.address.setText(tc.query_address(collector, status))
         self._show_login()
@@ -398,26 +419,29 @@ class TelemetryTab(QWidget):
         return [r for r in self._rows if r.key in keys and r.kind in kinds]
 
     def _show_buttons(self) -> None:
-        switches, servers = self.chosen("switch"), self.chosen("server")
+        mine, servers = self.chosen("switch", "destination"), self.chosen("server")
+        switches = [r for r in mine if r.kind == "switch"]
         free = not self._busy
         found = self.chosen("found", "found_server")
         self.add_button.setText("Add" if found and all(r.kind == "found_server" for r in found)
                                 else "Add Switch…")
         self.add_button.setEnabled(free)
-        self.edit_button.setEnabled(free and len(switches) == 1 and not servers)
-        self.pause_button.setEnabled(free and bool(switches))
-        resume = bool(switches) and all(r.about.get("paused") for r in switches)
+        self.server_button.setEnabled(free)
+        self.edit_button.setEnabled(free and len(mine) == 1 and not servers)
+        self.pause_button.setEnabled(free and bool(mine))
+        resume = bool(mine) and all(r.about.get("paused") for r in mine)
         self.pause_button.setText("Resume" if resume else "Pause")
-        self.pause_button.setToolTip("Read this switch again." if resume else
-                                     "Read nothing from this switch until you press Resume.")
-        self.remove_button.setEnabled(free and bool(switches + servers))
-        self.values_button.setEnabled(len(switches) == 1)
+        self.pause_button.setToolTip(
+            "Go on." if resume else "Read nothing from this switch, or send nothing to this "
+            "telemetry server, until you press Resume.")
+        self.remove_button.setEnabled(free and bool(mine + servers))
+        self.values_button.setEnabled(len(switches) == 1 and len(mine) == 1)
         self._show_why()
 
     def _double_click(self, _item) -> None:
         if self.chosen("found", "found_server"):
             self.add()
-        elif self.chosen("switch"):
+        elif self.chosen("switch", "destination"):
             self.edit()
 
     def _menu(self, place) -> None:
@@ -497,43 +521,94 @@ class TelemetryTab(QWidget):
         window.deleteLater()
         return good
 
+    def add_server(self) -> None:
+        """A telemetry server that the user has somewhere else"""
+        collector = self.collector()
+        if not collector:
+            self._server_without_telemetry()
+        elif "destinations" not in (self.looks()[collector]["status"] or {}):
+            QMessageBox.information(
+                self, "Add Telemetry Server", f"{self.title_of(collector)} runs an older netgen "
+                "that can't send to other telemetry servers. Upgrade it: Install → Install / "
+                "Upgrade Server…")
+        else:
+            self._server_window(collector)
+
+    def _server_window(self, collector: str, about=None) -> None:
+        from widgets.telemetry_server_dialog import TelemetryServerDialog
+        window = TelemetryServerDialog(self.main_window, collector, self.title_of(collector), about)
+        if window.exec_() and window.saved:
+            self._say(f"{window.saved.get('name')} is saved. It gets the next values.")
+            self.refresh()
+        window.deleteLater()
+
+    def _server_without_telemetry(self) -> None:
+        box = QMessageBox(QMessageBox.Question, "Add Telemetry Server",
+                          "Telemetry is not installed on a netgen server yet.", parent=self)
+        box.setInformativeText(
+            "Install it to read your switches, to get test reports, and to send all of it to your "
+            "telemetry server.\n\nOr let your own Prometheus or Telegraf read the netgen servers "
+            "without it: streams, loss, ports and devices.")
+        install = box.addButton("Install Telemetry…", QMessageBox.AcceptRole)
+        read = box.addButton("Let Mine Read netgen…", QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(install)
+        box.exec_()
+        if box.clickedButton() is install:
+            self.install()
+        elif box.clickedButton() is read:
+            self._connect_directly()
+        box.deleteLater()
+
     def edit(self) -> None:
-        chosen = self.chosen("switch")
+        chosen = self.chosen("switch", "destination")
         if len(chosen) == 1:
-            self._switch_window(self.collector(), chosen[0].about)
+            one = chosen[0]
+            (self._switch_window if one.kind == "switch" else self._server_window)(
+                self.collector(), one.about)
+
+    @staticmethod
+    def _path_of(row: tc.Row) -> str:
+        return ("/api/telemetry/switches/" if row.kind == "switch" else
+                "/api/telemetry/destinations/") + str(row.about["id"])
 
     def pause(self) -> None:
-        collector, chosen = self.collector(), self.chosen("switch")
+        collector, chosen = self.collector(), self.chosen("switch", "destination")
         stop = not all(r.about.get("paused") for r in chosen)
 
         def work():
             for row in chosen:
-                said = tc.ask(collector, f"/api/telemetry/switches/{row.about['id']}",
-                              {"paused": stop}, "PUT", 30)
+                said = tc.ask(collector, self._path_of(row), {"paused": stop}, "PUT", 30)
                 if said.error:
                     return f"{row.name}: {tc.sentence(said.error)}"
             return ""
         if chosen:
             names = ", ".join(r.name for r in chosen)
-            self._do(work, f"{names}: {'paused' if stop else 'is read again'}.")
+            self._do(work, f"{names}: {'paused' if stop else 'goes on'}.")
 
     def remove(self) -> None:
         collector = self.collector()
         switches, servers = self.chosen("switch"), self.chosen("server")
-        if not switches + servers:
+        gets = self.chosen("destination")
+        if not switches + servers + gets:
             return
-        names = ", ".join(r.name for r in switches + servers)
-        if QMessageBox.question(
-                self, "Remove", f"Read {names} no longer?\n\nWhat is stored stays in the database "
-                "until it is too old." + ("\nThe login of the switch is deleted from the server."
-                                          if switches else ""),
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+        names = ", ".join(r.name for r in switches + servers + gets)
+        asks = []
+        if switches + servers:
+            asks.append(f"Read {', '.join(r.name for r in switches + servers)} no longer?\n\n"
+                        "What is stored stays in the database until it is too old.")
+        if gets:
+            asks.append(f"Send nothing more to {', '.join(r.name for r in gets)}?\n\n"
+                        "What it has already stays there.")
+        if [r for r in switches + gets if r.about.get("has_password") or r.about.get("has_secret")]:
+            asks.append("The stored login is deleted from the netgen server.")
+        if QMessageBox.question(self, "Remove", "\n\n".join(asks),
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
 
         def work():
-            for row in switches:
-                said = tc.ask(collector, f"/api/telemetry/switches/{row.about['id']}",
-                              method="DELETE", seconds=30)
+            for row in switches + gets:
+                said = tc.ask(collector, self._path_of(row), method="DELETE", seconds=30)
                 if said.error and said.code != 404:
                     return f"{row.name}: {tc.sentence(said.error)}"
             return tc.read_servers(collector, (), [r.about["address"] for r in servers]) \
@@ -568,8 +643,7 @@ class TelemetryTab(QWidget):
 
     def _show_login(self) -> None:
         self.login_button.setText("Hide Login" if self._login else "Show Login")
-        self.login_text.setVisible(bool(self._login))
-        self.password_button.setVisible(bool(self._login))
+        self.login_line.setVisible(bool(self._login))
         self.login_text.setText(f"User {self._login['user']}, password {self._login['password']}"
                                 if self._login else "")
 
@@ -592,10 +666,25 @@ class TelemetryTab(QWidget):
                 then(answer.data)
         in_background(self, lambda: tc.ask(collector, "/api/telemetry/login"), answered)
 
-    def show_grafana(self) -> None:
-        from widgets.telemetry_grafana_dialog import GrafanaDialog
+    def show_connect(self) -> None:
+        from widgets.telemetry_connect_dialog import ConnectDialog
         address = self.address.text()
-        self.fetch_login(lambda login: GrafanaDialog(self.main_window, address, login).show())
+        self.fetch_login(lambda login: ConnectDialog(self.main_window, address, login).show())
+
+    def _connect_directly(self) -> None:
+        """No telemetry is installed: the user's client reads each server."""
+        from utils.telemetry_connect import Source
+        from widgets.telemetry_connect_dialog import ConnectDialog
+        can = {s: self.title_of(s) for s, look in self.looks().items()
+               if look["status"] and s in self._online()}
+
+        def answered(said, error):
+            sources, why = said or ([], tc.sentence(str(error)))
+            if why:
+                self._say(why, True)
+            else:
+                ConnectDialog(self.main_window, sources=[Source(*s) for s in sources]).show()
+        in_background(self, lambda: tc.read_directly(can), answered)
 
     # ----------------------------------------------------------------- the end
 

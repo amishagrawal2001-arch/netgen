@@ -48,7 +48,8 @@ def _answer(fn):
         except Wrong as exc:
             return jsonify({"error": str(exc)}), 400
         except KeyError:
-            return jsonify({"error": "This switch is not in the list any more."}), 404
+            what = "telemetry server" if "/destinations" in request.path else "switch"
+            return jsonify({"error": f"This {what} is not in the list any more."}), 404
         except telemetry.NotThere as exc:
             return jsonify({"error": str(exc), "code": "NOT_THERE"}), 503
         except Exception as exc:  # noqa: BLE001
@@ -219,6 +220,44 @@ def servers():
     found = telemetry.set_servers([s for s in given if isinstance(s, dict)])
     _audit("telemetry_servers", ", ".join(s["name"] for s in found), rc="ok")
     return jsonify({"servers": found})
+
+
+# ─── telemetry servers of the user, elsewhere ────────────────────────────────
+
+@telemetry_bp.route("/api/telemetry/destinations/test", methods=["POST"])
+@require_role("operator")
+def test_destination():
+    _installed()
+    said = _body()
+    return jsonify(telemetry.test_destination(said, str(said.get("id") or "")))
+
+
+@telemetry_bp.route("/api/telemetry/destinations", methods=["POST"])
+@require_role("operator")
+def add_destination():
+    _installed()
+    one = telemetry.save_destination(_body())
+    _audit("telemetry_add_destination", f"{one['name']}, {one['address']}", rc="ok")
+    return jsonify(one)
+
+
+@telemetry_bp.route("/api/telemetry/destinations/<one_id>", methods=["PUT"])
+@require_role("operator")
+def edit_destination(one_id):
+    """Only what is in the request changes: {"paused": true} is a pause."""
+    _installed()
+    one = telemetry.save_destination(_body(), one_id)
+    _audit("telemetry_edit_destination", f"{one['name']}, {one['address']}", rc="ok")
+    return jsonify(one)
+
+
+@telemetry_bp.route("/api/telemetry/destinations/<one_id>", methods=["DELETE"])
+@require_role("operator")
+def remove_destination(one_id):
+    _installed()
+    telemetry.remove_destination(one_id)
+    _audit("telemetry_remove_destination", one_id, rc="ok")
+    return jsonify({"ok": True})
 
 
 # ─── the report of a test ────────────────────────────────────────────────────

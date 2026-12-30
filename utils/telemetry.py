@@ -33,9 +33,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
-from utils import telemetry_gnmi as gnmi
+from utils import telemetry_forward as forward, telemetry_gnmi as gnmi
 from utils.telemetry_gnmi import Wrong
 
 logger = logging.getLogger(__name__)
@@ -185,7 +186,7 @@ def settings() -> Dict[str, Any]:
             found = {}
     return {"port": PORT, "inner_port": INNER_PORT, "password": "", "hash": "",
             "keep_days": KEEP_DAYS, "keep_gb": KEEP_GB, "switches": [], "servers": [],
-            "stopped": False, **found}
+            "destinations": [], "stopped": False, **found}
 
 
 def _save(new: Dict[str, Any]) -> None:
@@ -272,11 +273,16 @@ def _prometheus_yml(new: Dict[str, Any]) -> str:
             job["authorization"] = {"credentials": target["token"]}
         jobs.append(job)
     # JSON is YAML too, and needs no care with special characters.
+    sends = forward.settings_for(new["destinations"])
     return json.dumps({
-        "global": {"scrape_interval": f"{SCRAPE}s", "scrape_timeout": f"{SCRAPE - 1}s"},
+        # The label is on what leaves this server: two collectors can send to
+        # the same place.
+        "global": {"scrape_interval": f"{SCRAPE}s", "scrape_timeout": f"{SCRAPE - 1}s",
+                   "external_labels": {"collector": own_name()}},
         # Steps of 100 MB: a file that grows does not change this all the time.
         "storage": {"tsdb": {"retention": {
             "time": f"{new['keep_days']}d", "size": f"{max(size // (100 * MB), 5) * 100}MB"}}},
+        **({"remote_write": sends} if sends else {}),
         "scrape_configs": jobs}, indent=1) + "\n"
 
 
@@ -551,6 +557,13 @@ def _unit_state(units: List[str]) -> Dict[str, Dict[str, Any]]:
 # ─── the database ────────────────────────────────────────────────────────────
 
 def _ask(path: str, arguments: Dict[str, Any], seconds: float = 10.0) -> Any:
+    try:
+        return json.loads(_page(path, arguments, seconds))["data"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise NotThere(f"The database does not answer: {exc}") from None
+
+
+def _page(path: str, arguments: Dict[str, Any], seconds: float) -> bytes:
     now = settings()
     if now["stopped"]:
         raise NotThere("Telemetry is stopped on this server.")
@@ -562,13 +575,13 @@ def _ask(path: str, arguments: Dict[str, Any], seconds: float = 10.0) -> Any:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(request, timeout=seconds) as answer:
-            return json.load(answer)["data"]
+            return answer.read()
     except urllib.error.HTTPError as exc:
         said = f"The database answered with an error (HTTP {exc.code})."
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
             said = str(json.load(exc)["error"])[:300]
         raise NotThere(said) from None
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         raise NotThere(f"The database does not answer: {getattr(exc, 'reason', exc)}") from None
 
 
@@ -905,9 +918,13 @@ def status() -> Dict[str, Any]:
     errors = gnmi.errors_of(log)
     why_not = "Telemetry is stopped on this server." if now["stopped"] else \
         " ".join(problems)
-    switches = [{**shown(s), **_state_of(
-        s, seen.get(s["name"]), errors, began if answers else None, why_not)}
-        for s in now["switches"]]
+    # Side by side: one that does not answer takes two or three seconds.
+    with ThreadPoolExecutor(16) as several:
+        switches = list(several.map(lambda s: {**shown(s), **_state_of(
+            s, seen.get(s["name"]), errors, began if answers else None, why_not)},
+            now["switches"]))
+        destinations = list(several.map(_destination_state(
+            units[DATABASE]["since"] if answers else None, why_not), now["destinations"]))
     servers = [{"name": s["name"], "address": s["address"],
                 "up": up.get(urllib.parse.urlsplit(s["address"]).netloc) == 1.0}
                for s in now["servers"]]
@@ -928,7 +945,7 @@ def status() -> Dict[str, Any]:
     return {
         "installed": True, "state": state,
         "text": "Telemetry is stopped." if now["stopped"] else " ".join(problems) or
-        _summary(switches, receiving, servers),
+        _summary(switches, receiving, servers, destinations),
         "collector": {"running": units[COLLECTOR]["running"], "version": here.get("telegraf", ""),
                       "since": units[COLLECTOR]["since"]},
         "database": {"running": units[DATABASE]["running"],
@@ -937,7 +954,8 @@ def status() -> Dict[str, Any]:
         "port": now["port"], "user": QUERY_USER, "keep_days": now["keep_days"],
         "keep_gb": now["keep_gb"], "limited_to": size if less else None,
         "stored": stored(), "free": free, "oldest": _oldest() if answers else None,
-        "switches": switches, "receiving": receiving, "servers": servers, "now": time.time()}
+        "switches": switches, "receiving": receiving, "servers": servers,
+        "destinations": destinations, "now": time.time()}
 
 
 def _beside() -> Dict[str, List[Dict[str, Any]]]:
@@ -955,7 +973,8 @@ def _beside() -> Dict[str, List[Dict[str, Any]]]:
     return {switch: [ports[key] for key in sorted(ports)] for switch, ports in found.items()}
 
 
-def _summary(switches: List[Dict[str, Any]], receiving: int, servers: List[Dict[str, Any]]) -> str:
+def _summary(switches: List[Dict[str, Any]], receiving: int, servers: List[Dict[str, Any]],
+             destinations: List[Dict[str, Any]]) -> str:
     wanted = [s for s in switches if s["state"] != "paused"]
     if not switches:
         text = "No switch was added yet: that is done in the client, in the Telemetry tab."
@@ -967,6 +986,10 @@ def _summary(switches: List[Dict[str, Any]], receiving: int, servers: List[Dict[
     if servers:
         text += f" {good} of {len(servers)} other netgen servers answer." if good < len(servers) \
             else f" {good} more netgen server{'s are' if good > 1 else ' is'} read as well."
+    fails = [d["name"] for d in destinations if d["state"] not in ("sending", "paused",
+                                                                   "connecting", "behind")]
+    if fails:
+        text += f" {', '.join(fails)} {'do' if len(fails) > 1 else 'does'} not get the data."
     return text
 
 
@@ -1092,6 +1115,85 @@ def set_servers(given: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         _save(new)
         write_all()
     return [{"name": s["name"], "address": s["address"]} for s in found]
+
+
+# ─── telemetry servers of the user, elsewhere ────────────────────────────────
+
+def _destination(new: Dict[str, Any], one_id: str) -> Dict[str, Any]:
+    for one in new["destinations"]:
+        if one["id"] == one_id:
+            return one
+    raise KeyError(one_id)
+
+
+def test_destination(given: Dict[str, Any], one_id: str = "") -> Dict[str, Any]:
+    """Send one value to a telemetry server before it is saved."""
+    before = _destination(settings(), one_id) if one_id else {}
+    return forward.test(forward.checked({"name": "test", **given}, before), own_name())
+
+
+def save_destination(given: Dict[str, Any], one_id: str = "") -> Dict[str, Any]:
+    """Send everything that is stored here to this server too, or change how."""
+    with _LOCK:
+        new = settings()
+        before = _destination(new, one_id) if one_id else {}
+        one = forward.checked(given, before)
+        for other in new["destinations"]:
+            if other["id"] == one_id:
+                continue
+            if other["name"].lower() == one["name"].lower():
+                raise Wrong(f"There is a telemetry server with the name {other['name']} already.")
+            if other["address"] == one["address"]:
+                raise Wrong(f"{other['name']} has this address already.")
+        one["id"] = one_id or "d" + secrets.token_hex(4)
+        if before:
+            new["destinations"][new["destinations"].index(before)] = one
+        else:
+            new["destinations"].append(one)
+        _save(new)
+        write_all()
+    forward.changed(one["id"])
+    return forward.shown(one)
+
+
+def remove_destination(one_id: str) -> None:
+    """What that server has already stays there."""
+    with _LOCK:
+        new = settings()
+        new["destinations"].remove(_destination(new, one_id))
+        _save(new)
+        write_all()
+    forward.changed(one_id)
+
+
+def _destination_state(running: Optional[float], why_not: str):
+    """What says of one of them how it does"""
+    numbers: Dict[str, Dict[str, float]] = {}
+    if running is not None and settings()["destinations"]:
+        try:
+            numbers = forward.numbers_of(_page("/metrics", {}, 5.0).decode("utf-8", "replace"))
+        except NotThere as exc:
+            running, why_not = None, str(exc)
+
+    def state(one: Dict[str, Any]) -> Dict[str, Any]:
+        return {**forward.shown(one), **forward.state_of(
+            one, numbers.get(one["id"]), running, why_not, own_name(),
+            lambda: _last_refusal(one["id"]))}
+    return state
+
+
+def _last_refusal(one_id: str) -> str:
+    """What a telemetry server said last when it refused values"""
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        lines = subprocess.run(
+            ["journalctl", "-u", DATABASE, "--since", "-2min", "-o", "cat", "--no-pager"],
+            capture_output=True, text=True, timeout=10).stdout.splitlines()
+        for line in reversed(lines):
+            if f"remote_name={one_id} " in line and "non-recoverable" in line:
+                said = re.search(r'err="((?:[^"\\]|\\.)*)"', line)
+                if said:
+                    return said[1].replace("\\n", " ").replace('\\"', '"').strip()[:300]
+    return ""
 
 
 # ─── while netgen runs ───────────────────────────────────────────────────────

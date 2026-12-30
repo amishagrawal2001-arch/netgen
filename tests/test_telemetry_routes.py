@@ -43,6 +43,26 @@ def test_the_password_is_not_in_the_list_of_changes(collector, client, monkeypat
     assert PASSWORD not in repr(told) and "n3w" not in repr(told)
 
 
+def test_a_telemetry_server_elsewhere(collector, client, monkeypatch):  # noqa: F811
+    told = []
+    import server.telemetry_routes as routes
+    monkeypatch.setattr(routes, "_audit", lambda *a, **k: told.append(a))
+    made = client.post("/api/telemetry/destinations", headers=PAGE, json={
+        "name": "central", "address": "metrics.example:9090", "login": "token", "secret": PASSWORD})
+    assert made.status_code == 200 and made.get_json()["has_secret"]
+    path = f"/api/telemetry/destinations/{made.get_json()['id']}"
+    assert client.put(path, json={"paused": True}, headers=PAGE).get_json()["paused"]
+    said = client.get("/api/telemetry/status", headers=PAGE)
+    assert said.get_json()["destinations"][0]["label"] == "Paused"
+    moved = client.put(path, json={"address": "elsewhere.example"}, headers=PAGE)
+    assert moved.status_code == 400 and "again" in moved.get_json()["error"]
+    assert client.delete(path, headers=PAGE).status_code == 200
+    assert [t[0] for t in told] == ["telemetry_add_destination", "telemetry_edit_destination",
+                                    "telemetry_remove_destination"]
+    for text in (made.get_data(as_text=True), said.get_data(as_text=True), repr(told)):
+        assert PASSWORD not in text and json.dumps(PASSWORD)[1:-1] not in text
+
+
 @pytest.mark.parametrize("method, path, body, code, word", [
     ("post", "/api/telemetry/switches", {"name": ""}, 400, "Give the switch a name"),
     ("post", "/api/telemetry/switches", None, 400, "no settings"),
@@ -51,6 +71,9 @@ def test_the_password_is_not_in_the_list_of_changes(collector, client, monkeypat
     ("put", "/api/telemetry/servers", {"servers": "x"}, 400, "no list of servers"),
     ("put", "/api/telemetry/switches/nope", {"paused": True}, 404, "not in the list"),
     ("get", "/api/telemetry/switches/nope/values", None, 404, "not in the list"),
+    ("post", "/api/telemetry/destinations", {"name": "x"}, 400, "address of the telemetry server"),
+    ("post", "/api/telemetry/destinations/test", {"address": "ftp://x"}, 400, "not an address"),
+    ("put", "/api/telemetry/destinations/nope", {}, 404, "This telemetry server is not in the list"),
     ("post", "/api/telemetry/report", {"streams": []}, 400, "names no stream"),
 ])
 def test_an_error_is_a_sentence(collector, client, method, path, body, code, word):  # noqa: F811
@@ -125,6 +148,8 @@ def test_the_token_for_metrics_opens_only_metrics(collector, locked):  # noqa: F
     ("get", "/api/telemetry/metrics_token", "operator"),
     ("post", "/api/telemetry/switches", "operator"),
     ("post", "/api/telemetry/switches/test", "operator"),
+    ("post", "/api/telemetry/destinations", "operator"),
+    ("post", "/api/telemetry/destinations/test", "operator"),
     ("post", "/api/telemetry/login/new", "admin"),
     ("post", "/api/telemetry/run", "admin"),
     ("post", "/api/telemetry/storage", "admin"),
