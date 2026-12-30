@@ -112,15 +112,16 @@ def test_what_was_said_before_tells_a_cloud_ai_no_names_either(ai, question):
     before = ai.post("chat", {"message": "Which devices and streams have problems?", "ai_mode_preference": "local"})
     history = [{"role": "user", "content": "Which devices and streams have problems?"},
                {"role": "assistant", "content": before.get_json()["response"]},
-               {"role": "assistant", "content": "- Devices that run (1 of 1): gone-1\n**gone-1** Running"}]
+               {"role": "assistant", "content": "- Devices that run (1 of 1): gone-1\nThe port of gone-1 is fine."},
+               {"role": "assistant", "content": "A mask is needed.\nAn example is 198.51.100.7/24."}]
     assert "spine-1" in history[1]["content"]
     ai.llm.says = "print('fine')"
     ask = {"message": question, "history": history, "ai_mode_preference": "cloud"}
     ai.post("chat", ask)
     sent = ai.llm.sent()
-    for secret in ("spine-1", "203.0.113.77", "voice", "gone-1"):      # gone-1: it is not there any more
+    for secret in ("spine-1", "203.0.113.77", "voice", "First look at the switch.", "198.51.100.7", "gone-1"):      # gone-1: it is not there any more
         assert secret not in sent, secret
-    assert "First look at the switch." in sent and "left out here" in sent
+    assert "A mask is needed." in sent and "left out here" in sent
     ai.post("chat", {**ask, "cloud_sees_devices": True})
     assert "spine-1" in ai.llm.sent()
 

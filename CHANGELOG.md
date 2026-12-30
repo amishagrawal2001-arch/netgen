@@ -16,7 +16,7 @@ the client and the servers together.
 - **What netgen knows needs no language model.** Troubleshooting names what is wrong with a device and what helps, from the states that the server measures: gateway, BGP, OSPF, IS-IS, DHCP, VXLAN, streams with loss. A language model only adds the explanation. What solved a problem can be kept, and is shown the next time.
 - **From requirements to results.** A sentence for each requirement becomes a test plan, a pytest script and a run on the server, with real devices and real packets. A test that only a person can judge says so, and does not pass by itself.
 - **Scripts are checked** before you see them: syntax, modules that are missing, and calls that netgen does not have. What netgen's own Python example can do is used for scripts that work with netgen.
-- **Settings…** shows the models of the netgen server, and where the AI comes from: this server, a cloud AI, or both. A cloud AI is told about your devices only when you allow it. Groq can be used.
+- **Settings…** shows the models of the netgen server, and where the AI comes from: this server, a cloud AI, or both. A cloud AI is told about your devices only when you allow it, also not by the earlier answers of the conversation. Groq can be used.
 - The Python example makes routers, too: `add_router`, `wait_for` BGP, OSPF or IS-IS, `remove_router`.
 - `GET /api/ai/status` says who would answer. The chapter on AI in `API_GUIDE.md` has what each call takes and gives.
 

@@ -64,20 +64,23 @@ _ADDRESS = re.compile(r"\b\d{1,3}(\.\d{1,3}){3}\b|\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}
 
 def without_names(turns: List[Dict[str, str]], state: Optional[facts.Facts]) -> List[Dict[str, str]]:
     """A conversation for a cloud AI that may not see the devices: the earlier
-    answers are full of them. What the user typed stays."""
+    answers are full of them. One that has something measured or a name goes
+    as a whole, as its other sentences are about the same. Of one with only an
+    address, which can be an example, that line goes. What the user typed
+    stays."""
     names = {str(row.get(key) or "").lower() for rows, key in (
         (state.devices, "device_name"), (state.streams, "stream_name"), (state.ports, "name")) for row in rows} \
         if state else set()
     names = {n for n in names if len(n) > 1}
 
-    def fine(line: str) -> bool:
+    def measured(line: str) -> bool:
         low = line.lower()
-        return not (_MEASURED.search(line) or _ADDRESS.search(line) or any(n in low for n in names))
+        return bool(_MEASURED.search(line)) or any(n in low for n in names)
     kept = []
     for turn in turns:
         if turn["role"] == "assistant":
             lines = turn["content"].split("\n")
-            left = [line for line in lines if fine(line)]
+            left = [] if any(map(measured, lines)) else [line for line in lines if not _ADDRESS.search(line)]
             text = "\n".join(left).strip()
             if len(left) < len(lines):
                 text += "\n[What netgen measured is left out here.]"

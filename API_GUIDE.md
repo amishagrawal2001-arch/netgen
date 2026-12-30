@@ -1124,7 +1124,7 @@ for test in result["tests"]:
     print(test["outcome"], test["name"], test["message"])
 ```
 
-Fields that every call with a language model takes: `ai_mode_preference` (`local`, `cloud`, or `hybrid`: the cloud AI, and the one of the server when it does not answer), `ollama_model`, `cloud_model`, and `cloud_sees_devices` (only with `true` a cloud AI gets the names, addresses and states of devices and streams). The answer names its `model`, its `source` (`local_llm`, `cloud_api`, `netgen`) and a `note` when there is something to know. An answer of a language model can be wrong: read it before you use it.
+Fields that every call with a language model takes: `ai_mode_preference` (`local`, `cloud`, or `hybrid`: the cloud AI, and the one of the server when it does not answer), `ollama_model`, `cloud_model`, and `cloud_sees_devices` (only with `true` a cloud AI gets the names, addresses and states of devices and streams). The answer names its `model`, its `source` (`local_llm`, `cloud_api`, or `netgen` when no language model wrote it, then `answered` is `false`) and a `note` when there is something to know. An answer of a language model can be wrong: read it before you use it.
 
 | Method | Path | Description |
 |--------|------|-------------|
