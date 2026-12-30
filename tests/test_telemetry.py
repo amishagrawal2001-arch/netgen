@@ -251,12 +251,13 @@ def test_the_test_of_a_switch(server):
     said = telemetry.test_switch({k: v for k, v in SWITCH.items() if k != "name"})
     assert said["ok"] and said["have"] == ["ports"]
     assert said["missing"] == ["drops", "queues", "sessions"]
-    assert said["text"].startswith("The switch answers. It doesn't have: Drops; Queues")
+    assert said["text"] == ("The switch answers. It sends nothing of: Drops; Queues, PFC and ECN. "
+                            "It reports no BGP, OSPF or IS-IS neighbour.")
     assert "paths" not in said and PASSWORD not in json.dumps(said)
     # The switch is saved with what its test found.
     telemetry.save_switch(SWITCH)
     (now,) = telemetry.settings()["switches"]
-    assert now["hostname"] == "sw-1.lab" and now["missing"] == said["missing"]
+    assert now["hostname"] == "sw-1.lab"
     # Nothing of the try is left, above all not its password.
     assert not list((server.root / "etc/netgen-telemetry").glob(".try-*"))
 
@@ -304,6 +305,43 @@ else:
     assert "/interfaces/interface/state/counters" in asks and "/qos/" not in asks
 
 
+def test_a_switch_that_is_slow_when_it_is_asked_for_everything(server):
+    """A real one gave only its port counters in time. Asked for each path by
+    itself, it gave its BGP neighbours too, and they were said to be missing."""
+    server.telegraf("""
+several = conf.count("[[inputs.gnmi]]") > 1
+if "/qos/" in conf and not several:
+    print("2026 E! [inputs.gnmi::test] Error in plugin: code = InvalidArgument desc = Unsupported "
+          "subscription path, /qos/x", flush=True)
+    import time; time.sleep(60)
+for part in conf.split("[[inputs.gnmi]]")[1:]:
+    if several and "/qos/" in part:
+        print("E! [inputs.gnmi::" + part.split('alias = "')[1].split('"')[0]
+              + "] Error in plugin: code = InvalidArgument desc = no")
+    if "/state/counters" in part:
+        print("> switch_port,port=p1,switch=test in_packets_total=5i,out_discards_total=1i 1")
+    if several and "/bgp/" in part:
+        print("> switch_session,switch=test,protocol=BGP,neighbor=n1 up=1i 1")
+""")
+    began = time.monotonic()
+    said = telemetry.test_switch(SWITCH)
+    assert said["have"] == ["ports", "drops", "sessions"] and said["missing"] == ["queues"], said
+    assert said["text"] == "The switch answers. It doesn't have: Queues, PFC and ECN."
+    assert time.monotonic() - began < 20, "a refusal is not waited out"
+
+
+def test_what_is_late_is_asked_for_once_more(server):
+    server.telegraf("""
+if "/state/counters" in conf:
+    print("> switch_port,port=p1,switch=test in_packets_total=5i,out_discards_total=1i 1")
+elif "/bgp/" in conf:
+    print("> switch_session,switch=test,protocol=BGP,neighbor=n1 up=0i 1")
+""")
+    said = telemetry.test_switch(SWITCH)
+    assert said["ok"] and said["have"] == ["ports", "drops", "sessions"], said
+    assert said["text"] == "The switch answers. It sends nothing of: Queues, PFC and ECN."
+
+
 # ─── how it is ───────────────────────────────────────────────────────────────
 
 def test_who_sends_and_who_does_not(server, monkeypatch):
@@ -320,13 +358,76 @@ def test_who_sends_and_who_does_not(server, monkeypatch):
         "connection refused", address, port) if address == "192.0.2.3" else None)
     said = telemetry.status()
     found = {s["name"]: (s["label"], s["text"]) for s in said["switches"]}
-    assert found["switch-a"] == ("Receiving", "")
+    assert found["switch-a"][0] == "Receiving"
+    assert found["switch-a"][1].endswith("It reports no BGP, OSPF or IS-IS neighbour.")
     assert found["switch-b"] == ("Login refused",
                                  "The switch refused the user name or the password.")
     assert found["switch-c"][0] == "Not reachable" and "32767" in found["switch-c"][1]
     assert found["switch-d"][0] == "No data"
     assert said["state"] == "ready" and said["text"].startswith("1 of 4 switches send data.")
     assert PASSWORD not in json.dumps(said)
+
+
+def test_what_comes_is_what_is_stored(server):
+    """Not what a test of some seconds found on the day it was added."""
+    one = telemetry.save_switch(SWITCH)
+    now = telemetry.settings()
+    now["switches"][0]["paths"] = [["port", "/interfaces/interface/state/counters"],
+                                   ["session", gnmi.PATHS["sessions"][0][1]]]
+    telemetry._save(now)
+    server.answers["switch_seen_time_seconds"] = [({"switch": "switch-a"}, time.time() - 2)]
+
+    def look(*names, **more):
+        server.answers[gnmi.ARRIVES] = [
+            ({"switch": "switch-a", "__name__": n, **more}, 3) for n in names]
+        (found,) = telemetry.status()["switches"]
+        return found
+    found = look("switch_port_in_packets_total", "switch_port_out_discards_total",
+                 "switch_session_up", protocol="BGP")
+    assert found["text"] == "The switch doesn't have: Queues, PFC and ECN."
+    assert (found["comes"], found["missing"], found["protocols"]) == (
+        ["ports", "drops", "sessions"], ["queues"], ["BGP"])
+    found = look("switch_port_in_packets_total", "switch_port_out_discards_total")
+    assert found["text"].endswith("It reports no BGP, OSPF or IS-IS neighbour.")
+    # The first seconds: only what it refused is known.
+    server.runs[telemetry.COLLECTOR] = 5.0
+    assert look("switch_port_in_packets_total")["text"] == \
+        "The switch doesn't have: Queues, PFC and ECN."
+    assert one["id"] == found["id"]
+
+
+def test_devices_that_were_found_can_be_taken_out_and_corrected(server):
+    assert telemetry.status()["found"] == {}
+    telemetry.set_found([{"key": "Mgmt-1", "hidden": True},
+                         {"key": "sw-2", "name": " Leaf 2 ", "address": "192.0.2.9"}])
+    assert telemetry.status()["found"] == {
+        "mgmt-1": {"hidden": True}, "sw-2": {"name": "Leaf 2", "address": "192.0.2.9"}}
+    # A correction stays while the device is out of the list.
+    telemetry.set_found([{"key": "sw-2", "hidden": True}])
+    telemetry.set_found([{"key": "sw-2", "hidden": False}, {"key": "mgmt-1", "hidden": False}])
+    assert telemetry.settings()["found"] == {"sw-2": {"name": "Leaf 2", "address": "192.0.2.9"}}
+    telemetry.set_found([{"key": "sw-2", "name": "", "address": ""}])
+    assert telemetry.settings()["found"] == {}
+    for wrong in ({"hidden": True}, {"key": "x", "name": "a", "address": "a b"},
+                  {"key": "x", "name": "n" * 65, "address": "a"}):
+        with pytest.raises(Wrong):
+            telemetry.set_found([wrong])
+    assert telemetry.settings()["found"] == {}
+
+
+def test_the_telemetry_server_never_runs_unseen(server):
+    own = [{"key": telemetry.OWN_ROW, "hidden": True}]
+    with pytest.raises(Wrong, match="Stop the telemetry server first"):
+        telemetry.set_found(own)
+    telemetry.stop()
+    telemetry.set_found([*own, {"key": "mgmt-1", "hidden": True}])
+    assert telemetry.OWN_ROW in telemetry.status()["found"]
+    telemetry.start(wait=5)
+    assert telemetry.status()["found"] == {"mgmt-1": {"hidden": True}}
+    telemetry.stop()
+    telemetry.set_found(own)
+    telemetry.prepare(5050)         # installed again
+    assert telemetry.OWN_ROW not in telemetry.settings()["found"]
 
 
 def test_a_service_that_does_not_run(server):

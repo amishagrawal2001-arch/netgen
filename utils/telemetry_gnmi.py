@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 import socket
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 DEFAULT_EVERY = 10          # seconds between two values
 EVERY = (2, 5, 10, 30, 60)
@@ -35,6 +35,9 @@ KINDS = (
                                   "switch_memory_percent")),
 )
 KIND_NAMES = {key: name for key, name, _values in KINDS}
+# What of it is stored now, of all switches
+ARRIVES = ('count by (switch, __name__, protocol) ({switch!="", __name__=~"'
+           + "|".join(value for _key, _name, values in KINDS for value in values) + '"})')
 DEFAULT_KINDS = ("ports", "drops", "queues", "sessions")
 
 _PROTOCOL = "/network-instances/network-instance/protocols/protocol"
@@ -179,6 +182,8 @@ def port(metric, switch):
             fields["up"] = 1 if bare(value) == "UP" else 0
         elif count == None:
             continue
+        elif short == "high_speed":     # in Mbit/s
+            fields["speed_bits_per_second"] = int(count * 1000000)
         elif "queue" in key or metric.tags.get("queue_number"):
             queues[short] = count
         elif short in PORT:
@@ -373,11 +378,20 @@ ALSO = {
 }
 
 
+def unnamed(metric, switch):
+    """A switch can send more than it was asked for, or under a shorter path:
+    then Telegraf gives it no name but the path."""
+    for start, kind in ALSO.items():
+        if ("/" + metric.name.lstrip("/")).startswith(start):
+            return kind(metric, switch)
+    return own(metric, switch)
+
+
 def apply(metric):
     switch = metric.tags.get("switch", "")
-    if not switch or metric.name not in KINDS:
+    if not switch or (metric.name not in KINDS and "/" not in metric.name):
         return metric
-    out = KINDS[metric.name](metric, switch)
+    out = KINDS.get(metric.name, unnamed)(metric, switch)
     # When something came last: once a second and switch is enough.
     now = time.now().unix
     if state.get("seen|" + switch) != now:
@@ -402,6 +416,14 @@ def _text(value, what: str, most: int = 200) -> str:
     return value
 
 
+def checked_address(value) -> str:
+    address = _text(value, "The address", 253).strip().strip("[]")
+    if not address or not re.fullmatch(r"[A-Za-z0-9.:_%-]+", address):
+        raise Wrong("Give the address of the switch: an IP address or a name."
+                    if not address else f"{address} is not an address.")
+    return address
+
+
 def checked_switch(given: Dict[str, Any], before: Optional[Dict[str, Any]] = None
                    ) -> Dict[str, Any]:
     """A switch as the settings keep it. `before`: what is known of it: a
@@ -410,11 +432,7 @@ def checked_switch(given: Dict[str, Any], before: Optional[Dict[str, Any]] = Non
     name = _text(given.get("name", before.get("name")), "The name", 64).strip()
     if not name:
         raise Wrong("Give the switch a name.")
-    address = _text(given.get("address", before.get("address")), "The address", 253).strip()
-    address = address.strip("[]")
-    if not address or not re.fullmatch(r"[A-Za-z0-9.:_%-]+", address):
-        raise Wrong("Give the address of the switch: an IP address or a name."
-                    if not address else f"{address} is not an address.")
+    address = checked_address(given.get("address", before.get("address")))
     try:
         port = int(given.get("port", before.get("port", DEFAULT_PORT)))
     except (TypeError, ValueError):
@@ -539,12 +557,14 @@ def split_origin(path: str) -> Tuple[str, str]:
 def normalizer() -> str:
     return ("[[processors.starlark]]\n"
             '  namepass = ["port", "queue", "pfc", "session", "neighbor", "optic", "cpu", '
-            '"memory", "host", "own"]\n'
+            '"memory", "host", "own", "*/*"]\n'
             f"  source = '''{NORMALIZE}'''\n")
 
 
 # ─── errors ──────────────────────────────────────────────────────────────────
 
+NO_SUCH_DATA = (r"code = (InvalidArgument|NotFound|Unknown|OutOfRange)|unknown path|"
+                r"[Ii]nvalid path|path.*not (found|supported)")
 # (what Telegraf says, a word for programs, what to tell the user). {port} and
 # {address} are filled in.
 _ERRORS = (
@@ -578,8 +598,7 @@ _ERRORS = (
      "The switch has no room for one more telemetry connection. End another one, or allow more."),
     (r"[Uu]nsupported encoding|encoding.*not supported", "encoding",
      "The switch can't send the data in this encoding."),
-    (r"code = (InvalidArgument|NotFound|Unknown|OutOfRange)|unknown path|[Ii]nvalid path|"
-     r"path.*not (found|supported)", "no_such_data",
+    (NO_SUCH_DATA, "no_such_data",
      "The switch refused one of the paths: it doesn't have this data."),
     (r"code = Unavailable|EOF|connection reset|broken pipe|keepalive|transport is closing",
      "lost", "The connection to the switch was lost. netgen tries again every 10 seconds."),
@@ -685,6 +704,33 @@ def errors_of(output: str) -> Dict[str, List[str]]:
         if match:
             found.setdefault(match[1], []).append(match[2])
     return found
+
+
+def refused(kinds: Iterable[str], paths: Iterable[Sequence[str]]) -> List[str]:
+    """Which of the kinds the switch has no path for. `paths`: those that it
+    accepted in the test; none of them: there was no test."""
+    accepted = {path for _what, path in paths or ()}
+    return [kind for kind in kinds if accepted and not any(
+        path in accepted for what, path in PATHS[kind]
+        # Pause frames are with the ports, and say nothing about the queues.
+        if what != "port" or kind != "queues")]
+
+
+def lost_text(who: str, missing: Iterable[str], paths: Iterable[Sequence[str]]) -> str:
+    """Why these kinds don't come: the switch has no such data, or it has
+    nothing to say. `who`: "The switch" or "It"."""
+    missing = list(missing)
+    no = refused(missing, paths)
+    silent = [k for k in missing if k not in no and k != "sessions"]
+    parts = []
+    if no:
+        parts.append(f"{who} doesn't have: {'; '.join(KIND_NAMES[k] for k in no)}.")
+    if silent:
+        parts.append(f"{'It' if parts else who} sends nothing of: "
+                     f"{'; '.join(KIND_NAMES[k] for k in silent)}.")
+    if "sessions" in missing and "sessions" not in no:
+        parts.append(f"{'It' if parts else who} reports no BGP, OSPF or IS-IS neighbour.")
+    return " ".join(parts)
 
 
 def kinds_in(names: Iterable[str]) -> List[str]:

@@ -263,6 +263,142 @@ def test_remove_asks_first(tab, servers, monkeypatch):
     assert [p for _s, p, _b in servers.sent("DELETE")] == ["/api/telemetry/switches/s11"]
 
 
+def kept(servers):
+    """The server that remembers what was found"""
+    def put(body):
+        status = servers.answers[A, "", "/api/telemetry/status"].data
+        now = {k: dict(v) for k, v in status["found"].items()}
+        for one in body["found"]:
+            now.setdefault(one["key"], {}).update({k: v for k, v in one.items() if k != "key"})
+        now = {k: {a: b for a, b in v.items() if b} for k, v in now.items()}
+        status["found"] = {k: v for k, v in now.items() if v}
+        return tc.Answer({"found": status["found"]}, "", 200)
+    servers.set(A, "/api/telemetry/found", method="PUT")
+    servers.answers[A, "PUT", "/api/telemetry/found"] = put
+
+
+def done(tab):
+    until(lambda: not tab._busy and not tab._asking and not tab._again)
+
+
+def test_the_table_can_be_emptied_and_filled_again(tab, servers, monkeypatch):
+    """Everything selected, Remove: what was found too, and the telemetry server."""
+    collector_is(tab, servers, "ready", found={})
+    kept(servers)
+    servers.set(A, "/api/telemetry/run", {"ok": True, "port": 9090})
+    status = servers.answers[A, "", "/api/telemetry/status"].data
+    for one in ("s11", "s13"):
+        servers.answers[A, "DELETE", f"/api/telemetry/switches/{one}"] = lambda _b, one=one: (
+            status.update(switches=[s for s in status["switches"] if s["id"] != one]),
+            tc.Answer({}, "", 200))[1]
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: asked.append(a[2]) or QMessageBox.Yes)
+    tab.table.selectAll()
+    assert tab.remove_button.isEnabled() and tab.remove_button.text() == "Remove"
+    tab.remove_button.click()
+    done(tab)
+    assert not texts(tab), "also not as found: the cable of switch-a is still there"
+    done(tab)
+    assert len(asked) == 1 and "Stop the telemetry server on TG 0 · tgen-a" in asked[0]
+    assert "Read switch-a, switch-c no longer?" in asked[0] and "stay on the server" in asked[0]
+    ways = [(p.rsplit("/", 1)[-1], b) for _s, m, p, b in servers.calls if m in ("POST", "PUT")]
+    assert ways[0] == ("run", {"do": "stop"}) and ways[1][0] == "found", "it stops before it is out"
+    assert "Show Removed" in tab.status.text() and "Show Removed" in tab._nothing()
+    assert tab.count.text() == "● no switch yet" and not tab.address.isVisible()
+    # And back. Nothing starts by that.
+    status["state"] = "stopped"
+    assert tab.removed_button.text() == "Show Removed (4)"
+    tab.removed_button.click()
+    said = texts(tab)
+    assert {v[0] for v in said.values()} == {"● Removed"} and len(said) == 4
+    choose(tab, "switch-d")
+    assert tab.remove_button.text() == "Bring Back" and not tab.add_button.isEnabled()
+    assert not tab.edit_button.isEnabled()
+    tab.table.selectAll()
+    assert not tab.start_button.isEnabled()
+    tab.remove_button.click()
+    until(lambda: not tab._removed)
+    done(tab)
+    assert len(asked) == 1 and not tab.removed_button.isVisible()
+    assert texts(tab)["switch-d"][0] == "○ Found" and texts(tab)["TG 0 · tgen-a"][0] == "● Stopped"
+    assert len(servers.sent("POST")) == 1
+
+
+def test_a_found_device_goes_without_a_question(tab, servers, monkeypatch):
+    collector_is(tab, servers, "ready", found={})
+    kept(servers)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: pytest.fail("nothing is lost by that"))
+    choose(tab, "switch-d")
+    tab.remove_button.click()
+    until(lambda: "switch-d" not in texts(tab))
+    done(tab)
+    assert servers.sent("PUT") == [(A, "/api/telemetry/found",
+                                    {"found": [{"key": "switch-d", "hidden": True}]})]
+    assert tab.count.text() == "● 1 of 2 receiving"
+
+
+def test_a_found_device_is_corrected(tab, servers, monkeypatch):
+    from widgets.telemetry_found_dialog import FoundDialog
+    collector_is(tab, servers, "ready", found={})
+    kept(servers)
+    opened = []
+
+    def fill(name, address):
+        def exec_(dialog):
+            opened.append(dialog)
+            dialog.name.setText(name)
+            dialog.address.setText(address)
+            return 1
+        monkeypatch.setattr(FoundDialog, "exec_", exec_)
+    fill("Leaf 4", "192.0.2.44")
+    choose(tab, "switch-d")
+    assert tab.edit_button.isEnabled()
+    tab.edit_button.click()
+    until(lambda: "Leaf 4" in texts(tab))
+    done(tab)
+    assert texts(tab)["Leaf 4"][:3] == ["○ Found", "Leaf 4", "192.0.2.44"]
+    (row,) = [r for r in tab._rows if r.name == "Leaf 4"]
+    assert (row.about["name"], row.about["address"]) == ("Leaf 4", "192.0.2.44"), "for Add Switch"
+    # Added with that name, it is not found once more.
+    status = servers.answers[A, "", "/api/telemetry/status"].data
+    status["switches"].append(switch("Leaf 4", 44, address="192.0.2.44"))
+    tab.refresh()
+    done(tab)
+    assert not [r for r in tab._rows if r.kind == "found"]
+    status["switches"].pop()
+    tab.refresh()
+    done(tab)
+    # Back to what was found: the server has nothing to remember.
+    fill("switch-d", "")
+    monkeypatch.setattr(FoundDialog, "exec_", lambda dialog: (dialog.back.click(), 1)[1])
+    choose(tab, "Leaf 4")
+    tab.edit_button.click()
+    until(lambda: "switch-d" in texts(tab))
+    done(tab)
+    assert status["found"] == {}
+
+
+def test_the_window_for_a_found_device(window):
+    from PyQt5.QtWidgets import QDialogButtonBox
+    from widgets.telemetry_found_dialog import FoundDialog
+    made = FoundDialog(window, {"name": "sw", "address": "192.0.2.1", "as_found": {
+        "name": "sw", "address": "192.0.2.1"}}, "TG 0, ens5")
+    save = made.buttons.button(QDialogButtonBox.Save)
+    assert save.isEnabled() and not made.back.isEnabled()
+    assert made.changes() == {"name": "", "address": ""}, "nothing to remember"
+    made.address.setText("192.0.2.1 x")
+    assert not save.isEnabled()
+    made.address.setText(" 192.0.2.7 ")
+    assert save.isEnabled() and made.back.isEnabled()
+    assert made.changes() == {"name": "", "address": "192.0.2.7"}
+
+
+def test_an_older_server_can_not_remember_it(tab):
+    choose(tab, "switch-d")
+    assert not tab.remove_button.isEnabled() and not tab.edit_button.isEnabled()
+    assert "too old" in tab.remove_button.toolTip()
+
+
 def test_another_netgen_server_is_read_without_a_window(tab, monkeypatch):
     read = []
     monkeypatch.setattr(tc, "read_servers", lambda *a: read.append(a) or "")
@@ -355,7 +491,7 @@ def test_add_asks_the_switch_before_it_saves(window, servers):
 
 
 def test_several_switches_need_the_login_only_once(tab, monkeypatch):
-    rows = [SimpleNamespace(kind="found", started=False, about={"name": n, "address": ip, "port": 32767})
+    rows = [SimpleNamespace(kind="found", started=False, hidden=False, about={"name": n, "address": ip, "port": 32767})
             for n, ip in (("sw-1", "198.51.100.21"), ("sw-2", "198.51.100.22"),
                           ("sw-3", "198.51.100.23"))]
     monkeypatch.setattr(tab, "chosen", lambda *_kinds: rows)
@@ -790,26 +926,85 @@ def test_a_telemetry_server_without_telemetry_here(tab, servers, monkeypatch, pr
 
 # ----------------------------------------------------- values, clients, the menu
 
-def test_the_values_with_a_filter(window, servers):
+VALUES = {"values": [
+    {"name": f"switch_port_{name}", "labels": {"port": port}, "value": value, "rate": rate}
+    for port, some in {
+        "e10": [("up", 1, None), ("speed_bits_per_second", 4e11, None), ("in_packets_total", 5000, 1e6),
+                ("in_bytes_total", 2e13, 5e9), ("out_discards_total", 7, 0), ("in_errors_total", 2, 0)],
+        "e9": [("up", 1, None), ("out_packets_total", 9, 0), ("out_discards_total", 1200, 300.0)],
+        "e11": [("up", 0, None)], "lo0": [("up", 1, None)]}.items()
+    for name, value, rate in some] + [
+    {"name": "switch_neighbor_info", "value": 1, "rate": None, "labels": {
+        "port": "e10", "neighbor": "tgen-a.lab.example", "neighbor_port_name": "ens5"}},
+    {"name": "switch_session_up", "labels": {"protocol": "BGP", "neighbor": "10.0.0.2"}, "value": 1},
+    {"name": "switch_session_up", "labels": {"protocol": "BGP", "neighbor": "10.0.0.10"}, "value": 0}]}
+
+
+def lines(page):
+    """{first column: the others} of the lines that are shown"""
+    return {page.table.item(r, 0).text(): [page.table.item(r, c).text()
+                                           for c in range(1, page.table.columnCount())]
+            for r in range(page.table.rowCount()) if not page.table.isRowHidden(r)}
+
+
+def test_the_values_by_port_and_neighbour(window, servers):
+    servers.set(A, "/api/telemetry/switches/s11/values", VALUES)
+    made = ValuesWindow(window, A, "s11", "switch-a", "The switch doesn't have: Queues.")
+    made.show()
+    until(lambda: made._now)
+    assert "BGP is down to 10.0.0.10. Packets are dropped now at e9. 2 of 3 ports up" in made.summary.text()
+    assert "have: Queues" in made.summary.text()
+    # What is up, in the order of the ports, without those inside of the switch.
+    assert list(lines(made.ports)) == ["e9", "e10"]
+    assert lines(made.ports)["e10"] == [
+        "● Up", "400G", "tgen-a, ens5", "40 Gbit/s · 10 %", "—", "1 M", "—", "7", "2"]
+    assert lines(made.ports)["e9"][7] == "1,200  +300/s"
+    made.all_ports.setChecked(True)
+    assert list(lines(made.ports)) == ["e9", "e10", "e11", "lo0"]
+    made.all_ports.setChecked(False)
+    made.filter.setText("e11")
+    assert list(lines(made.ports)) == ["e11"], "one that is looked for is shown, down or not"
+    made.filter.clear()
+    assert [made.tabs.isTabVisible(n) for n in range(4)] == [True, True, False, True]
+    assert made.tabs.tabText(1) == "Neighbours (2)"
+    # The selected port keeps its details when new values come, also in another order.
+    made.ports.table.sortItems(8, Qt.DescendingOrder)
+    assert list(lines(made.ports)) == ["e9", "e10"], "the one with new drops comes first"
+    made.ports.table.selectRow(1)
+    assert made.ports.chosen() == "e10" and "20,000,000,000,000 (20 TB)" in made.details.text()
+    made._now = None
+    made.refresh()
+    until(lambda: made._now)
+    assert made.ports.chosen() == "e10" and "e10" in made.details.text()
+    servers.set(A, "/api/telemetry/switches/s11/values", None, "no answer", 0)
+    made.refresh()
+    until(lambda: "from before" in made.status.text())
+    assert list(lines(made.ports)) == ["e9", "e10"]
+
+
+def test_all_values_by_their_name_in_the_database(window, servers):
     servers.set(A, "/api/telemetry/switches/s11/values", {"values": [
         {"name": "switch_port_in_packets_total", "labels": {"port": "e1"}, "value": 5000, "rate": 10.0},
         {"name": "switch_queue_dropped_packets_total", "labels": {"port": "e2", "queue": "3"},
          "value": 0, "rate": 0}]})
     made = ValuesWindow(window, A, "s11", "switch-a")
     made.show()
-    until(lambda: made._rows)
-
-    def seen():
-        return [made.table.item(r, 1).text() for r in range(made.table.rowCount())
-                if not made.table.isRowHidden(r)]
-    assert len(seen()) == 2
+    until(lambda: made._now)
+    page = made.everything
+    assert len(lines(page)) == 2 and lines(made.queues) == {"e2": ["3", "—", "—", "0", "—", "—"]}
     made.filter.setText("queue 3")
-    assert len(seen()) == 1 and "e2" in seen()[0]
+    assert list(lines(page)) == ["Queue dropped packets"]
+    made.filter.clear()
     made.not_zero.setChecked(True)
-    assert not seen()
-    servers.set(A, "/api/telemetry/switches/s11/values", None, "no answer", 0)
-    made.refresh()
-    until(lambda: "from before" in made.status.text())
+    assert list(lines(page)) == ["Port in, packets"]
+
+
+def test_no_values_at_all(window, servers):
+    servers.set(A, "/api/telemetry/switches/s11/values", None, "the switch is not in the list", 404)
+    made = ValuesWindow(window, A, "s11", "switch-a")
+    made.show()
+    until(lambda: made.status.text())
+    assert made.status.text() == "The switch is not in the list." and not made._timer.signalsBlocked()
 
 
 def test_the_dashboard_file_has_no_login(window, tmp_path, monkeypatch):

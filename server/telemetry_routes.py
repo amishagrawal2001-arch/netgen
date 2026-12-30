@@ -211,6 +211,17 @@ def values(switch_id):
     return jsonify(telemetry.values(switch_id))
 
 
+@telemetry_bp.route("/api/telemetry/found", methods=["PUT"])
+@require_role("operator")
+def found():
+    """Devices that netgen found by itself: taken out of the list, or corrected"""
+    _installed()
+    given = _body().get("found")
+    if not isinstance(given, list) or not all(isinstance(one, dict) for one in given):
+        raise Wrong("The request has no list of devices.")
+    return jsonify({"found": telemetry.set_found(given)})
+
+
 # ─── other netgen servers ────────────────────────────────────────────────────
 
 @telemetry_bp.route("/api/telemetry/metrics_token", methods=["GET"])

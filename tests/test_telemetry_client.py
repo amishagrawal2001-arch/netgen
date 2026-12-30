@@ -168,6 +168,25 @@ def test_reading_another_server(monkeypatch):
     assert tc.read_servers(A, [B]) == "tgen-b runs an older netgen without telemetry."
 
 
+def test_the_data_of_a_switch_is_what_comes():
+    one = switch("switch-a", 11, data=["ports", "drops", "queues", "sessions"])
+    assert tc.data_text(one) == "Ports, drops, queues, BGP, OSPF, IS-IS"
+    assert tc.data_text({**one, "comes": ["ports", "drops", "sessions"], "protocols": ["BGP"]}) == \
+        "Ports, drops, BGP"
+    assert tc.data_text({**one, "comes": [], "protocols": []}) == tc.data_text(one), "not known yet"
+
+
+@pytest.mark.parametrize("value, text", [
+    (None, "—"), (0, "0"), (0.4, "0"), (131, "131 bit/s"), (999.6, "1 kbit/s"), (12345, "12.3 kbit/s"),
+    (3.982e11, "398 Gbit/s"), (9.996e10, "100 Gbit/s"), (1e12, "1 Tbit/s"), (2.5e15, "2.5 Pbit/s")])
+def test_three_digits_are_enough(value, text):
+    assert tc.scaled(value, "bit/s") == text
+
+
+def test_an_overview_of_nothing():
+    assert tc.overview({}) == tc.Overview([], [], [], "", "good")
+
+
 def test_values_in_words():
     said = {"values": [
         {"name": "switch_port_in_packets_total", "labels": {"port": "e1"}, "value": 1234567, "rate": 10.5},

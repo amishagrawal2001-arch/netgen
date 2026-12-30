@@ -34,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from utils import telemetry_forward as forward, telemetry_gnmi as gnmi
 from utils.telemetry_gnmi import Wrong
@@ -190,7 +190,7 @@ def settings() -> Dict[str, Any]:
             found = {}
     return {"port": PORT, "inner_port": INNER_PORT, "password": "", "hash": "",
             "keep_days": KEEP_DAYS, "keep_gb": KEEP_GB, "switches": [], "servers": [],
-            "destinations": [], "stopped": True, **found}
+            "destinations": [], "found": {}, "stopped": True, **found}
 
 
 def _save(new: Dict[str, Any]) -> None:
@@ -430,6 +430,7 @@ def prepare(netgen_port: int = 0) -> None:
             new["hash"] = _hash(new["password"])
         if netgen_port:
             new["netgen_port"] = netgen_port
+        _show_own_row(new)
         _take_ports(new)
         _save(new)
         write_all(reload=False)
@@ -475,6 +476,7 @@ def start(wait: float = 60.0) -> None:
         new = settings()
         if new["stopped"]:
             new["stopped"] = False
+            _show_own_row(new)
             _take_ports(new)        # another program can have one of them by now
             _save(new)
         write_all(reload=False)
@@ -651,12 +653,11 @@ def _with_test(switch: Dict[str, Any], before: Dict[str, Any]) -> Dict[str, Any]
     """The switch with what its test found: the paths that it has."""
     found = _TESTED.get(_fingerprint(switch))
     if found is None and before.get("fingerprint") == _fingerprint(switch):
-        found = {k: before.get(k) for k in ("paths", "encoding", "hostname", "missing")}
+        found = {k: before.get(k) for k in ("paths", "encoding", "hostname")}
     found = found or {}
     return {**switch, "fingerprint": _fingerprint(switch),
             "paths": found.get("paths") or [], "encoding": found.get("encoding") or "proto",
-            "hostname": found.get("hostname") or before.get("hostname") or "",
-            "missing": found.get("missing") or []}
+            "hostname": found.get("hostname") or before.get("hostname") or ""}
 
 
 def save_switch(given: Dict[str, Any], switch_id: str = "") -> Dict[str, Any]:
@@ -698,8 +699,9 @@ def shown(switch: Dict[str, Any]) -> Dict[str, Any]:
         "has_password": bool(switch.get("password"))}
 
 
-def _telegraf_try(conf: str, seconds: int) -> str:
-    """What Telegraf prints when it runs with these settings for a moment."""
+def _telegraf_try(conf: str, seconds: int, until: str = "") -> str:
+    """What Telegraf prints when it runs with these settings for a moment.
+    `until`: it ends with a line that has this pattern."""
     folder = _path(SETTINGS)
     fd, path = tempfile.mkstemp(dir=folder, prefix=".try-", suffix=".conf")
     try:
@@ -712,16 +714,26 @@ def _telegraf_try(conf: str, seconds: int) -> str:
             import pwd
             as_user = {"user": pwd.getpwnam(USER).pw_uid, "group": grp.getgrnam(USER).gr_gid,
                        "extra_groups": []}
-        done = subprocess.run(
+        run = subprocess.Popen(
             [_path(PROGRAMS, "bin", "telegraf"), "--config", path, "--test",
              "--test-wait", str(seconds)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-            timeout=seconds + 20, stdin=subprocess.DEVNULL, cwd="/",
+            stdin=subprocess.DEVNULL, cwd="/",
             env={"PATH": "/usr/bin:/bin", "HOME": "/", "GOMAXPROCS": "4"}, **as_user)
-        return done.stdout
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout or b""
-        return out.decode("utf-8", "replace") if isinstance(out, bytes) else out
+        too_long = threading.Timer(seconds + 20, run.kill)
+        too_long.start()
+        out = []
+        try:
+            for line in run.stdout:
+                out.append(line)
+                if until and re.search(until, line):
+                    break
+        finally:
+            too_long.cancel()
+            run.kill()
+            run.stdout.close()
+            run.wait()
+        return "".join(out)
     finally:
         with contextlib.suppress(OSError):
             os.unlink(path)
@@ -747,24 +759,32 @@ def test_switch(given: Dict[str, Any], switch_id: str = "") -> Dict[str, Any]:
 
 
 def _test_reached(switch: Dict[str, Any]) -> Dict[str, Any]:
-    def ask(paths, seconds=8):
+    def ask(paths, seconds=8, until=""):
         out = _telegraf_try(_TEST_AGENT + gnmi.input_for(switch, paths, every=2)
-                            + gnmi.normalizer(), seconds)
+                            + gnmi.normalizer(), seconds, until)
         said = [e for errors in gnmi.errors_of(out).values() for e in errors]
         return gnmi.values_of(out), \
             gnmi.explain(said[-1], switch["address"], switch["port"]) if said else None
 
     paths = gnmi.paths_for(switch["data"], switch["own_paths"])
-    values, trouble = ask(paths)
+    values, trouble = ask(paths, until=f" E! .*({gnmi.NO_SUCH_DATA})")
     if trouble and trouble["code"] == "encoding":
         switch["encoding"] = "json_ietf"
         values, trouble = ask(paths)
+    by_themselves = []
     if trouble and trouble["code"] in ("no_such_data", "other", "lost") and not values:
         # One path that a switch does not have can end the whole request.
-        paths = _paths_that_work(switch, paths)
+        paths, by_themselves = _paths_that_work(switch, paths)
         values, trouble = ask(paths) if paths else (values, trouble)
     if not values:
         return {"ok": False, **(trouble or gnmi.explain(""))}
+    # Asked for everything at once, a switch can take longer than this test for
+    # some of it: what came when it was asked for less counts too.
+    values = values + by_themselves
+    late = [k for k in switch["data"] if k not in gnmi.kinds_in(v[0] for v in values)]
+    late = [p for p in gnmi.paths_for(late) if p in paths and p[0] != "port"]
+    if late and not by_themselves:
+        values = values + ask(late)[0]
     names = {name for name, _labels, _value in values}
     have = [k for k in gnmi.kinds_in(names) if k in switch["data"]]
     missing = [k for k in switch["data"] if k not in have]
@@ -787,10 +807,10 @@ def _test_reached(switch: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _paths_that_work(switch: Dict[str, Any], paths: List[Tuple[str, str]]
-                     ) -> List[Tuple[str, str]]:
-    """Each path on a connection of its own, three at a time: a switch allows
-    only a few."""
-    good = []
+                     ) -> Tuple[List[Tuple[str, str]], List[tuple]]:
+    """(the paths that the switch accepts, the values that came). Each path on
+    a connection of its own, three at a time: a switch allows only a few."""
+    good, values = [], []
     for at in range(0, len(paths), 3):
         some = paths[at:at + 3]
         out = _telegraf_try(_TEST_AGENT + "".join(
@@ -798,22 +818,21 @@ def _paths_that_work(switch: Dict[str, Any], paths: List[Tuple[str, str]]
             for n, path in enumerate(some)) + gnmi.normalizer(), 4)
         refused = gnmi.errors_of(out)
         good += [path for n, path in enumerate(some) if f"p{n}" not in refused]
-    return good
-
-
-def _names(kinds: List[str]) -> str:
-    return "; ".join(gnmi.KIND_NAMES[k] for k in kinds)
+        values += gnmi.values_of(out)
+    return good, values
 
 
 def _test_text(found: Dict[str, Any]) -> str:
-    lost = _names(found["missing"])
-    if found["own_missing"]:
-        lost = "; ".join(filter(None, [lost, "your own path"]))
     if not found["ok"]:
+        lost = [gnmi.KIND_NAMES[k] for k in found["missing"]] + \
+            ["your own path"] * found["own_missing"]
         return ("The switch accepts the login, but it sends nothing of what you chose: "
-                f"{lost}.")
+                f"{'; '.join(lost)}.")
+    lost = " ".join(filter(None, [
+        gnmi.lost_text("It", found["missing"], found["paths"]),
+        "Nothing comes for your own path." if found["own_missing"] else ""]))
     if lost:
-        return f"The switch answers. It doesn't have: {lost}."
+        return f"The switch answers. {lost}"
     count = len(found["have"])
     return ("The switch answers and has the data." if count < 2 else
             f"The switch answers and has all {count}.")
@@ -854,7 +873,8 @@ _LABELS = {
 
 
 def _state_of(switch: Dict[str, Any], seen: Optional[float], errors: Dict[str, List[str]],
-              running: Optional[float], why_not: str) -> Dict[str, Any]:
+              running: Optional[float], why_not: str, has: Iterable[Dict[str, str]]
+              ) -> Dict[str, Any]:
     """{"state", "label", "text", "ago"} of a switch. `running`: for how many
     seconds the collector has run with these settings."""
     ago = None if seen is None else max(0.0, time.time() - seen)
@@ -864,9 +884,14 @@ def _state_of(switch: Dict[str, Any], seen: Optional[float], errors: Dict[str, L
     elif running is None:
         found.update(state="waiting", text=why_not or "The collector does not run.")
     elif ago is not None and ago <= max(3 * switch["every"], 15) + SCRAPE:
-        lost = _names(switch.get("missing") or [])
-        found.update(state="receiving",
-                     text=f"The switch doesn't have: {lost}." if lost else "")
+        comes = gnmi.kinds_in(labels.get("__name__", "") for labels in has)
+        lost = [k for k in switch["data"] if k not in comes]
+        if running < 3 * switch["every"] + 20:      # the rest can still come
+            lost = gnmi.refused(lost, switch.get("paths") or ())
+        found.update(state="receiving", missing=lost, comes=comes,
+                     protocols=sorted({labels["protocol"] for labels in has
+                                       if labels.get("protocol")}),
+                     text=gnmi.lost_text("The switch", lost, switch.get("paths") or ()))
     else:
         trouble = _reach_now_and_then(switch["address"], switch["port"])
         if trouble is None and errors.get(switch["id"]):
@@ -906,12 +931,15 @@ def status() -> Dict[str, Any]:
                 problems.append(f"{name} does not run" + (f": {why}" if why else "."))
     seen: Dict[str, float] = {}
     up: Dict[str, float] = {}
+    has: Dict[str, List[Dict[str, str]]] = {}
     if not now["stopped"] and units[DATABASE]["running"]:
         try:
             seen = {labels.get("switch", ""): value for labels, value in
                     query("switch_seen_time_seconds")}
             up = {labels.get("instance", ""): value for labels, value in
                   query('up{job=~"netgen.*"}')}
+            for labels, _count in query(gnmi.ARRIVES):
+                has.setdefault(labels.get("switch", ""), []).append(labels)
             answers = True
         except NotThere as exc:
             if (units[DATABASE]["since"] or 0) > 30:
@@ -931,7 +959,8 @@ def status() -> Dict[str, Any]:
     # Side by side: one that does not answer takes two or three seconds.
     with ThreadPoolExecutor(16) as several:
         switches = list(several.map(lambda s: {**shown(s), **_state_of(
-            s, seen.get(s["name"]), errors, began if answers else None, why_not)},
+            s, seen.get(s["name"]), errors, began if answers else None, why_not,
+            has.get(s["name"]) or ())},
             now["switches"]))
         destinations = list(several.map(_destination_state(
             units[DATABASE]["since"] if answers else None, why_not), now["destinations"]))
@@ -965,7 +994,48 @@ def status() -> Dict[str, Any]:
         "keep_gb": now["keep_gb"], "limited_to": size if less else None,
         "stored": stored(), "free": free, "oldest": _oldest() if answers else None,
         "switches": switches, "receiving": receiving, "servers": servers,
-        "destinations": destinations, "now": time.time()}
+        "destinations": destinations, "found": now["found"], "now": time.time()}
+
+
+# ─── what netgen found by itself ─────────────────────────────────────────────
+
+OWN_ROW = "collector"
+
+
+def set_found(given: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """What the user did with devices that LLDP finds again and again: {"key",
+    "hidden"} takes one out of the list, {"key", "name", "address"} corrects
+    what LLDP says of it, both empty takes that back. The key of the telemetry
+    server itself is OWN_ROW. Only the list is meant: nothing changes there."""
+    with _LOCK:
+        new = settings()
+        found = {k: dict(v) for k, v in new["found"].items()}
+        for one in given:
+            key = gnmi._text(one.get("key"), "The key", 300).strip().lower()
+            if not key:
+                raise Wrong("The request does not say which device is meant.")
+            now = found.setdefault(key, {})
+            if "hidden" in one:
+                if key == OWN_ROW and one["hidden"] and not new["stopped"]:
+                    raise Wrong("Stop the telemetry server first.")
+                now["hidden"] = bool(one["hidden"])
+            if "name" in one or "address" in one:
+                now["name"] = gnmi._text(one.get("name"), "The name", 64).strip()
+                now["address"] = gnmi.checked_address(one["address"]) if one.get("address") else ""
+            found[key] = {k: v for k, v in now.items() if v}
+        found = {k: v for k, v in found.items() if v}
+        if len(found) > 1000:
+            raise Wrong("There are too many changes to the devices that were found.")
+        new["found"] = found
+        _save(new)
+    return found
+
+
+def _show_own_row(new: Dict[str, Any]) -> None:
+    """The telemetry server is in the list again when it is started or
+    installed: it never runs unseen."""
+    if new["found"].get(OWN_ROW):
+        new["found"] = {k: v for k, v in new["found"].items() if k != OWN_ROW}
 
 
 def _beside() -> Dict[str, List[Dict[str, Any]]]:

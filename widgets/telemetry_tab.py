@@ -55,6 +55,10 @@ def button(name: str, what, tip: str = "", look: str = NEUTRAL) -> QPushButton:
     return made
 
 
+def _some(names: List[str]) -> str:
+    return ", ".join(names) if len(names) < 4 else f"{len(names)} rows"
+
+
 class TelemetryTab(QWidget):
     POLL_MS = 3000
     EVERYTHING = 30     # seconds: how often all servers are asked, not only the collector
@@ -73,6 +77,8 @@ class TelemetryTab(QWidget):
         self._chosen_collector = ""
         self._install_next = False
         self._choose_next: List[str] = []       # rows to select when they come
+        self._removed: List[tc.Row] = []        # what the user took out of the list
+        self._own: Optional[tc.Row] = None      # the telemetry server, also when it is out of the list
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(2, 2, 2, 2)
@@ -87,12 +93,12 @@ class TelemetryTab(QWidget):
         self.install_button = button(
             "Install Telemetry…", self.install, "Telegraf and Prometheus on one of your netgen "
             "servers, for all of them.", GREEN)
-        self.edit_button = button("Edit…", self.edit, "Address, login and data.")
+        self.edit_button = button("Edit…", self.edit, "Address, login and data. Of a device that "
+                                  "was found: its name and address.")
         self.start_button = button("Start", self.start, "What is added runs only after this.")
         self.stop_button = button("Stop", self.stop, "It stays in the list, with what is stored "
                                   "of it. Stop the telemetry server, and all of it stops.")
-        self.remove_button = button("Remove", self.remove, "It is not read any more, or gets "
-                                    "nothing more. What is stored stays until it is too old.")
+        self.remove_button = button("Remove", self.remove_or_bring_back)
         self.values_button = button("Values…", self.show_values,
                                     "Everything that this switch sent last.")
         self.report_button = button("Test Report…", self.show_report, "Where the packets of a "
@@ -139,7 +145,15 @@ class TelemetryTab(QWidget):
         self.why.setWordWrap(True)
         self.why.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.why.setContentsMargins(8, 6, 8, 6)
-        outer.addWidget(self.why)
+        self.removed_button = button("", self._toggle_removed, "What was taken out of the list. "
+                                     "There it can be brought back.")
+        self.removed_button.setCheckable(True)
+        below = QHBoxLayout()
+        below.setContentsMargins(0, 3, 6, 3)
+        below.addWidget(self.why, 1)
+        below.addStretch(0)
+        below.addWidget(self.removed_button)
+        outer.addLayout(below)
         outer.addWidget(self._query_box())
 
         self._timer = QTimer(self)
@@ -292,6 +306,9 @@ class TelemetryTab(QWidget):
             return "No server is online."
         if not looks:
             return "Asking the servers…"
+        if self._removed:
+            return ("Everything is taken out of the list. Press Show Removed to bring something "
+                    "back, or Add Switch… to add one.")
         if any(look["status"] for look in looks.values()):
             return NOT_INSTALLED
         older = [names[s] for s, look in looks.items() if look["older"]]
@@ -321,17 +338,27 @@ class TelemetryTab(QWidget):
         rows = tc.rows_of(collector, looks, self.names())
         if not have:        # nobody can read them yet
             rows = [r._replace(data="A switch beside your servers") for r in rows if r.kind == "found"]
-        self._show_rows(rows)
+        self._removed = [r for r in rows if r.hidden]
+        self._own = next((r for r in rows if r.kind == "collector"), None)
+        self.removed_button.setVisible(bool(self._removed))
+        self.removed_button.setText("Hide Removed" if self.removed_button.isChecked() else
+                                    f"Show Removed ({len(self._removed)})")
+        if not self.removed_button.isChecked():
+            rows = [r for r in rows if not r.hidden]
+        self._show_rows([r._replace(label="Removed", data="Telemetry server. Select it and press "
+                                    "Bring Back.", text="") if r.hidden and r is self._own else r
+                         for r in rows])
         self._empty.set_message(self._nothing())
         self._show_count(rows, looks.get(collector))
         self._show_why()
         status = (looks.get(collector) or {}).get("status") or {}
         self.query_box.setVisible(bool(can))
+        to_query = self._own is not None and not self._own.hidden
         self.query_title.setText(
-            "<b>Your own telemetry server</b>" if not collector else "<b>Query this server</b>"
+            "<b>Your own telemetry server</b>" if not to_query else "<b>Query this server</b>"
             + (" (stopped)" if self.stopped() else ""))
         for one in (self.address, self.copy_button, self.login_button, self.connect_button):
-            one.setVisible(bool(collector))
+            one.setVisible(to_query)
         if collector:
             self.address.setText(tc.query_address(collector, status))
         self._show_login()
@@ -427,14 +454,26 @@ class TelemetryTab(QWidget):
         switches = [r for r in mine if r.kind == "switch"]
         free = not self._busy
         found = self.chosen("found", "found_server")
+        gone = [r for r in self.chosen("found", "found_server", "collector") if r.hidden]
+        listed = [r for r in found + self.chosen("collector") if not r.hidden]
+        keeps = self._keeps()
         self.add_button.setText("Add" if found and all(r.kind == "found_server" for r in found)
                                 else "Add Switch…")
-        self.add_button.setEnabled(free)
+        self.add_button.setEnabled(free and not (found and all(r.hidden for r in found)))
         self.server_button.setEnabled(free)
-        self.edit_button.setEnabled(free and len(mine) == 1 and len(runs) == 1)
-        self.start_button.setEnabled(free and any(self._can_start(r) for r in runs))
+        self.edit_button.setEnabled(free and len(self.chosen_keys()) == 1 and (
+            len(mine) == 1 or keeps and any(r.kind == "found" for r in listed)))
+        self.start_button.setEnabled(free and any(self._can_start(r) and not r.hidden for r in runs))
         self.stop_button.setEnabled(free and any(r.started for r in runs))
-        self.remove_button.setEnabled(free and bool(mine + servers))
+        back = bool(gone) and not mine + servers + listed
+        self.remove_button.setText("Bring Back" if back else "Remove")
+        self.remove_button.setEnabled(free and bool(mine + servers or keeps and listed + gone))
+        self.remove_button.setToolTip(
+            "It is in the list again." if back else
+            "This netgen server is too old to remember it. Upgrade it: Install → Install / "
+            "Upgrade Server…" if listed and not keeps else
+            "Out of the list. What was added is not read any more, or gets nothing more. What is "
+            "stored stays until it is too old.")
         self.values_button.setEnabled(len(switches) == 1 and len(mine) == 1)
         self._show_why()
 
@@ -443,9 +482,18 @@ class TelemetryTab(QWidget):
         """A telemetry server that broke down can be started again."""
         return not row.started or row.kind == "collector" and row.level == "bad"
 
+    def _keeps(self) -> bool:
+        """The server can remember what was taken out of the list or corrected."""
+        look = self.looks().get(self.collector()) or {}
+        return "found" in (look.get("status") or {})
+
+    def _toggle_removed(self) -> None:
+        self._show()
+
     def _double_click(self, _item) -> None:
         if self.chosen("found", "found_server"):
-            self.add()
+            if self.add_button.isEnabled():
+                self.add()
         elif self.chosen("switch", "destination"):
             self.edit()
 
@@ -504,7 +552,7 @@ class TelemetryTab(QWidget):
         if not collector:
             self.install()
             return
-        found = self.chosen("found", "found_server")
+        found = [r for r in self.chosen("found", "found_server") if not r.hidden]
         servers = [r.about["server"] for r in found if r.kind == "found_server"]
         switches = [r for r in found if r.kind == "found"]
         if servers:
@@ -573,7 +621,28 @@ class TelemetryTab(QWidget):
             self._connect_directly()
         box.deleteLater()
 
+    def _edit_found(self, row: tc.Row) -> None:
+        from widgets.telemetry_found_dialog import FoundDialog
+        window = FoundDialog(self.main_window, row.about, row.beside)
+        if window.exec_():
+            changes = window.changes()
+            self._keep([{"key": row.about["key"], **changes}],
+                       f"{changes['name'] or row.about['as_found']['name']} is saved.")
+        window.deleteLater()
+
+    def _keep(self, found: List[Dict[str, Any]], done: str) -> None:
+        collector = self.collector()
+
+        def work():
+            why = tc.ask(collector, "/api/telemetry/found", {"found": found}, "PUT").error
+            return tc.sentence(why) if why else ""
+        self._do(work, done)
+
     def edit(self) -> None:
+        found = self.chosen("found")
+        if len(found) == 1 and len(self.chosen_keys()) == 1:
+            self._edit_found(found[0])
+            return
         chosen = self.chosen("switch", "destination")
         if len(chosen) == 1:
             one = chosen[0]
@@ -586,8 +655,8 @@ class TelemetryTab(QWidget):
                 "/api/telemetry/destinations/") + str(row.about["id"])
 
     def start(self) -> None:
-        rows = [r for r in self.chosen(*RUNS) if self._can_start(r)]
-        own = next((r for r in self._rows if r.kind == "collector"), None)
+        rows = [r for r in self.chosen(*RUNS) if self._can_start(r) and not r.hidden]
+        own = self._own
         if rows and own is not None and not own.started and own not in rows:
             box = QMessageBox(QMessageBox.Question, "Start",
                               f"The telemetry server on {own.name} is stopped.", parent=self)
@@ -633,14 +702,31 @@ class TelemetryTab(QWidget):
             self._say(f"{'Starts' if start else 'Stops'} {names}…")
             self._do(work, f"{names}: {'started' if start else 'stopped'}.", lambda: " ".join(moved))
 
+    def remove_or_bring_back(self) -> None:
+        chosen = [r for r in self._rows if r.key in self.chosen_keys()]
+        if chosen and all(r.hidden for r in chosen):
+            names = [r.name for r in chosen]
+            self._keep([{"key": r.about["key"], "hidden": False} for r in chosen],
+                       f"{_some(names)}: in the list again.")
+        else:
+            self.remove()
+
     def remove(self) -> None:
+        """What was added is deleted. What netgen finds by itself would come
+        again: the server remembers that it is not wanted."""
         collector = self.collector()
         switches, servers = self.chosen("switch"), self.chosen("server")
         gets = self.chosen("destination")
-        if not switches + servers + gets:
+        own = [r for r in self.chosen("collector") if not r.hidden and self._keeps()]
+        out = [r for r in self.chosen("found", "found_server") if not r.hidden and self._keeps()]
+        if not switches + servers + gets + own + out:
             return
-        names = ", ".join(r.name for r in switches + servers + gets)
+        names = _some([r.name for r in own + switches + servers + gets + out])
         asks = []
+        if own and own[0].started:
+            asks.append(f"Stop the telemetry server on {own[0].name}, and take it out of the list?"
+                        "\n\nNothing is read, stored or sent any more. The programs and what is "
+                        "stored stay on the server.")
         if switches + servers:
             asks.append(f"Read {', '.join(r.name for r in switches + servers)} no longer?\n\n"
                         "What is stored stays in the database until it is too old.")
@@ -649,25 +735,36 @@ class TelemetryTab(QWidget):
                         "What it has already stays there.")
         if [r for r in switches + gets if r.about.get("has_password") or r.about.get("has_secret")]:
             asks.append("The stored login is deleted from the netgen server.")
-        if QMessageBox.question(self, "Remove", "\n\n".join(asks),
-                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+        if asks and QMessageBox.question(
+                self, "Remove", "\n\n".join(asks),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
+        # An added one would be found again at once: its cable is still there.
+        hide = [{"key": key, "hidden": True} for key in dict.fromkeys(
+            [k for r in switches + servers if self._keeps() for k in r.about.get("keys") or ()]
+            + [r.about["key"] for r in out + own])]
 
         def work():
             for row in switches + gets:
                 said = tc.ask(collector, self._path_of(row), method="DELETE", seconds=30)
                 if said.error and said.code != 404:
                     return f"{row.name}: {tc.sentence(said.error)}"
-            return tc.read_servers(collector, (), [r.about["address"] for r in servers]) \
+            why = tc.read_servers(collector, (), [r.about["address"] for r in servers]) \
                 if servers else ""
-        self._do(work, f"{names}: removed.")
+            if own and own[0].started and not why:
+                why = tc.ask(collector, "/api/telemetry/run", {"do": "stop"}, seconds=180).error
+            if hide and not why:
+                why = tc.ask(collector, "/api/telemetry/found", {"found": hide}, "PUT").error
+            return tc.sentence(why) if why else ""
+        self._do(work, f"{names}: removed.",
+                 lambda: "Show Removed has what netgen found." if hide else "")
 
     def show_values(self) -> None:
         from widgets.telemetry_values_window import ValuesWindow
         chosen = self.chosen("switch")
         if len(chosen) == 1:
             ValuesWindow(self.main_window, self.collector(), chosen[0].about["id"],
-                         chosen[0].name).show()
+                         chosen[0].name, chosen[0].text).show()
 
     def show_report(self, stream: str = "") -> None:
         from widgets.telemetry_report_window import ReportWindow

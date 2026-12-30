@@ -33,6 +33,14 @@ def test_add_look_stop_and_remove(collector, client):  # noqa: F811
     assert gone.status_code == 404 and "not in the list any more" in gone.get_json()["error"]
 
 
+def test_a_device_that_was_found_is_taken_out_of_the_list(collector, client):  # noqa: F811
+    said = client.put("/api/telemetry/found", headers=PAGE,
+                      json={"found": [{"key": "mgmt-1", "hidden": True}]})
+    assert said.get_json() == {"found": {"mgmt-1": {"hidden": True}}}
+    assert client.get("/api/telemetry/status", headers=PAGE).get_json()["found"] == \
+        said.get_json()["found"]
+
+
 def test_the_password_is_not_in_the_list_of_changes(collector, client, monkeypatch):  # noqa: F811
     told = []
     import server.telemetry_routes as routes
@@ -73,6 +81,9 @@ def test_a_telemetry_server_elsewhere(collector, client, monkeypatch):  # noqa: 
     ("put", "/api/telemetry/switches/nope", {"started": True}, 404, "not in the list"),
     ("get", "/api/telemetry/switches/nope/values", None, 404, "not in the list"),
     ("post", "/api/telemetry/destinations", {"name": "x"}, 400, "address of the telemetry server"),
+    ("put", "/api/telemetry/found", {"found": "x"}, 400, "no list of devices"),
+    ("put", "/api/telemetry/found", {"found": [{"key": "collector", "hidden": True}]}, 400,
+     "Stop the telemetry server first"),
     ("post", "/api/telemetry/destinations/test", {"address": "ftp://x"}, 400, "not an address"),
     ("put", "/api/telemetry/destinations/nope", {}, 404, "This telemetry server is not in the list"),
     ("post", "/api/telemetry/report", {"streams": []}, 400, "names no stream"),
@@ -150,6 +161,7 @@ def test_the_token_for_metrics_opens_only_metrics(collector, locked):  # noqa: F
     ("post", "/api/telemetry/switches", "operator"),
     ("post", "/api/telemetry/switches/test", "operator"),
     ("post", "/api/telemetry/destinations", "operator"),
+    ("put", "/api/telemetry/found", "operator"),
     ("post", "/api/telemetry/destinations/test", "operator"),
     ("post", "/api/telemetry/login/new", "admin"),
     ("post", "/api/telemetry/run", "operator"),

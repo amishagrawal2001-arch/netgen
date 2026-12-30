@@ -111,7 +111,10 @@ def is_switch(neighbor: Dict[str, Any]) -> bool:
 
 
 def data_text(switch: Dict[str, Any]) -> str:
-    words = [SHORT.get(k, k) for k in switch.get("data") or ()]
+    """What it sends, once that is known; before, what it is asked for"""
+    comes = switch.get("comes")
+    words = [", ".join(switch.get("protocols") or [SHORT[k]]) if k == "sessions" and comes else
+             SHORT.get(k, k) for k in switch.get("data") or () if not comes or k in comes]
     own = len(switch.get("own_paths") or ())
     if own:
         words.append("own path" if own == 1 else f"{own} own paths")
@@ -158,6 +161,11 @@ class Row(NamedTuple):
     def started(self) -> bool:
         return bool(self.about.get("started"))
 
+    @property
+    def hidden(self) -> bool:
+        """The user took it out of the list. It is shown on request only."""
+        return bool(self.about.get("hidden"))
+
 
 def _level(state: str) -> str:
     return {"receiving": "good", "sending": "good", "off": "off", "waiting": "off",
@@ -177,8 +185,14 @@ def _beside_servers(looks, names) -> Dict[str, List[Tuple[str, str, Dict[str, An
     return found
 
 
-def _is_it(switch: Dict[str, Any], key: str, neighbor: Dict[str, Any]) -> bool:
-    """Whether this neighbour is the switch of the list"""
+def _is_it(switch: Dict[str, Any], key: str, neighbor: Dict[str, Any],
+           kept: Optional[Dict[str, Dict[str, Any]]] = None) -> bool:
+    """Whether this neighbour is the switch of the list. `kept`: it was added
+    as the user had corrected it."""
+    changed = (kept or {}).get(key) or {}
+    if changed.get("name") and _bare(changed["name"]) == _bare(switch.get("name")) \
+            or changed.get("address") and changed["address"] == switch.get("address"):
+        return True
     return key in {_bare(switch.get("name")), _bare(switch.get("hostname")),
                    _bare(switch.get("address"))} \
         or switch.get("address") in (neighbor.get("mgmt_ips") or [neighbor.get("address")])
@@ -190,21 +204,26 @@ def rows_of(collector: str, looks: Dict[str, Dict[str, Any]], names: Dict[str, s
     status = seen_there.get("status") or {}
     switches = status.get("switches") or []
     old = time.monotonic() - seen_there.get("at", time.monotonic())
+    kept = status.get("found") or {}
     beside = _beside_servers(looks, names)
     rows, used = [], set()
     if status.get("installed"):
         rows.append(_collector_row(collector, names, status))
     for switch in switches:
-        places = []
+        places, keys = [], set()
         for key, seen in beside.items():
-            if any(_is_it(switch, key, one) for _server, _port, one in seen):
+            if any(_is_it(switch, key, one, kept) for _server, _port, one in seen):
                 used.add(key)
+                keys.add(key)
                 places += [f"{server}, {port}" for server, port, _one in seen]
         if not places:      # it is behind other switches
             places = sorted({s["name"] for s in switches if s is not switch and any(
                 _is_it(switch, _bare(n.get("name")), n) for n in s.get("beside") or ())} | {
                 s["name"] for n in switch.get("beside") or () for s in switches
                 if s is not switch and _is_it(s, _bare(n.get("name")), n)})
+        # By these it would be found again when it is removed.
+        keys |= {key for s in switches for n in s.get("beside") or () if s is not switch
+                 for key in [_bare(n.get("name"))] if key and _is_it(switch, key, n, kept)}
         every = switch.get("every") or 0
         rows.append(Row(
             f"switch {switch['id']}", "switch", switch.get("label") or "",
@@ -212,16 +231,16 @@ def rows_of(collector: str, looks: Dict[str, Dict[str, Any]], names: Dict[str, s
             switch["address"],
             " · ".join(places), data_text(switch), f"{every} s" if every else "",
             _last(switch, old),
-            switch.get("text") or "", switch))
-    rows += _server_rows(collector, looks, names, status)
+            switch.get("text") or "", {**switch, "keys": sorted(keys)}))
+    rows += _server_rows(collector, looks, names, status, kept)
     rows += [Row(
         f"destination {one['id']}", "destination", one.get("label") or "",
         _level(one.get("state") or ""), one["name"], urlsplit(one["address"]).netloc, "",
         DESTINATION_DATA, "", _last(one, old),
         one.get("text") or "", one) for one in status.get("destinations") or ()]
     if seen_there.get("error"):     # all of this is from before
-        rows = [r if r.kind == "found_server" else r._replace(label="Not known", level="off", text="")
-                for r in rows]
+        rows = [r if r.kind == "found_server" or r.hidden else
+                r._replace(label="Not known", level="off", text="") for r in rows]
     own = {_bare(s["own_name"]) for s in looks.values() if s["own_name"]}
     own |= {_bare(host_of(s)) for s in looks}
     for key, seen in beside.items():
@@ -230,18 +249,18 @@ def rows_of(collector: str, looks: Dict[str, Dict[str, Any]], names: Dict[str, s
             continue
         used.add(key)
         address = next(iter(one.get("mgmt_ips") or ()), "")
-        rows.append(_found(one.get("sys_name") or address, address, one, " · ".join(
-            f"{server}, {port}" for server, port, _one in seen)))
+        rows.append(_found(key, one.get("sys_name") or address, address, one, " · ".join(
+            f"{server}, {port}" for server, port, _one in seen), kept))
     for switch in switches:     # what is behind them
         for one in switch.get("beside") or ():
             key = _bare(one.get("name"))
             if not key or key in used | own or not is_switch(one) \
-                    or any(_is_it(s, key, one) for s in switches):
+                    or any(_is_it(s, key, one, kept) for s in switches):
                 continue
             used.add(key)
             by = [s["name"] for s in switches
                   if any(_bare(n.get("name")) == key for n in s.get("beside") or ())]
-            rows.append(_found(one["name"], one.get("address") or "", one, " · ".join(by)))
+            rows.append(_found(key, one["name"], one.get("address") or "", one, " · ".join(by), kept))
     return rows
 
 
@@ -258,17 +277,30 @@ def _collector_row(server: str, names: Dict[str, str], status: Dict[str, Any]) -
                "No switch is started. Select those that you want and press Start."
                if status.get("switches") else
                "It has no switch to read yet. Press Add Switch… and give its address and login.",
-               {"started": state != "stopped"})
+               {"started": state != "stopped", "key": OWN_ROW,
+                "hidden": bool((status.get("found") or {}).get(OWN_ROW))})
 
 
-def _found(name: str, address: str, said: Dict[str, Any], beside: str) -> Row:
-    return Row(f"found {_bare(name) or address}", "found", "Found", "found", name, address, beside,
-               FOUND_TEXT, "", "", "", {
-                   "name": name, "address": address, "port": said.get("gnmi_port") or 0,
-                   "about": said.get("sys_descr") or said.get("about") or ""})
+OWN_ROW = "collector"       # the telemetry server among what was taken out of the list
 
 
-def _server_rows(collector, looks, names, status) -> List[Row]:
+def _found(key: str, name: str, address: str, said: Dict[str, Any], beside: str,
+           kept: Dict[str, Dict[str, Any]]) -> Row:
+    changed = kept.get(key) or {}
+    now = {"name": changed.get("name") or name, "address": changed.get("address") or address}
+    return _removed_or(Row(f"found {key}", "found", "Found", "found", now["name"], now["address"],
+                           beside, FOUND_TEXT, "", "", "", {
+        **now, "port": said.get("gnmi_port") or 0, "key": key,
+        "about": said.get("sys_descr") or said.get("about") or "",
+        "as_found": {"name": name, "address": address}, "hidden": bool(changed.get("hidden"))}))
+
+
+def _removed_or(row: Row) -> Row:
+    return row._replace(label="Removed", level="off",
+                        data="Not in the list. Select it and press Bring Back.") if row.hidden else row
+
+
+def _server_rows(collector, looks, names, status, kept) -> List[Row]:
     """The other netgen servers, whose numbers the collector can store too"""
     rows, read = [], {}
     for one in status.get("servers") or ():
@@ -282,9 +314,12 @@ def _server_rows(collector, looks, names, status) -> List[Row]:
         title = f"{names.get(server, server)} · {seen['own_name'] or host_of(server)}"
         about = {"server": server, "own_name": seen["own_name"], "address": (one or {}).get("address"),
                  "started": (one or {}).get("started")}
-        rows.append(_read(title, one, about) if one else Row(
+        key = f"netgen {_bare(seen['own_name']) or host_of(server)}"
+        about["keys"] = [key]
+        rows.append(_read(title, one, about) if one else _removed_or(Row(
             f"server {server}", "found_server", "Found", "found", title, host_of(server), "",
-            "A netgen server. Select it and press Add.", "", "", "", about))
+            "A netgen server. Select it and press Add.", "", "", "",
+            {**about, "key": key, "hidden": bool((kept.get(key) or {}).get("hidden"))})))
     rows += [_read(one["name"], one, {"server": "", "own_name": one["name"], "address": address,
                                       "started": one.get("started")})
              for address, one in rest.items()]
@@ -305,7 +340,7 @@ def _read(title, one, about) -> Row:
 
 def summary(rows: Iterable[Row]) -> Tuple[str, str]:
     """(text, "good", "bad" or "off") for the count above the table"""
-    rows = list(rows)
+    rows = [r for r in rows if not r.hidden]
     wanted = [r for r in rows if r.kind == "switch" and r.level != "off"]
     good = sum(r.level == "good" for r in wanted)
     more = sum(r.kind == "found" for r in rows)
@@ -389,6 +424,28 @@ _WORDS = {"in": "in,", "out": "out,", "pfc": "PFC", "ecn": "ECN", "cpu": "CPU", 
           "ifindex": "number of the port (ifIndex)"}
 
 
+def scaled(value: Optional[float], unit: str) -> str:
+    """"398 Gbit/s", "120 TB": three digits are enough to compare"""
+    if value is None:
+        return "—"
+    if abs(value) < 1:
+        return "0"
+    for prefix in ("", "k", "M", "G", "T"):
+        if abs(value) < 999.5:
+            break
+        value /= 1000
+    else:
+        prefix = "P"
+    digits = 0 if not prefix or abs(value) >= 99.95 else 1 if abs(value) >= 9.995 else 2
+    text = f"{value:.{digits}f}"
+    return f"{text.rstrip('0').rstrip('.') if digits else text} {prefix}{unit}".strip()
+
+
+def speed_text(bits: Optional[float]) -> str:
+    """400G"""
+    return scaled(bits, "").replace(" ", "") if bits else ""
+
+
 def value_name(name: str) -> str:
     """"Port in, packets" of switch_port_in_packets_total"""
     if name.startswith("switch_own_"):
@@ -408,6 +465,152 @@ def number_text(value: Any) -> str:
     return f"{value:.2f}".rstrip("0").rstrip(".")
 
 
+class PortLine(NamedTuple):
+    """A port of a switch: the counters of it that came. None: it sends none."""
+    port: str
+    up: Optional[bool]
+    speed: Optional[float]          # bit/s
+    beside: str
+    in_bits: Optional[float]        # a second, as in the next ones
+    out_bits: Optional[float]
+    in_packets: Optional[float]
+    out_packets: Optional[float]
+    drops: Optional[float]
+    more_drops: float               # a second, now
+    errors: Optional[float]
+    more_errors: float
+    totals: Dict[str, float]        # {"in_packets_total": …}
+
+    @property
+    def inside(self) -> bool:
+        """It is up and has nothing to tell: lo0, irb and others that are only
+        inside of the switch."""
+        return bool(self.up) and not self.totals and not self.beside
+
+    @property
+    def busy(self) -> bool:
+        return not self.inside and bool(self.up or any(self.totals.values()))
+
+
+class QueueLine(NamedTuple):
+    port: str
+    queue: str
+    out_bits: Optional[float]
+    out_packets: Optional[float]
+    drops: Optional[float]
+    more_drops: float
+    marked: Optional[float]         # with ECN
+    used: Optional[float]           # bytes that wait
+
+
+class NeighborLine(NamedTuple):
+    protocol: str
+    neighbor: str
+    up: bool
+
+
+class Overview(NamedTuple):
+    ports: List[PortLine]
+    queues: List[QueueLine]
+    neighbors: List[NeighborLine]
+    text: str
+    level: str                      # "good" or "bad"
+
+
+def natural(name: str) -> List[Any]:
+    """et-0/0/9 comes before et-0/0/10"""
+    return [(0, int(p), "") if p.isdigit() else (1, 0, p.lower())
+            for p in re.split(r"(\d+)", name) if p]
+
+
+def _sum(values: Iterable[Optional[float]]) -> Optional[float]:
+    have = [v for v in values if v is not None]
+    return sum(have) if have else None
+
+
+def overview(said: Dict[str, Any]) -> Overview:
+    """The values of a switch as somebody at a switch wants to see them"""
+    ports: Dict[str, Dict[str, Any]] = {}
+    queues: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    neighbors = []
+    for row in said.get("values") or ():
+        name, labels, value = row.get("name") or "", row.get("labels") or {}, row.get("value")
+        port = labels.get("port") or ""
+        if name == "switch_session_up":
+            neighbors.append(NeighborLine(labels.get("protocol") or "", labels.get("neighbor") or "",
+                                          bool(value)))
+        elif name == "switch_neighbor_info" and port:
+            who, there = labels.get("neighbor") or "", labels.get("neighbor_port_name") \
+                or labels.get("neighbor_port") or ""
+            who = who if re.fullmatch(r"[\d.]+|.*:.*", who) else who.split(".")[0]
+            ports.setdefault(port, {})["beside"] = ", ".join(filter(None, (who, there)))
+        elif name.startswith("switch_queue_") and port:
+            queues.setdefault((port, labels.get("queue") or ""), {})[name[13:]] = \
+                (value, row.get("rate"))
+        elif name.startswith("switch_port_") and port:
+            ports.setdefault(port, {})[name[12:]] = (value, row.get("rate"))
+
+    def of(values, key, rate=False):
+        found = values.get(key, (None, None))
+        return found[1] if rate else found[0]
+
+    def bits(values, key):
+        a_second = of(values, key, True)
+        return None if a_second is None else a_second * 8
+    lost_there: Dict[str, List[Tuple[Optional[float], Optional[float]]]] = {}
+    queue_lines = []
+    for (port, queue), has in queues.items():
+        lost_there.setdefault(port, []).append(has.get("dropped_packets_total", (None, None)))
+        queue_lines.append(QueueLine(
+            port, queue, bits(has, "out_bytes_total"), of(has, "out_packets_total", True),
+            of(has, "dropped_packets_total"), of(has, "dropped_packets_total", True) or 0,
+            of(has, "ecn_marked_packets_total"), of(has, "used_bytes")))
+    port_lines = []
+    for port, has in ports.items():
+        # The drops of the port have those of its queues in them.
+        drops = [has[k] for k in ("in_discards_total", "out_discards_total") if k in has] \
+            or lost_there.get(port, [])
+        errors = [has[k] for k in ("in_errors_total", "out_errors_total") if k in has]
+        port_lines.append(PortLine(
+            port, None if "up" not in has else bool(of(has, "up")), of(has, "speed_bits_per_second"),
+            has.get("beside", ""), bits(has, "in_bytes_total"), bits(has, "out_bytes_total"),
+            of(has, "in_packets_total", True), of(has, "out_packets_total", True),
+            _sum(v for v, _r in drops), _sum(r for _v, r in drops) or 0,
+            _sum(v for v, _r in errors), _sum(r for _v, r in errors) or 0,
+            {k: v[0] for k, v in has.items() if k.endswith("_total")}))
+    port_lines.sort(key=lambda p: natural(p.port))
+    queue_lines.sort(key=lambda q: (natural(q.port), natural(q.queue)))
+    neighbors.sort(key=lambda n: (n.up, n.protocol, natural(n.neighbor)))
+    return Overview(port_lines, queue_lines, neighbors, *_in_words(port_lines, neighbors))
+
+
+def _in_words(ports: List[PortLine], neighbors: List[NeighborLine]) -> Tuple[str, str]:
+    """What there is to know at once: (text, "good" or "bad")"""
+    known = [p for p in ports if p.up is not None and not p.inside]
+    parts, bad = [], []
+    if known:
+        up = sum(bool(p.up) for p in known)
+        parts.append(f"{up} of {len(known)} ports up")
+    for protocol in sorted({n.protocol for n in neighbors}):
+        some = [n for n in neighbors if n.protocol == protocol]
+        down = [n.neighbor for n in some if not n.up]
+        parts.append(f"{len(some) - len(down)} of {len(some)} {protocol} neighbours up")
+        if down:
+            bad.append(f"{protocol} is down to {_and_more(down)}")
+    for what, more in (("Packets are dropped now at", "more_drops"),
+                       ("Errors rise now at", "more_errors")):
+        now = sorted((p for p in ports if getattr(p, more) > 0), key=lambda p: -getattr(p, more))
+        if now:
+            bad.append(f"{what} {_and_more([p.port for p in now])}")
+    if any(p.drops is not None for p in ports) and not any(p.more_drops > 0 for p in ports):
+        parts.append("no drops now")
+    return ". ".join(bad + [", ".join(parts)] * bool(parts)), "bad" if bad else "good"
+
+
+def _and_more(names: List[str]) -> str:
+    return ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+
+
 def value_rows(said: Dict[str, Any]) -> List[Tuple[str, str, str, str, str]]:
     """[(what, where, value, per second, name in the database)]"""
     out = []
@@ -421,7 +624,8 @@ def value_rows(said: Dict[str, Any]) -> List[Tuple[str, str, str, str, str]]:
             unit = next((u for end, u in _UNITS if name.endswith(end)), "")
             value = " ".join(filter(None, (number_text(row.get("value")), unit)))
         out.append((value_name(name),
-                    ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in labels.items() if v), value,
+                    ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in labels.items()
+                              if v and k not in ("path", "source")), value,
                     number_text(row["rate"]) if row.get("rate") is not None else "", name))
     return out
 

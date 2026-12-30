@@ -12,6 +12,8 @@ ports count what the control page says:
     curl 'localhost:8901/set?silent=1'          sends nothing any more
     curl 'localhost:8901/set?hide=qos'          has no such data
     curl 'localhost:8901/set?refuse=qos'        ends a request that asks for it
+    curl 'localhost:8901/set?late=12'           asked for more than 3 paths at once, it sends
+                                                all but the ports only after 12 s
     curl 'localhost:8901/add?port=et-0/0/1&in_pkts=1200000000'
     curl 'localhost:8901/state'
 """
@@ -102,7 +104,7 @@ def typed(value):
 class Switch:
     def __init__(self, name, ports=8):
         self.name, self.lock = name, threading.Lock()
-        self.silent, self.hide, self.refuse = False, set(), set()
+        self.silent, self.hide, self.refuse, self.late = False, set(), set(), 0.0
         self.asked, self.neighbors, self.bgp = [], {}, {"192.0.2.1": "ESTABLISHED"}
         self.addresses = {}         # {neighbour: its management address}
         self.at = time.time()
@@ -130,6 +132,8 @@ class Switch:
         for key in ("hide", "refuse"):
             if key in wanted:
                 setattr(self, key, set(filter(None, wanted[key].split(","))))
+        if "late" in wanted:
+            self.late = float(wanted["late"])
         if "silent" in wanted:
             self.silent = wanted["silent"] == "1"
         if "bgp" in wanted:
@@ -203,7 +207,7 @@ class Switch:
                         {"instant": busy}))
         return out
 
-    def notifications(self, wanted):
+    def notifications(self, wanted, late=False):
         """The answers for the paths in `wanted`, each a list of names."""
         now = time.time_ns()
         for parent, leaves in self.everything():
@@ -212,7 +216,13 @@ class Switch:
                 continue
             chosen = {leaf: value for leaf, value in leaves.items() if any(
                 (names + [leaf])[:len(path)] == path for path in wanted)}
-            if chosen:
+            if chosen and names[:2] == ["interfaces", "interface"] and "counters" in names:
+                # A real one sends this too, under a path that nobody asked for.
+                name = dict(parent)["interface"]
+                yield block(1, number(1, now) + block(2, path_of(
+                    [("interfaces", {}), ("interface", name), ("state", {})])) + block(
+                        4, block(1, path_of([("high-speed", {})])) + block(3, typed(400000))))
+            if chosen and not (late and names[0] != "interfaces"):
                 yield block(1, number(1, now) + block(2, path_of(parent)) + b"".join(
                     block(4, block(1, path_of([(leaf, {})])) + block(3, typed(value)))
                     for leaf, value in chosen.items()))
@@ -333,13 +343,14 @@ class Session(socketserver.BaseRequestHandler):
             switch.asked.append(["/" + "/".join(path) for path in wanted])
             wrong = [path for path in wanted if path and path[0] in switch.refuse]
             if wrong:
-                return self.end(stream, 3, "unknown path /" + "/".join(wrong[0]))
+                return self.end(stream, 3, "Unsupported subscription path, /" + "/".join(wrong[0]))
             self.answered.add(stream)
             self.send(HEADERS, 4, stream, b"\x88" + plain("content-type", "application/grpc"))
-            first = True
+            first, began = True, time.monotonic()
             while not self.over.is_set() and stream in self.streams:
                 if not switch.silent:
-                    for one in switch.notifications(wanted):
+                    late = len(wanted) > 3 and time.monotonic() - began < switch.late
+                    for one in switch.notifications(wanted, late):
                         self.message(stream, one)
                 if first:
                     self.message(stream, number(3, 1))
