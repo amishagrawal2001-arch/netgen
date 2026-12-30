@@ -152,7 +152,7 @@ class ValuesWindow(QDialog):
 
         self.ports = Page([("Port", 104), ("State", 76), ("Speed", 62), ("Connected to", 200),
                            ("In", 152), ("Out", 152), ("Packets/s in", 108), ("Packets/s out", 114),
-                           ("Drops", 176), ("Errors", 84)], 3, "Asking the server…")
+                           ("Drops", 214), ("Errors", 84)], 3, "Asking the server…")
         self.details = QLabel()
         self.details.setTextFormat(Qt.RichText)
         self.details.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -163,7 +163,7 @@ class ValuesWindow(QDialog):
         self.ports.table.itemSelectionChanged.connect(self._show_details)
         self.neighbors = Page([("Protocol", 110), ("Neighbour", 320), ("State", 120)], 1, "")
         self.queues = Page([("Port", 120), ("Queue", 70), ("Out", 130), ("Packets/s out", 110),
-                            ("Drops", 180), ("ECN marked", 130), ("Waiting", 110)], 0, "")
+                            ("Drops", 214), ("ECN marked", 130), ("Waiting", 110)], 0, "")
         self.everything = Page([("What", 210), ("Where", 260), ("Value", 200), ("Per second", 90),
                                 ("Name in the database", 260)], 4, "The switch has sent nothing yet.")
         self.not_zero = QCheckBox("Hide zeros")
@@ -191,7 +191,7 @@ class ValuesWindow(QDialog):
         layout.addWidget(self.tabs, 1)
         layout.addLayout(bottom)
         screen = window.screen().availableGeometry()
-        self.resize(min(1240, screen.width() - 40), min(640, screen.height() - 80))
+        self.resize(min(1320, screen.width() - 40), min(640, screen.height() - 80))
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self._timer.start(5000)
