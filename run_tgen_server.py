@@ -30283,6 +30283,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       $('btn-tele-run').hidden = $('btn-tele-delete').hidden = !d.installed;
       if (!d.installed) return;
       setText($('btn-tele-run'), d.state === 'stopped' ? 'Start' : d.state === 'ready' ? 'Stop' : 'Start again');
+      $('btn-tele-run').className = d.state === 'ready' ? 'secondary' : '';       // the next step
       setHtml($('tele-collector'), d.state === 'stopped' ? 'Stopped' : teleRuns(d.collector || {}));
       setHtml($('tele-database'), d.state === 'stopped' ? 'Stopped' : teleRuns(d.database || {}));
       setText($('tele-stored'), `${d.stored < 1048576 ? 'Less than 1 MB' : sizeMb(d.stored / 1048576)}${d.oldest ? `, the oldest value is ${duration(Math.max(0, d.now - d.oldest))} old` : ''}, ${sizeMb(d.free / 1048576)} free on the disk`);

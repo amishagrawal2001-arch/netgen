@@ -130,6 +130,14 @@ def ago_text(seconds: Optional[float]) -> str:
     return f"{seconds // 3600} h ago" if seconds < 172800 else f"{seconds // 86400} days ago"
 
 
+def _last(one: Dict[str, Any], old: float) -> str:
+    """When its last value came or went. `old`: seconds since the server said so"""
+    if one.get("ago") is None:
+        # What was before is not known of one that does not run.
+        return "" if one.get("state") in ("off", "waiting") else ago_text(None)
+    return ago_text(one["ago"] + old)
+
+
 class Row(NamedTuple):
     key: str            # stays the same from one look to the next
     # "collector" (stores the numbers), "switch", "server" (another netgen
@@ -203,13 +211,13 @@ def rows_of(collector: str, looks: Dict[str, Dict[str, Any]], names: Dict[str, s
             _level(switch.get("state") or ""), switch["name"],
             switch["address"],
             " · ".join(places), data_text(switch), f"{every} s" if every else "",
-            ago_text(None if switch.get("ago") is None else switch["ago"] + old),
+            _last(switch, old),
             switch.get("text") or "", switch))
     rows += _server_rows(collector, looks, names, status)
     rows += [Row(
         f"destination {one['id']}", "destination", one.get("label") or "",
         _level(one.get("state") or ""), one["name"], urlsplit(one["address"]).netloc, "",
-        DESTINATION_DATA, "", ago_text(None if one.get("ago") is None else one["ago"] + old),
+        DESTINATION_DATA, "", _last(one, old),
         one.get("text") or "", one) for one in status.get("destinations") or ()]
     if seen_there.get("error"):     # all of this is from before
         rows = [r if r.kind == "found_server" else r._replace(label="Not known", level="off", text="")

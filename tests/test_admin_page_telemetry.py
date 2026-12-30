@@ -60,6 +60,15 @@ def test_where_it_sends():
     assert out == [False, "central: Sending · <b>x: Login refused. x refused the login."]
 
 
+def test_after_an_install_nothing_runs():
+    out = card(f"""const now = {SHOWN}; const look = t.$('#btn-tele-run').className;
+                   await t.click('#btn-tele-run'); return [now, look, t.question()];""", {
+        **READY, "state": "stopped", "text": "The telemetry server is stopped."},
+        **{"POST /api/telemetry/run": {"json": {"ok": True, "port": 9090}}})
+    assert out[0]["pill"] == "Stopped" and "Start" in out[0]["buttons"]
+    assert out[1] == "" and not out[2], "it is the next step, and asks nothing"
+
+
 def test_the_password_is_shown_and_hidden():
     out = card("""await t.click('#btn-tele-show'); const one = t.text('#tele-password');
                   await t.click('#btn-tele-show'); return [one, t.text('#tele-password')];""")

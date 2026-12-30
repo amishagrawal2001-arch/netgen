@@ -116,10 +116,11 @@ def test_the_telemetry_server_has_a_row():
 
 def test_what_is_stopped_is_no_fault():
     looks = {A: seen("tgen-a", switches=[
-        switch("switch-a", 11), switch("switch-b", 12, "off", started=False, label="Stopped",
+        switch("switch-a", 11), switch("switch-b", 12, "off", started=False, label="Stopped", ago=None,
                                        text="Nothing is read from it.")], installed=True)}
     said = rows(looks)
     assert tc.summary(said.values()) == ("1 of 1 receiving", "good")
+    assert (said["switch-a"].last, said["switch-b"].last) == ("2 s ago", "")
     assert tc.why_line(list(said.values()), [said["switch-b"].key]) == (
         "switch-b: Nothing is read from it. Press Start.", False)
     looks[A]["status"]["switches"].pop(0)
