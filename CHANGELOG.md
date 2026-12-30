@@ -2,6 +2,18 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [Unreleased]
+
+Telemetry: netgen reads the switches under test and says where packets were
+lost. Upgrade the client and the servers.
+
+### New
+
+- **Install → Install Telemetry…** puts Telegraf and Prometheus onto one of your netgen servers, which collects for all of them. What it needs is checked first. A server without internet gets both programs through the client. The server console has a card for it: how long data is kept, the login for queries, start and stop.
+- **The Telemetry tab** shows which switches send their counters, and since when one does not, with the reason. Switches beside your servers are found by themselves. Add Switch… asks the switch before anything is saved, and says which data it doesn't have. The switches are read over gNMI: ports, drops, queues, PFC, ECN, BGP, OSPF, IS-IS, optics, CPU, or a path of your own. The login stays on the server and is never shown again.
+- **Query it with your own client.** The tab shows address and login, the steps for Grafana, and saves a ready-made dashboard. The streams, ports and devices of all netgen servers are in the same database, under `/metrics` of each server.
+- **Tools → Test Report…** says where the packets of a test were lost: sent, into and out of each switch on the way, received, with drops, pause frames, errors and neighbours that went down. It can be saved as one file, together with the settings of the streams. What was not measured is named.
+
 ## [0.5.435] - 2026-12-30
 
 Packet capture and replay work with several ports, large files and recordings

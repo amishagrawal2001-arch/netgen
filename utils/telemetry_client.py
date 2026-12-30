@@ -168,8 +168,10 @@ def _is_it(switch: Dict[str, Any], key: str, neighbor: Dict[str, Any]) -> bool:
 
 def rows_of(collector: str, looks: Dict[str, Dict[str, Any]], names: Dict[str, str]) -> List[Row]:
     """The table of the Telemetry tab. `names`: {server: "TG 0"}."""
-    status = (looks.get(collector) or {}).get("status") or {}
+    seen_there = looks.get(collector) or {}
+    status = seen_there.get("status") or {}
     switches = status.get("switches") or []
+    old = time.monotonic() - seen_there.get("at", time.monotonic())
     beside = _beside_servers(looks, names)
     rows, used = [], set()
     for switch in switches:
@@ -189,8 +191,12 @@ def rows_of(collector: str, looks: Dict[str, Dict[str, Any]], names: Dict[str, s
             _level(switch.get("state") or ""), switch["name"],
             switch["address"],
             " · ".join(places), data_text(switch), f"{every} s" if every else "",
-            ago_text(switch.get("ago")), switch.get("text") or "", switch))
+            ago_text(None if switch.get("ago") is None else switch["ago"] + old),
+            switch.get("text") or "", switch))
     rows += _server_rows(collector, looks, names, status)
+    if seen_there.get("error"):     # all of this is from before
+        rows = [r if r.kind == "found_server" else r._replace(label="Not known", level="off", text="")
+                for r in rows]
     own = {_bare(s["own_name"]) for s in looks.values() if s["own_name"]}
     own |= {_bare(host_of(s)) for s in looks}
     for key, seen in beside.items():

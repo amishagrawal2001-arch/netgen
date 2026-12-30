@@ -183,8 +183,12 @@ class TelemetryTab(QWidget):
         return [s["address"].rstrip("/") for s in self._servers() if s.get("online", True)]
 
     def looks(self) -> Dict[str, Dict[str, Any]]:
-        """What the servers said that are in the list now"""
-        return {s: self._looks[s] for s in self.names() if s in self._looks}
+        """What the servers said that are in the list now. One that is offline
+        is not asked: what it said is old."""
+        online = set(self._online())
+        return {s: self._looks[s] if s in online else
+                {**self._looks[s], "error": "the server is offline", "code": 0}
+                for s in self.names() if s in self._looks}
 
     def collector(self) -> str:
         """The server where telemetry is installed. Of several the chosen one."""
@@ -447,8 +451,8 @@ class TelemetryTab(QWidget):
     def install(self) -> None:
         """Also again, to repair it or for newer programs."""
         from widgets.telemetry_install_dialog import TelemetryInstallDialog
-        looks = self.looks()
-        if not looks and self._online():        # the menu came before the first look
+        looks, online = self.looks(), self._online()
+        if online and not set(online) & set(looks):     # the menu came before the first look
             self._install_next = True
             self.refresh()
             return

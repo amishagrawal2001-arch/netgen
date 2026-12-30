@@ -35,7 +35,8 @@ class Servers:
         self.set(A, "/api/telemetry/status", {
             "installed": True, "state": "ready", "text": "", "port": 9090, "server": "tgen-a",
             "servers": [], "switches": [
-                switch("switch-a", 11), switch("switch-c", 13, "login_refused", ago=None, label="Login refused",
+                switch("switch-a", 11),
+                switch("switch-c", 13, "login_refused", ago=None, label="Login refused",
                        text="The switch refused the user name or the password.", user="reader",
                        has_password=True, encryption="none")]})
         self.set(B, "/api/telemetry/status", {"installed": False, "switches": [], "servers": [],
@@ -189,8 +190,17 @@ def test_a_server_that_does_not_answer_keeps_its_rows(tab, servers):
     servers.set(A, "/api/telemetry/status", None, "no answer", 0)
     tab.refresh()
     until(lambda: not tab._asking)
-    assert "switch-a" in texts(tab) and tab.count.text() == "● no answer"
+    assert texts(tab)["switch-a"][0] == "● Not known" and tab.count.text() == "● no answer"
     assert "no answer" in tab.why.text().lower()
+
+
+def test_an_offline_collector_is_not_receiving(tab, window, servers):
+    window.server_interfaces[0]["online"] = False
+    servers.calls.clear()
+    tab.refresh()
+    until(lambda: not tab._asking)
+    assert texts(tab)["switch-a"][0] == "● Not known" and not [c for c in servers.calls if c[0] == A]
+    assert tab.why.text() == "TG 0 · tgen-a: The server is offline."
 
 
 def test_not_installed_and_older_servers(tab, servers):
