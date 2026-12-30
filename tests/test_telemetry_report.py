@@ -247,6 +247,85 @@ def test_two_ways_are_added_up():
         ("Out of leaf-1", "2 ports"), ("Into spine-1 and spine-2", "2 ports")]
 
 
+def one_switch(out=SENT, drops=0, into=SENT):
+    """tgen-a -- switch-a == spine (not in the list) == leaf (neither) -- tgen-b"""
+    db = Database("switch-a.lab.example")
+    name = "switch-a.lab.example"
+    db.port(name, "p1", into=into, drops=0)
+    db.port(name, "p2", out=out // 2, drops=drops)
+    db.port(name, "p3", out=out - out // 2, drops=0)
+    db.port(name, "p4", out=777, drops=0)
+    db.beside(name, "p2", "spine.lab.example")
+    db.beside(name, "p3", "spine.lab.example")
+    db.beside(name, "re0:mgmt-0", "office.lab.example")
+    db.add("switch_neighbor_info", 1, switch=name, port="p4", neighbor="other-server",
+           neighbor_about="Ubuntu 24.04 LTS")
+    return db
+
+
+def test_one_switch_says_already_whether_it_was_there():
+    """The way behind it is not known, but its ports to that are."""
+    left = SENT - 40000
+    said = ask(one_switch(out=left, drops=40000), received=left, near="switch-a", far="leaf")
+    assert said["verdict"] == ("40,000 packets lost, all of them in switch-a. "
+                               "Queue 3 of its port to spine was full.")
+    assert counts(said)["Into switch-a"] == SENT and counts(said)["Out of switch-a"] == left
+    assert next(s["port"] for s in said["steps"] if s["name"].startswith("Out of")) == "2 ports"
+    assert "So all ports to spine are counted together." in said["notes"][0]
+    assert "Not measured, because not in the Telemetry tab: leaf and spine." in said["notes"]
+    # Lost behind it
+    said = ask(one_switch(), received=left, near="switch-a", far="leaf")
+    assert said["verdict"].startswith("40,000 packets lost, all of them between switch-a and tgen-b.")
+    # The other way round it is the last one.
+    db = one_switch()
+    db.port("switch-a.lab.example", "p1", out=left, drops=40000)
+    db.port("switch-a.lab.example", "p2", into=SENT)
+    db.port("switch-a.lab.example", "p3", into=0)
+    said = ask(db, received=left, near="leaf", far="switch-a", to={
+        "server": "tgen-b", "port": "ens5", "neighbors": [{"sys_name": "switch-a", "port_id": "p1"}]})
+    assert said["verdict"] == ("40,000 packets lost, all of them in switch-a. "
+                               "Queue 3 of its port to tgen-b was full.")
+
+
+def test_a_count_that_cannot_be_right_is_no_loss():
+    """It said that no packet was lost, and drew millions as lost on the way."""
+    said = ask(two_switches(in_a=1))
+    assert said["verdict"] == "No packet was lost."
+    assert [s["name"] for s in said["steps"] if s["short"]] == ["Into switch-a"]
+    assert not any(s["fewer"] for s in said["steps"])
+    assert any(n.startswith("More packets have arrived than were counted into switch-a")
+               for n in said["notes"])
+
+
+def test_a_switch_that_sends_its_values_late():
+    """What it had at the end of the test comes a minute after that."""
+    left = SENT - 57000
+
+    def seen(late):
+        db = two_switches(out_a=left, in_b=left, out_b=left, drops_a=57000)
+        for labels, how in list(db.series):
+            if labels.get("switch") == "switch-a" and labels["__name__"].endswith("_total"):
+                db.add(labels["__name__"], lambda t, how=how: how(t - late),
+                       **{k: v for k, v in labels.items() if k != "__name__"})
+        for switch, less in (("switch-a", late), ("switch-b", 1)):
+            db.add("switch_seen_time_seconds", lambda t, less=less: t - less, switch=switch,
+                   part="counts")
+        return db
+    said = ask(seen(60), received=left, now=ENDED + 50)
+    assert said["state"] == "waiting" and 10 <= said["seconds"] <= 30
+    assert re.fullmatch("Waits for the last counts of switch-a, which sends its values "
+                        r"1 min( [1-5] s)? late\.", said["text"])
+    said = ask(seen(60), received=left, now=ENDED + 90)
+    assert said["verdict"] == ("57,000 packets lost, all of them in switch-a. "
+                               "Queue 3 of its port to switch-b was full.")
+    assert counts(said)["Into switch-a"] == SENT and fact(said, "Drops") == "all the time"
+    # Its values have ended: nobody waits for ever.
+    db = seen(60)
+    db.add("switch_seen_time_seconds", lambda t: ENDED - 60 if t < ENDED else None,
+           switch="switch-a", part="counts")
+    assert ask(db, received=left, now=ENDED + 200)["state"] == "ready"
+
+
 def test_other_traffic_is_not_mistaken_for_the_stream():
     left = SENT - 57000
     said = ask(two_switches(out_a=3 * SENT, in_b=3 * SENT, out_b=left, drops_b=57000),

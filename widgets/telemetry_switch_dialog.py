@@ -57,7 +57,9 @@ class SwitchDialog(AskFirstDialog):
         self.every.setRange(1, 3600)
         self.every.setSuffix(" s")
         self.every.setValue(int(about.get("every") or DEFAULT_EVERY))
-        self.every.setToolTip("How often the switch sends new values. More often loads it more, "
+        self.every.setToolTip("How often the switch sends its counts. Links and neighbours come "
+                              "every 15 s, optics, CPU and memory every 30 s, or as often as you "
+                              "say here when that is longer. More often loads it more, "
                               "and takes more room in the database.")
 
         body = QWidget()

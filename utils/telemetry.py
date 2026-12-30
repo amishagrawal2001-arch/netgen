@@ -294,7 +294,7 @@ def _prometheus_yml(new: Dict[str, Any]) -> str:
 
 def _telegraf_conf(new: Dict[str, Any]) -> str:
     running = [s for s in new["switches"] if s.get("started")]
-    slowest = max([s["every"] for s in running] or [0])
+    slowest = max([gnmi.slowest_of(s) for s in running] or [0])
     return "\n".join([
         "# Written by netgen, which writes it again after every change.",
         "[agent]",
@@ -320,7 +320,7 @@ def _telegraf_conf(new: Dict[str, Any]) -> str:
         '  collectors_exclude = ["gocollector", "process"]',
         "  string_as_label = false",
         "",
-        *(gnmi.input_for(s, switch_paths(s)) for s in running),
+        *(gnmi.inputs_for(s, switch_paths(s)) for s in running),
         gnmi.normalizer()])
 
 
@@ -653,10 +653,11 @@ def _with_test(switch: Dict[str, Any], before: Dict[str, Any]) -> Dict[str, Any]
     """The switch with what its test found: the paths that it has."""
     found = _TESTED.get(_fingerprint(switch))
     if found is None and before.get("fingerprint") == _fingerprint(switch):
-        found = {k: before.get(k) for k in ("paths", "encoding", "hostname")}
+        found = {k: before.get(k) for k in ("paths", "encoding", "hostname", "together")}
     found = found or {}
     return {**switch, "fingerprint": _fingerprint(switch),
             "paths": found.get("paths") or [], "encoding": found.get("encoding") or "proto",
+            "together": bool(found.get("together")),
             "hostname": found.get("hostname") or before.get("hostname") or ""}
 
 
@@ -695,7 +696,7 @@ def remove_switch(switch_id: str) -> None:
 def shown(switch: Dict[str, Any]) -> Dict[str, Any]:
     """A switch for an answer: without its password."""
     return {**{k: v for k, v in switch.items() if k not in (
-        "password", "fingerprint", "paths", "encoding")},
+        "password", "fingerprint", "paths", "encoding", "together")},
         "has_password": bool(switch.get("password"))}
 
 
@@ -822,7 +823,7 @@ def _test_reached(switch: Dict[str, Any], so_far: Try) -> Dict[str, Any]:
             not switch["own_paths"] or any(n.startswith("switch_own_") for n in names)) else None
 
     def ask(paths, seconds=12):
-        out = _telegraf_try(_TEST_AGENT + gnmi.input_for(switch, paths, every=2)
+        out = _telegraf_try(_TEST_AGENT + gnmi.inputs_for(switch, paths, every=2)
                             + gnmi.normalizer(), seconds, each)
         said = [e for errors in gnmi.errors_of(out).values() for e in errors]
         values = gnmi.values_of(out)
@@ -838,14 +839,22 @@ def _test_reached(switch: Dict[str, Any], so_far: Try) -> Dict[str, Any]:
         values, trouble, said = ask(paths)
     # One path that a switch does not have can end the whole request. Most of
     # them name it: the rest is asked for without it.
-    while trouble and trouble["code"] == "no_such_data":
+    while trouble and trouble["code"] in ("no_such_data", "too_many"):
+        if trouble["code"] == "too_many":
+            if switch.get("together"):
+                break
+            switch["together"] = True       # it allows fewer connections
+            values, trouble, said = ask(paths)
+            continue
         left = [p for p in paths if not gnmi.is_named(p[1], said)]
         if len(left) in (0, len(paths)):
             break
         paths = left
         so_far.refused = gnmi.refused(switch["data"], paths)
         values, trouble, said = ask(paths)
-    by_themselves = bool(trouble) and not values and \
+    # The other connections can bring their values all the same.
+    lacks = set(switch["data"]) - set(gnmi.kinds_in(v[0] for v in values)) - set(so_far.refused)
+    by_themselves = bool(trouble) and (not values or bool(lacks)) and \
         trouble["code"] in ("no_such_data", "other", "lost")
     if by_themselves:
         paths, one_by_one = _paths_that_work(switch, paths, so_far)
@@ -874,6 +883,7 @@ def _test_reached(switch: Dict[str, Any], so_far: Try) -> Dict[str, Any]:
              "have": have, "missing": missing, "own_missing": own_missing,
              "hostname": hostname, "paths": paths,
              "encoding": switch.get("encoding") or "proto",
+             "together": bool(switch.get("together")),
              "ports": len({labels.get("port") for name, labels, _value in everything
                            if name.startswith("switch_port_")})}
     found["text"] = _test_text(found)
@@ -881,7 +891,7 @@ def _test_reached(switch: Dict[str, Any], so_far: Try) -> Dict[str, Any]:
         if len(_TESTED) > 200:
             _TESTED.clear()
         _TESTED[_fingerprint(switch)] = found
-    return {k: v for k, v in found.items() if k not in ("paths", "encoding")}
+    return {k: v for k, v in found.items() if k not in ("paths", "encoding", "together")}
 
 
 def _paths_that_work(switch: Dict[str, Any], paths: List[Tuple[str, str]], so_far: Try
@@ -953,18 +963,46 @@ _LABELS = {
     "too_many": "No room", "lost": "Connection lost", "no_data": "No data"}
 
 
-def _state_of(switch: Dict[str, Any], seen: Optional[float], errors: Dict[str, List[str]],
-              running: Optional[float], why_not: str, has: Iterable[Dict[str, str]]
-              ) -> Dict[str, Any]:
-    """{"state", "label", "text", "ago"} of a switch. `running`: for how many
-    seconds the collector has run with these settings."""
-    ago = None if seen is None else max(0.0, time.time() - seen)
-    found: Dict[str, Any] = {"ago": ago}
+def newest(switch: str = "") -> Dict[str, Dict[str, Tuple[float, float]]]:
+    """{switch: {connection: (the time of its newest value, how many seconds
+    late its values come)}}"""
+    which = f"{{switch={json.dumps(switch, ensure_ascii=False)}}}" if switch else ""
+    late = {(la.get("switch", ""), la.get("part", "")): value for la, value in
+            query(f"switch_seen_late_seconds{which}")}
+    found: Dict[str, Dict[str, Tuple[float, float]]] = {}
+    for la, value in query(f"switch_seen_time_seconds{which}"):
+        key = la.get("switch", ""), la.get("part", "")
+        found.setdefault(key[0], {})[key[1]] = (value, late.get(key, 0.0))
+    return found
+
+
+def _late_text(late: float, every: int) -> str:
+    return (f"Its values come {_time_text(late)} late: the switch sends them more slowly than "
+            f"they are asked for. Press Edit… and choose more than {every} s for New values "
+            "every, or less data.")
+
+
+def _time_text(seconds: float) -> str:
+    s = int(round(seconds))
+    return f"{s} s" if s < 120 else f"{round(s / 60)} min"
+
+
+def _state_of(switch: Dict[str, Any], seen: Dict[str, Tuple[float, float]],
+              errors: Dict[str, List[str]], running: Optional[float], why_not: str,
+              has: Iterable[Dict[str, str]]) -> Dict[str, Any]:
+    """{"state", "label", "text", "ago", "late"} of a switch. `running`: for
+    how many seconds the collector has run with these settings."""
+    # The counts are what a test needs: their time is shown when there are any.
+    value, late = seen.get("counts") or max(seen.values(), default=(None, 0.0))
+    ago = None if value is None else max(0.0, time.time() - value)
+    late = max([late] + [one[1] for one in seen.values()])
+    late = late if late > max(10, switch["every"]) else 0.0
+    found: Dict[str, Any] = {"ago": ago, "late": round(late, 1)}
     if not switch.get("started"):
         found.update(state="off", text="Nothing is read from it.")
     elif running is None:
         found.update(state="waiting", text=why_not or "The collector does not run.")
-    elif ago is not None and ago <= max(3 * switch["every"], 15) + SCRAPE:
+    elif ago is not None and ago - late <= max(3 * switch["every"], 15) + SCRAPE:
         comes = gnmi.kinds_in(labels.get("__name__", "") for labels in has)
         lost = [k for k in switch["data"] if k not in comes]
         if running < 3 * switch["every"] + 20:      # the rest can still come
@@ -973,6 +1011,15 @@ def _state_of(switch: Dict[str, Any], seen: Optional[float], errors: Dict[str, L
                      protocols=sorted({labels["protocol"] for labels in has
                                        if labels.get("protocol")}),
                      text=gnmi.lost_text("The switch", lost, switch.get("paths") or ()))
+        # A connection of its own can fail while the others bring their values.
+        fails = [errors[alias][-1] for part in gnmi.PARTS if lost and part not in seen
+                 for alias in [gnmi.alias_of(switch, part)] if errors.get(alias)]
+        if fails:
+            why = gnmi.explain(fails[-1], switch["address"], switch["port"])["text"]
+            found["text"] = (f"Not all of its data comes. {why} Press Edit… and Test Connection: "
+                             "netgen finds out what this switch allows.")
+        if late:
+            found["text"] = f"{_late_text(late, switch['every'])} {found['text']}".strip()
     else:
         trouble = _reach_now_and_then(switch["address"], switch["port"])
         if trouble is None and errors.get(switch["id"]):
@@ -985,7 +1032,8 @@ def _state_of(switch: Dict[str, Any], seen: Optional[float], errors: Dict[str, L
         else:
             found.update(state="no_data", text="The switch takes the connection, but sends "
                          "nothing. Select it, press Edit… and then Test Connection.")
-    found["label"] = _LABELS.get(found["state"], "Error")
+    found["label"] = "Late" if found["state"] == "receiving" and found["late"] else \
+        _LABELS.get(found["state"], "Error")
     return found
 
 
@@ -1010,13 +1058,12 @@ def status() -> Dict[str, Any]:
             if not units[unit]["running"]:
                 why = last_words(unit)
                 problems.append(f"{name} does not run" + (f": {why}" if why else "."))
-    seen: Dict[str, float] = {}
+    seen: Dict[str, Dict[str, Tuple[float, float]]] = {}
     up: Dict[str, float] = {}
     has: Dict[str, List[Dict[str, str]]] = {}
     if not now["stopped"] and units[DATABASE]["running"]:
         try:
-            seen = {labels.get("switch", ""): value for labels, value in
-                    query("switch_seen_time_seconds")}
+            seen = newest()
             up = {labels.get("instance", ""): value for labels, value in
                   query('up{job=~"netgen.*"}')}
             for labels, _count in query(gnmi.ARRIVES):
@@ -1040,7 +1087,7 @@ def status() -> Dict[str, Any]:
     # Side by side: one that does not answer takes two or three seconds.
     with ThreadPoolExecutor(16) as several:
         switches = list(several.map(lambda s: {**shown(s), **_state_of(
-            s, seen.get(s["name"]), errors, began if answers else None, why_not,
+            s, seen.get(s["name"]) or {}, errors, began if answers else None, why_not,
             has.get(s["name"]) or ())},
             now["switches"]))
         destinations = list(several.map(_destination_state(
@@ -1166,7 +1213,7 @@ def values(switch_id: str) -> Dict[str, Any]:
     times = _stored_at(f"{{switch={label}}}")
     for labels, value in query(f"{{switch={label}}}"):
         name = labels.pop("__name__", "")
-        if name in ("switch_seen_time_seconds", "switch_host_info") or name.startswith("scrape_"):
+        if name.startswith(("switch_seen_", "scrape_")) or name == "switch_host_info":
             continue
         for key in ("switch", "instance", "job"):
             labels.pop(key, None)

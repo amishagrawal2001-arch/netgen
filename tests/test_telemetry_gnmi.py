@@ -30,11 +30,13 @@ def named():
     clock = [1000]
     world = {"load": lambda *a: None, "Metric": Metric, "state": {},
              "type": lambda v: kinds.get(type(v), "other"),
-             "time": SimpleNamespace(now=lambda: SimpleNamespace(unix=clock[0]))}
+             "time": SimpleNamespace(now=lambda: SimpleNamespace(
+                 unix=int(clock[0]), unix_nano=int(clock[0] * 1000000000)))}
     exec(gnmi.NORMALIZE, world)
 
-    def run(kind, tags, fields):
+    def run(kind, tags, fields, at=0, seen=False):
         metric = Metric(kind)
+        metric.time = int(at * 1000000000)
         metric.tags, metric.fields = {"switch": "switch-a", **tags}, fields
         out = world["apply"](metric)
         found = {}
@@ -42,9 +44,9 @@ def named():
             labels = ",".join(f"{k}={v}" for k, v in sorted(one.tags.items()) if k != "switch")
             for key, value in one.fields.items():
                 found[f"{one.name}_{key}{{{labels}}}"] = value
-        found.pop("switch_seen_time_seconds{}", None)
-        return found
-    run.world = world
+        times = {k: found.pop(k) for k in list(found) if k.startswith("switch_seen_")}
+        return times if seen else found
+    run.world, run.clock = world, clock
     return run
 
 
@@ -133,14 +135,72 @@ def test_the_settings_can_be_read_whatever_the_password_is():
     password = 'a"b\\c$HOME ${X} é\t}'
     switch = {**SWITCH, "password": password, "encryption": "tls-unchecked",
               "address": "2001:db8::1"}
-    text = gnmi.input_for(switch, gnmi.paths_for(["ports"], ["native:/a[b=c]/d"]))
+    text = gnmi.inputs_for(switch, gnmi.paths_for(["ports"], ["native:/a[b=c]/d"]))
     assert "$" not in text          # Telegraf would look for a variable
-    (said,) = tomllib.loads(text + gnmi.normalizer())["inputs"]["gnmi"]
+    said = tomllib.loads(text + gnmi.normalizer())["inputs"]["gnmi"]
+    assert len({s["password"] for s in said}) == 1
+    said = said[1]
     assert said["password"] == password and said["addresses"] == ["[2001:db8::1]:32767"]
     assert said["tls_enable"] and said["insecure_skip_verify"]
     own = said["subscription"][-1]
     assert (own["name"], own["origin"], own["path"]) == ("own", "native", "/a[b=c]/d")
-    assert {s["sample_interval"] for s in said["subscription"]} == {"10s"}
+    assert own["sample_interval"] == "10s", "as often as the user wants it"
+
+
+def test_what_changes_rarely_does_not_hold_up_the_counts():
+    """The switch sends one after the other, and some send slowly."""
+    paths = gnmi.paths_for(gnmi.KIND_NAMES)
+
+    def asks(**more):
+        said = tomllib.loads(gnmi.inputs_for({**SWITCH, **more}, paths))["inputs"]["gnmi"]
+        return {s["alias"]: {(p["path"].split("/")[-1], p["sample_interval"])
+                             for p in s["subscription"]} for s in said}, said
+    found, said = asks(every=5)
+    assert list(found) == ["s1", "s1.links", "s1.rest"]
+    assert [s["tags"]["netgen_part"] for s in said] == ["counts", "links", "rest"]
+    assert found["s1"] == {("counters", "5s"), ("state", "5s")}
+    assert ("oper-status", "15s") in found["s1.links"] and ("ifindex", "30s") in found["s1.rest"]
+    assert {pace for part in asks(every=60)[0].values() for _p, pace in part} == {"60s"}
+    assert sum(len(p) for p in found.values()) == len({(p.split("/")[-1], gnmi.part_of(w, p))
+                                                       for w, p in paths})
+    # A switch that allows one connection only
+    found, said = asks(every=5, together=True)
+    assert list(found) == ["s1"] and len(said[0]["subscription"]) == len(paths)
+    assert ("ifindex", "30s") in found["s1"] and ("counters", "5s") in found["s1"]
+
+
+def test_how_late_the_values_come(named):
+    """By the change of the difference: the clock of the switch is another one."""
+    def came(now, at, part="counts"):
+        named.clock[0] = now
+        found = named("port", {"name": "p1", "netgen_part": part}, {"in_pkts": 1}, at, seen=True)
+        return {k.split("{")[0][12:-8]: round(v, 1) for k, v in found.items()}
+    assert came(1000, 980) == {"time": 1000, "late": 0}
+    assert came(1010.5, 988.5) == {"time": 1010.5, "late": 0}, "the best of some seconds counts"
+    late = [came(1000 + n, 980 + n * 2 / 3)["late"] for n in range(12, 301, 12)]
+    assert late == sorted(late) and 85 < late[-1] <= 100, "every message is later than the last"
+    assert came(1301, 1281) == {"time": 1301, "late": 0}, "it has caught up"
+    # One value with the time of its last change says nothing of the others.
+    came(1302, 500)
+    assert came(1303, 1283)["late"] == 0
+    assert came(1400, 1370, "rest")["late"] == 0, "each connection by itself"
+    assert came(1500, 0)["late"] == 0, "no time in it"
+
+
+def test_a_counter_that_is_not_sent_again_has_not_changed(named):
+    """A real switch leaves out what is zero, and sends FCS errors only once."""
+    named("port", {"name": "p1"}, {"in_pkts": 5, "in_errors": 0, "out_discards": 0})
+    named("port", {"name": "p1"}, {"in_fcs_errors": 0})
+    assert named("port", {"name": "p1"}, {"in_pkts": 6, "out_discards": 2}) == {
+        "switch_port_in_packets_total{port=p1}": 6, "switch_port_in_errors_total{port=p1}": 0,
+        "switch_port_out_discards_total{port=p1}": 2, "switch_port_in_fcs_errors_total{port=p1}": 0}
+    assert named("port", {"name": "p1"}, {"oper_status": "UP"}) == {"switch_port_up{port=p1}": 1}
+    assert named("port", {"name": "p2"}, {"in_pkts": 1}) == {
+        "switch_port_in_packets_total{port=p2}": 1}
+    tags = {"interface_id": "p1", "queue_number": "3"}
+    named("queue", tags, {"transmit_pkts": 5, "dropped_pkts": 0})
+    assert named("queue", tags, {"transmit_pkts": 9})[
+        "switch_queue_dropped_packets_total{port=p1,queue=3}"] == 0
 
 
 def test_every_kind_has_paths_and_a_name():

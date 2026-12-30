@@ -52,7 +52,8 @@ class WayView(QWidget):
     def _below(step: Dict[str, Any]) -> str:
         """The text under its box"""
         return f"{step['fewer']:,.0f} fewer: {step.get('why') or ''}" if step.get("fewer") else \
-            "with other traffic" if step.get("other") else ""
+            "with other traffic" if step.get("other") else \
+            "not complete" if step.get("short") else ""
 
     def _tops(self, width: int) -> List[int]:
         """Where each line of boxes begins, and at last where all ends: there

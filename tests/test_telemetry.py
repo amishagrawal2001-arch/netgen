@@ -284,6 +284,20 @@ def test_a_test_that_fails_says_what_to_do(server, line, code, word):
     assert (said["ok"], said["code"]) == (False, code) and word in said["text"]
 
 
+def test_a_switch_that_allows_one_connection_only(server):
+    server.telegraf("""
+if conf.count("[[inputs.gnmi]]") > 1:
+    print("> switch_port,port=p1,switch=test in_packets_total=5i,out_discards_total=1i 1")
+    print("E! [inputs.gnmi::test.links] Error in plugin: code = ResourceExhausted desc = no")
+else:
+""" + GOOD.replace("\nprint", "\n    print"))
+    said = telemetry.test_switch(SWITCH)
+    assert said["ok"] and "together" not in said and said["hostname"] == "sw-1.lab"
+    telemetry.save_switch({**SWITCH, "started": True})
+    asks = server.read("etc/netgen-telemetry/telegraf.conf").split("[[processors")[0]
+    assert asks.count("[[inputs.gnmi]]") == 1 and "/bgp/" in asks and "/counters" in asks
+
+
 def test_an_address_that_is_silent(server, monkeypatch):
     monkeypatch.setattr(gnmi, "reach", lambda *a: gnmi.explain("i/o timeout", a[0], a[1]))
     said = telemetry.test_switch(SWITCH)
@@ -293,9 +307,10 @@ def test_an_address_that_is_silent(server, monkeypatch):
 def test_one_refused_path_does_not_take_the_others_away(server):
     """A switch can end the whole request because of one path."""
     server.telegraf("""
-if "qos" in conf and conf.count("[[inputs.gnmi]]") == 1:
+if "qos" in conf and 'alias = "p0"' not in conf:
+    print("> switch_session,switch=test,protocol=BGP,neighbor=n1 up=1i 1")
     print("E! [inputs.gnmi::test] Error in plugin: code = InvalidArgument desc = unknown path")
-elif conf.count("[[inputs.gnmi]]") > 1:
+elif 'alias = "p0"' in conf:
     for part in conf.split("[[inputs.gnmi]]")[1:]:
         if "/qos/" in part:
             name = part.split('alias = "')[1].split('"')[0]
@@ -313,7 +328,7 @@ def test_a_switch_that_is_slow_when_it_is_asked_for_everything(server, monkeypat
     """A real one gave only its port counters in time. Asked for each path by
     itself, it gave its BGP neighbours too, and they were said to be missing."""
     server.telegraf("""
-several = conf.count("[[inputs.gnmi]]") > 1
+several = 'alias = "p0"' in conf
 if "/qos/" in conf and not several:
     print("2026 E! [inputs.gnmi::test] Error in plugin: code = InvalidArgument desc = Unsupported "
           "subscription path, /qos/x", flush=True)
@@ -350,7 +365,7 @@ for path in ("/qos/interfaces/interface/output/queues/queue/state",
         print("2026-12-30T04:00:00Z E! [inputs.gnmi::test] Error in plugin: aborted gNMI subscription: rpc error: "
               "code = InvalidArgument desc = Unsupported subscription path, " + path, flush=True)
         time.sleep(60)
-assert conf.count("[[inputs.gnmi]]") == 1, "nothing is asked for by itself"
+assert 'alias = "p0"' not in conf, "nothing is asked for by itself"
 print("> switch_port,port=p1,switch=test in_packets_total=5i,out_discards_total=1i 1", flush=True)
 time.sleep(.6)
 print("> switch_session,switch=test,protocol=BGP,neighbor=n1 up=1i 1", flush=True)
@@ -418,6 +433,35 @@ def test_who_sends_and_who_does_not(server, monkeypatch):
     assert found["switch-d"][0] == "No data"
     assert said["state"] == "ready" and said["text"].startswith("1 of 4 switches send data.")
     assert PASSWORD not in json.dumps(said)
+
+
+def test_values_that_come_late_are_said_to_be_late(server):
+    """A real switch sent some 40 messages a second and was asked for more: the
+    list said "3 s ago", and the values were from minutes before."""
+    one = telemetry.save_switch({**SWITCH, "started": True})
+    now = time.time()
+
+    def look(late, error=""):
+        server.answers["switch_seen_time_seconds"] = [
+            ({"switch": "switch-a", "part": "counts"}, now - 2 - late),
+            ({"switch": "switch-a", "part": "rest"}, now - 1)]
+        server.answers["switch_seen_late_seconds"] = [
+            ({"switch": "switch-a", "part": "counts"}, late),
+            ({"switch": "switch-a", "part": "rest"}, 0.5)]
+        server.log("2026-12-30T04:00:00Z I! Loaded inputs: gnmi\n" + error)
+        (found,) = telemetry.status()["switches"]
+        return found
+    found = look(300)
+    assert (found["state"], found["label"], found["late"]) == ("receiving", "Late", 300)
+    assert 295 < found["ago"] < 310, "the time of the counts, not of what came last"
+    assert found["text"].startswith("Its values come 5 min late: the switch sends them more slowly "
+                                    "than they are asked for.")
+    found = look(3)
+    assert (found["label"], found["late"]) == ("Receiving", 0) and found["ago"] < 10
+    # A connection that is refused, while the others bring their values
+    found = look(3, f"2026 E! [inputs.gnmi::{one['id']}.links] Error in plugin: "
+                    "code = ResourceExhausted desc = no\n")
+    assert found["text"].startswith("Not all of its data comes. The switch has no room for one more")
 
 
 def test_what_comes_is_what_is_stored(server):

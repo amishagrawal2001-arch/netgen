@@ -15,11 +15,14 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from utils.telemetry_client import is_switch
 from utils.telemetry_gnmi import Wrong
 from utils.telemetry_metrics import seconds_of
 
 BEFORE = 3.0        # seconds before the start: the first packets must not be missed
 AFTER = 2.0         # more than a counter needs to get into the database
+LATEST = 900.0      # so long for a switch that sends its values late
+_MANAGEMENT = re.compile(r"^(re\d+:|em\d|fxp\d|me\d|mgmt|management|ma\d|eth0$)", re.I)
 _DROPS = ("switch_queue_dropped_packets_total", "switch_port_out_discards_total",
           "switch_port_in_discards_total")
 
@@ -114,6 +117,7 @@ class Node:
 
     def __init__(self, name: str, switch: Optional[Dict[str, Any]] = None):
         self.name, self.switch = name, switch
+        self.shown = name       # shorter, for the texts
         self.into: set = set()
         self.out: set = set()
 
@@ -126,15 +130,36 @@ class Map:
         self.beside: Dict[str, Dict[str, set]] = {}     # {node: {node: its own ports}}
         self.index: Dict[Tuple[str, str], str] = {}
         self.ports: Dict[str, set] = {}
+        self.about: Dict[str, str] = {}
         for labels, value in telemetry.query("last_over_time(switch_port_ifindex[10m])", at):
             self.index[labels.get("switch", ""), str(int(value))] = labels.get("port", "")
         for labels, _value in telemetry.query("last_over_time(switch_port_in_packets_total[10m])", at):
             self.ports.setdefault(labels.get("switch", ""), set()).add(labels.get("port", ""))
         for labels, _value in telemetry.query("switch_neighbor_info", at):
             one, other = labels.get("switch", ""), self.find(labels.get("neighbor", ""))
+            self.about[other] = labels.get("neighbor_about", "")
             if one in self.nodes and labels.get("port"):
                 self.beside.setdefault(one, {}).setdefault(other, set()).add(labels["port"])
                 self.beside.setdefault(other, {}).setdefault(one, set())
+
+    def shorten(self) -> None:
+        """Without the domain, when that is still one device"""
+        short = [key.split(".")[0] for key in self.nodes]
+        for key, node in self.nodes.items():
+            bare = key.split(".")[0]
+            if bare and not key.replace(".", "").isdigit() and short.count(bare) == 1:
+                node.shown = bare
+
+    def beyond(self, key: str) -> Dict[str, set]:
+        """{a switch that is not measured: the ports of this one to it}. Where
+        the way is not known, the packets go through some of them."""
+        found = {}
+        for other, ports in self.beside.get(key, {}).items():
+            ports = {p for p in ports if not _MANAGEMENT.search(p)}
+            if ports and not self.nodes[other].switch and is_switch(
+                    {"name": other, "about": self.about.get(other)}):
+                found[other] = ports
+        return found
 
     def find(self, name: str, addresses: List[str] = ()) -> str:
         """The key of a neighbour, which is added if it is not in the list."""
@@ -186,11 +211,12 @@ class Map:
 class Counters:
     """How much every counter of the ports on the way rose during the test."""
 
-    def __init__(self, telemetry, ports: Dict[str, set], start: float, end: float):
+    def __init__(self, telemetry, ports: Dict[str, set], times: Dict[str, Tuple[float, float]]):
         self.rose: Dict[Tuple[str, str, str, str], float] = {}
         self.cleared: set = set()
-        window = f"{max(10, int(end - start) + 1)}s"
         for switch, names in ports.items():
+            start, end = times[switch]
+            window = f"{max(10, int(end - start) + 1)}s"
             which = (f'{{__name__=~"switch_(port|queue|pfc)_.*_total", switch={_quoted(switch)}, '
                      f"port=~{_any_of(names)}}}")
             first = {self._key(la): v for la, v in telemetry.query(which, start)}
@@ -256,6 +282,24 @@ def _checked(body: Dict[str, Any]) -> List[Dict[str, Any]]:
     return streams
 
 
+def _arrived(telemetry, switch: str, moment: float, now: float) -> Tuple[float, float]:
+    """(when what the switch had at this moment was in the database, 0), or
+    (now, how many seconds of its values are still to come)."""
+    rows = telemetry.query_range(f"switch_seen_time_seconds{{switch={_quoted(switch)}}}",
+                                 moment, min(now, moment + LATEST), telemetry.SCRAPE) \
+        if now > moment else []
+    rows = [values for labels, values in rows if labels.get("part") == "counts"] or \
+        [values for _labels, values in rows]
+    rows = [values for values in rows if values]
+    values = max(rows, key=lambda v: v[-1][1]) if rows else []
+    for at, newest in values:
+        if newest >= moment:
+            return at, 0.0
+    if not values or now > moment + LATEST or values[-1][0] < now - 6 * telemetry.SCRAPE:
+        return moment, 0.0      # nothing more comes from it
+    return now, max(1.0, moment - values[-1][1])
+
+
 def report(body: Dict[str, Any], telemetry, now: Optional[float] = None) -> Dict[str, Any]:
     """`body`: {"streams": [{"name", "sent", "received", "began_ago",
     "ended_ago", "unit"}], "from": {"server", "port", "neighbors"}, "to": the
@@ -276,8 +320,21 @@ def report(body: Dict[str, Any], telemetry, now: Optional[float] = None) -> Dict
     if not runs and now < ended + settled:
         return {"state": "waiting", "seconds": int(ended + settled - now) + 1,
                 "text": "Waits for the last counts of the switches."}
-    start, end = began - BEFORE, min(now, ended + settled)
-    made = _Report(telemetry, body, streams, way, start, end, began, ended, runs)
+    # Each switch has times of its own: what it sends can be late.
+    times = {}
+    for node in [n for layer in way["layers"] or () for n in layer if n.switch]:
+        start, _wait = _arrived(telemetry, node.name, began - BEFORE, now)
+        end = now
+        if not runs:
+            last = ended + (node.switch.get("every") or 10) + AFTER
+            end, wait = _arrived(telemetry, node.name, last, now)
+            if wait:
+                return {"state": "waiting", "seconds": int(wait) + telemetry.SCRAPE,
+                        "text": f"Waits for the last counts of {node.shown}, which sends its "
+                                f"values {_span(wait + now - last)} late."}
+            end = min(now, max(end, ended + settled))
+        times[node.name] = (min(start, end), end)
+    made = _Report(telemetry, body, streams, way, times, began, ended, runs)
     return made.answer()
 
 
@@ -292,6 +349,8 @@ def _way(telemetry, body: Dict[str, Any], switches: List[Dict[str, Any]], at: fl
     net = Map(telemetry, switches, at)
     first, into = net.beside_server(sender)
     last, out = net.beside_server(receiver)
+    net.shorten()
+    shown = {key: node.shown for key, node in net.nodes.items()}
     for key, end in ((first, sender), (last, receiver)):
         if not key and end.get("port"):
             return {"layers": None, "why": f"What is on the other side of {end['port']} of "
@@ -299,7 +358,7 @@ def _way(telemetry, body: Dict[str, Any], switches: List[Dict[str, Any]], at: fl
     if not first or not last:
         return {"layers": None, "why": "The port that receives is not known."}
     if not net.nodes[first].switch and not net.nodes[last].switch:
-        both = first if first == last else _and([first, last])
+        both = shown[first] if first == last else _and([shown[first], shown[last]])
         return {"layers": None, "why": f"{both} {'is' if first == last else 'are'} not measured. "
                 "Add it in the Telemetry tab."}
     keys = net.layers(first, last)
@@ -313,9 +372,18 @@ def _way(telemetry, body: Dict[str, Any], switches: List[Dict[str, Any]], at: fl
             for other in keys[number + 1]:
                 net.nodes[one].out |= net.beside.get(one, {}).get(other, set())
                 net.nodes[other].into |= net.beside.get(other, {}).get(one, set())
-    return {"layers": layers, "why": "" if known else
-            f"How {first} and {last} are connected is not known: a switch between them is not "
-            "in the Telemetry tab, or sends no LLDP."}
+    if known:
+        return {"layers": layers, "why": ""}
+    beyond = {}
+    for key, side in ((first, layers[0][0].out), (last, layers[-1][0].into)):
+        for other, ports in net.beyond(key).items() if net.nodes[key].switch else ():
+            side |= ports
+            beyond[other] = shown[other]
+    return {"layers": layers, "beyond": sorted(beyond.values()), "why":
+            f"How {shown[first]} and {shown[last]} are connected is not known: a switch between "
+            "them is not in the Telemetry tab, or sends no LLDP." + (
+                f" So all ports to {_and(sorted(beyond.values()))} are counted together."
+                if beyond else "")}
 
 
 def _direct(end: Dict[str, Any], other: Dict[str, Any]) -> bool:
@@ -327,9 +395,11 @@ def _direct(end: Dict[str, Any], other: Dict[str, Any]) -> bool:
 
 
 class _Report:
-    def __init__(self, telemetry, body, streams, way, start, end, began, ended, runs):
+    def __init__(self, telemetry, body, streams, way, times, began, ended, runs):
         self.telemetry, self.body, self.streams, self.way = telemetry, body, streams, way
-        self.start, self.end, self.began, self.ended, self.runs = start, end, began, ended, runs
+        self.times, self.began, self.ended, self.runs = times, began, ended, runs
+        self.start = start = min([t[0] for t in times.values()] or [began - BEFORE])
+        self.end = end = max([t[1] for t in times.values()] or [ended])
         self.sender = str(body["from"].get("server") or "the sender")
         self.receiver = str(body["to"].get("server") or "the receiver")
         self.unit = str(streams[0].get("unit") or "packets")
@@ -340,8 +410,8 @@ class _Report:
         self.nodes = [n for layer in self.layers for n in layer]
         self.measured = [n for n in self.nodes if n.switch and (n.into or n.out)]
         self.notes: List[str] = [way["why"]] if way["why"] else []
-        self.counters = Counters(telemetry, {n.name: n.into | n.out for n in self.measured},
-                                 start, end)
+        self.shown = {n.name: n.shown for n in self.nodes}
+        self.counters = Counters(telemetry, {n.name: n.into | n.out for n in self.measured}, times)
         # Protocols of the switches and servers send a few packets on every port.
         self.slack = 50 + 3 * (end - start)
 
@@ -352,7 +422,7 @@ class _Report:
         for number, layer in enumerate(self.layers):
             if not layer:
                 continue
-            names = _and([n.name for n in layer])
+            names = _and([n.shown for n in layer])
             for text, ports_of, counter, at in (
                     ("Into", lambda n: n.into, "switch_port_in_packets_total", number),
                     ("Out of", lambda n: n.out, "switch_port_out_packets_total", number + 0.5)):
@@ -392,8 +462,9 @@ class _Report:
         if number < 0:
             return self.sender
         if number >= len(self.layers) or not self.layers[number]:
-            return self.receiver if number >= len(self.layers) else "the next switch"
-        return _and([n.name for n in self.layers[number]])
+            return self.receiver if number >= len(self.layers) else \
+                _and(self.way.get("beyond") or ["the next switch"])
+        return _and([n.shown for n in self.layers[number]])
 
     def queue_words(self, node: Node, number: int) -> str:
         port, queue = self.dropped(node)[0][1:]
@@ -410,6 +481,10 @@ class _Report:
         for number, step in enumerate(steps):
             step["other"] = False
             if step["count"] is None or step["unit"] != "packets":
+                continue
+            # What has arrived was in every switch on the way.
+            if self.received is not None and step["count"] < self.received - self.slack:
+                step["short"] = True
                 continue
             if least is not None and step["count"] > least + self.slack:
                 step["other"] = True        # other traffic is in it, so it says nothing
@@ -439,7 +514,7 @@ class _Report:
             why = self.queue_words(node, number) if known else \
                 "None of its drop counters for these ports rose." if self.has_drops(node) else \
                 "Its drop counters are not measured."
-            return [{"count": count, "where": f"in {node.name}", "why": why, "after": step,
+            return [{"count": count, "where": f"in {node.shown}", "why": why, "after": step,
                      "sure": True}]
         out = []
         rest = gap
@@ -447,17 +522,17 @@ class _Report:
             count = min(count, rest if gap > self.slack else self.missing())
             if count > 0:
                 rest -= count
-                out.append({"count": count, "where": f"in {node.name}", "after": step,
+                out.append({"count": count, "where": f"in {node.shown}", "after": step,
                             "why": self.queue_words(node, number), "sure": True})
         if rest > self.slack:
             one, other = self.beside(int(before["at"] // 1)), self.beside(int(-(-after["at"] // 1)))
-            hidden = [n.name for n in dict.fromkeys(node for _n, node in inside) if not n.switch]
+            hidden = [n.shown for n in dict.fromkeys(node for _n, node in inside) if not n.switch]
             open_way = any(not layer for layer in self.layers)
             node = next((n for n in self.nodes if n.switch and
                          n in (self.layers[int(after["at"])] if after["at"] < len(self.layers)
                                else [])), None)
             bad = self.damaged(node, node.into) if node else 0
-            why = (f"{node.name} counted {_n(bad)} damaged packets there: look at the cable and "
+            why = (f"{node.shown} counted {_n(bad)} damaged packets there: look at the cable and "
                    "the optics." if bad else
                    f"{_and(hidden)} {'is' if len(hidden) == 1 else 'are'} not measured." if hidden
                    else "The way between them is not known." if open_way else
@@ -488,6 +563,8 @@ class _Report:
             which = (f"{{switch={_quoted(node.name)}, port=~{_any_of(ports)}, "
                      f'__name__=~"{"|".join(_DROPS)}"}}')
             for _labels, values in self.telemetry.query_range(which, self.start, self.end, step):
+                shift = self.times[node.name][0] - (self.began - BEFORE)    # how late they come
+                values = [(at - shift, value) for at, value in values]
                 for (before, a), (at, b) in zip(values, values[1:]):
                     if b > a:
                         first = min(before, first) if first else before
@@ -523,7 +600,7 @@ class _Report:
         marked = [(sum(v for v, _p, _q in parts), n) for parts, n in marked if parts]
         if marked:
             add("Marked for congestion (ECN)", "; ".join(
-                f"{_n(v)} packets by {n.name}" for v, n in marked), "warn")
+                f"{_n(v)} packets by {n.shown}" for v, n in marked), "warn")
         add("Errors on the links", *self._errors())
         add("Links and neighbours", *self._sessions())
         return out
@@ -539,7 +616,7 @@ class _Report:
                 parts = self.counters.parts(f"switch_pfc_{way}_frames_total", node.name, ports) \
                     or self.counters.parts(f"switch_port_{way}_pause_frames_total", node.name, ports)
                 if parts:
-                    found.append(f"{node.name} {verb} {_n(sum(v for v, _p, _q in parts))}, most on "
+                    found.append(f"{node.shown} {verb} {_n(sum(v for v, _p, _q in parts))}, most on "
                                  f"port {parts[0][1]}"
                                  + (f" with priority {parts[0][2]}" if parts[0][2] else ""))
         if found:
@@ -549,7 +626,7 @@ class _Report:
         return ("none" if there else "not measured"), ""
 
     def _errors(self) -> Tuple[str, str]:
-        found = [f"{_n(self.damaged(n, {p}))} on port {p} of {n.name}" for n in self.measured
+        found = [f"{_n(self.damaged(n, {p}))} on port {p} of {n.shown}" for n in self.measured
                  for p in sorted(n.into | n.out) if self.damaged(n, {p})]
         if found:
             return "; ".join(found), "bad"
@@ -571,13 +648,14 @@ class _Report:
             if value:
                 up.add(what)
             elif before and before[0][1]:       # one that was down before is no news
-                down.append(f"{what} to {labels.get('neighbor')} on {labels.get('switch')} was down")
+                down.append(f"{what} to {labels.get('neighbor')} on "
+                            f"{self.shown.get(labels.get('switch'), labels.get('switch'))} was down")
         for node in self.measured:
             for labels, value in self.telemetry.query(
                     f"min_over_time(switch_port_up{{switch={_quoted(node.name)}, "
                     f"port=~{_any_of(node.into | node.out)}}}[{window}])", self.end):
                 if not value:
-                    down.append(f"port {labels.get('port')} of {node.name} was down")
+                    down.append(f"port {labels.get('port')} of {node.shown} was down")
         if down:
             return "; ".join(down), "bad"
         return (f"the links and {_and(sorted(up))} stayed up" if up else "the links stayed up"), ""
@@ -593,7 +671,7 @@ class _Report:
                         if any(self.has_drops(n) for n in self.measured) else
                         "The test still runs."), "ok"
             count, at, node = dropped[0]
-            return (f"The test still runs. So far {node.name} has dropped {_n(count)} packets. "
+            return (f"The test still runs. So far {node.shown} has dropped {_n(count)} packets. "
                     f"{self.queue_words(node, at)}"), "bad"
         if self.received is None:
             found = [p for p in places if p["count"] > 0]
@@ -609,7 +687,7 @@ class _Report:
             text = f"No {self.unit[:-1]} was lost."
             if resent and self.unit != "packets":
                 count = sum(d[0] for n in resent for d in self.dropped(n))
-                return (f"{text} But {_and([n.name for n in resent])} dropped {_n(count)} packets, "
+                return (f"{text} But {_and([n.shown for n in resent])} dropped {_n(count)} packets, "
                         "which the sender had to send again."), "warn"
             return text, "ok"
         text = f"{_n(total)} {self.unit} lost"
@@ -651,7 +729,7 @@ class _Report:
             "streams": names, "seconds": round(self.ended - self.began, 1),
             "ended": self.ended,
             "steps": [{k: s.get(k) for k in ("name", "port", "count", "unit", "fewer", "why",
-                                             "other")} for s in steps],
+                                             "other", "short")} for s in steps],
             "facts": self.facts(), "notes": self.notes,
         }
 
@@ -669,22 +747,27 @@ class _Report:
         if beside:
             add(f"Other streams used the same ports: {', '.join(beside[:8])}"
                 f"{' and more' if len(beside) > 8 else ''}. The switches count them too.")
-        hidden = [n.name for n in self.nodes if not n.switch]
+        hidden = sorted({n.shown for n in self.nodes if not n.switch}
+                        | set(self.way.get("beyond") or ()))
         if hidden:
             add(f"Not measured, because not in the Telemetry tab: {_and(hidden)}.")
         for node in self.nodes:
             if node.switch and not any(k[1] == node.name for k in self.counters.rose) \
                     and not any(c[0] == node.name for c in self.counters.cleared):
-                add(f"No values of {node.name} are stored for this time."
+                add(f"No values of {node.shown} are stored for this time."
                     if node.into or node.out else
-                    f"Which ports of {node.name} the packets used is not known.")
+                    f"Which ports of {node.shown} the packets used is not known.")
         for switch, port in sorted(self.counters.cleared):
-            add(f"The counters of port {port} of {switch} were cleared during the test, so they "
+            add(f"The counters of port {port} of {self.shown.get(switch, switch)} were cleared during the test, so they "
                 "are left out.")
         crossed = [s["name"][0].lower() + s["name"][1:] for s in steps if s.get("other")]
         if crossed:
             add(f"Other traffic is in the count {_and(crossed)}, so that count says nothing "
                 "about this stream.")
+        short = [s["name"][0].lower() + s["name"][1:] for s in steps if s.get("short")]
+        if short:
+            add(f"More packets have arrived than were counted {_and(short)}, so that count is not "
+                "complete and was left out.")
         shared = any(n.switch and self.dropped(n) for n in self.measured)
         if shared:
             add("A queue counts the packets of all traffic that goes through it.")

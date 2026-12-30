@@ -235,7 +235,7 @@ def rows_of(collector: str, looks: Dict[str, Dict[str, Any]], names: Dict[str, s
         every = switch.get("every") or 0
         rows.append(Row(
             f"switch {switch['id']}", "switch", switch.get("label") or "",
-            _level(switch.get("state") or ""), switch["name"],
+            "wait" if switch.get("late") else _level(switch.get("state") or ""), switch["name"],
             switch["address"],
             " · ".join(places), data_text(switch), f"{every} s" if every else "",
             _last(switch, old),

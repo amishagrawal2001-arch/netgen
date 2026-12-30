@@ -80,6 +80,29 @@ PATHS: Dict[str, List[Tuple[str, str]]] = {
     ],
 }
 
+# A switch sends its values one after the other. Some send only some 40 messages
+# a second on a connection, however fast the network is: when they are asked for
+# more, a queue grows in the switch, and what comes is older every minute. So the
+# counts have a connection of their own, and what changes rarely is asked for
+# less often. {part: how many seconds are at least between two values}
+PARTS = {"counts": 1, "links": 15, "rest": 30}
+
+
+def part_of(what: str, path: str) -> str:
+    if what in ("queue", "pfc") or what == "port" and path.endswith("/counters"):
+        return "counts"
+    return "links" if what in ("session", "own") or path.endswith("/oper-status") else "rest"
+
+
+def pace_of(what: str, path: str, every: int) -> int:
+    """In how many seconds a value comes again. `every`: what the user chose."""
+    return every if what == "own" else max(every, PARTS[part_of(what, path)])
+
+
+def slowest_of(switch: Dict[str, Any]) -> int:
+    return max(switch["every"], *PARTS.values())
+
+
 # Runs inside Telegraf for every value. {} brackets stay as they are: this is
 # not a format string.
 NORMALIZE = r'''
@@ -172,6 +195,14 @@ def sum_of(values):
     return total
 
 
+def kept(key, fields):
+    """With what came before. Some switches send a counter again only when it
+    isn't zero, or when it has changed: it would be missing after a minute."""
+    known = state.setdefault(key + "|kept", {})
+    known.update(fields)
+    return dict(known)
+
+
 def port(metric, switch):
     name = first(metric.tags, ["name", "interface_id", "interface_name"])
     tags = {"switch": switch, "port": name}
@@ -199,6 +230,10 @@ def port(metric, switch):
             state[have] = True
         elif total != None and not state.get(have):
             fields[way + "_packets_total"] = total
+    counts = {key: value for key, value in fields.items() if key.endswith("_total")}
+    known = kept("%s|%s" % (switch, name), counts) if counts else {}
+    if "in_packets_total" in fields or "out_packets_total" in fields:
+        fields.update(known)
     out = made("switch_port", tags, fields, metric.time)
     if queues:
         out += queue_of(metric, switch, queues)
@@ -221,6 +256,8 @@ def queue_of(metric, switch, counts):
         elif short in CAUSES and "dropped_pkts" not in counts:
             fields["dropped_packets_total"] = summed(
                 "%s|%s|%s|drops" % (switch, tags["port"], tags["queue"]), short, count)
+    if fields:
+        fields = kept("%s|%s|%s" % (switch, tags["port"], tags["queue"]), fields)
     return made("switch_queue", tags, fields, metric.time)
 
 
@@ -345,7 +382,7 @@ def own(metric, switch):
     """A path that the user gave: the names of the switch, all its keys."""
     out, tags = [], {"switch": switch}
     for key, value in metric.tags.items():
-        if key not in ["switch", "source", "path"]:
+        if key not in ["switch", "source", "path", "netgen_part"]:
             tags[key.split("/")[-1] if key.split("/")[-1] not in tags else
                  key.strip("/").replace("/", "_")] = value
     fields = {}
@@ -390,16 +427,36 @@ def unnamed(metric, switch):
     return own(metric, switch)
 
 
+def late(metric, key, now):
+    """How many seconds later than at its best this connection brings a value.
+    The clock of the switch can be another one, so only the difference counts.
+    A value can have the time of its last change: the newest of a while counts."""
+    if metric.time <= 0:
+        return 0
+    took = (now - metric.time) / 1000000000.0
+    one = state.setdefault(key + "|late", {"best": took, "since": now, "least": took,
+                                           "before": took})
+    if now - one["since"] > 15000000000:
+        one["before"], one["least"], one["since"] = one["least"], took, now
+    one["least"] = min(one["least"], took)
+    one["best"] = min(one["best"], took)
+    return min(one["least"], one["before"]) - one["best"]
+
+
 def apply(metric):
     switch = metric.tags.get("switch", "")
     if not switch or (metric.name and metric.name not in KINDS and "/" not in metric.name):
         return metric
     out = KINDS.get(metric.name, unnamed)(metric, switch)
-    # When something came last: once a second and switch is enough.
-    now = time.now().unix
-    if state.get("seen|" + switch) != now:
-        state["seen|" + switch] = now
-        out += made("switch_seen", {"switch": switch}, {"time_seconds": now}, metric.time)
+    # Of what time the newest value is, by the clock of this server: once a
+    # second and connection is enough.
+    now, part = time.now().unix_nano, metric.tags.get("netgen_part", "")
+    key = "%s|%s" % (switch, part)
+    behind = late(metric, key, now)
+    if state.get(key + "|seen") != now // 1000000000:
+        state[key + "|seen"] = now // 1000000000
+        out += made("switch_seen", {"switch": switch, "part": part}, {
+            "time_seconds": now / 1000000000.0 - behind, "late_seconds": behind}, metric.time)
     return out
 '''
 
@@ -521,13 +578,28 @@ def host_port(address: str, port: int) -> str:
     return f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
 
 
+def inputs_for(switch: Dict[str, Any], paths: Iterable[Tuple[str, str]], every: int = 0) -> str:
+    """The connections to a switch: one for each part of PARTS that has a path.
+    One that allows a single connection only ("together") gets one for all."""
+    parts: Dict[str, List[Tuple[str, str]]] = {}
+    for what, path in paths:
+        part = "counts" if switch.get("together") else part_of(what, path)
+        parts.setdefault(part, []).append((what, path))
+    return "\n".join(input_for(switch, parts[part], every, part=part)
+                     for part in PARTS if part in parts)
+
+
+def alias_of(switch: Dict[str, Any], part: str) -> str:
+    """What Telegraf calls the connection in its log"""
+    return switch["id"] if part in ("", "counts") else f"{switch['id']}.{part}"
+
+
 def input_for(switch: Dict[str, Any], paths: Iterable[Tuple[str, str]], every: int = 0,
-              alias: str = "") -> str:
-    """One gNMI connection. A switch allows only a few, so all paths of a
-    switch share one."""
+              alias: str = "", part: str = "") -> str:
+    """One gNMI connection. `every`: for all paths, else each has its pace."""
     lines = [
         "[[inputs.gnmi]]",
-        f"  alias = {quoted(alias or switch['id'])}",
+        f"  alias = {quoted(alias or alias_of(switch, part))}",
         f"  addresses = [{quoted(host_port(switch['address'], switch['port']))}]",
         f"  username = {quoted(switch['user'])}",
         f"  password = {quoted(switch['password'])}",
@@ -541,13 +613,15 @@ def input_for(switch: Dict[str, Any], paths: Iterable[Tuple[str, str]], every: i
         lines.append("  tls_enable = true")
     if switch["encryption"] == "tls-unchecked":
         lines.append("  insecure_skip_verify = true")
-    lines += ["  [inputs.gnmi.tags]", f"    switch = {quoted(switch['name'])}"]
+    lines += ["  [inputs.gnmi.tags]", f"    switch = {quoted(switch['name'])}",
+              *([f"    netgen_part = {quoted(part)}"] if part else [])]
     for what, path in paths:
+        pace = every or pace_of(what, path, switch["every"])
         origin, path = split_origin(path)
         lines += ["  [[inputs.gnmi.subscription]]", f'    name = "{what}"',
                   *([f"    origin = {quoted(origin)}"] if origin else []),
                   f"    path = {quoted(path)}", '    subscription_mode = "sample"',
-                  f'    sample_interval = "{every or switch["every"]}s"']
+                  f'    sample_interval = "{pace}s"']
     return "\n".join(lines) + "\n"
 
 
