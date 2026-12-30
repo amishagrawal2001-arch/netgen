@@ -56,6 +56,46 @@ def history(said: Any, most: int = 5000) -> List[Dict[str, str]]:
     return turns[::-1]
 
 
+# What netgen itself writes into an answer, see facts.measured().
+_MEASURED = re.compile(r"^\s*(\*\*\S|- (Devices|Streams|With|Without|Nobody|Ports|Used|BGP|OSPF|IS-IS|DHCP|VXLAN)\b)|"
+                       r"What helps:|The same problem on")
+_ADDRESS = re.compile(r"\b\d{1,3}(\.\d{1,3}){3}\b|\b[0-9a-f]{1,4}(:[0-9a-f]{0,4}){2,}", re.I)
+
+
+def without_names(turns: List[Dict[str, str]], state: Optional[facts.Facts]) -> List[Dict[str, str]]:
+    """A conversation for a cloud AI that may not see the devices: the earlier
+    answers are full of them. What the user typed stays."""
+    names = {str(row.get(key) or "").lower() for rows, key in (
+        (state.devices, "device_name"), (state.streams, "stream_name"), (state.ports, "name")) for row in rows} \
+        if state else set()
+    names = {n for n in names if len(n) > 1}
+
+    def fine(line: str) -> bool:
+        low = line.lower()
+        return not (_MEASURED.search(line) or _ADDRESS.search(line) or any(n in low for n in names))
+    kept = []
+    for turn in turns:
+        if turn["role"] == "assistant":
+            lines = turn["content"].split("\n")
+            left = [line for line in lines if fine(line)]
+            text = "\n".join(left).strip()
+            if len(left) < len(lines):
+                text += "\n[What netgen measured is left out here.]"
+            turn = {**turn, "content": text.strip()}
+        kept.append(turn)
+    return kept
+
+
+def _who_answers(chosen: model.Settings, share: bool) -> str:
+    if chosen.mode == "local" or not chosen.key:
+        return "**Now:** " + ("a cloud AI is chosen, but it has no API key, so nobody is asked."
+                              if chosen.mode == "cloud" else "only the AI of this server is asked.")
+    host = re.sub(r"^https?://|/.*$", "", chosen.base or model.OPENAI)
+    return (f"**Now:** the cloud AI at {host} is asked"
+            + (" first, and the AI of this server when it does not answer" if chosen.mode == "hybrid" else "")
+            + f". It {'gets' if share else 'does not get'} the names, addresses and states of your devices and streams.")
+
+
 def _see_where(chapters) -> List[str]:
     return [f"{c.guide}: {c.title}" for c in chapters]
 
@@ -100,6 +140,12 @@ def chat(chosen: model.Settings, question: str, before: Any, state: facts.Facts,
     if wants_code(question):
         return _code_in_chat(chosen, question, turns, state, share, knows_call, heard)
     rows = _named(state, question, about, turns)
+    itself = "" if facts.spoken_of(state.devices, question) else guide.itself(question)
+    if itself:
+        said = f"{itself}\n\n{_who_answers(chosen, share)}"
+        if heard:
+            heard(said)
+        return Reply(said)
     # A follow-up question ("and the other one?") is about the subject before it.
     subject = question if len(question.split()) > 6 or not turns else \
         next((t["content"] for t in reversed(turns) if t["role"] == "user"), "") + " " + question
@@ -123,7 +169,8 @@ def chat(chosen: model.Settings, question: str, before: Any, state: facts.Facts,
                    "means and what to do first. Do not repeat the list and do not add other causes.")
         else:
             ask = f"{knowledge}FACTS (now):\n{_short(state.text(rows, most=20), 6500)}\n\nQUESTION:\n{question}"
-        return [{"role": "system", "content": f"{RULES}\n\nNETGEN:\n{guide.NETGEN}"}, *turns,
+        return [{"role": "system", "content": f"{RULES}\n\nNETGEN:\n{guide.NETGEN}"},
+                *(turns if sees else without_names(turns, state)),
                 {"role": "user", "content": ask}]
     try:
         said = model.ask(chosen, messages(True), words=1100, warm=.15, heard=heard, cloud=messages(share))
@@ -302,7 +349,8 @@ def code(chosen: model.Settings, task: str, language: str = "python", kind: str 
         ports = ", ".join(str(p.get("name")) for p in state.ports if p.get("operstate") == "up")[:400] if state else ""
         return [{"role": "system", "content": system + (f"\n\nPorts of the server that are up: {ports}"
                                                         if ports and sees else "")},
-                *turns, {"role": "user", "content": task + (f"\n\n{more}" if more else "")}]
+                *(turns if sees else without_names(list(turns), state)),
+                {"role": "user", "content": task + (f"\n\n{more}" if more else "")}]
     here, there = messages(True), messages(share)
     said = model.ask(chosen, here, words=1800, warm=.1, cloud=there, heard=heard)
     text = only_code(said.text)

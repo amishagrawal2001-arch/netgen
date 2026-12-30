@@ -105,6 +105,53 @@ def test_a_cloud_ai_gets_no_name_and_no_address_unless_allowed(ai, call, body):
     assert "leaf-1" in ai.llm.sent() or "192.0.2.254" in ai.llm.sent()
 
 
+@pytest.mark.parametrize("question", ["And what helps against it?", "Write a python script that shows its state"])
+def test_what_was_said_before_tells_a_cloud_ai_no_names_either(ai, question):
+    ai.key, ai.base = "made-up-key", ai.llm.url + "/v1"
+    ai.llm.says = "First look at the switch.\nThen ask 203.0.113.77 again."
+    before = ai.post("chat", {"message": "Which devices and streams have problems?", "ai_mode_preference": "local"})
+    history = [{"role": "user", "content": "Which devices and streams have problems?"},
+               {"role": "assistant", "content": before.get_json()["response"]},
+               {"role": "assistant", "content": "- Devices that run (1 of 1): gone-1\n**gone-1** Running"}]
+    assert "spine-1" in history[1]["content"]
+    ai.llm.says = "print('fine')"
+    ask = {"message": question, "history": history, "ai_mode_preference": "cloud"}
+    ai.post("chat", ask)
+    sent = ai.llm.sent()
+    for secret in ("spine-1", "203.0.113.77", "voice", "gone-1"):      # gone-1: it is not there any more
+        assert secret not in sent, secret
+    assert "First look at the switch." in sent and "left out here" in sent
+    ai.post("chat", {**ask, "cloud_sees_devices": True})
+    assert "spine-1" in ai.llm.sent()
+
+
+@pytest.mark.parametrize("question, word", [
+    ("How do I install Netgen AI on my server?", "Install → Install Netgen AI…"),
+    ("Does netgen AI send my device names to the cloud?", "nothing leaves the server"),
+    ("Is my data private?", "nothing leaves the server"), ("What data does the cloud see?", "only if you ticked that"),
+    ("What are you?", "I can't change anything"), ("Can I use a better model?", "ollama pull NAME"),
+    ("Which language model answers me?", "ollama pull NAME"), ("How do I use OpenAI with a key?", "its API key"),
+    ("Where do I enter the key for the cloud AI?", "its API key")])
+def test_netgen_itself_answers_questions_about_its_ai(ai, question, word):
+    said = ai.post("chat", {"message": question}).get_json()
+    assert word in said["response"] and "**Now:** only the AI of this server is asked." in said["response"]
+    assert "spine-1" not in said["response"] and ai.llm.asked == []
+    ai.key, ai.base = "made-up-key", ai.llm.url + "/v1"
+    for more, now in (({"ai_mode_preference": "cloud"}, "is asked. It does not get the names"),
+                      ({"cloud_sees_devices": True}, "when it does not answer. It gets the names")):
+        said = ai.post("chat", {"message": question, **more}).get_json()["response"]
+        assert "the cloud AI at 127.0.0.1" in said and now in said
+
+
+@pytest.mark.parametrize("question", [
+    "Why is spine-1 down?", "Which streams lose packets?", "What is wrong here?", "Can you see any problem?",
+    "How do I send traffic to a cloud router?", "How do I install DPDK?", "How do I set up a private VLAN?",
+    "How do I add a device?", "Which model of switch do I need?", "How do I install netgen on a new server?"])
+def test_other_questions_are_not_about_netgen_ai(ai, question):
+    ai.post("chat", {"message": question})
+    assert guide.itself(question) == "" and ai.llm.asked
+
+
 def test_the_address_of_ollama_never_comes_from_the_request(ai):
     other = Model()
     ai.post("chat", {"message": "What is a VLAN and what is it good for?", "ollama_url": other.url})

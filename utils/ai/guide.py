@@ -34,6 +34,43 @@ Flow..., RFC 2544 Throughput Test..., Test Report...
 - Help menu: guides. The server's own page is http://SERVER:5050/admin.
 - Everything also works with HTTP calls to the server (Help > API Guide...)."""
 
+# Questions about Netgen AI itself: people decide by the answer what they type,
+# and small models twist it. So netgen answers them, and no model.
+_SETTINGS = "**Tools → Netgen AI → Settings…**"
+_ITSELF = (
+    (r"\b(privacy|private|secret|gdpr)\b.*\b(data|questions?|chat|names|ai)\b|\b(data|questions?|chat|names|ai)\b.*"
+     r"\b(privacy|private|secret|gdpr)\b|\bcloud\b.*\b(sees?|gets?|reads?)\b|"
+     r"\b(data|names|questions?|(any|some)thing|sent|upload\w*)\b.*\bcloud\b|\bleaves? (the|this|my) server\b",
+     "As long as the AI of the server answers, nothing leaves the server: no question, no name, no address.\n\n"
+     f"A cloud AI is asked only if you chose one in {_SETTINGS} and entered its API key. It then gets your questions and "
+     "what was said before, without what netgen measured. It gets the names, addresses and states of your devices and "
+     "streams only if you ticked that in the same settings. A name that you type yourself is part of your question."),
+    (r"\b(install|set ?up|get|add|remove|uninstall)\b.*\b(netgen'?s? ai|ollama|language model)\b",
+     "Netgen AI is installed **on a netgen server**, not on your computer: menu **Install → Install Netgen AI…**, choose "
+     "the server, press Install. Every server that has to answer needs it once. About 4 GB are downloaded, which takes 5 "
+     "to 20 minutes. It is the program Ollama with the language model llama3.2.\n\n"
+     "(**Install / Upgrade Server…** in the same menu is for netgen itself.)"),
+    (r"\b(another|other|better|bigger|different|which|what|smarter|change|new)\b.*\b(language |ai )?models?\b(?! of\b).*"
+     r"(\b(ai|you|use|answers?|ollama|pull)\b|\?$)|\bollama pull\b|\bllama",
+     f"The model is chosen in {_SETTINGS}, under AI of the Server. More models come with this command on the server: "
+     "`ollama pull NAME`. The names are on ollama.com. Bigger models answer better, but slower, and need more memory."),
+    (r"\b(openai|gpt\S*|groq|openrouter|azure|cloud ai|chatgpt)\b.*\b(key|use|instead|connect|set ?up|choose)\b|"
+     r"\b(key|use|connect|set ?up|choose|enter)\b.*\b(openai|gpt\S*|groq|openrouter|azure|cloud ai|chatgpt)\b",
+     f"To let a cloud AI answer: {_SETTINGS}, choose it under Who Answers, then the service and its API key, and Save. OpenAI, "
+     "Azure OpenAI, OpenRouter and Groq work. The key is saved on your netgen servers, as they ask the cloud AI."),
+    (r"\b(who|what) are you\b|\bwhat can you do\b|\bare you an?\b|\bcan you (change|configure)\b|"
+     r"\bwhat (is|does|can) netgen'?s? ai\b",
+     "I am Netgen AI, the assistant in netgen. I answer questions about netgen and about the devices, streams and ports of "
+     "this server as they are now. I find causes, and write test plans, pytest and scripts. I can't change anything "
+     "myself.\n\nTroubleshooting, Test Plans and Run Tests also work without a language model."),
+)
+
+
+def itself(question: str) -> str:
+    """"" when the question is about something else"""
+    return "\n\n".join(text for pattern, text in _ITSELF if re.search(pattern, question, re.I | re.S))
+
+
 # The guides of the client, without what was new in old versions.
 _GUIDES = {"_API_GUIDE_HTML": "API Guide", "_CAPABILITIES_GUIDE_HTML": "Supported Features",
            "_DPDK_GUIDE_HTML": "DPDK Traffic Blast Workflow", "_RDMA_GUIDE_HTML": "RDMA Guide",

@@ -93,7 +93,8 @@ class AISettingsDialog(QDialog):
         self.cloud_model = QComboBox()
         self.cloud_model.setEditable(True)
         self.sees = QCheckBox("It may see the names, addresses and states of my devices and streams")
-        self.sees.setToolTip("Without this it only gets your question. netgen itself still shows what it measures.")
+        self.sees.setToolTip("Without this it gets only what you type and its own answers. netgen itself "
+                             "still shows what it measures.")
         self.sees.setChecked(kept["cloud_sees_devices"] is True)
         servers = [s["address"] for s in getattr(self._client, "server_interfaces", None) or () if s.get("address")]
         self._servers = [a.rstrip("/") for a in servers]
