@@ -419,6 +419,33 @@ def test_other_netgen_servers(server):
             telemetry.set_servers([{"name": "x", "address": bad}])
 
 
+def test_the_first_address_that_works_is_taken(server, monkeypatch):
+    """The client knows it by a VPN address, or by a name of its own."""
+    import http.server
+    import threading
+
+    class Other(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            good = self.headers["Authorization"] == "Bearer " + "t" * 30
+            self.send_response(200 if good else 401)
+            self.end_headers()
+            self.wfile.write(b'netgen_info{server="tgen-b",version="1"} 1\n' if good else b"")
+
+        def log_message(self, *_a):
+            pass
+    there = http.server.HTTPServer(("127.0.0.1", 0), Other)
+    threading.Thread(target=there.serve_forever, daemon=True).start()
+    works = f"http://127.0.0.1:{there.server_port}"
+    given = {"address": "http://no-such-name.invalid:5050", "addresses": [works], "token": "t" * 30}
+    try:
+        assert telemetry.set_servers([{**given, "name": "tgen-b"}])[0]["address"] == works
+        # Another server that answers there is not the right one.
+        assert telemetry.set_servers([{**given, "name": "tgen-c"}])[0]["address"] == given["address"]
+    finally:
+        there.shutdown()
+        there.server_close()
+
+
 def test_the_token_for_metrics_is_for_nothing_else(server):
     token = telemetry.metrics_token()
     assert token == telemetry.metrics_token() and len(token) >= 30

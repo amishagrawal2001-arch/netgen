@@ -114,26 +114,17 @@ def test_reading_another_server(monkeypatch):
             return tc.Answer({"servers": [{"name": "old", "address": "http://198.51.100.8:5050"},
                                           {"name": "gone", "address": "http://198.51.100.9:5050"}]}, "", 200)
         if path.endswith("metrics_token"):
-            return tc.Answer({"token": "t0ken", "server": "tgen-b"}, "", 200)
+            return tc.Answer({"token": "t0ken", "server": "tgen-b", "at": "198.51.100.2:5050"}, "", 200)
         return tc.Answer({"servers": []}, "", 200)
     monkeypatch.setattr(tc, "ask", ask)
-    monkeypatch.setattr(tc, "reachable", lambda server: "http://198.51.100.2:5050")
     assert tc.read_servers(A, [B], ["http://198.51.100.9:5050"]) == ""
     assert asked[-1] == (A, "/api/telemetry/servers", {"servers": [
         {"name": "old", "address": "http://198.51.100.8:5050"},
-        {"name": "tgen-b", "address": "http://198.51.100.2:5050", "token": "t0ken"}]})
+        {"name": "tgen-b", "address": B, "addresses": ["http://198.51.100.2:5050"],
+         "token": "t0ken"}]})
     monkeypatch.setattr(tc, "ask", lambda server, path, *a, **k: tc.Answer(
         {"servers": []}, "", 200) if "status" in path else tc.Answer(None, "HTTP 404", 404))
     assert tc.read_servers(A, [B]) == "tgen-b runs an older netgen without telemetry."
-
-
-def test_the_address_for_another_server(monkeypatch):
-    import socket
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(0, 0, 0, "", ("198.51.100.2", 1))])
-    assert tc.reachable("http://tgen-b:5050/") == "http://198.51.100.2:5050"
-    assert tc.reachable("https://tgen-b") == "https://tgen-b"
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [(0, 0, 0, "", ("127.0.0.1", 1))])
-    assert tc.reachable("http://tgen-b:5050") == "http://tgen-b:5050"
 
 
 def test_values_in_words():

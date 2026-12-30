@@ -301,26 +301,14 @@ def read_servers(collector: str, add: Iterable[str] = (), leave_out: Iterable[st
             return f"{host_of(server)} {OLDER}." if said.older else \
                 f"{host_of(server)}: {sentence(said.error)}"
         servers = [s for s in servers if _bare(s["name"]) != _bare(said.data.get("server"))]
+        # This computer can know it by a name or an address that means nothing
+        # to the collector: that one takes the first that works.
+        at = said.data.get("at")
         servers.append({"name": said.data.get("server") or host_of(server),
-                        "address": reachable(server), "token": said.data.get("token") or ""})
-    why = ask(collector, "/api/telemetry/servers", {"servers": servers}, "PUT").error
+                        "address": server.rstrip("/"), "token": said.data.get("token") or "",
+                        "addresses": [f"{urlsplit(server).scheme}://{at}"] if at else []})
+    why = ask(collector, "/api/telemetry/servers", {"servers": servers}, "PUT", 30).error
     return sentence(why) if why else ""
-
-
-def reachable(server: str) -> str:
-    """The address for another server: this computer can know the name when the
-    other one does not. A certificate is for the name, so that stays then."""
-    import socket
-    parts = urlsplit(server.rstrip("/"))
-    if parts.scheme != "http" or not parts.hostname:
-        return server.rstrip("/")
-    try:
-        ip = socket.getaddrinfo(parts.hostname, parts.port or 80, type=socket.SOCK_STREAM)[0][4][0]
-    except OSError:
-        return server.rstrip("/")
-    if ip.startswith("127.") or ip == "::1" or "%" in ip:
-        return server.rstrip("/")
-    return f"http://{f'[{ip}]' if ':' in ip else ip}:{parts.port or 80}"
 
 
 # ─── latest values ───────────────────────────────────────────────────────────

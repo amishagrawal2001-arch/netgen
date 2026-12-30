@@ -19,12 +19,14 @@ _require_role: Optional[Callable] = None
 _neighbors: Callable[[], dict] = dict
 _streams: Callable[[], list] = list
 _audit: Callable[..., None] = lambda *a, **k: None
+_reached_at: Callable[[], Optional[str]] = lambda: None
 
 
 def configure(*, check_role, lldp_neighbors=dict, streams=list,
-              audit=lambda *a, **k: None) -> None:
-    global _require_role, _neighbors, _streams, _audit
+              audit=lambda *a, **k: None, reached_at=lambda: None) -> None:
+    global _require_role, _neighbors, _streams, _audit, _reached_at
     _require_role, _neighbors, _streams, _audit = check_role, lldp_neighbors, streams, audit
+    _reached_at = reached_at
 
 
 def require_role(role: str):
@@ -202,8 +204,9 @@ def values(switch_id):
 @require_role("operator")
 def metrics_token():
     """Reads /metrics of this server and nothing else. The client gives it to
-    the server that collects."""
-    return jsonify({"token": telemetry.metrics_token(), "server": telemetry.own_name()})
+    the server that collects, with the address that it has reached here."""
+    return jsonify({"token": telemetry.metrics_token(), "server": telemetry.own_name(),
+                    "at": _reached_at()})
 
 
 @telemetry_bp.route("/api/telemetry/servers", methods=["PUT"])

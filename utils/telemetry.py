@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -1040,25 +1041,47 @@ def reads_metrics(authorization: str) -> bool:
                                (_own_metrics_token() or secrets.token_urlsafe()).encode())
 
 
+def _server_address(given: Any) -> Tuple[str, str]:
+    """(address, its host and port) of another netgen server"""
+    address = str(given or "").strip().rstrip("/")
+    try:
+        parts = urllib.parse.urlsplit(address)
+        good = parts.scheme in ("http", "https") and parts.hostname and \
+            (parts.port or 1) and not parts.path and "@" not in address
+    except ValueError:
+        good = False
+    if not good:
+        raise Wrong(f"{address[:100]} is not the address of a netgen server.")
+    return address, parts.netloc
+
+
+def _found_at(address: str, name: str, token: str) -> bool:
+    """Whether this server finds that one there, and not another one."""
+    ask = urllib.request.Request(address + "/metrics", headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(ask, timeout=4) as said:
+            return f'server="{name}"' in said.read(4 * MB).decode("utf-8", "replace")
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        logger.info("[TELEMETRY] %s is not at %s: %s", name, address, exc)
+        return False
+
+
 def set_servers(given: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The other netgen servers whose numbers are stored here as well."""
+    """The other netgen servers whose numbers are stored here as well. With
+    "addresses", the first one that works from here is taken: the client can
+    know a server by a name or by a VPN address that means nothing here."""
     found, seen = [], set()
     for server in given:
-        address = str(server.get("address") or "").strip().rstrip("/")
-        parts = urllib.parse.urlsplit(address)
-        try:
-            good = parts.scheme in ("http", "https") and parts.hostname and \
-                (parts.port or 1) and not parts.path and "@" not in address
-        except ValueError:
-            good = False
-        if not good:
-            raise Wrong(f"{address[:100]} is not the address of a netgen server.")
-        if parts.netloc in seen:
+        some = [_server_address(a) for a in [server.get("address"), *(server.get("addresses") or ())]]
+        name = gnmi._text(server.get("name") or urllib.parse.urlsplit(some[0][0]).hostname,
+                          "The name", 100)
+        token = gnmi._text(server.get("token"), "The token", 200)
+        address, place = next((a for a in some if _found_at(a[0], name, token)), some[0]) \
+            if len(some) > 1 else some[0]
+        if place in seen:
             continue
-        seen.add(parts.netloc)
-        found.append({"name": gnmi._text(server.get("name") or parts.hostname, "The name", 100),
-                      "address": address,
-                      "token": gnmi._text(server.get("token"), "The token", 200)})
+        seen.add(place)
+        found.append({"name": name, "address": address, "token": token})
     with _LOCK:
         new = settings()
         # A server that is only named keeps its token.

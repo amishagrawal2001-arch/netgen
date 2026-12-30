@@ -3798,17 +3798,22 @@ def _new_far_receivers():
 far_receivers = _new_far_receivers()
 
 
+def _address_called():
+    """The address of this server that the caller has reached. Another server
+    may not know the name that the client uses."""
+    _caller, own = _this_connection()
+    port = request.environ.get("SERVER_PORT")
+    if not own or not port:
+        return None
+    return f"[{own}]:{port}" if ":" in own else f"{own}:{port}"
+
+
 @app.route("/api/receive/ticket", methods=["POST"])
 @require_role("operator")
 def api_receive_ticket():
     """For a client whose stream comes from another server: with the ticket
-    that one can have it counted here, and nothing else. The other server may
-    know this one by another name than the client, so "at" is the address
-    that the client has reached."""
-    _caller, own = _this_connection()
-    port = request.environ.get("SERVER_PORT")
-    at = f"[{own}]:{port}" if ":" in (own or "") else f"{own}:{port}"
-    return jsonify({"ticket": far_receivers.ticket(), "at": at if own and port else None})
+    that one can have it counted here, and nothing else."""
+    return jsonify({"ticket": far_receivers.ticket(), "at": _address_called()})
 
 
 def _with_ticket(fn):
@@ -18727,6 +18732,7 @@ try:
         # All are defined further down.
         lldp_neighbors=lambda: _lldp_neighbors_by_port(),
         streams=lambda: _streams_of_a_day(),
+        reached_at=_address_called,
         audit=lambda *args, **fields: _admin_audit(*args, **fields))
     app.register_blueprint(telemetry_bp)
 except Exception as _bp_err:
