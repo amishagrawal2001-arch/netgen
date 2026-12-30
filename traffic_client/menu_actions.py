@@ -1,5 +1,5 @@
 #menu_actions.py#
-import html, json, os, requests
+import html, json, os, re, requests
 import subprocess
 from urllib.parse import urlparse
 from PyQt5.QtWidgets import QMessageBox, QInputDialog, QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QListWidget, QListWidgetItem, QAbstractItemView, QLabel
@@ -8,7 +8,7 @@ import uuid
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 import logging
 from utils import server_login, session_file as session_files
-from utils.server_errors import response_reason
+from utils.server_errors import body_reason, response_reason
 from utils.stream_ports import stream_key
 
 logger = logging.getLogger(__name__)
@@ -1081,30 +1081,36 @@ class TrafficGenClientMenuAction():
         if not path:
             return
         try:
-            with open(path, "r") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 payload = _json.load(f)
-        except Exception as exc:
-            QMessageBox.critical(self, "Import Error", f"Could not read {path}: {exc}")
-            return
-        if not isinstance(payload, dict) or "devices" not in payload:
+        except OSError as exc:
             QMessageBox.critical(
-                self, "Bad File",
-                "Expected a JSON object with a 'devices' array — "
-                "see /api/devices/export for the format.",
-            )
+                self, "Import Failed", f"{path}\ncould not be read: {session_files.reason(exc)}.")
+            return
+        except ValueError:      # no text or no JSON
+            payload = None
+        _devices = payload.get("devices") if isinstance(payload, dict) else None
+        # A session has them under their port or name, not in a list.
+        if not isinstance(_devices, list):
+            QMessageBox.critical(
+                self, "Import Failed",
+                f"{path}\nis no file of File > Export Devices."
+                + ("\n\nIt looks like a session. Open it with File > Load Session From."
+                   if isinstance(payload, dict) and "streams" in payload else ""))
+            return
+        if not _devices:
+            QMessageBox.information(
+                self, "Nothing to Import", f"There is no device in\n{path}")
             return
 
         # v0.5.401 R1: batch-size + target confirmation. Prevents
         # the "wrong file → surprise devices on wrong TG" foot-gun.
-        _devices = payload.get("devices") or []
-        _n = len(_devices) if isinstance(_devices, list) else 0
         reply = QMessageBox.question(
             self, "Confirm device import",
-            f"About to POST {_n} device(s) from:\n\n  {path}\n\n"
-            f"to server:\n\n  {server_url}\n\n"
-            f"Existing devices with matching IDs will be updated. "
-            f"This can take up to 5 minutes for large batches.\n\n"
-            f"Continue?",
+            f"Import {len(_devices)} device{'s' * (len(_devices) != 1)} from\n{path}\n"
+            f"to {server_url}?\n\n"
+            f"A device that is there already becomes as it is in the file. "
+            f"Many devices take some minutes.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -1133,8 +1139,8 @@ class TrafficGenClientMenuAction():
             if err:
                 QMessageBox.critical(
                     self, "Import failed (network)",
-                    f"Could not reach {server_url}:\n\n{err}\n\n"
-                    f"No devices were imported."
+                    f"{server_url} did not answer:\n{err}\n\n"
+                    f"Some devices may be imported all the same. The list shows them after a Refresh."
                 )
                 return
             _status = 0
@@ -1144,19 +1150,19 @@ class TrafficGenClientMenuAction():
                 except (TypeError, ValueError):
                     _status = 0
             if _status < 200 or _status >= 300:
-                _body = str(data.get("_full_text") or "")[:400] if isinstance(data, dict) else ""
                 QMessageBox.critical(
                     self, "Import Failed",
-                    f"Server returned HTTP {_status}:\n{_body or '(empty body)'}"
-                )
+                    f"{server_url} did not import the devices: {body_reason(data, _status)}")
                 return
             imported = data.get("imported", 0) if isinstance(data, dict) else 0
             failed = data.get("failed", 0) if isinstance(data, dict) else 0
-            errors = (data.get("errors") if isinstance(data, dict) else []) or []
-            msg = f"Imported {imported} device(s). Failed: {failed}."
+            errors = [re.sub(r": HTTP \d+ ", ": ", str(e)) for e in
+                      (data.get("errors") if isinstance(data, dict) else []) or []]
+            msg = f"{imported} of {imported + failed} device{'s' * (imported + failed != 1)} imported."
             if errors:
-                msg += "\n\nFirst errors:\n• " + "\n• ".join(errors[:5])
-            box = QMessageBox.information if failed == 0 else QMessageBox.warning
+                msg += ("\n\nNot imported, or with a warning:\n• " if failed else "\n\nWarnings:\n• "
+                        ) + "\n• ".join(errors)
+            box = QMessageBox.warning if failed or errors else QMessageBox.information
             box(self, "Import Complete", msg)
             # Refresh the device tree so the new rows show up.
             if hasattr(self, "update_server_tree"):

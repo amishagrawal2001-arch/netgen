@@ -280,7 +280,7 @@ def test_after_a_refusal_the_entries_are_still_there():
     assert len(out["again"]) == 1 and out["again"][0][1] == "10.0.0.77"
     assert "bad port" in out["boxes"][0][2]
     # A login that may not start does not get better by other settings.
-    assert out["boxes"][1][:2] == ["warning", "Authentication failed"]
+    assert out["boxes"][1][:2] == ["warning", "Not Allowed"]
     assert not out["open"] and out["sent"] == ["10.0.0.77"] * 2
 
 

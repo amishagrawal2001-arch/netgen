@@ -250,8 +250,9 @@ def test_malformed_device_id_rejected_before_any_teardown(env, monkeypatch, bad_
     # Review follow-up: a malformed-looking STRING id gets exactly one
     # exact-match DB lookup (a row with that very id must stay
     # removable, see test_malformed_looking_id_with_exact_db_row_*).
-    # No row here, so nothing else runs. Non-strings are never looked up.
-    assert env.db.get_calls == ([bad_id] if isinstance(bad_id, str) else [])
+    # No row here, so nothing else runs. Non-strings are never looked up,
+    # and neither is an id with a zero byte, which no request may have.
+    assert env.db.get_calls == ([bad_id] if isinstance(bad_id, str) and "\0" not in bad_id else [])
     assert env.db.removed == []
     assert env.kernel.calls == []
     assert REAL_VRF in env.kernel.links

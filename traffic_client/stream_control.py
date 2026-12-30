@@ -1,5 +1,6 @@
 # stream_control.py
 import logging
+import sys
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +99,7 @@ class TrafficGenClientStreamControl:
             header_item = self.stream_table.horizontalHeaderItem(col)
             if header_item is not None:
                 header_item.setToolTip(label)
-        self.stream_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.fit_stream_columns()
         self.stream_table.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.SelectedClicked)
 
         # ✅ ensure multi-select starts/stops work even if user clicks cells
@@ -865,6 +866,19 @@ class TrafficGenClientStreamControl:
         stream["rx_port"] = new_rx.strip()
         logger.info(f"Updated rx_port for stream '{stream.get('name')}' on {port} to {new_rx}")
 
+    def fit_stream_columns(self, on=True):
+        """Keep the columns as wide as what is in them, or leave them for as
+        long as rows are added: Qt measures all rows again after each cell
+        that changes, which froze the client for a minute with 600 streams.
+        For the same reason the column with the lights never takes part. It
+        only has a picture and keeps the width of its title."""
+        header = self.stream_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        if on:
+            self.stream_table.resizeColumnToContents(0)
+            for column in range(1, header.count()):
+                header.setSectionResizeMode(column, QHeaderView.ResizeToContents)
+
     def update_stream_status(self, row, color, stream_id=None):
         """Update the stream status icon for a specific row.
 
@@ -905,7 +919,7 @@ class TrafficGenClientStreamControl:
         _target_row = row
         if stream_id is not None:
             try:
-                for _r in range(self.stream_table.rowCount()):
+                for _r in (row, *range(self.stream_table.rowCount())):
                     _it = self.stream_table.item(_r, 2)
                     if _it is None:
                         continue
@@ -935,26 +949,22 @@ class TrafficGenClientStreamControl:
                             _sink_pin_hit = True
             except Exception:
                 pass
-        try:
-            import traceback as _tb_diag
-            _caller = ""
-            _stack = _tb_diag.extract_stack(limit=3)
-            if len(_stack) >= 2:
-                _frame = _stack[-2]
-                _caller = f"{_frame.name}@{_frame.lineno}"
+        if logger.isEnabledFor(logging.DEBUG):
+            _frame = sys._getframe(1)
             logger.debug(
                 f"[STATE-PAINT] sid={stream_id} row_hint={row} "
                 f"row_used={_target_row} color_req={_sink_color_before} "
                 f"color_final={color} pin_hit={_sink_pin_hit} "
-                f"caller={_caller}"
+                f"caller={_frame.f_code.co_name}@{_frame.f_lineno}"
             )
-        except Exception:
-            pass
         status_item = QTableWidgetItem()
         status_item.setIcon(status_dot_icon(color, 14))
         status_item.setFlags(Qt.ItemIsEnabled)  # read-only
         status_item.setToolTip(self._COLOR_TO_LABEL.get(color, ""))
+        # A new light is no edit of the user.
+        blocked = self.stream_table.blockSignals(True)
         self.stream_table.setItem(_target_row, 0, status_item)
+        self.stream_table.blockSignals(blocked)
 
     # ---------- copy/paste & CRUD ----------
 

@@ -798,6 +798,14 @@ def missing_vrf_reason(device_id: str) -> str:
     return vrf_error(device_id) or "the device's VRF is missing on the server, start the device again"
 
 
+def router_name(device_name, device_id="") -> str:
+    """The name of a device as neighbours see it (IS-IS, BGP): what a host
+    name can hold. The start script puts it into a sed pattern too, where the
+    slash of "r1/r2" left an empty FRR configuration."""
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(device_name or "")).strip("-._")
+    return name[:63].rstrip("-._") or f"device-{str(device_id)[:8]}"
+
+
 class FRRDockerManager:
     """Manages FRR Docker containers on host networking.
 
@@ -2049,7 +2057,7 @@ class FRRDockerManager:
                 'FRR_DAEMONS': 'bgpd ospfd isisd',
                 'LOCAL_ASN': str(device_config.get('bgp_asn', 65000)),
                 'ROUTER_ID': router_id,  # Use loopback IPv4 if available, otherwise interface IPv4
-                'DEVICE_NAME': device_config.get('device_name', f'device_{device_id}'),
+                'DEVICE_NAME': router_name(device_config.get('device_name'), device_id),
                 'NETWORK': network if dhcp_mode != "client" else '',
                 'NETMASK': (ipv4_mask or '') if dhcp_mode != "client" else '',
                 'INTERFACE': iface_name,  # Use determined interface name (vlan20, etc.)
@@ -2120,6 +2128,9 @@ class FRRDockerManager:
                 self.image_name,
                 name=container_name,
                 network_mode='host',
+                # Each FRR daemon takes its name from here: all devices had
+                # that of the server, in IS-IS and BGP.
+                hostname=env_vars['DEVICE_NAME'],
                 privileged=True,
                 cap_add=['ALL'],
                 security_opt=['seccomp:unconfined'],

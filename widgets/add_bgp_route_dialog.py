@@ -105,7 +105,7 @@ class DatabaseSaveWorker(QThread):
                         saved_count += 1
                         logger.info(f"Successfully saved pool '{pool['name']}'")
                     else:
-                        error_msg = f"HTTP {response.status_code}: {response.text}"
+                        error_msg = response_reason(response)
                         errors.append(f"Failed to save pool '{pool['name']}': {error_msg}")
                         logger.error(f"Failed to save pool '{pool['name']}': {error_msg}")
                     

@@ -1043,7 +1043,7 @@ def test_login_that_may_only_look_is_told_so():
     """, cards=[card()], health_answer=health(
         vfio={"vfio_loaded": False, "vfio_pci_loaded": False}), extra={
         "POST /api/dpdk/load_modules": {"status": 403, "json": {
-            "error": "insufficient role: this endpoint requires 'admin'"}}})
+            "code": "insufficient_role", "error": "Your login may not do this. It needs the role 'admin'."}}})
     assert "may only look" in out and "requires" not in out
 
 

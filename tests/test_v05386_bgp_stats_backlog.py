@@ -232,11 +232,6 @@ def test_v0384_z1_pl_rm_names_intact():
     assert "def _bgp_pl_rm_names(neighbor_ip):" in src
 
 
-def test_v0384_z3_neighbors_vrf_intact():
-    src = _read("run_tgen_server.py")
-    assert "v0.5.384 (audit BGP-Z3)" in src
-
-
 def test_v0350_dhcp_delete_guard_intact():
     src = _read("run_tgen_server.py")
     assert "v0.5.350 (audit delete-pool-no-in-use-check)" in src

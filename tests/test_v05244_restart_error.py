@@ -122,7 +122,7 @@ def test_client_surfaces_family_errors_in_error_dialog():
     idx = UI.find("def restart_dhcp_service(")
     end = UI.find("\n    def ", idx + 1)
     body = UI[idx:end if end > 0 else idx + 8000]
-    assert '_family_errs = _js.get("family_errors") or []' in body
+    assert '.get("family_errors") or []' in body
     assert 'Per-family details:' in body
 
 

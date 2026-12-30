@@ -22,6 +22,7 @@ def told(tmp_path, monkeypatch):
     monkeypatch.setattr(srv, "stream_db", StreamDatabase(str(tmp_path / "s.db")))
     monkeypatch.setattr(srv.stream_tracker, "active_streams", [])
     monkeypatch.setattr(srv.stream_tracker, "_stream_keys", set())
+    monkeypatch.setattr(srv.stream_tracker, "_rows", {})
     srv.stream_db.register_stream("s1", "web", "eth0", rx_interface="eth1",
                                   flow_tracking_enabled=True)
     srv.stream_tracker.add_stream({"stream_id": "s1", "stream_name": "web", "interface": "eth0",

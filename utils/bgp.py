@@ -1890,6 +1890,21 @@ def _neighbors_with_inbound_map(container, vrf_name: str, asn: Any) -> set:
     return bound
 
 
+_LAST_ERROR = _threading.local()     # why the last call on this thread failed, as in utils/ospf.py
+
+
+def _note_bgp_error(reason) -> bool:
+    text = docker_reason(reason)
+    said = [line.strip() for line in str(reason).splitlines() if "%" in line]
+    _LAST_ERROR.reason = f"FRR refused the configuration: {said[0][said[0].index('%'):][:200]}" if said else text
+    return False
+
+
+def pop_bgp_error() -> str:
+    reason, _LAST_ERROR.reason = getattr(_LAST_ERROR, "reason", ""), ""
+    return reason
+
+
 def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None, ipv6: str = None, device_name: str = None) -> bool:
     """
     Configure BGP for a device in FRR container.
@@ -1905,10 +1920,11 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
     Returns:
         True if successful, False otherwise
     """
+    pop_bgp_error()
     try:
         if not DOCKER_FRR_AVAILABLE:
             logging.error("[BGP] Docker FRR not available, cannot configure BGP")
-            return False
+            return _note_bgp_error("Docker is not available on the server")
         
         from utils.frr_docker import FRRDockerManager
         frr_manager = FRRDockerManager()
@@ -1985,7 +2001,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         # Detect iBGP vs eBGP from BGP config mode
         # Check if mode is explicitly set to iBGP, or if local_as == neighbor_as
         bgp_mode = bgp_config.get('mode', 'eBGP')
-        is_ibgp = (bgp_mode.upper() == 'IBGP' or str(local_as) == str(neighbor_as))
+        is_ibgp = (str(bgp_mode).upper() == 'IBGP' or str(local_as) == str(neighbor_as))
         vxlan_config = None
         
         if is_ibgp:
@@ -2144,7 +2160,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         # Check if any BGP neighbors were configured
         if not neighbor_ipv4 and not neighbor_ipv6:
             logging.warning(f"[BGP] No BGP neighbors configured for device {device_id}")
-            return False
+            return _note_bgp_error("the BGP settings name no neighbor")
         
         # v0.5.428: a neighbor keeps the inbound route-map it has, e.g. the
         # RM-IMPORT-<slug> of its route pools: a partial apply also comes
@@ -2288,14 +2304,9 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                     # Add route-target import/export for all VNIs (required for Type-3 route generation)
                     # Format: route-target import/export ASN:VNI
                     # Also configure per-VNI advertise-gw-macip and advertise-svi-macip
+                    unique_vnis = {int(tunnel["vni"]) for tunnel in tunnels if str(tunnel.get("vni") or "").isdigit()}
                     try:
                         local_as_int = int(local_as) if local_as else 65000
-                        # Collect unique VNIs from all tunnels
-                        unique_vnis = set()
-                        for tunnel in tunnels:
-                            tunnel_vni = tunnel.get('vni')
-                            if tunnel_vni:
-                                unique_vnis.add(tunnel_vni)
                         
                         # Add route-targets and per-VNI advertise settings for each unique VNI
                         for tunnel_vni in unique_vnis:
@@ -2374,13 +2385,13 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         else:
             output_str = result.output.decode('utf-8') if isinstance(result.output, bytes) else str(result.output)
             logging.error(f"[BGP] BGP configuration failed in container {container_name}: {output_str}")
-            return False
+            return _note_bgp_error(output_str)
             
     except Exception as e:
         logging.error(f"[BGP] Failed to configure BGP for device {device_id}: {e}")
         import traceback
         logging.error(f"[BGP] Traceback: {traceback.format_exc()}")
-        return False
+        return _note_bgp_error(e)
 
 
 def get_bgp_route_statistics() -> Dict[str, Any]:

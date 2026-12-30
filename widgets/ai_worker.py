@@ -4,7 +4,7 @@ import requests
 from PyQt5.QtCore import QThread, pyqtSignal
 from urllib3.exceptions import LocationParseError
 
-from utils.server_errors import body_reason, request_error_reason, response_reason
+from utils.server_errors import body_reason, login_problem, request_error_reason, response_reason
 
 AI_SETTINGS = "Tools > AI Assistant > AI Settings"
 HOW_TO_GET_AI = ("Start Ollama on the server, or turn on Cloud AI in "
@@ -39,10 +39,7 @@ def refusal(response) -> str:
     """Why the server gave no answer, and what to do about it."""
     status, reason = response.status_code, response_reason(response)
     if status == 401:
-        return ("The server asks for a login. Enter its token in "
-                "Server > Add TGEN Chassis.")
-    if status == 403:
-        return f"Your login is not allowed to do this: {_sentence(reason)}"
+        return login_problem(status)
     if status == 404 and reason == body_reason(None, 404):
         return "This server does not have this AI function. Update the server."
     if status == 503:

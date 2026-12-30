@@ -178,42 +178,29 @@ def test_z2_lock_helper_returns_lock_per_device():
 # ─── Z3: VRF + IPv6 neighbors ───
 
 
-def test_z3_marker_present():
-    src = _read("run_tgen_server.py")
-    assert "v0.5.384 (audit BGP-Z3)" in src
+def test_z3_neighbours_of_the_devices_own_vrf_in_both_families(monkeypatch):
+    import json
+    import types
 
+    import run_tgen_server as server
+    from utils import frr_docker
+    asked = []
 
-def test_z3_iterates_scopes_including_dev_vrf():
-    src = _read("run_tgen_server.py")
-    _idx = src.index("def get_bgp_neighbors():")
-    _end = _idx + 6000
-    body = src[_idx:_end]
-    assert "_scopes.append((\"default\", \"\"))" in body
-    assert "frr_manager.vrf_name_for_device(device_id)" in body
-    assert "_scopes.append((_dev_vrf, f\" vrf {_dev_vrf}\"))" in body
-
-
-def test_z3_queries_both_v4_and_v6():
-    src = _read("run_tgen_server.py")
-    _idx = src.index("def get_bgp_neighbors():")
-    _end = _idx + 6000
-    body = src[_idx:_end]
-    # v4 summary with optional vrf scope
-    assert "show ip bgp{_vrf_suffix} summary" in body \
-        or 'f"show ip bgp{_vrf_suffix} summary"' in body
-    # v6 summary
-    assert "show bgp{_vrf_suffix} ipv6 unicast summary" in body \
-        or 'f"show bgp{_vrf_suffix} ipv6 unicast summary"' in body
-
-
-def test_z3_tags_row_with_vrf():
-    src = _read("run_tgen_server.py")
-    _idx = src.index("def get_bgp_neighbors():")
-    _end = _idx + 6000
-    body = src[_idx:_end]
-    assert '"vrf": _vrf_display' in body
-    assert '"neighbor_type": "IPv6"' in body
-    assert '"neighbor_type": "IPv4"' in body
+    def exec_run(cmd, **_kw):
+        asked.append(str(cmd))
+        family, peer = ("ipv6Unicast", "2001:db8::2") if "ipv6" in str(cmd) else ("ipv4Unicast", "192.0.2.2")
+        return types.SimpleNamespace(exit_code=0, output=json.dumps({family: {
+            "vrfName": "vrf-d1", "as": 65001, "peers": {peer: {"state": "Established", "remoteAs": 65002, "pfxRcd": 3}}}}).encode())
+    monkeypatch.setattr(frr_docker, "list_all_containers", lambda strict: [{"device_id": "d1", "status": "running"}])
+    monkeypatch.setattr(frr_docker, "_bgp_vtysh_scope", lambda device: "vrf vrf-d1")
+    monkeypatch.setattr(frr_docker, "_exec_run_with_timeout", lambda _c, cmd, timeout_sec=0: exec_run(cmd))
+    monkeypatch.setattr(frr_docker, "frr_manager", types.SimpleNamespace(
+        _ensure_client=lambda: True, _get_container_name=lambda *_a: "x",
+        client=types.SimpleNamespace(containers=types.SimpleNamespace(get=lambda _n: None))))
+    rows = server.app.test_client().get("/api/bgp/neighbors").json["neighbors"]
+    assert [(row["neighbor_type"], row["neighbor_ip"], row["vrf"], row["state"]) for row in rows] == [
+        ("IPv4", "192.0.2.2", "vrf-d1", "Established"), ("IPv6", "2001:db8::2", "vrf-d1", "Established")]
+    assert all("vrf vrf-d1" in one for one in asked)
 
 
 # ─── Z4: OSPF partial-apply AF clamp ───

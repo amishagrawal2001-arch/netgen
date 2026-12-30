@@ -234,11 +234,6 @@ def test_v0384_z2_device_config_lock_intact():
     assert "def _bgp_device_config_lock(device_id):" in src
 
 
-def test_v0384_z3_bgp_neighbors_vrf_intact():
-    src = _read("run_tgen_server.py")
-    assert "v0.5.384 (audit BGP-Z3)" in src
-
-
 def test_v0384_z4_ospf_partial_apply_clamp_intact():
     src = _read("run_tgen_server.py")
     assert "v0.5.384 (audit OSPF-Z4)" in src

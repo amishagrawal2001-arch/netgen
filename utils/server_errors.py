@@ -1,6 +1,8 @@
 """Short, plain reasons for a failed server request, for the client's dialogs."""
 from __future__ import annotations
 
+import re
+
 import requests
 
 MAX_REASON = 200    # an error can be the whole output of a program
@@ -27,7 +29,17 @@ def body_reason(body, status) -> str:
     text = (body.get("error") or body.get("message")) if isinstance(body, dict) else None
     if not text:
         return f"the server returned HTTP {status}"
+    if str(text).startswith("insufficient role"):       # a server before 0.5.435
+        role = re.search("requires '(\\w+)'", text)
+        text = "Your login may not do this." + (f" It needs the role '{role[1]}'." if role else "")
     return _short(text, MAX_REFUSAL if body.get("code") else MAX_REASON)
+
+
+def login_problem(status, reason="") -> str:
+    """What to do about a 401 or a 403. `reason`: what the server says."""
+    if status == 401:
+        return "The server asks for a login. Enter its token in Server > Add TGEN Chassis."
+    return reason or body_reason({"error": "insufficient role"}, status)
 
 
 def protocol_errors(response) -> dict:

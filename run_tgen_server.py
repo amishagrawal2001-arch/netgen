@@ -41,7 +41,7 @@ from utils.bgp_monitor import BGPStatusManager
 from utils.arp_monitor import ARPStatusMonitor
 from utils.dhcp import _iface_parent, ensure_dhcp_services, stop_dhcp_services
 from utils.dpdk_bind_safety import DPDK_DRIVERS, script_errors
-from utils import container_exec, docker_outage, vxlan as vxlan_utils
+from utils import container_exec, docker_outage, request_answers, vxlan as vxlan_utils
 from utils import admin_status, card_mac, host_state
 from utils import host_packages as _host_packages
 from utils import systemd_scope as _systemd_scope
@@ -712,6 +712,15 @@ def _role_for_request():
     return None
 
 
+def _role_too_low(required: str):
+    """The answer to a login that may not do what it asks for."""
+    return jsonify({
+        "ok": False,
+        "code": "insufficient_role",
+        "error": f"Your login may not do this. It needs the role '{required}'.",
+    }), 403
+
+
 def require_role(required: str):
     """Decorator: 403 if the caller's role is below the required one.
 
@@ -735,10 +744,7 @@ def require_role(required: str):
         def _wrapped(*args, **kwargs):
             role = _role_for_request()
             if role is None or _ROLE_RANK[role] < required_rank:
-                return jsonify({
-                    "ok": False,
-                    "error": f"insufficient role: this endpoint requires '{required}'",
-                }), 403
+                return _role_too_low(required)
             return fn(*args, **kwargs)
 
         _wrapped.required_role = required
@@ -843,6 +849,7 @@ def _require_bearer_token():
     return None
 
 
+request_answers.install(app)
 app.before_request(docker_outage.begin_request)
 app.teardown_request(docker_outage.end_request)
 
@@ -900,8 +907,10 @@ def _notes_of(row):
     not the one that was asked for, and why its programs don't work."""
     from utils.dpdk_rx_manager import registry as _rx_registry
     notes = {key: row[key] for key in
-             ("runtime_engine", "runtime_fallback_reason", "rdma_result", "loss_not_measured")
-             if row.get(key)}
+             ("runtime_engine", "runtime_fallback_reason", "rdma_result", "loss_not_measured",
+              "rate_wanted") if row.get(key)}
+    if time.monotonic() - row.get("held_back", -99) < 10:
+        notes["held_back"] = True       # it waited for its receiver
     troubles = [row.get("last_error"), _rx_registry().trouble_for(row["stream_id"])]
     far = _far_of(row)
     if far and far.trouble:
@@ -3519,10 +3528,10 @@ def restart_stream():
         to_end.extend(rows)
 
     # 🛑 Stop previous stream(s)
-    give_up_at = time.monotonic() + 8.0
+    give_up_at, workers = time.monotonic() + 8.0, []
     for row in to_end:
         logging.info(f"Stopping stream {row['stream_id']} on {row['interface']} to restart it")
-        _wait_for_end_of_stream(row, give_up_at)
+        _wait_for_end_of_stream(row, give_up_at, workers)
         last_counts[row["stream_id"]] = row.get("last_counts", {})
 
     together = StartTogether()
@@ -4034,7 +4043,7 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
         }
     except Exception as e:
         logging.error(f"❌ Failed to start stream '{stream_name}' on '{interface}': {e}")
-        stream_tracker.remove_stream(interface, stream_name)
+        stream_tracker.remove_stream_by_id(interface, stream_id)
         return {
             "interface": interface,
             "stream_name": stream_name,
@@ -4104,6 +4113,9 @@ def _start_traffic(together):
     streams = data.get("streams", {})
     if not streams:
         return jsonify({"error": "No streams provided"}), 400
+    if not isinstance(streams, dict) or not all(
+            isinstance(its, list) and all(isinstance(one, dict) for one in its) for its in streams.values()):
+        return jsonify({"error": 'streams must have a list of streams for each port: {"ens1f0": [{…}]}'}), 400
 
     # Debug: Log what streams were received
     for interface_label, stream_list in streams.items():
@@ -4363,7 +4375,8 @@ def _start_traffic(together):
         streams=started_streams,
     )
     return _with_refused({
-        "message": "Traffic streams started successfully.",
+        "message": "Traffic streams started successfully." if started_streams else
+                   "No stream was started: each one runs already or is not \"enabled\".",
         "started_streams": started_streams
     }, refused)
 
@@ -4375,9 +4388,23 @@ def _tell_to_end(streams):
             stream["future"].cancel()       # one that still waits for a free thread
 
 
-def _wait_for_end_of_stream(stream, give_up_at):
+def _all_tx_workers():
+    """The command lines of all that run. None when that can't be found out."""
+    import subprocess
+    try:
+        found = subprocess.run(["pgrep", "-af", "--", "tx_worker.*--stream-id "],
+                               capture_output=True, text=True, timeout=5)
+        return found.stdout if found.returncode in (0, 1) else None
+    except Exception as e:
+        logging.warning(f"⚠️ Can't look for running tx_workers: {e}")
+        return None
+
+
+def _wait_for_end_of_stream(stream, give_up_at, workers=None):
     """Wait for a stream that was told to stop. When it does not end by
-    itself, end its sender and take it out of the tracker."""
+    itself, end its sender and take it out of the tracker. ``workers``: a list
+    that the callers for several streams share. Looking for a process takes
+    0.05 s, and much longer when the server is busy, and it was done for each."""
     interface, stream_id = stream["interface"], stream["stream_id"]
     future = stream.get("future")
     future_completed = False
@@ -4399,11 +4426,16 @@ def _wait_for_end_of_stream(stream, give_up_at):
     # reap (could be a stuck reader, the launcher already exited,
     # or a previous-server orphan). pkill -TERM by --stream-id
     # pattern; if anything matched, log + escalate to KILL.
+    workers = [] if workers is None else workers
+    if not workers:
+        workers.append(_all_tx_workers())
     try:
         import subprocess as _sp
         pat = f"tx_worker.*--stream-id {stream_id}"
-        check = _sp.run(["pgrep", "-f", "--", pat], capture_output=True, text=True, timeout=3)
-        if check.returncode == 0 and check.stdout.strip():
+        check = None
+        if workers[0] is None or f"--stream-id {stream_id}" in workers[0]:
+            check = _sp.run(["pgrep", "-f", "--", pat], capture_output=True, text=True, timeout=3)
+        if check and check.returncode == 0 and check.stdout.strip():
             pids = check.stdout.strip().split()
             logging.warning(
                 f"⚠️ tx_worker(s) still alive for stream {stream_id} after stop "
@@ -4514,6 +4546,7 @@ def stop_traffic():
         _tell_to_end(rows)
         found.append(rows)
     give_up_at = time.monotonic() + 10.0    # the client waits 15 s for the answer
+    workers = []
 
     for entry, rows in zip(stop_list, found):
         interface = entry.get("interface")
@@ -4526,7 +4559,7 @@ def stop_traffic():
         interface_normalized = normalize_iface(interface)
         for stream in rows:
             actual_stream_id = stream["stream_id"]
-            _wait_for_end_of_stream(stream, give_up_at)
+            _wait_for_end_of_stream(stream, give_up_at, workers)
             logging.info(f"🛑 Stream stopped: {actual_stream_id} on {stream['interface']} (Reason: manual)")
             stopped.append({"interface": stream["interface"], "stream_id": actual_stream_id,
                             **stream.get("last_counts", {})})
@@ -5329,7 +5362,7 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         else:
             try:
                 logging.info(f"[PROTOCOL CONFIG] Configuring BGP for device {device_name}")
-                from utils.bgp import configure_bgp_for_device
+                from utils.bgp import configure_bgp_for_device, pop_bgp_error
                 ipv4_full = f"{ipv4}/{ipv4_mask}" if ipv4 and ipv4_mask else ipv4
                 ipv6_full = f"{ipv6}/{ipv6_mask}" if ipv6 and ipv6_mask else ipv6
                 with _bgp_being_applied(device_id, bgp_job_seq), _bgp_device_config_lock(device_id):
@@ -5338,7 +5371,7 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
                     # v0.5.428: these three answer False when FRR refused.
                     if bgp_config and not configure_bgp_for_device(
                             device_id, bgp_config, ipv4_full, ipv6_full, device_name):
-                        raise RuntimeError("see the server log")
+                        raise RuntimeError(pop_bgp_error() or "see the server log")
                 if bgp_config:
                     results["bgp"]["success"] = True
                     logging.info(f"[PROTOCOL CONFIG] ✅ BGP configured successfully for device {device_name}")
@@ -14716,7 +14749,7 @@ def configure_bgp():
         # would look like "no v4 config" and configure_bgp_for_device
         # would tear the running v4 neighbor down. Full applies keep
         # the raw payload as before.
-        from utils.bgp import configure_bgp_for_device
+        from utils.bgp import configure_bgp_for_device, pop_bgp_error
         if is_partial_apply:
             _bgp_config_for_frr = existing_bgp_config.copy()
             _bgp_config_for_frr.update(bgp_config)
@@ -14737,7 +14770,7 @@ def configure_bgp():
         
         if not bgp_success:
             logging.error(f"[BGP CONFIGURE] Failed to configure BGP for device {device_name}")
-            return jsonify({"error": "Failed to configure BGP"}), 500
+            return jsonify({"error": f"Failed to configure BGP: {pop_bgp_error() or 'see the server log'}"}), 500
         
         logging.info(f"[BGP CONFIGURE] Successfully configured interface and BGP for device {device_name}")
         
@@ -14888,7 +14921,7 @@ def configure_bgp():
             logging.debug(f"[BGP ROUTE] No gateway configured for device {device_name}, skipping default route")
         
         # Configure BGP route advertisement if route pools are attached
-        route_pools_per_neighbor = bgp_config.get("route_pools", {})
+        route_pools_per_neighbor = bgp_config.get("route_pools") or {}
         # v0.5.385 (audit BGP-A5): dual-stack cleanup fix. Pre-fix,
         # `neighbor_ip = bgp_config.get("bgp_neighbor_ipv4","") or
         # bgp_config.get("bgp_neighbor_ipv6","")` picked the FIRST
@@ -15695,7 +15728,7 @@ def _bgp_reapply_for_start(device_id, device_data, instance, missing):
     container starts without BGP): put the stored config back. BgpFrrError
     if `missing` is not in it: adding a neighbor that was never applied, or
     that another client deleted, is Apply's job."""
-    from utils.bgp import BgpFrrError, bgp_config_neighbors, configure_bgp_for_device
+    from utils.bgp import BgpFrrError, bgp_config_neighbors, configure_bgp_for_device, pop_bgp_error
     from utils.isis import _isis_config_dict
     config = {k: v for k, v in _isis_config_dict(device_data.get("bgp_config")).items()
               if not str(k).startswith("_")}
@@ -15709,7 +15742,7 @@ def _bgp_reapply_for_start(device_id, device_data, instance, missing):
     # `--net=host`, so its own interfaces say nothing about the device.
     logging.info(f"[BGP START] {missing} not in FRR, re-applying the BGP configuration")
     if not configure_bgp_for_device(device_id, config, device_name=device_data.get("device_name")):
-        raise BgpFrrError("FRR did not take the BGP configuration")
+        raise BgpFrrError(pop_bgp_error() or "FRR did not take the BGP configuration")
 
 
 @app.route("/api/device/bgp/start", methods=["POST"])
@@ -17496,124 +17529,26 @@ def get_bgp_status():
 
 @app.route("/api/bgp/neighbors", methods=["GET"])
 def get_bgp_neighbors():
-    """Get BGP neighbors from Docker containers for client UI."""
+    """The BGP sessions of all devices that run."""
+    from utils.frr_docker import get_bgp_status_json, list_all_containers
+    found = []
     try:
-        from utils.frr_docker import FRRDockerManager
-        frr_manager = FRRDockerManager()
-        
-        # Get all running FRR containers
-        containers = frr_manager.list_containers()
-        
-        all_neighbors = []
-        
-        for container_info in containers:
-            container_name = container_info.get("name", "")
-            device_id = container_info.get("device_id", "")
-            
-            if not container_name:
-                continue
-                
-            try:
-                # Get container and execute BGP summary
-                container = frr_manager.client.containers.get(container_name)
-
-                # v0.5.384 (audit BGP-Z3): the pre-fix version ran
-                # ONLY `show ip bgp summary` in the default VRF,
-                # missing (a) every per-device VRF-scoped session
-                # (the default architecture — v0.5.198/v0.5.211
-                # scope BGP inside `router bgp <asn> vrf <name>`)
-                # and (b) every IPv6 peer. Every VRF-scoped
-                # deployment returned an empty list even when
-                # sessions were Established; the client's "BGP
-                # Neighbors" panel showed empty forever. Now:
-                #   1. Discover the VRF for this device (if any)
-                #      and query `vrf <name>` for both v4 + v6.
-                #   2. Also query the default VRF (legacy single-
-                #      device deployments still hit that path).
-                #   3. Each parsed row is tagged with the VRF it
-                #      came from so the client can distinguish.
-                _scopes = []  # list of (vrf_display, vtysh_scope_suffix)
-                # Default VRF (legacy)
-                _scopes.append(("default", ""))
-                # Per-device VRF (v0.5.198+ architecture)
-                try:
-                    _dev_vrf = frr_manager.vrf_name_for_device(device_id) or ""
-                    if _dev_vrf:
-                        _scopes.append((_dev_vrf, f" vrf {_dev_vrf}"))
-                except Exception as _vrf_lookup_exc:
-                    logging.debug(
-                        f"[BGP NEIGHBORS] VRF lookup for {device_id}: "
-                        f"{_vrf_lookup_exc}"
-                    )
-
-                for _vrf_display, _vrf_suffix in _scopes:
-                    # IPv4 summary
-                    try:
-                        _cmd_v4 = f"show ip bgp{_vrf_suffix} summary"
-                        result4 = container.exec_run(
-                            ["vtysh", "-c", _cmd_v4]
-                        )
-                        if result4.exit_code == 0:
-                            for line in result4.output.decode("utf-8", errors="replace").splitlines():
-                                parts = line.split()
-                                if len(parts) >= 10 and re.match(r"\d+\.\d+\.\d+\.\d+", parts[0]):
-                                    all_neighbors.append({
-                                        "device": device_id,
-                                        "neighbor_ip": parts[0],
-                                        "neighbor_type": "IPv4",
-                                        "vrf": _vrf_display,
-                                        "local_as": "Unknown",
-                                        "remote_as": "Unknown",
-                                        "state": parts[9] if len(parts) > 9 else "Unknown",
-                                        "routes": "Unknown",
-                                    })
-                    except Exception as _e4:
-                        logging.debug(
-                            f"[BGP NEIGHBORS] v4 summary "
-                            f"(vrf={_vrf_display}) on {container_name}: {_e4}"
-                        )
-                    # IPv6 summary — same VRF scope. FRR's
-                    # equivalent is `show bgp ipv6 unicast summary`
-                    # (works in both default and VRF scopes).
-                    try:
-                        _cmd_v6 = f"show bgp{_vrf_suffix} ipv6 unicast summary"
-                        result6 = container.exec_run(
-                            ["vtysh", "-c", _cmd_v6]
-                        )
-                        if result6.exit_code == 0:
-                            for line in result6.output.decode("utf-8", errors="replace").splitlines():
-                                parts = line.split()
-                                # v6 neighbor line starts with a
-                                # colon-bearing address; distinguish
-                                # from headers by the state token.
-                                if (len(parts) >= 10
-                                        and ":" in parts[0]
-                                        and not parts[0].lower().startswith("neighbor")):
-                                    all_neighbors.append({
-                                        "device": device_id,
-                                        "neighbor_ip": parts[0],
-                                        "neighbor_type": "IPv6",
-                                        "vrf": _vrf_display,
-                                        "local_as": "Unknown",
-                                        "remote_as": "Unknown",
-                                        "state": parts[9] if len(parts) > 9 else "Unknown",
-                                        "routes": "Unknown",
-                                    })
-                    except Exception as _e6:
-                        logging.debug(
-                            f"[BGP NEIGHBORS] v6 summary "
-                            f"(vrf={_vrf_display}) on {container_name}: {_e6}"
-                        )
-
-            except Exception as e:
-                logging.warning(f"Failed to get BGP status from container {container_name}: {e}")
-                continue
-        
-        return jsonify({"neighbors": all_neighbors}), 200
-        
+        containers = list_all_containers(strict=True)
     except Exception as e:
-        logging.error(f"[BGP NEIGHBORS ERROR] {e}")
-        return jsonify({"error": str(e), "neighbors": []}), 500
+        logging.warning(f"[BGP NEIGHBORS] {e}")
+        return jsonify({"error": f"Docker does not answer: {e}", "neighbors": []}), 503
+    for device_id in (one["device_id"] for one in containers if one["status"] == "running"):
+        said = get_bgp_status_json(device_id)
+        for address, peer in (said.get("peers") or {}).items():
+            of_family = (said.get(f"raw_{'v6' if peer.get('family') == 'ipv6' else 'v4'}") or {}).get(
+                "ipv6Unicast" if peer.get("family") == "ipv6" else "ipv4Unicast") or {}
+            found.append({
+                "device": device_id, "neighbor_ip": address,
+                "neighbor_type": "IPv6" if peer.get("family") == "ipv6" else "IPv4",
+                "vrf": of_family.get("vrfName") or "default", "local_as": of_family.get("as"),
+                "remote_as": peer.get("remoteAs"), "state": peer.get("state"), "routes": peer.get("pfxRcd")})
+    return jsonify({"neighbors": found}), 200
+
 
 @app.route("/api/device/frr/start", methods=["POST"])
 @require_role("operator")
@@ -18385,6 +18320,7 @@ def export_devices():
             "dhcp_lease_ip6", "dhcp_lease_prefix6", "dhcp_lease_gateway6",
             "vxlan_state", "vxlan_last_error", "vxlan_updated_at",
             "container_id", "created_at", "updated_at",
+            "dhcp_last_error", "dhcp_left", "dhcp_manual_override", "dhcp_manual_override_time",
             "isis_manual_override", "isis_manual_override_time",
         }
         exported = []
@@ -18422,17 +18358,17 @@ def import_devices():
         payload = request.get_json() or {}
         devices = payload.get("devices") or []
         if not isinstance(devices, list):
-            return jsonify({"error": "expected 'devices' array"}), 400
+            return jsonify({"error": "devices must be a list"}), 400
 
         imported = 0
         failed = 0
         errors = []
 
         auth = request.headers.get("Authorization")
-        for entry in devices:
+        for number, entry in enumerate(devices, 1):
             if not isinstance(entry, dict):
                 failed += 1
-                errors.append("non-dict device entry skipped")
+                errors.append(f"Entry {number} of the file is no device")
                 continue
             # Translate exported field names (some use 'ipv4_address',
             # others 'IPv4') to the /api/device/apply schema. Most
@@ -18462,12 +18398,12 @@ def import_devices():
                                       f"{warning.get('message')}")
                 else:
                     failed += 1
-                    name = entry.get("device_name") or entry.get("device_id") or "?"
+                    name = entry.get("device_name") or entry.get("device_id") or f"Entry {number}"
                     msg = answer.get("error") or r.get_data(as_text=True)[:120]
                     errors.append(f"{name}: HTTP {r.status_code} {msg}")
             except Exception as exc:
                 failed += 1
-                name = entry.get("device_name") or entry.get("device_id") or "?"
+                name = entry.get("device_name") or entry.get("device_id") or f"Entry {number}"
                 errors.append(f"{name}: {exc}")
 
         return jsonify({
@@ -18888,173 +18824,6 @@ def update_ospf_monitor_config():
     except Exception as e:
         logging.error(f"[OSPF MONITOR] Failed to update monitor config: {e}")
         return jsonify({"error": str(e)}), 500
-
-# ===== OSPF ROUTE POOL MANAGEMENT =====
-
-@app.route("/api/ospf/pools", methods=["GET"])
-def get_ospf_route_pools():
-    """Get all OSPF route pools."""
-    try:
-        pools = device_db.get_all_route_pools()
-        
-        # Convert database format to API format
-        api_pools = []
-        for pool in pools:
-            api_pool = {
-                "name": pool["pool_name"],
-                "subnet": pool["subnet"],
-                "count": pool["route_count"],
-                "first_host": pool["first_host_ip"],
-                "last_host": pool["last_host_ip"],
-                "increment_type": pool.get("increment_type", "host"),
-                "created_at": pool["created_at"],
-                "updated_at": pool["updated_at"]
-            }
-            api_pools.append(api_pool)
-        
-        return jsonify({"pools": api_pools}), 200
-        
-    except Exception as e:
-        logging.error(f"[OSPF POOLS] Error getting route pools: {e}")
-        return jsonify({"error": str(e)}), 500
-
-@app.route("/api/ospf/pools", methods=["POST"])
-@require_role("operator")  # v0.5.366 (audit route-auth-sweep)
-def create_ospf_route_pool():
-    """Create a new OSPF route pool."""
-    try:
-        data = request.get_json()
-        if not data:
-            return jsonify({"error": "Missing pool data"}), 400
-        
-        pool_name = data.get("name")
-        subnet = data.get("subnet")
-        count = data.get("count")
-        increment_type = data.get("increment_type", "host")
-        
-        if not all([pool_name, subnet, count]):
-            return jsonify({"error": "Missing required fields: name, subnet, count"}), 400
-        
-        # Validate subnet
-        is_valid, result, address_family = validate_subnet(subnet)
-        if not is_valid:
-            return jsonify({"error": f"Invalid subnet: {result}"}), 400
-        
-        # Generate host IPs
-        try:
-            import ipaddress
-            network = ipaddress.ip_network(subnet, strict=False)
-            
-            if increment_type == "network":
-                # Generate network routes
-                generated_routes = generate_network_routes_from_pool(network, count)
-                first_host = generated_routes[0] if generated_routes else subnet
-                last_host = generated_routes[-1] if generated_routes else subnet
-            else:
-                # Generate host routes
-                generated_routes = generate_host_routes_from_pool(network, count)
-                first_host = generated_routes[0] if generated_routes else subnet
-                last_host = generated_routes[-1] if generated_routes else subnet
-            
-        except Exception as e:
-            return jsonify({"error": f"Error generating routes: {str(e)}"}), 400
-        
-        # Create pool in database
-        pool_info = {
-            "pool_name": pool_name,
-            "subnet": subnet,
-            "route_count": count,
-            "first_host_ip": first_host,
-            "last_host_ip": last_host,
-            "increment_type": increment_type
-        }
-        
-        success = device_db.add_route_pool(pool_info)
-        if success:
-            return jsonify({"message": "Route pool created successfully", "pool": pool_info}), 201
-        else:
-            return jsonify({"error": "Failed to create route pool"}), 500
-            
-    except Exception as e:
-        logging.error(f"[OSPF POOLS] Error creating route pool: {e}")
-        return jsonify({"error": str(e)}), 500
-
-@app.route("/api/ospf/pools/<pool_name>", methods=["PUT"])
-@require_role("operator")  # v0.5.366 (audit route-auth-sweep)
-def update_ospf_route_pool(pool_name):
-    """Update an existing OSPF route pool."""
-    try:
-        data = request.get_json()
-        if not data:
-            return jsonify({"error": "Missing pool data"}), 400
-        
-        # Get existing pool
-        existing_pool = device_db.get_route_pool(pool_name)
-        if not existing_pool:
-            return jsonify({"error": "Route pool not found"}), 404
-        
-        # Update fields
-        update_data = {}
-        if "subnet" in data:
-            subnet = data["subnet"]
-            is_valid, result, address_family = validate_subnet(subnet)
-            if not is_valid:
-                return jsonify({"error": f"Invalid subnet: {result}"}), 400
-            update_data["subnet"] = subnet
-        
-        if "count" in data:
-            update_data["route_count"] = data["count"]
-        
-        if "increment_type" in data:
-            update_data["increment_type"] = data["increment_type"]
-        
-        # Regenerate host IPs if subnet or count changed
-        if "subnet" in update_data or "count" in update_data:
-            try:
-                import ipaddress
-                subnet = update_data.get("subnet", existing_pool["subnet"])
-                count = update_data.get("route_count", existing_pool["route_count"])
-                increment_type = update_data.get("increment_type", existing_pool.get("increment_type", "host"))
-                
-                network = ipaddress.ip_network(subnet, strict=False)
-                
-                if increment_type == "network":
-                    generated_routes = generate_network_routes_from_pool(network, count)
-                else:
-                    generated_routes = generate_host_routes_from_pool(network, count)
-                
-                update_data["first_host_ip"] = generated_routes[0] if generated_routes else subnet
-                update_data["last_host_ip"] = generated_routes[-1] if generated_routes else subnet
-                
-            except Exception as e:
-                return jsonify({"error": f"Error regenerating routes: {str(e)}"}), 400
-        
-        # Update pool in database
-        success = device_db.update_route_pool(pool_name, update_data)
-        if success:
-            return jsonify({"message": "Route pool updated successfully"}), 200
-        else:
-            return jsonify({"error": "Failed to update route pool"}), 500
-            
-    except Exception as e:
-        logging.error(f"[OSPF POOLS] Error updating route pool: {e}")
-        return jsonify({"error": str(e)}), 500
-
-@app.route("/api/ospf/pools/<pool_name>", methods=["DELETE"])
-@require_role("operator")  # v0.5.366 (audit route-auth-sweep)
-def delete_ospf_route_pool(pool_name):
-    """Delete an OSPF route pool."""
-    try:
-        success = device_db.delete_route_pool(pool_name)
-        if success:
-            return jsonify({"message": "Route pool deleted successfully"}), 200
-        else:
-            return jsonify({"error": "Route pool not found"}), 404
-            
-    except Exception as e:
-        logging.error(f"[OSPF POOLS] Error deleting route pool: {e}")
-        return jsonify({"error": str(e)}), 500
-
 
 # ===== ARP MONITORING ENDPOINTS =====
 
@@ -19991,6 +19760,7 @@ def get_device_arp_status(device_id):
 # ============================================================================
 
 @app.route("/api/bgp/pools", methods=["GET"])
+@app.route("/api/ospf/pools", methods=["GET"])
 def get_bgp_route_pools():
     """Get all BGP route pools from the database."""
     try:
@@ -20022,53 +19792,54 @@ def get_bgp_route_pools():
 
 
 @app.route("/api/bgp/pools", methods=["POST"])
+@app.route("/api/ospf/pools", methods=["POST"])
 @require_role("operator")  # v0.5.366 (audit route-auth-sweep)
 def create_bgp_route_pool():
-    """Create a new BGP route pool in the database."""
+    """Create a route pool. BGP, OSPF and IS-IS have the same ones."""
+    pool, wrong = _route_pool(request.get_json())
+    if wrong:
+        return jsonify({"error": wrong}), 400
+    if not device_db.add_route_pool(pool):
+        return jsonify({"error": "The database could not store the route pool"}), 500
+    return jsonify({"message": f"Route pool '{pool['name']}' created successfully", "pool": pool}), 201
+
+
+def _route_pool(data, known=None):
+    """(what the database keeps of a route pool, "") or (None, what is wrong).
+    ``known``: the pool before the change, as the database has it."""
+    known = known or {}
+    pool = {"name": known.get("pool_name") or str(data.get("name") or "").strip(),
+            "subnet": data.get("subnet") or known.get("subnet") or "",
+            "route_count": data.get("count", known.get("route_count")),
+            "increment_type": data.get("increment_type") or known.get("increment_type") or "host"}
+    if not pool["name"]:
+        return None, "The route pool needs a name"
+    is_valid, why, _family = validate_subnet(str(pool["subnet"]))
+    if not is_valid:
+        return None, f"Invalid subnet format: {why}"
     try:
-        data = request.get_json()
-        if not data:
-            return jsonify({"error": "Invalid JSON payload"}), 400
-        
-        # Validate required fields
-        required_fields = ["name", "subnet", "count"]
-        for field in required_fields:
-            if field not in data:
-                return jsonify({"error": f"Missing required field: {field}"}), 400
-        
-        # Validate subnet format (IPv4 or IPv6)
-        subnet = data["subnet"]
-        is_valid, result, address_family = validate_subnet(subnet)
-        if not is_valid:
-            return jsonify({"error": f"Invalid subnet format: {result}"}), 400
-        
-        # Prepare pool data for database
-        pool_data = {
-            "name": data["name"],
-            "subnet": data["subnet"],
-            "route_count": data["count"],
-            "first_host_ip": data.get("first_host", ""),
-            "last_host_ip": data.get("last_host", ""),
-            "increment_type": data.get("increment_type", "host")
-        }
-        
-        # Save to database
-        success = device_db.add_route_pool(pool_data)
-        
-        if success:
-            return jsonify({
-                "message": f"Route pool '{data['name']}' created successfully",
-                "pool": pool_data
-            }), 201
-        else:
-            return jsonify({"error": "Failed to create route pool"}), 500
-            
-    except Exception as e:
-        logging.error(f"[BGP POOLS API] Failed to create route pool: {e}")
-        return jsonify({"error": str(e)}), 500
+        pool["route_count"] = int(pool["route_count"])
+    except (TypeError, ValueError):
+        pool["route_count"] = 0
+    if not 1 <= pool["route_count"] <= 1_000_000:
+        return None, "count must be a number from 1 to 1,000,000"
+    if pool["increment_type"] not in ("host", "network"):
+        return None, "increment_type must be host or network"
+    routes = ()
+    if not (data.get("first_host") and data.get("last_host")):
+        network = ipaddress.ip_network(pool["subnet"], strict=False)
+        routes = (generate_network_routes_from_pool if pool["increment_type"] == "network"
+                  else generate_host_routes_from_pool)(network, pool["route_count"])
+        if len(routes) < pool["route_count"]:
+            return None, f"{pool['subnet']} has fewer than {pool['route_count']:,} routes"
+    for key, place in (("first_host", 0), ("last_host", -1)):
+        pool[f"{key}_ip"] = data.get(key) or (
+            routes[place] if pool["increment_type"] == "network" else routes[place].partition("/")[0])
+    return pool, ""
 
 
 @app.route("/api/bgp/pools/<pool_name>", methods=["GET"])
+@app.route("/api/ospf/pools/<pool_name>", methods=["GET"])
 def get_bgp_route_pool(pool_name):
     """Get a specific BGP route pool by name."""
     try:
@@ -20097,51 +19868,22 @@ def get_bgp_route_pool(pool_name):
 
 
 @app.route("/api/bgp/pools/<pool_name>", methods=["PUT"])
+@app.route("/api/ospf/pools/<pool_name>", methods=["PUT"])
 @require_role("operator")  # v0.5.366 (audit route-auth-sweep)
 def update_bgp_route_pool(pool_name):
-    """Update an existing BGP route pool."""
-    try:
-        data = request.get_json()
-        if not data:
-            return jsonify({"error": "Invalid JSON payload"}), 400
-        
-        # Validate subnet if provided
-        if "subnet" in data:
-            subnet = data["subnet"]
-            is_valid, result, address_family = validate_subnet(subnet)
-            if not is_valid:
-                return jsonify({"error": f"Invalid subnet format: {result}"}), 400
-        
-        # Prepare update data
-        update_data = {}
-        if "subnet" in data:
-            update_data["subnet"] = data["subnet"]
-        if "count" in data:
-            update_data["route_count"] = data["count"]
-        if "first_host" in data:
-            update_data["first_host_ip"] = data["first_host"]
-        if "last_host" in data:
-            update_data["last_host_ip"] = data["last_host"]
-        if "increment_type" in data:
-            update_data["increment_type"] = data["increment_type"]
-        
-        if not update_data:
-            return jsonify({"error": "No fields to update"}), 400
-        
-        # Update in database
-        success = device_db.update_route_pool(pool_name, update_data)
-        
-        if success:
-            return jsonify({
-                "message": f"Route pool '{pool_name}' updated successfully",
-                "updated_fields": list(update_data.keys())
-            }), 200
-        else:
-            return jsonify({"error": "Failed to update route pool"}), 500
-            
-    except Exception as e:
-        logging.error(f"[BGP POOLS API] Failed to update route pool '{pool_name}': {e}")
-        return jsonify({"error": str(e)}), 500
+    """Change a route pool."""
+    data, known = request.get_json(), device_db.get_route_pool(pool_name)
+    if not known:
+        return jsonify({"error": f"Route pool '{pool_name}' not found"}), 404
+    changed = [key for key in ("subnet", "count", "first_host", "last_host", "increment_type") if key in data]
+    if not changed:
+        return jsonify({"error": "No fields to update"}), 400
+    pool, wrong = _route_pool(data, known)
+    if wrong:
+        return jsonify({"error": wrong}), 400
+    if not device_db.update_route_pool(pool_name, pool):
+        return jsonify({"error": "The database could not store the route pool"}), 500
+    return jsonify({"message": f"Route pool '{pool_name}' updated successfully", "updated_fields": changed}), 200
 
 
 def _names_of_devices(rows):
@@ -20151,6 +19893,7 @@ def _names_of_devices(rows):
 
 
 @app.route("/api/bgp/pools/<pool_name>", methods=["DELETE"])
+@app.route("/api/ospf/pools/<pool_name>", methods=["DELETE"])
 @require_role("operator")  # v0.5.366 (audit route-auth-sweep)
 def delete_bgp_route_pool(pool_name):
     """Delete a BGP route pool from the database."""
@@ -29097,7 +28840,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     // One plain sentence for any refusal or error.
     function reason(data, status) {
       const text = data.error || data.message || data.stderr || data.output || '';
-      if (status === 403 && /insufficient role/.test(text)) return 'Your login may only look, not change this. Sign in with an admin token.';
+      if (data.code === 'insufficient_role') return 'Your login may only look, not change this. Sign in with an admin token.';
       return String(text).replace(/\s*Use force=true to override(?: \([^)]*\))?\.?/i, '').trim()
         || `The server answered with an error (HTTP ${status}).`;
     }
@@ -32178,10 +31921,7 @@ def api_admin_bind_history():
         # helper @require_role uses, so the semantics match.
         _r = _role_for_request()
         if _r != "admin":
-            return jsonify({
-                "ok": False,
-                "error": "insufficient role: POST requires 'admin'",
-            }), 403
+            return _role_too_low("admin")
         data = request.get_json(silent=True) or {}
         pci = data.get("pci")
         if not pci:

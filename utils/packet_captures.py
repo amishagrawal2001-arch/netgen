@@ -36,6 +36,7 @@ class _Capture:
     def __init__(self, port, path, expression="", packets=0, seconds=0, beginning=0):
         self.path, self.port, self.filter = path, port, expression
         self.packets, self.seconds = packets, seconds       # when it ends by itself
+        self._ending = threading.Lock()
         self.began, self.until = time.time(), None
         self.stopped = False
         self.ended = ""     # why it ended, when nobody stopped it
@@ -108,6 +109,10 @@ class _Capture:
 
     def end(self):
         """End it, and wait until its file is complete."""
+        with self._ending:      # two requests to stop can come at once
+            self._end()
+
+    def _end(self):
         if self.runs():
             time.sleep(1.2)     # it gets the packets once a second: the last are on the way
             self.proc.terminate()

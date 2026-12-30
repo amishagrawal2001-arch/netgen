@@ -2241,6 +2241,7 @@ class TrafficGeneratorClient(
             dlg = Rfc2544Dialog(self, server_url=address, tx_iface=port,
                                 servers=self.server_interfaces,
                                 receiver_there=self._receiver_there)
+            dlg.look_for_a_test()
             dlg.exec_()
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox

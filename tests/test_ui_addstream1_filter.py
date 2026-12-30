@@ -155,10 +155,9 @@ def test_linux_leaves_out_the_packets_of_other_streams(on_wire, name, size):   #
     mine, others = gen._build_bpf(selector, ONE), gen._build_bpf(selector, TWO)
     frames = on_wire(**config)
     assert all(lets_through(mine, frame) for frame in frames)
-    # The smallest TCP frame has no whole mark, IPv6 is left to netgen, and in a
-    # RoCEv2 or UEC frame of 85 bytes the short mark is not at the end.
-    if "ipv6" not in name and (l4, size) != ("TCP", 64) and l4 != "UEC" and (
-            l4 != "RoCEv2" or size >= 128):
+    # IPv6 is left to netgen, and in a RoCEv2 or UEC frame of 85 bytes the short
+    # mark is not at the end.
+    if "ipv6" not in name and l4 != "UEC" and (l4 != "RoCEv2" or size >= 128):
         assert not any(lets_through(others, frame) for frame in frames)
 
 
@@ -169,10 +168,10 @@ def test_also_with_a_vlan_and_from_dpdk(size, vlan):
                 "dport": 4791, **({"vlan_id": 100} if vlan else {})}
     frame = bytes(dpdk_frame(ONE, 5, size, vlan=vlan))
     assert lets_through(gen._build_bpf(selector, ONE), frame)
-    assert lets_through(gen._build_bpf(selector, TWO), frame) == (size < 128)
+    assert not lets_through(gen._build_bpf(selector, TWO), frame)
 
 
-@pytest.mark.parametrize("load", [b"", b"[", b"\xa7NG", b"[a text of somebody else, no mark]" * 3,
+@pytest.mark.parametrize("load", [b"", b"[", b"[ab\0\0\0\0\0", b"[a text", b"\xa7NG", b"[a text of somebody else, no mark]" * 3,
                                   bytes(range(256)), b"\xa7NG" + bytes(30)])
 @pytest.mark.parametrize("l4", ["udp", "tcp", "icmp"])
 def test_packets_without_a_mark_come_through(l4, load):

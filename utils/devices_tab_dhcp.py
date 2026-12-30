@@ -1304,8 +1304,10 @@ class DHCPHandler:
         # was empty until Refresh was clicked.
         _WhenShown(self.parent.dhcp_subtab, self.refresh_dhcp_status)
 
-    def refresh_dhcp_status(self, user_initiated: bool = False):
+    def refresh_dhcp_status(self, user_initiated: bool = False, check: bool = True):
         """Fetch DHCP status from server and update table.
+
+        `check=False`: the server has just looked itself, see _on_sse_event.
 
         Kicks a server-side force-check first so the DB picks up live
         DHCP state (lease IP, mode, expiry) before the UI re-reads.
@@ -1353,8 +1355,8 @@ class DHCPHandler:
 
         # v0.5.250: coalesce — skip if a refresh is already in flight.
         if getattr(self, "_dhcp_refresh_in_flight", False):
-            # Another selection since then is asked when this one is done.
-            self._dhcp_refresh_again = server_urls != self._dhcp_servers_asked
+            # Another selection, or a change, since then is asked when this one is done.
+            self._dhcp_refresh_again |= not check or server_urls != self._dhcp_servers_asked
             logging.debug(
                 "[DHCP UI] refresh already in flight — skipping this "
                 "trigger (user_initiated=%s)", user_initiated,
@@ -1399,8 +1401,10 @@ class DHCPHandler:
                     fc = requests.post(
                         f"{url}/api/dhcp/monitor/force-check",
                         timeout=15,
-                    )
-                    if fc.status_code == 200:
+                    ) if check else None
+                    if fc is None:
+                        pass
+                    elif fc.status_code == 200:
                         logging.info("[DHCP UI] force-check OK")
                     else:
                         logging.warning(
@@ -1421,10 +1425,7 @@ class DHCPHandler:
                         f"{url}/api/device/dhcp/status", timeout=5,
                     )
                     if response.status_code != 200:
-                        err = (
-                            f"HTTP {response.status_code}: "
-                            f"{response.text}"
-                        )
+                        err = response_reason(response)
                         logging.warning(
                             f"[DHCP UI] Failed to fetch status: {err}"
                         )
@@ -1902,7 +1903,7 @@ class DHCPHandler:
                     )
                     self.finished_ok.emit(resp)
                 except requests.RequestException as _exc:
-                    self.finished_err.emit(str(_exc))
+                    self.finished_err.emit(request_error_reason(_exc))
 
         _prog = QProgressDialog(
             "Restarting DHCP daemon on the selected device…\n"
@@ -1936,7 +1937,9 @@ class DHCPHandler:
             # signals event-loop exit; the actual requests.post
             # will continue on the socket until the 60 s timeout
             # or server response, but the UI is free again.
-            _result_box["cancelled"] = True
+            # Qt says "canceled" for every close, also for that of an answer:
+            # no result was ever shown.
+            _result_box["cancelled"] = _result_box["resp"] is None and _result_box["err"] is None
             _prog.close()
 
         _worker.finished_ok.connect(_on_ok)
@@ -1957,7 +1960,7 @@ class DHCPHandler:
         if _result_box["err"] is not None:
             QMessageBox.warning(
                 self.parent, "Restart Failed",
-                f"Could not reach the server:\n{_result_box['err']}",
+                f"DHCP was not restarted: {_result_box['err']}.",
             )
             return
         resp = _result_box["resp"]
@@ -1971,15 +1974,12 @@ class DHCPHandler:
         if resp.status_code != 200:
             # v0.5.244: unpack the structured error body. Server now
             # returns {error, family_errors: [...]} on hard failures.
-            _err_body = ""
             _family_errs = []
             try:
-                _js = resp.json() or {}
-                _err_body = _js.get("error") or resp.text
-                _family_errs = _js.get("family_errors") or []
+                _family_errs = (resp.json() or {}).get("family_errors") or []
             except Exception:
-                _err_body = resp.text
-            _detail = f"HTTP {resp.status_code}: {_err_body}"
+                pass
+            _detail = response_reason(resp)
             if _family_errs:
                 _detail += "\n\nPer-family details:\n  " + "\n  ".join(_family_errs)
             QMessageBox.warning(
@@ -2012,17 +2012,7 @@ class DHCPHandler:
                 _warning + _extra,
             )
         else:
-            try:
-                _sb = getattr(self.parent, "statusBar", None)
-                if callable(_sb):
-                    _bar = _sb()
-                    if _bar is not None:
-                        _bar.showMessage(
-                            f"DHCP restart succeeded — new state: {_new_state}",
-                            4000,
-                        )
-            except Exception:
-                pass
+            tell(self.parent, f"DHCP restarted: {_new_state}")
         # Kick a refresh so table + State column reflect reality.
         QTimer.singleShot(500, self.refresh_dhcp_status)
 

@@ -48,6 +48,7 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "stream_db", db)
     monkeypatch.setattr(server.stream_tracker, "active_streams", [])
     monkeypatch.setattr(server.stream_tracker, "_stream_keys", set())
+    monkeypatch.setattr(server.stream_tracker, "_rows", {})
     monkeypatch.setattr(server.stream_tracker, "on_ended", server._keep_last_counts)
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: types.SimpleNamespace(
         returncode=1, stdout="", stderr=""))

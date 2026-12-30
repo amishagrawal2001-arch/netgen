@@ -267,10 +267,8 @@ def _resolve_isis_net(area_id: Any, *, device_id: Optional[str] = None,
     _raw = "" if area_id is None else str(area_id).strip()
     if not _raw:
         raise IsisNetError(
-            f"ISIS NET is empty for device {device_id or '<unknown>'}. "
-            f"v0.5.417 (FF5) no longer falls back to the shared "
-            f"`49.0001.0000.0000.0001.00` default — configure a unique "
-            f"NET per device before starting ISIS."
+            f"The IS-IS area (NET) of device {device_id or '<unknown>'} is empty. "
+            f"Enter one that no other device has, such as 49.0001.0000.0000.0001.00."
         )
     _reason = validate_isis_net(_raw)
     if _reason and is_short_area_form(_raw) and validate_isis_net(
@@ -2018,44 +2016,3 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
         import traceback
         logger.error(f"[ISIS STOP] Traceback: {traceback.format_exc()}")
         return False
-
-def get_isis_neighbor_uptime(container_id: str, neighbor_system_id: str) -> Optional[str]:
-    """
-    Get ISIS neighbor uptime from FRR container.
-    
-    Args:
-        container_id: Docker container ID
-        neighbor_system_id: ISIS neighbor system ID
-        
-    Returns:
-        Uptime string or None if not found
-    """
-    try:
-        import subprocess
-        
-        # Get ISIS neighbor details
-        cmd = f"docker exec {container_id} vtysh -c 'sh isis nei det json'"
-        result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=10)
-        
-        if result.returncode == 0 and result.stdout.strip():
-            try:
-                neighbor_data = json.loads(result.stdout.strip())
-                
-                areas = neighbor_data.get("areas", [])
-                for area in areas:
-                    circuits = area.get("circuits", [])
-                    for circuit in circuits:
-                        adj_info = circuit.get("adj", "")
-                        if adj_info == neighbor_system_id:
-                            interface_info = circuit.get("interface", {})
-                            return interface_info.get("last-ago", "")
-                            
-            except json.JSONDecodeError:
-                pass
-        
-        return None
-        
-    except Exception as e:
-        logger.warning(f"[ISIS] Error getting neighbor uptime: {e}")
-        return None
-

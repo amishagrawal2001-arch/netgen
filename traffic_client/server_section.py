@@ -1152,6 +1152,12 @@ class TrafficGenClientServerSection():
             import time as _time_rebuild
             _now_rebuild = _time_rebuild.monotonic()
 
+            # All rows at once: with rows added one by one, Qt lays out the
+            # whole table again for each checkbox that is put into it.
+            self.fit_stream_columns(False)
+            self.stream_table.setRowCount(
+                sum(len(some) for some in getattr(self, "streams", {}).values()))
+
             # Step 3: Build table from model
             for port, streams in getattr(self, "streams", {}).items():
                 tg_id = port.split(" - ")[0]
@@ -1206,8 +1212,6 @@ class TrafficGenClientServerSection():
                                         and search_term not in l4_lower):
                         continue
 
-                    self.stream_table.insertRow(row_count)
-
                     # (0) Status (read-only) — inline-painted circular dot
                     # via status_dot_icon() instead of the PNG sprite. The
                     # 256×256 sprite was rendering with visible aliasing
@@ -1227,6 +1231,8 @@ class TrafficGenClientServerSection():
                     _pin_ts_r = _pinned_rebuild.get(_sid_for_pin) if _sid_for_pin else None
                     if tg_id in offline_tg_ids:
                         dot_color, status_label = "gray", "Server offline"
+                    elif stream.get("stream_id") in (self.__dict__.get("_in_flight_stream_ids") or ()):
+                        dot_color, status_label = "yellow", "Waiting for the server"
                     elif _pin_ts_r is not None and (_now_rebuild - _pin_ts_r) < _GRACE_S_REBUILD:
                         dot_color, status_label = "red", "Stopped"
                     elif status == "running":
@@ -1548,14 +1554,13 @@ class TrafficGenClientServerSection():
             else:
                 logger.debug("No valid streams to display for selected ports.")
 
-            # Resize-after-fill
-            self.stream_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-
             # Don't sync UI to model during refresh - handlers already update the model
             # sync_ui_to_stream_model() can overwrite user changes if called during refresh
             # It's only needed when explicitly syncing, not during automatic refreshes
 
         finally:
+            self.stream_table.setRowCount(row_count)
+            self.fit_stream_columns()
             # Re-enable signals and clear the population guard
             self.stream_table.blockSignals(False)
             self._populating_table = False
@@ -1608,7 +1613,7 @@ class TrafficGenClientServerSection():
     # ──────────────────────────────────────────────────────────────────
     _STATUS_TO_COLOR = {"running": "green", "rx_tracking": "blue"}
     _COLOR_TO_LABEL = {"green": "Running", "blue": "Tracking RX", "red": "Stopped",
-                       "gray": "Server offline"}
+                       "gray": "Server offline", "yellow": "Waiting for the server"}
 
     def _refresh_stream_status_in_place(self):
         """Repaint the col-0 Status icon for every row whose stream's
@@ -1714,6 +1719,8 @@ class TrafficGenClientServerSection():
                     color = "red"
                 if sid in offline_sids:
                     color = "gray"  # nobody knows what it does now
+                elif sid in (self.__dict__.get("_in_flight_stream_ids") or ()):
+                    continue        # yellow until the server has answered
                 # U3 gate: refuse to flip green→red unless the
                 # confirm-count agrees the stream is REALLY stopped.
                 # W4 exception: if we're in the client-stop pin

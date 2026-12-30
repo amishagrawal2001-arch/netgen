@@ -394,3 +394,32 @@ streams(stream("dpdk", "ens1f0np0", dpdk_enable=True)); say(again=rounds(2))
     assert out["first"] == "stats" and out["stops"] == 1 and out["last"] == "stop"
     assert out["after"] == [] and "stats" in out["again"]
     assert out["cells"] == {"dpdk": ["12.3", "Latency"], "scapy": ["off", "Scapy"]}
+
+
+def test_a_stream_that_stays_below_its_rate_is_marked():
+    """A Scapy stream of 100,000 packets/s that reached 12,000 looked healthy."""
+    out = run("""
+type(w).SLOW_AFTER_S = 3
+S = w.stream_statistics_table
+now = dict(tx_rate=12000.0, rate_wanted=100000.0)
+def stats(request):
+    return {"active_streams": [{
+        "stream_id": "b1", "stream_name": "one", "interface": "ens1f0np0",
+        "status": "running", "tx_count": 5, "rx_count": 0, "rx_rate": 0.0, **now}]}
+SERVERS[1].answers["/api/streams/stats"] = stats
+cell = lambda: (S.item(0, 5).text(), S.item(0, 5).toolTip()) if S.rowCount() else ("", "")
+marked = lambda: "⚠" in cell()[0]
+w.server_tree.itemWidget(w.server_tree.topLevelItem(1), 2).setChecked(True)
+wait(lambda: cell()[0]); say(first=cell())
+wait(marked, 9); say(then=cell())
+now["held_back"] = True; wait(lambda: "waits" in cell()[1], 6); say(held=cell()[1])
+now["tx_rate"] = 95000.0; wait(lambda: not marked(), 6); say(fast=cell())
+now.update(tx_rate=1.0, rate_wanted=3.0); pump(6); say(few=cell())      # 1 or 3 in a second
+now.update(tx_rate=0.0, rate_wanted=1000.0, last_error="The port is down"); pump(5); say(down=cell())
+now.pop("rate_wanted"); now.pop("last_error"); pump(5); say(older=cell())
+""")
+    assert out["first"] == ["12.00 Kpps", ""], out["first"]
+    assert out["then"][0] == "12.00 Kpps ⚠"
+    assert "should send 100,000 packets/s" in out["then"][1] and "DPDK can" in out["then"][1]
+    assert "Measure loss" in out["held"]
+    assert [out[k][1] for k in ("fast", "few", "down", "older")] == [""] * 4

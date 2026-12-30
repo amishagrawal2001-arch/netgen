@@ -42,6 +42,7 @@ from utils.server_errors import (
 )
 from utils.wide_form import WideForm
 from .add_device_dialog import AddDeviceDialog
+from .empty_state_overlay import EmptyStateOverlay
 from .l2_emulation_tab import no_server_text
 from .port_picker import PastePortDialog, known_ports, port_key, show_port_too, tg_of
 # Audit MED #7: removed `from .unified_add_device_dialog import
@@ -1203,7 +1204,7 @@ class BgpRouteManagementDialog(QDialog):
                 
                 self.stats_text.setText(stats_text)
             else:
-                self.stats_text.setText(f"Error loading statistics: {response.text}")
+                self.stats_text.setText(f"Error loading statistics: {response_reason(response)}")
                 
         except Exception as e:
             self.stats_text.setText(f"Error loading statistics: {e}")
@@ -1714,6 +1715,7 @@ class DevicesTab(QWidget):
         # the old 30s poll loop.
         self._sse_workers = {}      # {server address: its follower}
         self._sse_refresh_pending = False
+        self._dhcp_changed = False
         self._removed_at = {}       # {device id: when it was taken out of the list}
         self._reload_running = False        # see reload_devices_from_server
         self._reload_again = set()          # `quiet` of the calls that came meanwhile
@@ -1860,6 +1862,10 @@ class DevicesTab(QWidget):
         self.devices_table = QTableWidget(0, len(self.device_headers))
         self.devices_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.devices_table.setHorizontalHeaderLabels(self.device_headers)
+        # A new client next to a server that runs devices: the table was just empty
+        EmptyStateOverlay(
+            self.devices_table,
+            "No devices here. Click + below to add one, or press F5 to load those that the servers have.")
         # map header -> index
         self.COL = {h: i for i, h in enumerate(self.device_headers)}
         
@@ -4740,6 +4746,8 @@ class DevicesTab(QWidget):
             "device_stopped", "device_removed",
         }:
             return
+        if payload.get("protocol") == "dhcp":
+            self._dhcp_changed = True
         if self._sse_refresh_pending:
             return
         self._sse_refresh_pending = True
@@ -4751,6 +4759,11 @@ class DevicesTab(QWidget):
                 self.reload_devices_from_server(quiet=True)
             except Exception as exc:
                 logger.debug(f"[DEVICES] SSE-triggered reload failed: {exc}")
+            # The reload updates the other tables. Out of view, this one is
+            # asked when it is shown.
+            changed, self._dhcp_changed = self._dhcp_changed, False
+            if changed and self.dhcp_subtab.isVisible():
+                self.dhcp_handler.refresh_dhcp_status(check=False)
 
         QTimer.singleShot(500, _fire)
 
@@ -9778,6 +9791,11 @@ class DevicesTab(QWidget):
         act_delete = menu.addAction("Delete")
         act_delete.setEnabled(has_selection)
         act_delete.triggered.connect(self.remove_selected_device)
+
+        menu.addSeparator()
+        # F5 itself is a shortcut of the whole tab, see __init__: here only its name
+        menu.addAction("Load the devices of the servers (F5)").triggered.connect(
+            lambda: self.reload_devices_from_server())
 
         # Map the viewport-relative pos to a global screen pos for popup.
         menu.exec_(self.devices_table.viewport().mapToGlobal(pos))

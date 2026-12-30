@@ -41,11 +41,20 @@ def _seems_over(container, exec_id):
                 and not os.path.exists(f"/proc/{pid}"))
 
 
+def _refuse_a_second_script(cmd):
+    """The text for vtysh or a file is in a here-document of a shell. A value
+    with a line break and EOF would end it, and the rest would run."""
+    text = cmd[2] if isinstance(cmd, (list, tuple)) and len(cmd) == 3 and isinstance(cmd[2], str) else ""
+    if "<<" in text.partition("\n")[0] and "EOF" in text.rstrip("\n").split("\n")[1:-1]:
+        raise ValueError("One of the values has a line break and the word EOF. Nothing was sent to the container")
+
+
 def exec_run(container, cmd, stdout=True, stderr=True, stdin=False, tty=False,
              privileged=False, user="", detach=False, stream=False, socket=False,
              environment=None, workdir=None, demux=False, timeout=None):
     """As Container.exec_run(), but NoAnswer after ``timeout`` seconds, or
     sooner when the command is over and nothing comes any more."""
+    _refuse_a_second_script(cmd)
     if detach or stream or socket:          # does not wait for the end
         return _plain_exec_run(
             container, cmd, stdout=stdout, stderr=stderr, stdin=stdin, tty=tty,

@@ -40,6 +40,34 @@ def test_stop_gives_the_lease_back(ran):
          "-lf", "/var/lib/dhcp/dhcp6c-vlan7.leases", "vlan7"]]
 
 
+@pytest.mark.parametrize("name, sent", [
+    ("r1 (left)", 'send host-name "r1-left";'), ("ü", None), ("x" * 90, f'send host-name "{"x" * 63}";'),
+    ('a"; script "/tmp/x\nEOF', 'send host-name "a-script-tmp-x-EOF";'), (None, None)])
+def test_the_client_keeps_on_asking_and_tells_its_name(ran, monkeypatch, name, sent):
+    """dhclient asked for a minute, and then slept for five. A server that was
+    started after its client was not noticed for so long."""
+    monkeypatch.setattr(dhcp, "_verify_interface_exists", lambda *a, **kw: True)
+    dhcp.start_dhcp_client(None, "d1", "vlan7", dhcp_config={"hostname": name, "ipv6_enabled": False, "timeout": 0},
+                           container=SimpleNamespace(name="dhcp-client-d1"))
+    start = next(cmd for cmd in ran.commands if cmd[0] == "dhclient" and "-r" not in cmd)
+    path = "/var/lib/dhcp/dhclient-vlan7.conf"
+    assert start[start.index("-cf") + 1] == path and start[-1] == "vlan7" and "-timeout" not in start
+    script = next(cmd[-1] for cmd in ran.commands if path in cmd[-1])
+    head, *lines, end = script.split("\n")
+    assert (head, end) == (f"cat <<'EOF' > {path}", "EOF")
+    assert lines[1] == "retry 5;" and lines[4:] == ([sent] if sent else [])
+
+
+def test_a_client_starts_without_the_file_when_it_can_not_be_written(ran, monkeypatch):
+    command = dhcp._run_command
+    monkeypatch.setattr(dhcp, "_run_command", lambda cmd, **how: SimpleNamespace(
+        returncode=1, stdout="", stderr="disk full") if "EOF" in cmd[-1] else command(cmd, **how))
+    monkeypatch.setattr(dhcp, "_verify_interface_exists", lambda *a, **kw: True)
+    dhcp.start_dhcp_client(None, "d1", "vlan7", dhcp_config={"ipv6_enabled": False, "timeout": 0},
+                           container=SimpleNamespace(name="dhcp-client-d1"))
+    assert "-cf" not in next(cmd for cmd in ran.commands if cmd[0] == "dhclient" and "-r" not in cmd)
+
+
 @pytest.mark.parametrize("when", ["at_the_look", "after_the_look", "never"])
 def test_the_monitor_leaves_alone_what_apply_starts(monkeypatch, when):
     """It started the client a second time, just after it had its address."""
@@ -65,6 +93,35 @@ def test_the_monitor_leaves_alone_what_apply_starts(monkeypatch, when):
         if lock.locked():
             lock.release()
     assert restarted == (["d9"] if when == "never" else [])
+
+
+def test_the_monitor_soon_sees_that_a_waiting_client_has_its_address(monkeypatch):
+    """The address was there after seconds, and shown up to a minute later."""
+    from utils import dhcp_monitor
+    rows = {name: {"device_id": name, "interface": "ens1", "dhcp_mode": "client", "dhcp_state": state,
+                   "dhcp_config": {"mode": "client"}}
+            for name, state in (("waits", "Requesting"), ("gave-up", "Failed"), ("has-one", "Leased"))}
+    real, looked, restarted = {"waits": "Requesting", "gave-up": "No Lease", "has-one": "Leased"}, [], []
+    monitor = dhcp_monitor.DHCPClientMonitor(SimpleNamespace(
+        update_device=lambda name, new: rows[name].update(new), add_state_transition=lambda *a, **kw: None))
+    monkeypatch.setattr(monitor, "_get_dhcp_devices", lambda: list(rows.values()))
+    monkeypatch.setattr(dhcp_monitor, "ensure_dhcp_services", lambda *a, **kw: restarted.append(a) or {})
+    monkeypatch.setattr(dhcp, "move_late_default_route", lambda *a: None)
+    monkeypatch.setattr(dhcp, "get_dhcp_client_snapshot", lambda _db, name, *a: looked.append(name) or {
+        "dhcp_state": real[name], "dhcp_running": real[name] == "Leased"})
+    now = [100.0]
+    monkeypatch.setattr(dhcp_monitor, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
+
+    monitor._check_waiting_clients()
+    assert looked == ["waits", "gave-up"] and rows["waits"]["dhcp_state"] == "Requesting"
+    real["waits"] = "Leased"
+    monitor._check_waiting_clients()
+    assert rows["waits"]["dhcp_state"] == "Leased" and rows["gave-up"]["dhcp_state"] == "Failed"
+    looked.clear(); monitor._check_waiting_clients()
+    assert looked == ["gave-up"] and not restarted       # it only looks
+    now[0] += dhcp_monitor._WAITING_FOR_S + 1
+    looked.clear(); monitor._check_waiting_clients()
+    assert looked == []                                  # the regular check goes on with it
 
 
 @pytest.fixture

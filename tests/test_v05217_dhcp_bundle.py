@@ -336,7 +336,7 @@ def test_G_monitor_honours_manual_override_with_120s_guard():
     # It must actually be called inside _check_clients (or the
     # server-mode probe path). Slice from _check_clients definition
     # to end-of-file (it's the last method).
-    idx = src.find("def _check_clients(self)")
+    idx = src.find("def _check_clients(self")
     assert idx >= 0, "_check_clients missing"
     check_body = src[idx:]
     assert "self._manual_override_active(device)" in check_body, (

@@ -50,6 +50,7 @@ from PyQt5.QtWidgets import (
 #   * FilterOverlay — centred "No sessions" placeholder when the
 #     table is empty (otherwise blank table is ambiguous: empty,
 #     loading, or broken?).
+from utils.server_errors import login_problem, response_reason
 from utils.table_look import add_line, set_table_look
 from utils.table_sort_state import capture_sort_state, restore_sort_state
 from utils.wide_form import WideForm
@@ -141,7 +142,7 @@ class _JsonFetchWorker(QThread):
             self.failed.emit(f"{type(exc).__name__}: {exc}", 0)
             return
         if r.status_code != 200:
-            self.failed.emit(f"HTTP {r.status_code}", r.status_code)
+            self.failed.emit(response_reason(r), r.status_code)
             return
         try:
             self.finished_ok.emit(r.json(), r.status_code)
@@ -181,7 +182,7 @@ class _JsonPostWorker(QThread):
         except Exception as exc:
             self.done.emit(0, f"{type(exc).__name__}: {exc}")
             return
-        err = "" if r.status_code == 200 else f"HTTP {r.status_code}"
+        err = "" if r.status_code == 200 else response_reason(r)
         try:
             # Said with a 200 as well.
             if not err and r.json().get("stopped") is False:
@@ -1005,10 +1006,7 @@ class StatefulTcpTab(QWidget):
             return
         if http_code in (401, 403):
             self._info_label.setStyleSheet("color: #b45309; font-size: 11px;")
-            self._info_label.setText(
-                f"Auth failed ({http_code}). Set NETGEN_AUTH_TOKEN "
-                "(operator or admin role) and restart the client."
-            )
+            self._info_label.setText(login_problem(http_code, msg))
             return
         self._info_label.setStyleSheet("color: #b45309; font-size: 11px;")
         self._info_label.setText(fetch_problem(http_code), msg)
@@ -1629,12 +1627,7 @@ class StatefulTcpTab(QWidget):
             QMessageBox.information(self, "Stateful TCP unavailable", full)
             return
         if http_code in (401, 403):
-            QMessageBox.warning(
-                self, "Authentication failed",
-                f"Server returned {http_code}. Set "
-                f"NETGEN_AUTH_TOKEN with operator-or-admin role and "
-                f"restart the client."
-            )
+            QMessageBox.warning(self, "Not Allowed", login_problem(http_code, msg))
             return
         if ask_again(self, start_problem(msg, http_code)):
             self._ask_and_start(dlg, url)

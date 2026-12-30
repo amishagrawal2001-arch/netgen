@@ -14,6 +14,7 @@ from utils.qicon_loader import r_icon
 from traffic_client.pcap_upload import PcapUpload
 from traffic_client.start_notes import StartNotes
 from utils.pcap import for_today
+from utils.server_errors import response_reason
 from utils.stream_ports import counted_elsewhere, for_server, split_port
 from utils.wait_for_worker import run_and_wait
 
@@ -59,7 +60,7 @@ def _why_refused(server_url: str, resp) -> str:
         error = resp.json().get("error") if resp.status_code == 409 else ""
     except Exception:
         error = ""
-    return str(error or f"{server_url}: HTTP {resp.status_code} {(resp.text or '').strip()[:300]}")
+    return str(error or f"{server_url}: {response_reason(resp)}")
 
 
 def _some(names: list, most: int = 3) -> str:
@@ -1361,8 +1362,7 @@ class TrafficGenClientStreamLogic:
                     stopped_ids.update(item["stream_id"] for item in items)
                     logger.info(f"[STOP] Stopped {len(items)} stream(s) on {server_url}")
                 else:
-                    body = (r.text or "").strip()[:300]
-                    err_msg = f"{server_url}: HTTP {r.status_code} {body}"
+                    err_msg = _why_refused(server_url, r)
                     logger.error(f"[STOP] {err_msg}")
                     errors_for_user.append(err_msg)
             except Exception as e:
@@ -1683,8 +1683,7 @@ class TrafficGenClientStreamLogic:
                         # request FAILED, streams are likely still
                         # running server-side; lying about that
                         # would repeat the K5 mistake.
-                        body = (resp.text or "").strip()[:200]
-                        err_msg = f"{server_url}: HTTP {resp.status_code} {body}"
+                        err_msg = _why_refused(server_url, resp)
                         logger.error(f"[STOP-ALL] {err_msg}")
                         _stop_all_errors.append(err_msg)
                 except Exception as e:
@@ -2675,8 +2674,8 @@ class TrafficGenClientStreamLogic:
                             # Restore "running" and collect the
                             # error so the operator sees it.
                             _err = (
-                                f"{server_addr} ({port_label}): stop failed "
-                                f"HTTP {resp.status_code} {resp.text[:150]}"
+                                f"{server_addr} ({port_label}): not stopped: "
+                                f"{response_reason(resp)}"
                             )
                             logger.error(_err)
                             self._apply_errors.append(_err)
@@ -2804,8 +2803,8 @@ class TrafficGenClientStreamLogic:
                             # limbo) and surface the failure to
                             # the operator.
                             _err = (
-                                f"{server_addr} ({port_label}): restart failed "
-                                f"HTTP {resp.status_code} {resp.text[:150]}"
+                                f"{server_addr} ({port_label}): not restarted: "
+                                f"{response_reason(resp)}"
                             )
                             logger.error(_err)
                             self._apply_errors.append(_err)
