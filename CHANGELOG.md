@@ -2,7 +2,7 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
-## [Unreleased]
+## [0.5.436] - 2026-12-30
 
 Telemetry: netgen reads the switches under test and says where packets were
 lost. Upgrade the client and the servers.
