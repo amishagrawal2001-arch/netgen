@@ -5,7 +5,9 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from PyQt5.QtWidgets import (
-    QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit, QVBoxLayout)
+    QDialog, QDialogButtonBox, QLabel, QLineEdit, QVBoxLayout)
+
+from utils.wide_form import WideForm
 
 
 class FoundDialog(QDialog):
@@ -17,8 +19,7 @@ class FoundDialog(QDialog):
         self.name.setMaxLength(64)
         self.name.setPlaceholderText(self.as_found["name"])
         self.address.setPlaceholderText(self.as_found["address"] or "IP address or name")
-        form = QFormLayout()
-        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        form = WideForm()
         form.addRow("Name:", self.name)
         form.addRow("Address:", self.address)
         if beside:
