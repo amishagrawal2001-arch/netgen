@@ -233,7 +233,7 @@ Aggregated status of every background monitor (ARP / BGP / OSPF / ISIS / DHCP). 
 |--------|------|-------------|
 | POST | `/api/traffic/start` | Start streams. |
 | POST | `/api/traffic/stop` | Stop streams. |
-| POST | `/api/traffic/restart` | Restart streams. |
+| POST | `/api/traffic/restart` | End streams and start them again with changed settings: `port`, and `streams` as a list. Each has to be complete, as in the start call. One that is refused runs on as it was. |
 | POST | `/api/traffic/go` | Let streams begin that wait for it: `start` with the same `"hold"` on several servers gets all of them ready first. |
 | GET | `/api/streams/stats` | Counts and rates of the streams that run, and of those that ended in the last 5 minutes. Query: `status` (`all` for every stream), `tg_id`. |
 | GET | `/api/streams/<stream_id>/rx_debug` | What the receiver of a running stream has seen. |
