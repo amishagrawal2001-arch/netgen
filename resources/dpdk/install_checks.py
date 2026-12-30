@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""What this server needs before DPDK, the RDMA tools, Docker or Ollama can be
-installed.
+"""What this server needs before DPDK, the RDMA tools, Docker, Ollama or the
+telemetry collector can be installed.
 
 The admin console and the client show the answer before an install can start,
 and the installers work with the same one. Nothing here changes the server: apt
 works on a temporary folder.
 
-    python3 install_checks.py dpdk|rdma|docker|ollama [--rebuild] [--json]
+    python3 install_checks.py dpdk|rdma|docker|ollama|telemetry [--rebuild] [--json]
         The list of checks. Exit code 0: the install can start. --rebuild:
         DPDK shall be built again, or the RDMA tools installed again.
     python3 install_checks.py sources DIR
@@ -65,6 +65,12 @@ DPDK_VERSION, DPDK_NEWER = "23.11", "23.11.8"
 OLLAMA_SITES = ("github.com:443", "release-assets.githubusercontent.com:443",
                 "registry.ollama.ai:443")
 OLLAMA_TOOLS = ("curl", "zstd")
+
+# Telegraf and Prometheus. The client can bring both files instead.
+TELEMETRY_SITES = ("dl.influxdata.com:443", "github.com:443",
+                   "release-assets.githubusercontent.com:443")
+TELEMETRY_BROUGHT = "/var/tmp/netgen-telemetry-files"
+TELEMETRY_PORT = 9090
 
 # Linux drivers of cards that DPDK works with while Linux keeps them.
 STAYS_WITH_LINUX = {"mlx4_core", "mlx5_core", "mana"}
@@ -1322,6 +1328,80 @@ def check_ollama(checks, folder):
         _check_busy(checks)
 
 
+def _port_user(port):
+    """The program that listens on a TCP port, "" when nobody does, and
+    "another program" when it can't be told."""
+    _, out = run(["ss", "-Hltnp", f"sport = :{port}"], 10)
+    if not out.strip().startswith("LISTEN"):
+        return ""
+    found = re.search(r'users:\(\("([^"]+)"', out)
+    # A socket of systemd: its service starts with the first caller.
+    return "another program" if not found else \
+        "a service of systemd" if found[1] == "systemd" else found[1]
+
+
+def telemetry_files_here():
+    """Did the client bring both programs?"""
+    return all(glob.glob(_path(f"{TELEMETRY_BROUGHT}/{name}-*.tar.gz"))
+               for name in ("telegraf", "prometheus"))
+
+
+def check_telemetry(checks, folder):
+    _check_system(checks)
+    if os.uname().machine not in ("x86_64", "aarch64"):
+        checks.add("processor", "Processor", "stop",
+                   f"There is no telemetry for {os.uname().machine}.")
+    needed = [] if telemetry_files_here() else missing_of(["curl"])
+    if telemetry_files_here():
+        checks.add("internet", "Internet", "ok",
+                   "Not needed. The client has brought both programs.")
+    else:
+        proxy = {site_of(_apt_proxy_cached())} - {""}
+        wanted = proxy or set(TELEMETRY_SITES)
+        silent = sorted(s.split(":")[0] for s in wanted - sites_that_answer(wanted))
+        if silent:
+            checks.add("internet", "Internet", "stop",
+                       f"No answer from {_sentence(silent)}. Telegraf and "
+                       f"Prometheus come from there." if not proxy else
+                       f"The proxy of this server ({silent[0]}) does not answer.",
+                       "Install telemetry from the netgen client instead, in "
+                       "its Telemetry tab: it downloads both programs and "
+                       "copies them to this server.", can_bring=True)
+        else:
+            checks.add("internet", "Internet", "ok",
+                       "Telegraf and Prometheus can be downloaded (210 MB)."
+                       if not proxy else "Through the proxy of this server.")
+    if needed:
+        sites = _package_sites()
+        _check_simple_packages(
+            checks, folder, sites,
+            sites_that_answer({s for s in sites if s != "local"}),
+            "Tools for the download", needed, "")
+    _check_disk(checks, 3072, ("/opt", "/var/lib", "/var/tmp"))
+    free = free_mb("/var/lib")
+    if free is not None and 3072 <= free < 12 * 1024:
+        checks.add("storage", "Stored data", "note",
+                   f"At most {_gb(max(free - 2048, 512))} of data can be kept, "
+                   f"because 2 GB of the disk stay free. The oldest goes first.")
+    if run(["systemctl", "is-active", "netgen-prometheus.service"], 10)[0] == 0:
+        checks.add("port", "Port for queries", "ok", "Telemetry runs here "
+                   "already. It is installed again, the data stays.")
+    else:
+        user = _port_user(TELEMETRY_PORT)
+        checks.add("port", "Port for queries", "note" if user else "ok",
+                   f"Port {TELEMETRY_PORT} is used by {user}. netgen takes the "
+                   f"next free one." if user else
+                   f"Port {TELEMETRY_PORT} is free.")
+    info = dict(re.findall(r"^(\w+):\s+(\d+)", _read("/proc/meminfo"), re.M))
+    free = int(info.get("MemAvailable", 0)) // 1024
+    if free:
+        checks.add("memory", "Memory", "ok" if free >= 1024 else "warn",
+                   f"{_gb(free)} free." + ("" if free >= 1024 else
+                                           " Telemetry needs about 1 GB."))
+    if needed:
+        _check_busy(checks)
+
+
 def check(kind, rebuild=False, no_dpdk_drivers=()):
     """The answer for the console: {kind, can_start, summary, checks, ...}."""
     started = time.time()
@@ -1335,6 +1415,8 @@ def check(kind, rebuild=False, no_dpdk_drivers=()):
             check_docker(checks, folder)
         elif kind == "ollama":
             check_ollama(checks, folder)
+        elif kind == "telemetry":
+            check_telemetry(checks, folder)
         else:
             check_dpdk(checks, folder, rebuild, no_dpdk_drivers)
     finally:
@@ -1401,7 +1483,8 @@ def main(args):
     if args == ["docker-packages"]:
         names, theirs = docker_packages()
         return print(*names, *([f"containerd.io={theirs}"] if theirs else []))
-    if not args or args[0] not in ("dpdk", "rdma", "docker", "ollama"):
+    if not args or args[0] not in ("dpdk", "rdma", "docker", "ollama",
+                                   "telemetry"):
         print(__doc__)
         return 2
     answer = check(args[0], "--rebuild" in args)

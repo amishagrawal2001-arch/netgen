@@ -207,7 +207,7 @@ T.selectRow(row("a1"))
 double("b2", 1); double("b3", 0); double("a2", 2)
 say(opened=opened, typing=T.state() == T.EditingState)
 """)
-    names = ["Start", "Stop", "Edit...", "Copy", "Paste", "Delete..."]
+    names = ["Start", "Stop", "Edit...", "Copy", "Paste", "Test Report...", "Delete..."]
     assert list(out["menus"][0]) == names
     assert [n for n in names if not out["menus"][0][n]] == ["Paste"]
     assert out["start"] == [[1, ["b1"]]] and out["stop"] == [[1, ["b1"]]]

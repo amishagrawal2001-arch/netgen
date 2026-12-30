@@ -70,7 +70,7 @@ def uninstall(tmp_path, monkeypatch, caplog):
         server.ran.append(cmd)
         # The unit has to be there while systemctl disables it.
         assert cmd[1] != "disable" or \
-            server.path(f"/etc/systemd/system/{cmd[2]}").exists()
+            server.path(f"/etc/systemd/system/{cmd[-1]}").exists()
         return subprocess.CompletedProcess(cmd, 0, "", "")
     monkeypatch.setattr(mod.subprocess, "run", run)
     monkeypatch.setattr(mod.os, "geteuid", lambda: 0)
@@ -171,3 +171,40 @@ def test_purge_takes_every_file_that_netgen_writes_there():
     drop_ins = set(re.findall(r"netgen-server\.service\.d/(\S*netgen\S*\.conf)", text))
     assert len(drop_ins) >= 3
     assert [n for n in sorted(drop_ins) if n not in uninstaller] == []
+
+
+TELEMETRY = ("/opt/netgen-telemetry/bin/telegraf", "/etc/netgen-telemetry/settings.json",
+             "/var/lib/netgen-telemetry/prometheus/01/chunks",
+             "/var/tmp/netgen-telemetry-files/telegraf.tar.gz")
+SERVICES = ("netgen-telegraf.service", "netgen-prometheus.service")
+
+
+def _with_telemetry(uninstall):
+    for name in TELEMETRY:
+        uninstall.write(name, "x")
+    for name in SERVICES:
+        uninstall.write(f"/etc/systemd/system/{name}")
+    uninstall.write("/etc/netgen/metrics-token", "x")
+    uninstall.write("/etc/passwd", "root:x:0:0\nnetgen-telemetry:x:998:998\n")
+
+
+def test_telemetry_only_stops_and_says_so(uninstall):
+    _with_telemetry(uninstall)
+    uninstall()
+    assert ["systemctl", "disable", "--now", *SERVICES] in uninstall.ran
+    assert set(TELEMETRY) <= set(uninstall.left())
+    assert "Telemetry with all that it stored" in uninstall.said.split(
+        "This stays on the server:")[1]
+
+
+def test_purge_takes_telemetry_with_its_passwords(uninstall):
+    from utils import telemetry
+    assert {telemetry.COLLECTOR, telemetry.DATABASE} == set(SERVICES)
+    _with_telemetry(uninstall)
+    uninstall("--purge")
+    assert uninstall.left() == ["/etc/passwd"]
+    assert ["userdel", telemetry.USER] in uninstall.ran
+    for tree in (telemetry.PROGRAMS, telemetry.SETTINGS, telemetry.DATA, telemetry.BROUGHT,
+                 "/etc/netgen"):
+        assert not uninstall.path(tree).exists()
+    assert "stays on the server" not in uninstall.said

@@ -1,8 +1,9 @@
 #!/bin/bash
 # =============================================================================
-# install_tool.sh — Docker, Ollama with its language model, or one package
+# install_tool.sh — Docker, Ollama with its language model, telemetry, or one
+# package
 # =============================================================================
-#   sudo install_tool.sh docker|ollama [--auto]
+#   sudo install_tool.sh docker|ollama|telemetry [--auto]
 #   sudo install_tool.sh package NAME
 #
 # docker: the package docker.io of Ubuntu and Debian. netgen runs every device
@@ -15,14 +16,21 @@
 #   program goes to /usr/local, runs as the user "ollama" and answers only on
 #   this server (127.0.0.1:11434). Its language model is 2 GB more.
 #
+# telemetry: Telegraf, which reads the switches, and Prometheus, which stores
+#   what comes and answers queries. The versions that netgen is tested with, from
+#   their makers, or from the folder where the client puts them when this server
+#   has no internet. Both run as the user "netgen-telemetry" out of
+#   /opt/netgen-telemetry. Asking the database needs a password from the start.
+#
 # package: one small package of the system, such as ethtool.
 #
 # The last line of the output always says how it ended:
-#   DOCKER-RESULT ok|failed reason=<one sentence>      (or OLLAMA-, PACKAGE-)
+#   DOCKER-RESULT ok|failed reason=<one sentence>
+#   (or OLLAMA-, TELEMETRY-, PACKAGE-)
 # "ok" can have a reason too: something that is still missing. Exit code 0: ok.
 #
-# Invoked by the admin console (POST /api/admin/install_tool/docker|ollama, and
-# /api/admin/deps/install for a package).
+# Invoked by the admin console (POST /api/admin/install_tool/docker|ollama|
+# telemetry, and /api/admin/deps/install for a package).
 # install_checks.py says before if it can work.
 # =============================================================================
 
@@ -55,13 +63,13 @@ if [[ "${1:-}" == "package" && $# -eq 2 && "$2" =~ ^[a-z0-9][a-z0-9.+-]+$ ]]; th
 fi
 for arg in "$@"; do
     case "$arg" in
-        docker|ollama) TOOL="$arg" ;;
+        docker|ollama|telemetry) TOOL="$arg" ;;
         --auto) ;;
         *) TOOL=""; break ;;
     esac
 done
 if [[ -z "$TOOL" ]]; then
-    echo "Usage: $0 docker|ollama [--auto], or $0 package NAME"
+    echo "Usage: $0 docker|ollama|telemetry [--auto], or $0 package NAME"
     exit 2
 fi
 
@@ -71,7 +79,9 @@ RESULT_REASON="The install was stopped before its end."
 WORK=""
 on_exit() {
     local rc=$?
-    if [[ "$WORK" == /var/tmp/netgen-ollama.* ]]; then rm -rf "${WORK:?}"; fi
+    if [[ "$WORK" == /var/tmp/netgen-ollama.* || "$WORK" == /var/tmp/netgen-telemetry.* ]]; then
+        rm -rf "${WORK:?}"
+    fi
     echo "$(printf '%s' "$TOOL" | tr '[:lower:]' '[:upper:]')-RESULT $RESULT_STATE reason=$(printf '%s' "$RESULT_REASON" | tr '\r\n\t' '   ')"
     exit "$rc"
 }
@@ -413,6 +423,118 @@ install_ollama() {
     fi
     log_success "$MODEL is here. The AI assistant can use it."
     done_with
+}
+
+# ---- Telemetry --------------------------------------------------------------
+
+TELEMETRY=/opt/netgen-telemetry
+BROUGHT=/var/tmp/netgen-telemetry-files
+
+# telemetry ARGS: the part of netgen that knows the versions, writes the
+# settings and starts both programs again.
+telemetry() {
+    local python="${NETGEN_PYTHON:-/opt/netgen-server/netgen-venv/bin/python}"
+    if [[ ! -x "$python" ]]; then
+        fail "netgen itself was not found on this server ($python)."
+    fi
+    (cd "${NETGEN_HOME:-/}" && "$python" -m utils.telemetry "$@")
+}
+
+# get_program PROGRAM FILE URL SHA256: into $WORK/bin
+get_program() {
+    local program="$1" file="$2" url="$3" sum="$4" from="$WORK/$2" inside
+    if [[ -f "$BROUGHT/$file" ]]; then
+        log_info "$file was brought by the client."
+        from="$BROUGHT/$file"
+    else
+        log_info "Downloading $file from ${url#https://}..."
+        if ! download "$url" "$from"; then
+            fail "$file could not be downloaded. The line above says why. Without internet on this server, install telemetry from the client: it copies the files over."
+        fi
+    fi
+    if [[ "$(sha256sum "$from" | cut -d' ' -f1)" != "$sum" ]]; then
+        rm -f "$from"
+        fail "$file is not what it should be: its checksum is wrong. Try again."
+    fi
+    log_success "$file is complete, the checksum is right."
+    # Only the program itself out of the archive.
+    inside="$(tar -tzf "$from" | grep -E "^[^/]+/(usr/bin/)?$program\$" | head -1 || true)"
+    if [[ -z "$inside" ]] || ! tar -xzf "$from" --no-same-owner -O "$inside" > "$WORK/bin/$program"; then
+        fail "$program could not be unpacked. Is there enough disk space?"
+    fi
+    chmod 755 "$WORK/bin/$program"
+    if [[ "$from" == "$WORK/"* ]]; then rm -f "$from"; fi
+}
+
+install_telemetry() {
+    local list program file url sum port said version versions=""
+    log_step "Part 1 of 3: Programs"
+    if ! list="$(telemetry files)" || [[ -z "$list" ]]; then
+        fail "There is no telemetry for this processor ($(uname -m))."
+    fi
+    if ! command -v curl >/dev/null 2>&1 && ! ls "$BROUGHT"/telegraf* >/dev/null 2>&1; then
+        get_packages curl
+    fi
+    PROXY="${https_proxy:-${HTTPS_PROXY:-}}"
+    if [[ -z "$PROXY" ]]; then
+        PROXY="$(python3 "$SCRIPT_DIR/install_checks.py" proxy 2>/dev/null || true)"
+    fi
+    if [[ -n "$PROXY" ]]; then
+        log_info "Using the proxy of this server."
+        export https_proxy="$PROXY"
+    fi
+    # Not /tmp: that can be memory.
+    WORK="$(mktemp -d /var/tmp/netgen-telemetry.XXXXXX)"
+    mkdir "$WORK/bin"
+    while read -r program file url sum; do
+        get_program "$program" "$file" "$url" "$sum"
+        # It has to run here before it takes the place of an older one.
+        if ! said="$("$WORK/bin/$program" --version 2>&1)"; then
+            fail "$program does not run on this server: $(printf '%s' "$said" | head -1 | cut -c1-200)"
+        fi
+        version="$(printf '%s' "$said" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+        versions="$versions${versions:+, }\"$program\": \"$version\""
+        log_success "$program $version runs here."
+    done <<< "$list"
+    mkdir -p "$TELEMETRY/bin"
+    for program in "$WORK/bin/"*; do
+        # A running program can't be written over, but its name can be given
+        # to a new file.
+        if ! install -m 755 "$program" "$TELEMETRY/bin/.${program##*/}.new" || \
+                ! mv -f "$TELEMETRY/bin/.${program##*/}.new" "$TELEMETRY/bin/${program##*/}"; then
+            fail "${program##*/} could not be copied to $TELEMETRY. Is there enough disk space?"
+        fi
+    done
+    echo "{$versions}" > "$TELEMETRY/versions.json"
+
+    log_step "Part 2 of 3: Settings"
+    if ! port="$(telemetry prepare)"; then
+        fail "The settings of telemetry could not be written. The lines above say why."
+    fi
+    port="$(printf '%s' "$port" | tail -1)"
+    log_success "Queries are answered on port $port, with a user and a password."
+
+    log_step "Part 3 of 3: Services"
+    # Nothing starts by itself. Where telemetry ran before, it goes on.
+    if ! said="$(telemetry restart 2>&1)"; then
+        printf '%s\n' "$said"
+        fail "Telemetry is installed, but it does not run: $(printf '%s' "$said" | tail -1 | cut -c1-300)"
+    fi
+    if [[ "$(printf '%s' "$said" | tail -1)" == running ]]; then
+        log_success "Telegraf and Prometheus run again."
+    else
+        log_success "Both are ready. Nothing runs until you start it: in the client in the Telemetry tab, or in the server console."
+    fi
+    if [[ -d "$BROUGHT" ]]; then rm -rf "${BROUGHT:?}"; fi
+    said=""
+    if [[ "$port" != 9090 ]]; then
+        said="Port 9090 is used by another program here, so queries go to port $port."
+    fi
+    if { ufw status 2>/dev/null || true; } | grep -q '^Status: active' && \
+            ! { ufw status || true; } | grep -qE "^$port(/tcp)? "; then
+        said="$said${said:+ }The firewall of this server lets nobody ask the database. To allow it, run on the server: sudo ufw allow $port/tcp"
+    fi
+    done_with "$said"
 }
 
 # ---- One package ------------------------------------------------------------

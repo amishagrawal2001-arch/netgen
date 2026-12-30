@@ -544,7 +544,7 @@ def test_own_calls_follow_the_port(server, monkeypatch):
 ONLY_READ = {
     "/api/device/arp/check", "/api/device/arp/check/batch",
     "/api/device/check", "/api/bgp/status/batch",
-    "/api/rdma/test_ifaces/validate",
+    "/api/rdma/test_ifaces/validate", "/api/telemetry/report",
 }
 
 

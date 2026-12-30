@@ -18,6 +18,7 @@ import json
 from datetime import datetime, timezone
 import signal
 import subprocess
+import sys
 import re
 import random
 import ipaddress
@@ -765,10 +766,15 @@ def _changes_something():
 _STRANGE_NAMES = set()      # those that are in the log already
 
 
+def _is_data(path):
+    """Not only the pages under /admin, which hold nothing of the server."""
+    return path.startswith("/api/") or path == "/metrics"
+
+
 def _refuse_strange_name():
     """A website that gave its own name this server's address must not even
     read. With a login it can't anyway: it has none."""
-    if _login_needed() or not request.path.startswith("/api/"):
+    if _login_needed() or not _is_data(request.path):
         return None
     name = _strange_name(request.headers,
                          os.environ.get("NETGEN_ALLOWED_HOSTS", ""))
@@ -831,10 +837,13 @@ def _require_bearer_token():
     if request.method == "OPTIONS":
         return None
     path = request.path or ""
-    if not path.startswith("/api/"):
+    if not _is_data(path):
         return None
     if any(path.startswith(p) for p in _AUTH_EXEMPT_PREFIXES):
         return None
+    if path == "/metrics" and _telemetry.reads_metrics(
+            request.headers.get("Authorization", "")):
+        return None         # the collector of another netgen server
     role = _role_for_request()
     if role is None and _AUTH_PROBLEM:
         # Not 401: asking for a token again would not help.
@@ -1874,11 +1883,12 @@ _JOB_NAMES = {
     "rdma": "RDMA install",
     "docker": "Docker install",
     "ollama": "Ollama install",
+    "telemetry": "telemetry install",
     "package": "package install",
     "upgrade": "netgen upgrade",
 }
 # Those with a script in resources/dpdk, a check before it and a log.
-_INSTALL_KINDS = ("dpdk", "rdma", "docker", "ollama")
+_INSTALL_KINDS = ("dpdk", "rdma", "docker", "ollama", "telemetry")
 
 # systemd-run answers before the unit of an upgrade can be asked about.
 # For this many seconds an unknown unit means "just started".
@@ -2235,7 +2245,7 @@ def _install_reason(kind, state):
 
 # install_dpdk.sh ends with 75 when it worked but needs a reboot.
 _JOB_OK_CODES = {"dpdk": (0, 75), "rdma": (0,), "docker": (0,),
-                 "ollama": (0,), "upgrade": (0,)}
+                 "ollama": (0,), "telemetry": (0,), "upgrade": (0,)}
 
 
 def _job_text(kind, code, state, reason=""):
@@ -3062,6 +3072,7 @@ def stream_stats():
                 "rx_left_out": stream.get("rx_left_out"),
                 "started_at": stream.get("started_at"),
                 "updated_at": stream.get("updated_at"),
+                "stopped_at": stream.get("stopped_at"),
                 "frame_size": frame_size,  # Add frame_size for accurate byte calculations
                 # Engine surface (so the client can render a multi-queue badge)
                 "dpdk_enable": dpdk_enable,
@@ -3787,17 +3798,22 @@ def _new_far_receivers():
 far_receivers = _new_far_receivers()
 
 
+def _address_called():
+    """The address of this server that the caller has reached. Another server
+    may not know the name that the client uses."""
+    _caller, own = _this_connection()
+    port = request.environ.get("SERVER_PORT")
+    if not own or not port:
+        return None
+    return f"[{own}]:{port}" if ":" in own else f"{own}:{port}"
+
+
 @app.route("/api/receive/ticket", methods=["POST"])
 @require_role("operator")
 def api_receive_ticket():
     """For a client whose stream comes from another server: with the ticket
-    that one can have it counted here, and nothing else. The other server may
-    know this one by another name than the client, so "at" is the address
-    that the client has reached."""
-    _caller, own = _this_connection()
-    port = request.environ.get("SERVER_PORT")
-    at = f"[{own}]:{port}" if ":" in (own or "") else f"{own}:{port}"
-    return jsonify({"ticket": far_receivers.ticket(), "at": at if own and port else None})
+    that one can have it counted here, and nothing else."""
+    return jsonify({"ticket": far_receivers.ticket(), "at": _address_called()})
 
 
 def _with_ticket(fn):
@@ -3892,8 +3908,10 @@ def _set_receiver(stream_data, interface):
         _far_receivers[stream_id] = far
         # Not only the port: this server can have one of the same name.
         stream_data["rx_port"] = stream_data["rx_interface"] = far.label
+        stream_data["received_on"] = {"url": far.url, "interface": far.interface}
         stream_data["flow_tracking_enabled"] = True
         return None
+    stream_data.pop("received_on", None)
     rx_interface = stream_data["rx_interface"] = _rx_interface_of(stream_data, interface)
     stream_data["flow_tracking_enabled"] = (
         bool(stream_data.get("flow_tracking_enabled")) and rx_interface != interface
@@ -18702,6 +18720,52 @@ except Exception as _bp_err:
     logging.error(f"[STATEFUL TCP] Blueprint registration failed: {_bp_err}")
 
 
+# The collector for switches: server/telemetry_routes.py, utils/telemetry.py.
+from utils import telemetry as _telemetry
+try:
+    from server.telemetry_routes import (
+        telemetry_bp,
+        configure as _configure_telemetry_bp,
+    )
+    _configure_telemetry_bp(
+        check_role=require_role,
+        # All are defined further down.
+        lldp_neighbors=lambda: _lldp_neighbors_by_port(),
+        streams=lambda: _streams_of_a_day(),
+        reached_at=_address_called,
+        audit=lambda *args, **fields: _admin_audit(*args, **fields))
+    app.register_blueprint(telemetry_bp)
+except Exception as _bp_err:
+    logging.error(f"[TELEMETRY] Blueprint registration failed: {_bp_err}")
+
+
+def _streams_of_a_day():
+    """[(row of /api/streams/stats, its settings)] of the streams that run or
+    have ended in the last 24 hours, with their last counts."""
+    with app.test_request_context("/api/streams/stats?status=all"):
+        answer, code = stream_stats.__wrapped__()
+    if code != 200:
+        raise RuntimeError(answer.get_json().get("error"))
+    settings = {s.get("stream_id"): s.get("stream_config") for s in stream_db.get_all_streams()}
+    return [(row, settings.get(row["stream_id"])) for row in answer.get_json()["active_streams"]]
+
+
+@app.route("/metrics", methods=["GET"])
+def metrics():
+    """netgen's own numbers for Prometheus. With a login on this server, a
+    collector needs the token of /api/telemetry/metrics_token."""
+    from utils import telemetry_metrics
+
+    def ports():
+        answer = get_interfaces()
+        return answer.get_json() if hasattr(answer, "get_json") else []
+    text = telemetry_metrics.page(
+        _telemetry.own_name(), _STARTUP_NETGEN_VERSION,
+        lambda: stream_stats.__wrapped__()[0].get_json()["active_streams"],
+        ports, _lldp_neighbors_by_port, device_db.get_all_devices, logging.warning)
+    return text, 200, {"Content-Type": "text/plain; version=0.0.4; charset=utf-8"}
+
+
 @app.route("/api/bgp/monitor/status", methods=["GET"])
 def get_bgp_monitor_status():
     """Get BGP monitoring status."""
@@ -25179,6 +25243,7 @@ _DEPS_INSTALLED_ELSEWHERE = {
     "DPDK": "Use the Install DPDK button on this page.",
     "RDMA tools": "Use the Install RDMA tools button on this page.",
     "Ollama": "Ollama has an install of its own: /api/admin/install_tool/ollama.",
+    "Telemetry": "Telemetry has an install of its own: /api/admin/install_tool/telemetry.",
 }
 
 
@@ -25254,6 +25319,11 @@ def _big_deps():
          "It runs, but it has no language model yet, so it can't answer."
          if no_model else "",
          "ollama" if no_model or not ollama_here else ""),
+        ("Telemetry", "optional",
+         "Reads the switches under test and stores what they say. One netgen "
+         "server does it for all.",
+         _telemetry.installed(), _telemetry.versions().get("prometheus", ""), "",
+         "" if _telemetry.installed() else "telemetry"),
     ]
 
 
@@ -27547,7 +27617,7 @@ _ADMIN_INSTALL_RDMA_STATE = {
 
 _ADMIN_INSTALL_TOOL_STATES = {
     kind: dict.fromkeys(_ADMIN_INSTALL_RDMA_STATE)
-    for kind in ("docker", "ollama")}
+    for kind in ("docker", "ollama", "telemetry")}
 
 
 # All install states exist from here on; bring back the last results.
@@ -27724,10 +27794,14 @@ def api_admin_install_rdma_log():
     })
 
 
+# How the script finds the Python and the modules of this server.
+_FOR_THE_TOOL_SCRIPT = ("NETGEN_PYTHON", "NETGEN_HOME", "NETGEN_SERVER_PORT")
+
+
 @app.route("/api/admin/install_tool/<kind>", methods=["POST"])
 @require_role("admin")
 def api_admin_install_tool(kind):
-    """Start install_tool.sh for Docker or Ollama. Answers at once; the log
+    """Start install_tool.sh for Docker, Ollama or telemetry. Answers at once; the log
     is at /api/admin/install_tool/<kind>/log. {"force": true} stops a running
     install of the same kind first."""
     if kind not in _ADMIN_INSTALL_TOOL_STATES:
@@ -27743,7 +27817,9 @@ def api_admin_install_tool(kind):
         return jsonify({"error": f"{script} is not on this server and could "
                                  f"not be put there."}), 500
     log_path = f"/tmp/netgen_install_{kind}_{datetime.now():%Y%m%d_%H%M%S}.log"
-    env = {**os.environ, "HOME": "/root", "TERM": "xterm"}
+    env = {**os.environ, "HOME": "/root", "TERM": "xterm",
+           "NETGEN_PYTHON": sys.executable, "NETGEN_SERVER_PORT": str(_SELF_PORT),
+           "NETGEN_HOME": os.path.dirname(os.path.abspath(__file__))}
     try:
         exit_code_path = _exit_code_path(kind)
         cmd = ["bash", script, kind, "--auto"]
@@ -27757,7 +27833,9 @@ def api_admin_install_tool(kind):
             cmd = [systemd_run, "--wait", "--pipe", "--collect",
                    f"--unit={unit}",
                    f"--description=netgen install_tool.sh {kind}",
-                   "--setenv=HOME=/root", "--", *cmd]
+                   "--setenv=HOME=/root", *(
+                       f"--setenv={name}={env[name]}" for name in env if name.startswith("NETGEN_")
+                       and name in _FOR_THE_TOOL_SCRIPT), "--", *cmd]
         with _ADMIN_INSTALL_LOCK:
             refused = _install_refusal(kind, False)
             if refused:     # somebody else was faster
@@ -27778,7 +27856,7 @@ def api_admin_install_tool(kind):
 @app.route("/api/admin/install_tool/<kind>/log", methods=["GET"])
 @require_role("viewer")
 def api_admin_install_tool_log(kind):
-    """The log of the last Docker or Ollama install, and how it ended."""
+    """The log of the last install of this kind, and how it ended."""
     if kind not in _ADMIN_INSTALL_TOOL_STATES:
         return jsonify({"error": f"There is no install for {kind!r}."}), 404
     state = _job_states()[kind]
@@ -28497,6 +28575,33 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 
     </div>
 
+    <section class="card wide" id="card-telemetry" tabindex="-1">
+      <div class="card-head"><h2>Telemetry</h2><span class="pill" id="p-tele">…</span></div>
+      <p class="note" id="tele-text">…</p>
+      <p class="t-bad" id="telemetry-last" role="status" hidden></p>
+      <div id="tele-facts" hidden>
+        <div class="row"><span class="label">Collector (Telegraf)</span><span class="value" id="tele-collector">…</span></div>
+        <div class="row"><span class="label">Database (Prometheus)</span><span class="value" id="tele-database">…</span></div>
+        <div class="row"><span class="label">Stored</span><span class="value" id="tele-stored">…</span></div>
+        <div class="row" id="tele-sends" hidden><span class="label">Sends to</span><span class="value" id="tele-sends-to"></span></div>
+        <div class="row"><span class="label">Query address</span><span class="value"><span class="mono" id="tele-address"></span> <button type="button" class="link" id="btn-tele-copy">Copy</button></span></div>
+        <div class="row"><span class="label">Login</span><span class="value">User <span class="mono" id="tele-user"></span> <span class="mono" id="tele-password"></span> <button type="button" class="link" id="btn-tele-show">Show password</button> <button type="button" class="link" id="btn-tele-new" data-change>New password</button></span></div>
+        <form class="row" id="tele-storage"><span class="label">Keep data for</span>
+          <span class="value">
+            <input type="number" id="tele-days" min="1" max="3650" style="width: 80px;" aria-label="Days to keep data"> days, at most
+            <input type="number" id="tele-gb" min="1" max="100000" style="width: 90px;" aria-label="GB to keep at most"> GB
+            <button type="submit" id="btn-tele-storage" class="secondary" data-change>Set</button>
+          </span></form>
+        <p class="note" id="tele-limited" hidden></p>
+      </div>
+      <div class="actions">
+        <button type="button" id="btn-install-telemetry" data-change hidden>Install telemetry</button>
+        <button type="button" id="btn-tele-run" class="secondary" data-change hidden>Stop</button>
+        <button type="button" id="btn-tele-delete" class="danger" data-change hidden>Delete stored data…</button>
+      </div>
+      <p class="note" id="tele-first" hidden>Checks the server first and shows what is missing. Nothing is installed before you confirm.</p>
+    </section>
+
     <section class="card wide" id="support-card" tabindex="-1">
       <div class="card-head"><h2>Support files</h2></div>
       <p class="note">
@@ -28519,6 +28624,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
             <button type="button" class="secondary log-tab" data-source="rdma" aria-pressed="false">RDMA</button>
             <button type="button" class="secondary log-tab" data-source="docker" aria-pressed="false" hidden>Docker</button>
             <button type="button" class="secondary log-tab" data-source="ollama" aria-pressed="false" hidden>Ollama</button>
+            <button type="button" class="secondary log-tab" data-source="telemetry" aria-pressed="false" hidden>Telemetry</button>
             <button type="button" class="secondary log-tab" data-source="upgrade" aria-pressed="false">Upgrade</button>
           </span>
           <label><input type="checkbox" id="log-autoscroll" checked>Follow new lines</label>
@@ -29044,6 +29150,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       rdma: { title: 'RDMA install', log: '/api/admin/install_rdma/log', flag: 'rdma_install_running' },
       docker: { title: 'Docker install', log: '/api/admin/install_tool/docker/log', flag: 'docker_install_running' },
       ollama: { title: 'Ollama install', log: '/api/admin/install_tool/ollama/log', flag: 'ollama_install_running' },
+      telemetry: { title: 'Telemetry install', log: '/api/admin/install_tool/telemetry/log', flag: 'telemetry_install_running' },
       upgrade: { title: 'Upgrade', log: '/api/admin/upgrade_wheel/log', flag: 'upgrade_running' },
     };
     function runningInstalls(d) {
@@ -29062,7 +29169,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     const RANK = { ok: 0, warn: 1, bad: 2 };
     const CARDS = {
       engine: ['card-engine', 'protocol engine'], disk: ['card-disks', 'disks'], dpdk: ['card-dpdk', 'DPDK'],
-      rdma: ['card-rdma', 'RDMA'], nics: ['card-nics', 'network cards'], server: ['card-server', 'version'],
+      rdma: ['card-rdma', 'RDMA'], telemetry: ['card-telemetry', 'telemetry'], nics: ['card-nics', 'network cards'], server: ['card-server', 'version'],
     };
     const diskLevel = (d) => {
       const pct = d.free_percent != null ? d.free_percent : 100 * d.free_mb / d.total_mb;
@@ -29407,12 +29514,12 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (!el.hidden) setHtml(el, !l ? `No ${kind === 'upgrade' ? 'upgrade' : INSTALLS[kind].title} was started on this page yet.`
         : `${lastPill(l)} ${escapeHtml(l.reason || lastText(l))} <span class="small">${escapeHtml(when(l.ended || l.started))}${l.log_path ? `, <span class="mono">${escapeHtml(l.log_path)}</span>` : ''}</span>
           ${shownLog ? '' : `<button type="button" class="link" data-show-log="${escapeHtml(kind)}">Show its log</button>`}`);
-      for (const k of ['dpdk', 'rdma']) {
+      for (const k of ['dpdk', 'rdma', 'telemetry']) {
         const bad = lastOf(d, k), box = $(`${k}-last`);
         box.hidden = !bad || bad.ok !== false || !!follows[k];
         if (!box.hidden) setHtml(box, lastFailed(bad, k));
       }
-      const failed = Object.keys(TOOL_INSTALLS).filter(k => !follows[k] && (lastOf(d, k) || {}).ok === false);
+      const failed = Object.keys(TOOL_INSTALLS).filter(k => k !== 'telemetry' && !follows[k] && (lastOf(d, k) || {}).ok === false);
       $('tools-last').hidden = !failed.length;
       setHtml($('tools-last'), failed.map(k => `<div>${lastFailed(lastOf(d, k), k)}</div>`).join(''));
     }
@@ -30081,6 +30188,13 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
          'Downloads the language model llama3.2 (2 GB).',
          'Starts it now and at every start of the server. It answers only programs on this server.'],
         'Drivers stay as they are.']],
+      telemetry: ['Install telemetry on this server?', [
+        'It reads the switches under test and stores what they say, together with the numbers of netgen. One server does it for all. That takes about 2 minutes and changes these things for everyone on this server:',
+        ['Puts Telegraf and Prometheus into /opt/netgen-telemetry (210 MB to download). They run as a user of their own.',
+         'Starts nothing yet. Press Start here, or in the client, when you want it. From then on it also starts with the server.',
+         'Opens a port for queries when it is started, usually 9090. It asks for a user and a password, which netgen makes.',
+         'Keeps the data for 7 days and at most 10 GB. Both can be changed. 2 GB of the disk always stay free.'],
+        'Nothing is changed on any switch. Which ones are read is set in the netgen client, in its Telemetry tab.']],
     };
     // Which install gets it, or ''. An older server does not say.
     const toolInstall = (p) => p.install != null ? p.install : p.installed || p.installable === false ? '' : 'package';
@@ -30131,10 +30245,112 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     $('deps-table-wrap').addEventListener('click', (ev) => {
       const btn = ev.target.closest('button.btn-dep-install');
       if (!btn) return;
-      const own = { dpdk: 'btn-install-dpdk', rdma: 'btn-install-rdma' }[btn.dataset.kind];
+      const own = { dpdk: 'btn-install-dpdk', rdma: 'btn-install-rdma', telemetry: 'btn-install-telemetry' }[btn.dataset.kind];
       if (own) $(own).click(); else busyWhile(btn, () => installDep(btn.dataset.pkg, btn.dataset.kind));
     });
     $('btn-refresh-deps').addEventListener('click', () => busyWhile($('btn-refresh-deps'), refreshDeps));
+
+    // ---------- telemetry ----------
+    let tele = null, telePassword = '', teleAsked = null;
+    const teleHost = () => location.hostname.includes(':') && !location.hostname.startsWith('[') ? `[${location.hostname}]` : location.hostname;
+    const teleAddress = () => `http://${teleHost()}:${(tele || {}).port}`;
+    const teleRuns = (p) => p.running ? `${tone('ok', 'Running')}${p.version ? `, version ${escapeHtml(p.version)}` : ''}${p.since != null ? ` <span class="small">for ${escapeHtml(duration(p.since))}</span>` : ''}` : tone('bad', 'Does not run');
+    // One question at a time, also while the server is slow.
+    const refreshTelemetry = () => (teleAsked = teleAsked || readTelemetry().finally(() => { teleAsked = null; }));
+    async function readTelemetry() {
+      const card = $('card-telemetry');
+      let d;
+      try {
+        const r = await api('/api/telemetry/status');
+        if (r.status === 404) { setText($('p-tele'), 'Not installed'); card.hidden = true; return; }     // an older server
+        d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+      } catch (e) {
+        if (!tele) { $('p-tele').className = 'pill'; setText($('p-tele'), 'Not known'); setText($('tele-text'), `Could not be read. ${problem(e)}`); }
+        return;
+      }
+      tele = d;
+      card.hidden = false;
+      const [level, word] = !d.installed ? ['', 'Not installed'] : { ready: ['ok', 'Ready'], stopped: ['', 'Stopped'] }[d.state] || ['bad', 'Does not run'];
+      $('p-tele').className = `pill ${level}`;
+      setText($('p-tele'), word);
+      setText($('tele-text'), d.installed ? d.text : 'Reads the switches under test and stores what they say, together with the numbers of netgen. You query it with Grafana or a client of your own. One netgen server does it for all others.');
+      $('tele-facts').hidden = !d.installed;
+      $('btn-install-telemetry').hidden = false;
+      $('btn-install-telemetry').className = d.installed ? 'secondary' : '';
+      setText($('btn-install-telemetry'), !d.installed ? 'Install telemetry' : Object.keys(d.newer || {}).length ? 'Update telemetry' : 'Reinstall telemetry');
+      $('tele-first').hidden = d.installed;
+      $('btn-tele-run').hidden = $('btn-tele-delete').hidden = !d.installed;
+      if (!d.installed) return;
+      setText($('btn-tele-run'), d.state === 'stopped' ? 'Start' : d.state === 'ready' ? 'Stop' : 'Start again');
+      $('btn-tele-run').className = d.state === 'ready' ? 'secondary' : '';       // the next step
+      setHtml($('tele-collector'), d.state === 'stopped' ? 'Stopped' : teleRuns(d.collector || {}));
+      setHtml($('tele-database'), d.state === 'stopped' ? 'Stopped' : teleRuns(d.database || {}));
+      setText($('tele-stored'), `${d.stored < 1048576 ? 'Less than 1 MB' : sizeMb(d.stored / 1048576)}${d.oldest ? `, the oldest value is ${duration(Math.max(0, d.now - d.oldest))} old` : ''}, ${sizeMb(d.free / 1048576)} free on the disk`);
+      const sends = d.destinations || [];
+      $('tele-sends').hidden = !sends.length;
+      setText($('tele-sends-to'), sends.map((s) => `${s.name}: ${s.label}${s.text ? `. ${s.text}` : ''}`).join(' · '));
+      setText($('tele-address'), teleAddress());
+      setText($('tele-user'), d.user);
+      for (const [id, v] of [['tele-days', d.keep_days], ['tele-gb', d.keep_gb]]) if (document.activeElement !== $(id) && !$(id).dataset.edited) $(id).value = v;
+      $('tele-limited').hidden = d.limited_to == null;
+      if (d.limited_to != null) setText($('tele-limited'), `The disk has room for ${sizeMb(d.limited_to / 1048576)} only: 2 GB of it stay free. The oldest data goes earlier.`);
+      refreshButtons();
+    }
+    $('btn-install-telemetry').addEventListener('click', () => busyWhile($('btn-install-telemetry'), () => {
+      const [title, lines] = TOOL_INSTALLS.telemetry, here = (tele || {}).installed, what = $('btn-install-telemetry').textContent;
+      return startInstall('telemetry', '/api/admin/install_tool/telemetry', here ? `${what} on this server?` : title,
+        here ? ['Gets Telegraf and Prometheus again, in the versions that belong to this netgen. That takes about 2 minutes. Where telemetry runs, it starts again at the end, and no value is stored for some seconds.',
+                'The switches, the password and the stored data stay.'] : lines, here ? what.split(' ')[0] : 'Install');
+    }));
+    // For a page without https the browser has no clipboard of its own.
+    $('btn-tele-copy').addEventListener('click', async () => {
+      const text = teleAddress();
+      try { await navigator.clipboard.writeText(text); }
+      catch (_) {
+        const area = document.createElement('textarea');
+        area.value = text;
+        document.body.appendChild(area);
+        area.select();
+        const done = document.execCommand && document.execCommand('copy');
+        area.remove();
+        if (!done) { toast(`Copy it by hand: ${text}`, true); return; }
+      }
+      toast('Copied.');
+    });
+    const teleShow = (password) => { telePassword = password; setText($('tele-password'), password ? `password ${password}` : ''); setText($('btn-tele-show'), password ? 'Hide password' : 'Show password'); };
+    $('btn-tele-show').addEventListener('click', () => busyWhile($('btn-tele-show'), async () => {
+      if (telePassword) { teleShow(''); return; }
+      const r = await api('/api/telemetry/login'), d = await readJson(r);
+      if (r.ok) teleShow(d.password); else toast(reason(d, r.status), true);
+    }));
+    $('btn-tele-new').addEventListener('click', () => busyWhile($('btn-tele-new'), async () => {
+      if (!await ask({ title: 'Make a new password?', ok: 'New password', danger: true, lines: ['Grafana and every other client that uses the old one stop working until you give them the new one.'] })) return;
+      const res = await change('/api/telemetry/login/new', {});
+      if (report(res, 'The new password works now.')) teleShow(res.data.password);
+    }));
+    for (const id of ['tele-days', 'tele-gb']) $(id).addEventListener('input', () => { $(id).dataset.edited = '1'; });
+    $('tele-storage').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      busyWhile($('btn-tele-storage'), async () => {
+        const days = Number($('tele-days').value), gb = Number($('tele-gb').value), d = tele || {};
+        if (!Number.isInteger(days) || !Number.isInteger(gb) || days < 1 || gb < 1) { toast('Write whole numbers from 1.', true); return; }
+        if ((days < d.keep_days || gb * 1073741824 < d.stored) && !await ask({ title: 'Keep less?', ok: 'Set', danger: true, lines: [`What is older than ${plural(days, 'day')} or does not fit into ${num(gb)} GB is deleted. It cannot be brought back.`] })) return;
+        if (report(await change('/api/telemetry/storage', { days, gb }), 'Set.')) for (const id of ['tele-days', 'tele-gb']) delete $(id).dataset.edited;
+        await refreshTelemetry();
+      });
+    });
+    $('btn-tele-run').addEventListener('click', () => busyWhile($('btn-tele-run'), async () => {
+      const stop = (tele || {}).state === 'ready';
+      if (stop && !await ask({ title: 'Stop telemetry?', ok: 'Stop', danger: true, lines: ['No value of the switches is stored until you start it again, and nobody can query the database. What is stored stays.'] })) return;
+      report(await change('/api/telemetry/run', { do: stop ? 'stop' : 'start' }, { limit: 180 }), stop ? 'Telemetry is stopped.' : 'Telemetry runs.');
+      await refreshTelemetry();
+    }));
+    $('btn-tele-delete').addEventListener('click', () => busyWhile($('btn-tele-delete'), async () => {
+      if (!await ask({ title: 'Delete all stored telemetry?', ok: 'Delete', danger: true, type: 'delete', lines: [`${sizeMb(((tele || {}).stored || 0) / 1048576)} of data from all switches and netgen servers are deleted. It cannot be brought back.`, 'The switches and the password stay, and new values are stored at once.'] })) return;
+      report(await change('/api/telemetry/delete_data', {}, { limit: 180 }), 'The stored data is deleted.');
+      await refreshTelemetry();
+    }));
 
     // ---------- server log, recent changes, raw data ----------
     async function loadJournal() {
@@ -30168,7 +30384,11 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       iface_flash: 'Blink light', iface_details: 'Read card details', caches_flush: 'Read cards again',
       bind: 'Bind to DPDK', unbind: 'Give back to Linux', address_add: 'Add address', address_remove: 'Remove address',
       hugepages: 'Set memory aside', iommu: 'Change IOMMU', install_dpdk: 'Install DPDK', install_rdma: 'Install RDMA tools',
-      install_docker: 'Install Docker', install_ollama: 'Install Ollama',
+      install_docker: 'Install Docker', install_ollama: 'Install Ollama', install_telemetry: 'Install telemetry',
+      telemetry_start: 'Start telemetry', telemetry_stop: 'Stop telemetry', telemetry_delete_data: 'Delete stored telemetry',
+      telemetry_storage: 'Set how long telemetry is kept', telemetry_new_password: 'New password for telemetry',
+      telemetry_add_switch: 'Add switch to telemetry', telemetry_edit_switch: 'Change switch of telemetry',
+      telemetry_remove_switch: 'Remove switch from telemetry', telemetry_servers: 'Read other netgen servers',
       upgrade: 'Upgrade netgen', restart: 'Restart netgen', reboot: 'Reboot server',
       load_modules: 'Load the card driver', install_package: 'Install tool', orphans_reap: 'End left-over DPDK programs',
       add_device: 'Apply device', start_device: 'Start device', remove_device: 'Remove device',
@@ -30386,7 +30606,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (health) { health[INSTALLS[kind].flag] = false; if ((health.busy || {}).kind === kind) health.busy = null; renderTop(health); }
       refreshButtons();
       refreshHealth();
-      if (kind !== 'upgrade') { refreshInterfaces(); refreshDeps(); }
+      if (kind !== 'upgrade') { refreshInterfaces(); refreshDeps(); refreshTelemetry(); }
     }
 
     async function pollInstall(kind) {
@@ -30674,7 +30894,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     for (const [id, load] of Object.entries(SECTION_LOAD)) $(id).addEventListener('toggle', () => { if ($(id).open) load(); });
 
     function refreshAll() {
-      const work = [refreshHealth(), refreshStreams(), refreshInterfaces(), refreshContainers(), refreshDeps()];
+      const work = [refreshHealth(), refreshStreams(), refreshInterfaces(), refreshContainers(), refreshDeps(), refreshTelemetry()];
       for (const [id, load] of Object.entries(SECTION_LOAD)) if ($(id).open) work.push(load());
       return Promise.all(work);
     }
@@ -30694,7 +30914,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       // Every 30 seconds, and sooner while the server does not answer.
       if (!force && Date.now() - lastTry < (lastHealthError ? 5000 : 30000)) return;
       lastTry = Date.now();
-      refreshHealth();
+      refreshHealth().then(() => { if (_lastHealthOkMs >= lastTry) refreshTelemetry(); });
       refreshStreams();
     }
     setInterval(tick, 5000);
@@ -33712,6 +33932,7 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "5050")))
     args = parser.parse_args(argv)
     _call_self_on(args.port)
+    _telemetry.begin(args.port)
 
     # Orphan tx_worker sweep on startup. If the previous netgen-server
     # was SIGKILL'd (or this host rebooted into a fresh process while

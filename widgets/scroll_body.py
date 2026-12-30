@@ -1,5 +1,5 @@
 """Windows whose buttons can be reached on a small screen as well."""
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.QtWidgets import (
     QAbstractSpinBox, QApplication, QComboBox, QFrame, QScrollArea,
     QVBoxLayout, QWidget,
@@ -44,6 +44,25 @@ def wheel_scrolls(area: QScrollArea) -> None:
         for field in area.widget().findChildren(kind):
             field.setFocusPolicy(Qt.StrongFocus)    # not by the wheel
             field.installEventFilter(wheel)
+
+
+def show_all(window: QWidget) -> None:
+    """In showEvent: as large as the texts and fields need, but not larger
+    than the screen."""
+    # The fields told their new sizes, but the layouts only read that later,
+    # and a scroll area never passes it on.
+    QApplication.sendPostedEvents(None, QEvent.LayoutRequest)
+    for area in window.findChildren(QScrollArea):
+        area.updateGeometry()
+    layout = window.layout()
+    layout.activate()
+    screen = QApplication.desktop().availableGeometry(window)
+    width = max(window.width(), min(layout.sizeHint().width(), screen.width() - 40))
+    need = max(layout.sizeHint().height(), layout.heightForWidth(width)
+               if layout.hasHeightForWidth() else 0)
+    height = max(window.height(), min(need, screen.height() - 60))
+    if (width, height) != (window.width(), window.height()):
+        window.resize(width, height)
 
 
 def in_scroll_area(page: QWidget) -> QScrollArea:
