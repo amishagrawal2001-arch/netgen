@@ -181,6 +181,7 @@ def test_the_loss_of_a_stream_with_a_dead_queue(queues):
 STREAM = {
     "stream_id": ONE, "name": "s", "L3": "IPv4", "L4": "UDP", "rx_port": "ngt1",
     "flow_tracking_enabled": True, "frame_size": 128,
+    "stream_rate_type": "Packets Per Second (PPS)", "stream_pps_rate": "100",
     "protocol_data": {
         "mac": {"mac_source_address": "02:00:00:00:00:01",
                 "mac_destination_address": "02:00:00:00:00:02"},

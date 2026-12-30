@@ -70,3 +70,32 @@ def test_dpdk_says_the_same_of_a_vlan():
 def test_small_rates_are_not_zero(rate, size, pps):
     interval, batch = calculate_interval(rate["stream_rate_type"], stream(frame_size=size, **rate))
     assert batch / interval == pytest.approx(pps)
+
+
+@pytest.mark.parametrize("short, value, pps", [
+    ("pps", {"stream_pps_rate": 10}, 10), ("mbps", {"stream_bit_rate": 2}, 1000),
+    ("bitrate", {"stream_bit_rate": 2}, 1000), ("Bit Rate", {"stream_bit_rate": 2}, 1000),
+    ("bps", {"stream_bit_rate": 2_000_000}, 1000),
+])
+def test_a_short_name_of_a_rate_type_is_not_line_rate(short, value, pps):
+    """Scapy knew only the long names, and sent as fast as it could with others"""
+    one = stream(stream_rate_type=short, frame_size=230, **{"stream_pps_rate": None, **value})
+    assert srv._why_not_built(one, "eth0") is None
+    interval, batch = calculate_interval(short, one)
+    assert batch / interval == pytest.approx(pps)
+
+
+def test_both_engines_know_the_same_rate_types():
+    from multithreaded_traffic_gen import _RATE_TYPES
+    from utils.dpdk_tx_worker import wrong_rate
+    for name in _RATE_TYPES:
+        assert wrong_rate(stream(stream_rate_type=name, stream_bit_rate=1, stream_load_percentage=1)) is None, name
+        assert calculate_interval(name, stream(
+            stream_rate_type=name, stream_bit_rate=1, stream_load_percentage=1))[1] > 0
+    for name in ("line", "Line Rate", "line-rate"):
+        assert calculate_interval(name, stream(stream_rate_type=name))[0] == 0
+
+
+def test_a_rate_type_that_is_not_known_sends_nothing():
+    assert calculate_interval("fast", stream(stream_rate_type="fast")) == (1.0, 0)
+    assert calculate_interval("pps", stream(stream_rate_control="odd")) == (1.0, 0)

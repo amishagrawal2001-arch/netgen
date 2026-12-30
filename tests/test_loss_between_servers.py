@@ -24,6 +24,7 @@ from utils.stream_database import StreamDatabase    # noqa: E402
 LOST = 7        # each so many packets one is lost
 STREAM = {"stream_id": "s1", "name": "web", "enabled": True, "L3": "IPv4", "L4": "UDP",
           "frame_size": "128", "rx_port": "Same as TX Port", "flow_tracking_enabled": False,
+          "stream_rate_type": "Packets Per Second (PPS)", "stream_pps_rate": "100",
           "protocol_selection": {"name": "web", "L3": "IPv4", "L4": "UDP", "enabled": True},
           "protocol_data": {
               "mac": {"mac_source_address": "02:00:00:00:00:01",

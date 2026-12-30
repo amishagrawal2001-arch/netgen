@@ -1601,6 +1601,22 @@ def on_stream_stopped(interface, stream_id, reason="manual"):
 # ---------------------------
 # Rate calc
 # ---------------------------
+_RATE_TYPES = {     # the short names are those of utils.dpdk_tx_worker, too
+    "packets per second (pps)": "Packets Per Second (PPS)", "pps": "Packets Per Second (PPS)",
+    "bit rate (mbps)": "Bit Rate (Mbps)", "bit rate": "Bit Rate (Mbps)",
+    "bitrate": "Bit Rate (Mbps)", "mbps": "Bit Rate (Mbps)",
+    "bit rate (bps)": "Bit Rate (bps)", "bps": "Bit Rate (bps)",
+    "load (%)": "Load (%)", "load": "Load (%)", "percent": "Load (%)",
+    "line rate": "Line Rate", "line-rate": "Line Rate", "linerate": "Line Rate", "line": "Line Rate",
+}
+
+
+def rate_type_name(given):
+    """The usual name of a rate type. One that is not known stays as it is."""
+    given = str(given or "").strip()
+    return _RATE_TYPES.get(given.lower(), given)
+
+
 def calculate_interval(rate_type, stream_data, default_size=64):
     """
     Returns (interval_seconds_between_batches, batch_size).
@@ -1638,11 +1654,8 @@ def calculate_interval(rate_type, stream_data, default_size=64):
                 return mean_frame_size(stream_data)
             return pick_int(stream_data.get("frame_size"), ps.get("frame_size"), default=default_size)
 
-        rt = (rate_type or "").strip()
-        if rt == "Bit Rate":
-            rt = "Bit Rate (Mbps)"
-
-        pps = None
+        rt = rate_type_name(rate_type)
+        pps = 0         # also of a type that is not known: that was line rate
 
         if rt == "Packets Per Second (PPS)":
             # Check normalized values first (from stream_rate_control), then fall back to tx_rate
@@ -1752,7 +1765,7 @@ def calculate_interval(rate_type, stream_data, default_size=64):
 
     except Exception as e:
         logging.warning(f"[Rate] interval calc error: {e}")
-        return 0.0, 1
+        return 1.0, 0       # nothing, and not as fast as it can
 
 
 # ---------------------------
@@ -2594,7 +2607,7 @@ def generate_packets(stream_data, interface, stop_event):
             stream_data["stream_rate_control"]["stream_rate_type"] = "Line Rate"
     
     src_rc = stream_data.get("stream_rate_control", {}) or {}
-    stream_rate_type = (
+    stream_rate_type = rate_type_name(
             src_rc.get("stream_rate_type")
             or stream_data.get("stream_rate_type")
             or stream_data.get("protocol_selection", {}).get("stream_rate_type")

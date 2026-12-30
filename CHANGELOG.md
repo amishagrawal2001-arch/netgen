@@ -15,6 +15,7 @@ Upgrade the client for these. The two fixes need the servers upgraded.
 ### Fixed
 
 - **A stream whose rate or VLAN can't be used says so at the start.** Over the API, a stream without a rate started with Scapy and sent nothing, and VLAN 5000 was sent without a tag. Only the log of the server told. Both are refused now with the reason, as with DPDK.
+- **A short name of a rate type is not line rate.** Over the API, `"pps"` instead of `"Packets Per Second (PPS)"` made Scapy send as fast as it could, whatever the rate. The short names mean the same as the long ones now, with Scapy and DPDK, and a type that is not known is refused.
 - A rate below 1 Mbit/s or 1 % sends. It was taken as 0.
 - Enter in the search field of a help window searches. It closed the window as well.
 
