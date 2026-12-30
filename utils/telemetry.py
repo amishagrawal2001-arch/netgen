@@ -563,9 +563,10 @@ def _ask(path: str, arguments: Dict[str, Any], seconds: float = 10.0) -> Any:
         with opener.open(request, timeout=seconds) as answer:
             return json.load(answer)["data"]
     except urllib.error.HTTPError as exc:
-        with contextlib.suppress(Exception):
-            raise NotThere(str(json.load(exc)["error"])[:300]) from None
-        raise NotThere(f"The database answered with an error (HTTP {exc.code}).") from None
+        said = f"The database answered with an error (HTTP {exc.code})."
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            said = str(json.load(exc)["error"])[:300]
+        raise NotThere(said) from None
     except (OSError, ValueError, KeyError) as exc:
         raise NotThere(f"The database does not answer: {getattr(exc, 'reason', exc)}") from None
 

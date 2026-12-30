@@ -355,3 +355,93 @@ def test_the_script_is_for_root_and_knows_only_two_tools(tool):
     for words in ((), ("vim",), ("docker", "--force"), ("--help",)):
         run = tool.run(*words)
         assert run.rc == 2 and run.last.startswith("Usage:"), run
+
+
+# ─── telemetry ───────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def telemetry(tool):
+    """Two archives and netgen's own part of the work. `.sums` can be wrong,
+    `start` and `prepare` fail with the words of a file of that name."""
+    where = {"telegraf": "telegraf-1.41.0/usr/bin/telegraf",
+             "prometheus": "prometheus-3.17.0/prometheus"}
+    lines = []
+    for name, inside in where.items():
+        with tarfile.open(tool.state / f"{name}.tar.gz", "w:gz") as tar:
+            for path, text in ((inside, f"#!/bin/sh\necho {name} version 1.2.3\n"),
+                               (f"{name}-x/LICENSE", "x")):
+                info = tarfile.TarInfo(path)
+                info.size, info.mode = len(text), 0o755
+                tar.addfile(info, io.BytesIO(text.encode()))
+        digest = hashlib.sha256((tool.state / f"{name}.tar.gz").read_bytes()).hexdigest()
+        lines.append(f"{name} {name}.tar.gz https://example/{name}.tar.gz {digest}")
+    tool.set("programs", "\n".join(lines) + "\n")
+    tool._tool(tool.bin / "curl", """
+file=""; for a; do [ "$prev" = -o ] && file="$a"; prev="$a"; done
+[ -e "$STATE/no_internet" ] && { echo "curl: (6) Could not resolve host" >&2; exit 6; }
+for a; do case "$a" in https://example/*) cp "$STATE/${a##*/}" "$file"; exit 0;; esac; done
+printf 'HTTP/2 200\\r\\ncontent-length: 500\\r\\n'""")
+    tool._tool(tool.bin / "netgen-python", """
+[ "$1 $2" = "-m utils.telemetry" ] || exit 9
+case "$3" in
+  files) cat "$STATE/programs";;
+  prepare) [ -e "$STATE/prepare" ] && { cat "$STATE/prepare" >&2; exit 1; }; cat "$STATE/port" 2>/dev/null || echo 9090;;
+  start) [ -e "$STATE/start" ] && { cat "$STATE/start"; exit 1; }; exit 0;;
+esac""")
+    run = tool.run
+    tool.run = lambda *a: run(*a, env={"NETGEN_PYTHON": str(tool.bin / "netgen-python"),
+                                       "NETGEN_HOME": str(tool.root)})
+    return tool
+
+
+def _installed(tool):
+    folder = tool.root / "opt/netgen-telemetry"
+    return sorted(p.name for p in folder.rglob("*") if p.is_file()) if folder.exists() else []
+
+
+def test_telemetry_on_a_fresh_server(telemetry):
+    run = telemetry.run("telemetry", "--auto")
+    assert run.rc == 0 and run.last == "TELEMETRY-RESULT ok reason=", run
+    assert _installed(telemetry) == ["prometheus", "telegraf", "versions.json"]
+    assert json.loads(telemetry.read("opt/netgen-telemetry/versions.json")) == {
+        "telegraf": "1.2.3", "prometheus": "1.2.3"}
+    assert left_over(telemetry) == []
+    # Again, over the ones that are there
+    assert telemetry.run("telemetry").rc == 0
+
+
+def test_telemetry_without_internet_from_what_the_client_brought(telemetry):
+    telemetry.set("no_internet")
+    run = telemetry.run("telemetry")
+    assert run.rc == 1 and "install telemetry from the client" in run.last, run
+    brought = telemetry.root / "var/tmp/netgen-telemetry-files"
+    brought.mkdir()
+    for name in ("telegraf", "prometheus"):
+        shutil.copy(telemetry.state / f"{name}.tar.gz", brought)
+    run = telemetry.run("telemetry")
+    assert run.rc == 0 and "was brought by the client" in run.out, run
+    assert _installed(telemetry) == ["prometheus", "telegraf", "versions.json"]
+    assert left_over(telemetry) == []
+
+
+@pytest.mark.parametrize("break_it, why, there", [
+    (lambda t: t.set("programs", t.state.joinpath("programs").read_text().replace(" https", "0 https")
+                     .replace("tar.gz0", "tar.gz")[:-4] + "0000\n"), "checksum is wrong", False),
+    (lambda t: t.set("programs", ""), "no telemetry for this processor", False),
+    (lambda t: t.set("prepare", "useradd: cannot lock /etc/passwd"), "could not be written", True),
+    (lambda t: t.set("start", "bind: address already in use"),
+     "does not run: bind: address already in use", True),
+])
+def test_telemetry_says_why_it_failed(telemetry, break_it, why, there):
+    break_it(telemetry)
+    run = telemetry.run("telemetry")
+    assert run.rc == 1 and why in run.last, run
+    assert run.last.startswith("TELEMETRY-RESULT failed reason=")
+    assert bool(_installed(telemetry)) == there and left_over(telemetry) == []
+
+
+def test_telemetry_on_another_port(telemetry):
+    telemetry.set("port", "9091\n")
+    run = telemetry.run("telemetry")
+    assert run.last == ("TELEMETRY-RESULT ok reason=Port 9090 is used by another program here, "
+                        "so queries go to port 9091."), run

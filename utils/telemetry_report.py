@@ -78,7 +78,7 @@ class Map:
             self.index[labels.get("switch", ""), str(int(value))] = labels.get("port", "")
         for labels, _value in telemetry.query("last_over_time(switch_port_in_packets_total[10m])", at):
             self.ports.setdefault(labels.get("switch", ""), set()).add(labels.get("port", ""))
-        for labels, _value in telemetry.query("last_over_time(switch_neighbor_info[10m])", at):
+        for labels, _value in telemetry.query("switch_neighbor_info", at):
             one, other = labels.get("switch", ""), self.find(labels.get("neighbor", ""))
             if one in self.nodes and labels.get("port"):
                 self.beside.setdefault(one, {}).setdefault(other, set()).add(labels["port"])
@@ -217,7 +217,7 @@ def report(body: Dict[str, Any], telemetry, now: Optional[float] = None) -> Dict
     ended = now if runs else now - min(s["ended_ago"] for s in streams)
 
     switches = telemetry.settings()["switches"]
-    way = _way(telemetry, body, switches, now)
+    way = _way(telemetry, body, switches, ended)
     slowest = max([n.switch.get("every") or 10 for layer in way["layers"] or () for n in layer
                    if n.switch] or [0])
     settled = slowest + telemetry.SCRAPE + AFTER if slowest else 0.0
@@ -229,13 +229,13 @@ def report(body: Dict[str, Any], telemetry, now: Optional[float] = None) -> Dict
     return made.answer()
 
 
-def _way(telemetry, body: Dict[str, Any], switches: List[Dict[str, Any]], now: float
+def _way(telemetry, body: Dict[str, Any], switches: List[Dict[str, Any]], at: float
          ) -> Dict[str, Any]:
     """{"layers": [[Node]] or None, "why": what is missing}"""
     sender, receiver = body["from"], body["to"]
     if not switches:
         return {"layers": None, "why": "No switch is in the Telemetry tab yet."}
-    net = Map(telemetry, switches, now)
+    net = Map(telemetry, switches, at)
     first, into = net.beside_server(sender)
     last, out = net.beside_server(receiver)
     for key, end in ((first, sender), (last, receiver)):
@@ -254,9 +254,9 @@ def _way(telemetry, body: Dict[str, Any], switches: List[Dict[str, Any]], now: f
     layers = [[net.nodes[k] for k in keys_here] for keys_here in keys]
     layers[0][0].into = {into} if into else set()
     layers[-1][0].out = {out} if out else set()
-    for at, here in enumerate(keys[:-1]):
+    for number, here in enumerate(keys[:-1]):
         for one in here:
-            for other in keys[at + 1]:
+            for other in keys[number + 1]:
                 net.nodes[one].out |= net.beside.get(one, {}).get(other, set())
                 net.nodes[other].into |= net.beside.get(other, {}).get(one, set())
     return {"layers": layers, "why": "" if known else
@@ -399,8 +399,9 @@ class _Report:
                    "the optics." if bad else
                    f"{_and(hidden)} {'is' if len(hidden) == 1 else 'are'} not measured." if hidden
                    else "The way between them is not known." if open_way else
-                   f"{one} sent them, and {self.receiver} did not count them. It may be too slow "
-                   "for this rate." if other == self.receiver else "")
+                   f"{one} sent them, and {other} did not count them. It may be too slow "
+                   "for this rate." if other == self.receiver else
+                   f"{one} sent them, and they did not come in there.")
             out.append({"count": rest, "where": f"between {one} and {other}", "why": why,
                         "after": step, "sure": not hidden and not open_way})
         return out
@@ -566,7 +567,7 @@ class _Report:
 
     def answer(self) -> Dict[str, Any]:
         steps = self.steps()
-        places = [] if self.runs else self.places(steps)
+        places = self.places(steps) if self.layers and not self.runs else []
         text, level = self.verdict(places)
         for place in places:
             step = steps[place["after"]]
@@ -575,6 +576,10 @@ class _Report:
             step["fewer"] = step.get("fewer", 0) + place["count"]
             step["why"] = f"dropped in queue {queue[1]}" if queue else f"lost {place['where']}"
         self._notes(steps)
+        for step in steps:
+            for key in ("count", "fewer"):
+                if step.get(key) is not None:
+                    step[key] = int(round(step[key]))
         names = [str(s.get("name") or "?") for s in self.streams]
         return {
             "state": "ready", "runs": self.runs, "verdict": text, "level": level,

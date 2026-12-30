@@ -213,7 +213,7 @@ def queue_of(metric, switch, counts):
     for short, count in counts.items():
         if short in QUEUE:
             fields[QUEUE[short]] = count
-        elif short in CAUSES:
+        elif short in CAUSES and "dropped_pkts" not in counts:
             fields["dropped_packets_total"] = summed(
                 "%s|%s|%s|drops" % (switch, tags["port"], tags["queue"]), short, count)
     return made("switch_queue", tags, fields, metric.time)

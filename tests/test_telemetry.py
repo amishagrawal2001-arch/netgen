@@ -1,0 +1,454 @@
+"""The telemetry collector of a server: its settings, its switches and how it
+says what is wrong. Telegraf, Prometheus and systemctl are make-believe."""
+import base64
+import hashlib
+import io
+import json
+import os
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils import telemetry, telemetry_gnmi as gnmi  # noqa: E402
+from utils.telemetry_gnmi import Wrong  # noqa: E402
+
+PASSWORD = 'Se"cre$t}'
+SWITCH = {"name": "switch-a", "address": "192.0.2.1", "port": 32767, "user": "reader",
+          "password": PASSWORD}
+
+
+class Prometheus(BaseHTTPRequestHandler):
+    answers: dict = {}
+    login = ""
+
+    def do_POST(self):
+        self.do_GET(parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()))
+
+    def do_GET(self, given=None):
+        if self.headers.get("Authorization") != "Basic " + base64.b64encode(
+                self.login.encode()).decode():
+            self.send_response(401)
+            self.end_headers()
+            return
+        text = (given or {}).get("query", [""])[0]
+        rows = self.answers.get(text, [])
+        if isinstance(rows, int):
+            self.send_response(rows)
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": "error", "error": "too much"}).encode())
+            return
+        data = {"resultType": "vector", "result": [
+            {"metric": labels, "value": [0, str(value)]} for labels, value in rows]}
+        if text == "vector(1)":
+            data["result"] = [{"metric": {}, "value": [0, "1"]}]
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({"status": "success", "data": data}).encode())
+
+    def log_message(self, *_):
+        pass
+
+
+@pytest.fixture
+def server(tmp_path, monkeypatch):
+    """Installed and running. `.runs`: the services that run, `.asked`: what
+    systemctl was asked for, `.answers`: {query: [(labels, value)]}."""
+    monkeypatch.setattr(telemetry, "ROOT", str(tmp_path))
+    monkeypatch.setattr(telemetry, "_TESTED", {})
+    monkeypatch.setattr(telemetry, "_REACHED", {})
+    web = ThreadingHTTPServer(("127.0.0.1", 0), Prometheus)
+    threading.Thread(target=web.serve_forever, args=(0.02,), daemon=True).start()
+
+    class Server:
+        root = tmp_path
+        port = web.server_address[1]
+        asked: list = []
+        runs = {telemetry.COLLECTOR: 100.0, telemetry.DATABASE: 100.0}
+        fails: dict = {}
+        answers: dict = {}
+
+        def read(self, name):
+            return (tmp_path / name.lstrip("/")).read_text()
+
+        def log(self, text):
+            (tmp_path / "var/lib/netgen-telemetry/telegraf.log").write_text(text)
+
+        def telegraf(self, body):
+            """`body`: Python that prints; `conf` is the text of its settings."""
+            path = tmp_path / "opt/netgen-telemetry/bin/telegraf"
+            path.write_text(f"#!{sys.executable}\nimport sys\n"
+                            "conf = open(sys.argv[2]).read().split('[[processors')[0]\n"
+                            f"{body}\n")
+            path.chmod(0o755)
+
+    made = Server()
+    made.asked, made.fails = [], {}
+    made.runs, made.answers = dict(made.runs), {}
+
+    def systemctl(*args, seconds=90):
+        made.asked.append(args)
+        units = [a for a in args if a.endswith(".service")]
+        if args[0] in made.fails:
+            return 1, made.fails[args[0]]
+        if args[0] == "show":
+            return 0, "\n\n".join(
+                f"Id={u}\nActiveState={'active' if u in made.runs else 'failed'}\n"
+                f"SubState=running\nNRestarts=0\nActiveEnterTimestampMonotonic="
+                f"{int((time.monotonic() - made.runs.get(u, 0)) * 1e6)}" for u in units)
+        if args[0] == "stop" or args[:2] == ("disable", "--now"):
+            for u in units:
+                made.runs.pop(u, None)
+        if args[0] in ("start", "restart"):
+            made.runs.update({u: 1.0 for u in units})
+        return 0, ""
+    monkeypatch.setattr(telemetry, "_systemctl", systemctl)
+    monkeypatch.setattr(telemetry, "last_words", lambda unit: "address already in use")
+    folder = tmp_path / "opt/netgen-telemetry/bin"
+    folder.mkdir(parents=True)
+    (tmp_path / telemetry.UNITS.lstrip("/")).mkdir(parents=True)
+    for name in telemetry.VERSIONS:
+        (folder / name).write_text("#!/bin/sh\n")
+        (folder / name).chmod(0o755)
+    telemetry.prepare(5050)
+    now = telemetry.settings()
+    now["port"] = made.port
+    telemetry._save(now)
+    monkeypatch.setattr(Prometheus, "answers", made.answers)
+    monkeypatch.setattr(Prometheus, "login", f"netgen:{now['password']}")
+    monkeypatch.setattr(gnmi, "reach", lambda *a: None)
+    made.asked.clear()
+    yield made
+    web.shutdown()
+    web.server_close()
+
+
+# ─── settings ────────────────────────────────────────────────────────────────
+
+def test_a_password_from_the_start(server):
+    now = telemetry.settings()
+    assert len(now["password"]) >= 16
+    web = json.loads(server.read("etc/netgen-telemetry/web.yml"))
+    assert web == {"basic_auth_users": {"netgen": now["hash"]}}
+    import bcrypt
+    assert bcrypt.checkpw(now["password"].encode(), now["hash"].encode())
+    # Nobody else may read the passwords.
+    assert oct((server.root / "etc/netgen-telemetry/settings.json").stat().st_mode)[-3:] == "600"
+    for name in ("web.yml", "prometheus.yml", "telegraf.conf"):
+        assert oct((server.root / "etc/netgen-telemetry" / name).stat().st_mode)[-3:] == "640"
+
+
+def test_a_new_password_works_without_a_restart(server):
+    old = telemetry.settings()
+    new = telemetry.new_password()
+    assert new != old["password"] and telemetry.settings()["hash"] != old["hash"]
+    assert telemetry.settings()["hash"] in server.read("etc/netgen-telemetry/web.yml")
+    assert not server.asked
+
+
+def test_the_database_keeps_to_its_room(server, monkeypatch):
+    monkeypatch.setattr(telemetry.shutil, "disk_usage",
+                        lambda p: type("Disk", (), {"free": 5 * telemetry.GB})())
+    telemetry.set_storage(30, 100)
+    said = json.loads(server.read("etc/netgen-telemetry/prometheus.yml"))
+    # 2 GB of the 5 that are free stay free.
+    assert said["storage"]["tsdb"]["retention"] == {"time": "30d", "size": "3000MB"}
+    assert ("reload-or-restart", telemetry.DATABASE) in server.asked
+    assert telemetry.status()["limited_to"] == 3 * telemetry.GB
+
+
+@pytest.mark.parametrize("days, gb", [(0, 5), (4000, 5), (5, 0), ("x", 5), (None, 5), (5, 10**6)])
+def test_storage_that_makes_no_sense(server, days, gb):
+    with pytest.raises(Wrong):
+        telemetry.set_storage(days, gb)
+    assert telemetry.settings()["keep_days"] == telemetry.KEEP_DAYS
+
+
+def test_settings_that_cannot_be_read_are_put_aside(server):
+    path = server.root / "etc/netgen-telemetry/settings.json"
+    path.write_text('{"switches": [')
+    assert telemetry.settings()["switches"] == []
+    assert path.with_name("settings.json.unreadable").exists()
+
+
+def test_a_full_disk_stops_the_database_and_not_the_server(server, monkeypatch):
+    free = [100 * telemetry.MB]
+    monkeypatch.setattr(telemetry.shutil, "disk_usage",
+                        lambda p: type("Disk", (), {"free": free[0]})())
+    telemetry.watch_disk()
+    assert telemetry.DATABASE not in server.runs and telemetry.COLLECTOR in server.runs
+    said = telemetry.status()
+    assert said["state"] != "ready" and "The disk is full: 100 MB are free." in said["text"]
+    server.asked.clear()
+    telemetry.save_switch(SWITCH)               # does not start it again
+    telemetry.watch_disk()
+    assert telemetry.DATABASE not in server.runs
+    free[0] = 3 * telemetry.GB
+    telemetry.watch_disk()
+    assert telemetry.DATABASE in server.runs
+
+
+# ─── switches ────────────────────────────────────────────────────────────────
+
+def test_a_switch_is_added_changed_and_removed(server):
+    made = telemetry.save_switch(SWITCH)
+    assert made["has_password"] and made["data"] == list(gnmi.DEFAULT_KINDS)
+    assert "password" not in made and PASSWORD not in json.dumps(telemetry.status())
+    conf = server.read("etc/netgen-telemetry/telegraf.conf")
+    assert "192.0.2.1:32767" in conf and '"reader"' in conf
+    assert ("reload-or-restart", telemetry.COLLECTOR) in server.asked
+    # Without a password in the request the old one stays.
+    telemetry.save_switch({"every": 30}, made["id"])
+    (now,) = telemetry.settings()["switches"]
+    assert (now["password"], now["every"], now["name"]) == (PASSWORD, 30, "switch-a")
+    telemetry.save_switch({"paused": True}, made["id"])
+    assert "192.0.2.1:32767" not in server.read("etc/netgen-telemetry/telegraf.conf")
+    assert telemetry.status()["switches"][0]["label"] == "Paused"
+    telemetry.remove_switch(made["id"])
+    assert telemetry.settings()["switches"] == []
+    with pytest.raises(KeyError):
+        telemetry.remove_switch(made["id"])
+
+
+@pytest.mark.parametrize("change, word", [
+    ({"name": " "}, "name"), ({"address": ""}, "address"), ({"address": "a b"}, "not an address"),
+    ({"address": 'x"]'}, "not an address"), ({"port": 0}, "port"), ({"port": "x"}, "port"),
+    ({"encryption": "ssl3"}, "encryption"), ({"every": 0}, "seconds"),
+    ({"data": ["secrets"]}, "no data"), ({"data": []}, "at least one"),
+    ({"own_paths": ["interfaces"]}, "not a gNMI path"), ({"own_paths": ["/a/"]}, "not a gNMI"),
+    ({"password": "@{store:key}"}, "password store"), ({"user": "a\nb"}, "user name"),
+])
+def test_a_switch_that_cannot_be(server, change, word):
+    with pytest.raises(Wrong, match=word):
+        telemetry.save_switch({**SWITCH, **change})
+    assert telemetry.settings()["switches"] == []
+
+
+def test_no_switch_twice(server):
+    telemetry.save_switch(SWITCH)
+    with pytest.raises(Wrong, match="with the name switch-a already"):
+        telemetry.save_switch({**SWITCH, "name": "Switch-A", "address": "192.0.2.2"})
+    with pytest.raises(Wrong, match="has this address and port already"):
+        telemetry.save_switch({**SWITCH, "name": "other"})
+
+
+GOOD = """
+print("> switch_port_in_packets_total,switch=test,port=p1 gauge=5 1")
+print("> switch_port_in_packets,port=p1,switch=test total=5 1700000000000000000")
+print("> switch_host,switch=test,hostname=sw-1.lab info=1i 1700000000000000000")
+"""
+
+
+def test_the_test_of_a_switch(server):
+    server.telegraf(GOOD)
+    said = telemetry.test_switch({k: v for k, v in SWITCH.items() if k != "name"})
+    assert said["ok"] and said["have"] == ["ports"]
+    assert said["missing"] == ["drops", "queues", "sessions"]
+    assert said["text"].startswith("The switch answers. It doesn't have: Drops; Queues")
+    assert "paths" not in said and PASSWORD not in json.dumps(said)
+    # The switch is saved with what its test found.
+    telemetry.save_switch(SWITCH)
+    (now,) = telemetry.settings()["switches"]
+    assert now["hostname"] == "sw-1.lab" and now["missing"] == said["missing"]
+    # Nothing of the try is left, above all not its password.
+    assert not list((server.root / "etc/netgen-telemetry").glob(".try-*"))
+
+
+@pytest.mark.parametrize("line, code, word", [
+    ("rpc error: code = Unauthenticated desc = authentication failed", "login_refused",
+     "refused the user name or the password"),
+    ("code = PermissionDenied desc = no", "not_allowed", "may not read"),
+    ('desc = "transport: authentication handshake failed: EOF"', "no_tls", 'Choose "None"'),
+    ("x509: certificate signed by unknown authority", "certificate", "certificate"),
+    ('desc = "error reading server preface: EOF"', "needs_tls", "encryption"),
+    ("http2: frame too large", "not_gnmi", "is not gNMI"),
+    ("code = ResourceExhausted", "too_many", "no room"),
+    ("something new", "other", "something new"),
+])
+def test_a_test_that_fails_says_what_to_do(server, line, code, word):
+    server.telegraf(f"print('2026-12-30T04:00:00Z E! [inputs.gnmi::test] Error in plugin: ' "
+                    f"+ {line!r})")
+    said = telemetry.test_switch(SWITCH)
+    assert (said["ok"], said["code"]) == (False, code) and word in said["text"]
+
+
+def test_an_address_that_is_silent(server, monkeypatch):
+    monkeypatch.setattr(gnmi, "reach", lambda *a: gnmi.explain("i/o timeout", a[0], a[1]))
+    said = telemetry.test_switch(SWITCH)
+    assert said["code"] == "silent" and said["text"].startswith("192.0.2.1 doesn't answer.")
+
+
+def test_one_refused_path_does_not_take_the_others_away(server):
+    """A switch can end the whole request because of one path."""
+    server.telegraf("""
+if "qos" in conf and conf.count("[[inputs.gnmi]]") == 1:
+    print("E! [inputs.gnmi::test] Error in plugin: code = InvalidArgument desc = unknown path")
+elif conf.count("[[inputs.gnmi]]") > 1:
+    for part in conf.split("[[inputs.gnmi]]")[1:]:
+        if "/qos/" in part:
+            name = part.split('alias = "')[1].split('"')[0]
+            print(f"E! [inputs.gnmi::{name}] Error in plugin: code = InvalidArgument desc = no")
+else:
+""" + GOOD.replace("\nprint", "\n    print"))
+    said = telemetry.test_switch(SWITCH)
+    assert said["ok"] and "queues" in said["missing"], said
+    telemetry.save_switch(SWITCH)
+    asks = server.read("etc/netgen-telemetry/telegraf.conf").split("[[processors")[0]
+    assert "/interfaces/interface/state/counters" in asks and "/qos/" not in asks
+
+
+# ─── how it is ───────────────────────────────────────────────────────────────
+
+def test_who_sends_and_who_does_not(server, monkeypatch):
+    now = time.time()
+    for n, name in enumerate(("switch-a", "switch-b", "switch-c", "switch-d"), 1):
+        telemetry.save_switch({**SWITCH, "name": name, "address": f"192.0.2.{n}"})
+    ids = {s["name"]: s["id"] for s in telemetry.settings()["switches"]}
+    server.answers["switch_seen_time_seconds"] = [
+        ({"switch": "switch-a"}, now - 2), ({"switch": "switch-d"}, now - 500)]
+    server.log("2026-12-30T04:00:00Z I! Loaded inputs: gnmi\n"
+               f"2026-12-30T04:00:01Z E! [inputs.gnmi::{ids['switch-b']}] Error in plugin: "
+               "rpc error: code = Unauthenticated desc = authentication failed\n")
+    monkeypatch.setattr(gnmi, "reach", lambda address, port, seconds=0: gnmi.explain(
+        "connection refused", address, port) if address == "192.0.2.3" else None)
+    said = telemetry.status()
+    found = {s["name"]: (s["label"], s["text"]) for s in said["switches"]}
+    assert found["switch-a"] == ("Receiving", "")
+    assert found["switch-b"] == ("Login refused",
+                                 "The switch refused the user name or the password.")
+    assert found["switch-c"][0] == "Not reachable" and "32767" in found["switch-c"][1]
+    assert found["switch-d"][0] == "No data"
+    assert said["state"] == "ready" and said["text"].startswith("1 of 4 switches send data.")
+    assert PASSWORD not in json.dumps(said)
+
+
+def test_a_service_that_does_not_run(server):
+    telemetry.save_switch(SWITCH)
+    del server.runs[telemetry.DATABASE]
+    said = telemetry.status()
+    assert said["state"] == "problem"
+    assert "The database does not run: address already in use" in said["text"]
+    assert said["switches"][0]["label"] == "Not collected"
+    server.answers["up"] = 503
+    with pytest.raises(telemetry.NotThere, match="too much"):
+        telemetry.query("up")
+
+
+def test_stop_start_and_delete(server):
+    data = server.root / "var/lib/netgen-telemetry/prometheus"
+    (data / "01BLOCK").mkdir()
+    (data / "01BLOCK/chunks").write_text("x" * 5000)
+    (data / "lock").write_text("")
+    assert telemetry.status()["stored"] > 0
+    telemetry.delete_data()
+    assert not list(data.iterdir()) and telemetry.DATABASE in server.runs
+    telemetry.stop()
+    assert not server.runs and telemetry.status()["state"] == "stopped"
+    with pytest.raises(telemetry.NotThere, match="stopped"):
+        telemetry.query("up")
+    server.asked.clear()
+    telemetry.save_switch(SWITCH)               # must not start it
+    assert not server.runs
+    telemetry.start(wait=5)
+    assert len(server.runs) == 2 and telemetry.status()["state"] == "ready"
+    server.fails["restart"] = "Unit is masked."
+    with pytest.raises(telemetry.NotThere, match="masked"):
+        telemetry.start(wait=1)
+
+
+def test_the_latest_values(server):
+    made = telemetry.save_switch(SWITCH)
+    name = "switch_port_in_packets_total"
+    one = {"switch": "switch-a", "instance": "x", "job": "switches", "port": "p1"}
+    server.answers['{switch="switch-a"}'] = [({"__name__": name, **one}, 900),
+                                             ({"__name__": "switch_port_up", **one}, 1)]
+    server.answers[f'rate({name}{{switch="switch-a"}}[40s])'] = [(one, 12.5)]
+    assert telemetry.values(made["id"])["values"] == [
+        {"name": name, "labels": {"port": "p1"}, "value": 900.0, "rate": 12.5},
+        {"name": "switch_port_up", "labels": {"port": "p1"}, "value": 1.0, "rate": None}]
+
+
+# ─── the programs of a server without internet, other servers, /metrics ──────
+
+def test_only_netgens_own_programs_can_be_brought(server, monkeypatch):
+    good = b"telegraf" * 1000
+    monkeypatch.setattr(telemetry.os, "uname", lambda: type("U", (), {"machine": "x86_64"})())
+    entry = {"program": "telegraf", "name": "telegraf.tar.gz", "from": "https://example/",
+             "size": len(good), "sha256": hashlib.sha256(good).hexdigest()}
+    monkeypatch.setattr(telemetry, "FILES", {"x86_64": (entry,)})
+    assert telemetry.files()[0]["here"] is False
+    with pytest.raises(Wrong, match="checksum is wrong"):
+        telemetry.take_file("telegraf.tar.gz", io.BytesIO(good[:-1]))
+    with pytest.raises(Wrong, match="not a file that this server needs"):
+        telemetry.take_file("../../etc/passwd", io.BytesIO(good))
+    assert not list((server.root / "var/tmp/netgen-telemetry-files").iterdir())
+    telemetry.take_file("telegraf.tar.gz", io.BytesIO(good), len(good))
+    assert telemetry.files()[0]["here"] is True
+
+
+def test_the_pinned_files_are_complete():
+    for machine, entries in telemetry.FILES.items():
+        assert {e["program"] for e in entries} == set(telemetry.VERSIONS), machine
+        for entry in entries:
+            assert len(entry["sha256"]) == 64 and entry["from"].startswith("https://")
+            assert telemetry.VERSIONS[entry["program"]] in entry["name"]
+
+
+def test_other_netgen_servers(server):
+    telemetry.set_servers([
+        {"name": "tgen-b", "address": "http://192.0.2.9:5050/", "token": "t" * 30},
+        {"name": "twice", "address": "http://192.0.2.9:5050"},
+        {"name": "tgen-c", "address": "https://tgen-c:5051"}])
+    said = json.loads(server.read("etc/netgen-telemetry/prometheus.yml"))
+    jobs = {j["job_name"]: j for j in said["scrape_configs"]}
+    assert jobs["netgen"]["static_configs"] == [{"targets": ["127.0.0.1:5050"]}]
+    assert jobs["netgen-1"]["authorization"] == {"credentials": "t" * 30}
+    assert jobs["netgen-2"]["scheme"] == "https" and len(jobs) == 4
+    # Named again without its token: that stays.
+    telemetry.set_servers([{"name": "tgen-b", "address": "http://192.0.2.9:5050"}])
+    assert telemetry.settings()["servers"][0]["token"] == "t" * 30
+    assert "t" * 30 not in json.dumps(telemetry.status())
+    for bad in ("tgen-b", "ftp://x", "http://a:b@x", "http://x/path", "http://x:99999"):
+        with pytest.raises(Wrong):
+            telemetry.set_servers([{"name": "x", "address": bad}])
+
+
+def test_the_token_for_metrics_is_for_nothing_else(server):
+    token = telemetry.metrics_token()
+    assert token == telemetry.metrics_token() and len(token) >= 30
+    assert telemetry.reads_metrics(f"Bearer {token}")
+    for wrong in ("", "Bearer ", f"Basic {token}", "Bearer x", f"Bearer {token}x", "Bearer é"):
+        assert not telemetry.reads_metrics(wrong)
+    assert oct((server.root / "etc/netgen/metrics-token").stat().st_mode)[-3:] == "600"
+
+
+def test_a_port_that_another_program_has(server, monkeypatch):
+    taken = {9090, 9091}
+    monkeypatch.setattr(telemetry, "port_free", lambda port: port not in taken)
+    del server.runs[telemetry.DATABASE]
+    assert telemetry.free_port(9090, telemetry.DATABASE) == 9092
+    server.runs[telemetry.DATABASE] = 5.0
+    assert telemetry.free_port(9090, telemetry.DATABASE) == 9090      # that is ours
+
+
+def test_the_services_leave_room_for_traffic(server):
+    for unit in (telemetry.COLLECTOR, telemetry.DATABASE):
+        text = server.read(f"{telemetry.UNITS}/{unit}")
+        assert "User=netgen-telemetry" in text and "MemoryMax=4G" in text
+        assert "GOMAXPROCS=4" in text and "NoNewPrivileges=yes" in text
+        assert PASSWORD not in text and telemetry.settings()["password"] not in text
+
+
+def test_not_installed(tmp_path, monkeypatch):
+    monkeypatch.setattr(telemetry, "ROOT", str(tmp_path))
+    said = telemetry.status()
+    assert (said["installed"], said["state"], said["switches"]) == (False, "not_installed", [])
+    with pytest.raises(Wrong, match="not installed"):
+        telemetry.test_switch(SWITCH)
+    assert os.listdir(tmp_path) == []       # looking does not write anything

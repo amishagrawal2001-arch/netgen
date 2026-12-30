@@ -1,0 +1,155 @@
+"""/api/telemetry/* and /metrics of the real server: who may do what, and what
+an error looks like. How the collector works is in test_telemetry.py."""
+import json
+
+import pytest
+
+from tests.admin_console_host import PAGE  # sets the database before the server's import
+from tests.test_admin_console_login import (  # noqa: F401
+    ADMIN, OPERATOR, VIEWER, locked, server,
+)
+from tests.test_telemetry import PASSWORD, SWITCH, server as collector  # noqa: F401
+
+import run_tgen_server as srv  # noqa: E402
+from utils import telemetry, telemetry_metrics  # noqa: E402
+
+
+@pytest.fixture
+def client():
+    return srv.app.test_client()
+
+
+def test_add_look_pause_and_remove(collector, client):  # noqa: F811
+    made = client.post("/api/telemetry/switches", json=SWITCH, headers=PAGE)
+    assert made.status_code == 200 and PASSWORD not in made.get_data(as_text=True)
+    path = f"/api/telemetry/switches/{made.get_json()['id']}"
+    paused = client.put(path, json={"paused": True}, headers=PAGE).get_json()
+    assert paused["paused"] is True and paused["name"] == "switch-a"
+    said = client.get("/api/telemetry/status", headers=PAGE)
+    assert PASSWORD not in said.get_data(as_text=True)
+    assert said.get_json()["switches"][0]["label"] == "Paused"
+    assert client.delete(path, headers=PAGE).status_code == 200
+    gone = client.delete(path, headers=PAGE)
+    assert gone.status_code == 404 and "not in the list any more" in gone.get_json()["error"]
+
+
+def test_the_password_is_not_in_the_list_of_changes(collector, client, monkeypatch):  # noqa: F811
+    told = []
+    import server.telemetry_routes as routes
+    monkeypatch.setattr(routes, "_audit", lambda *a, **k: told.append((a, k)))
+    made = client.post("/api/telemetry/switches", json=SWITCH, headers=PAGE).get_json()
+    client.put(f"/api/telemetry/switches/{made['id']}", json={"password": "n3w"}, headers=PAGE)
+    assert [a[0] for a, _k in told] == ["telemetry_add_switch", "telemetry_edit_switch"]
+    assert PASSWORD not in repr(told) and "n3w" not in repr(told)
+
+
+@pytest.mark.parametrize("method, path, body, code, word", [
+    ("post", "/api/telemetry/switches", {"name": ""}, 400, "Give the switch a name"),
+    ("post", "/api/telemetry/switches", None, 400, "no settings"),
+    ("post", "/api/telemetry/storage", {"days": 0, "gb": 1}, 400, "1 to 3650 days"),
+    ("post", "/api/telemetry/run", {"do": "explode"}, 400, "There is no 'explode'"),
+    ("put", "/api/telemetry/servers", {"servers": "x"}, 400, "no list of servers"),
+    ("put", "/api/telemetry/switches/nope", {"paused": True}, 404, "not in the list"),
+    ("get", "/api/telemetry/switches/nope/values", None, 404, "not in the list"),
+    ("post", "/api/telemetry/report", {"streams": []}, 400, "names no stream"),
+])
+def test_an_error_is_a_sentence(collector, client, method, path, body, code, word):  # noqa: F811
+    said = getattr(client, method)(path, json=body, headers=PAGE)
+    assert said.status_code == code and word in said.get_json()["error"]
+
+
+def test_the_login_for_other_clients(collector, client):  # noqa: F811
+    one = client.get("/api/telemetry/login", headers=PAGE).get_json()
+    assert one == {"user": "netgen", "password": telemetry.settings()["password"],
+                   "port": telemetry.settings()["port"]}
+    two = client.post("/api/telemetry/login/new", json={}, headers=PAGE).get_json()
+    assert two["password"] not in ("", one["password"])
+
+
+def test_nothing_is_there_before_the_install(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(telemetry, "ROOT", str(tmp_path))
+    assert client.get("/api/telemetry/status", headers=PAGE).get_json()["installed"] is False
+    assert client.get("/api/telemetry/choices", headers=PAGE).get_json()["kinds"]
+    for path in ("/api/telemetry/login",):
+        said = client.get(path, headers=PAGE)
+        assert said.status_code == 400 and "not installed" in said.get_json()["error"]
+
+
+def test_neighbors_come_with_the_usual_port(client, monkeypatch):
+    import server.telemetry_routes as routes
+    monkeypatch.setattr(routes, "_neighbors", lambda: {"ens5": [
+        {"sys_name": "switch-a", "sys_descr": "Arista Networks EOS", "mgmt_ips": ["192.0.2.1"]},
+        {"sys_name": "switch-b", "sys_descr": None}]})
+    said = client.get("/api/telemetry/neighbors", headers=PAGE).get_json()["ports"]["ens5"]
+    assert [n["gnmi_port"] for n in said] == [6030, 32767]
+
+
+# ─── /metrics ────────────────────────────────────────────────────────────────
+
+def bearer(token):
+    return {**PAGE, "Authorization": f"Bearer {token}"}
+
+
+def test_the_token_for_metrics_opens_only_metrics(collector, locked):  # noqa: F811
+    client, token = locked.client, telemetry.metrics_token()
+    for wrong in (PAGE, bearer("x"), bearer(token + "x")):
+        assert client.get("/metrics", headers=wrong).status_code == 401
+    for good in (bearer(token), bearer(VIEWER)):
+        said = client.get("/metrics", headers=good)
+        assert said.status_code == 200 and "netgen_info{" in said.get_data(as_text=True)
+    for path in ("/api/telemetry/status", "/api/telemetry/login", "/api/streams/stats"):
+        assert client.get(path, headers=bearer(token)).status_code == 401, path
+
+
+@pytest.mark.parametrize("method, path, lowest", [
+    ("get", "/api/telemetry/status", "viewer"),
+    ("get", "/api/telemetry/login", "operator"),
+    ("get", "/api/telemetry/metrics_token", "operator"),
+    ("post", "/api/telemetry/switches", "operator"),
+    ("post", "/api/telemetry/switches/test", "operator"),
+    ("post", "/api/telemetry/login/new", "admin"),
+    ("post", "/api/telemetry/run", "admin"),
+    ("post", "/api/telemetry/storage", "admin"),
+    ("put", "/api/telemetry/files/x", "admin"),
+])
+def test_who_may_do_what(collector, locked, method, path, lowest):  # noqa: F811
+    order = ("viewer", "operator", "admin")
+    for role, token in zip(order, (VIEWER, OPERATOR, ADMIN)):
+        code = getattr(locked.client, method)(
+            path, json=None if method == "get" else {}, headers=bearer(token)).status_code
+        assert (code == 403) == (order.index(role) < order.index(lowest)), (role, code)
+
+
+def test_a_page_that_prometheus_can_read():
+    streams = [
+        {"stream_id": "1", "stream_name": 'a "b"\\c\n', "interface": "ens5",
+         "rx_interface": "ens5 on TG 1", "tx_count": 1000, "rx_count": 990, "status": "Running",
+         "frame_size": 1500, "started_at": "2026-12-30T04:00:00+00:00",
+         "flow_tracking_enabled": True},
+        {"stream_id": "2", "stream_name": "r", "interface": "ens5", "tx_count": 5, "rx_count": 5,
+         "engine": "rdma", "status": "Stopped"},
+        {"stream_id": "3", "stream_name": "n", "interface": "ens5", "tx_count": 7, "rx_count": 0,
+         "status": "Stopped"},
+    ]
+    ports = [{"name": "ens5", "status": "up", "speed": 400000, "tx": 5, "rx": 6},
+             {"name": "lo"}, {"name": "ens5", "status": "up"}]
+
+    def broken():
+        raise RuntimeError("the database is locked")
+    told = []
+    page = telemetry_metrics.page(
+        "tgen-a", "1.2.3", lambda: streams, lambda: ports,
+        lambda: {"ens5": [{"sys_name": "switch-a", "port_id": "531", "port_descr": "up"}]},
+        broken, told.append)
+    assert page.endswith("\n") and "database is locked" in told[0]
+    lines = page.splitlines()
+    assert 'netgen_stream_lost_packets{server="tgen-a",stream="a \\"b\\"\\\\c\\n",stream_id="1",' \
+        'port="ens5",rx_port="ens5 on TG 1"} 10' in lines
+    assert not any("lost_packets{" in x and 'stream="n"' in x for x in lines)
+    assert any(x.startswith("netgen_stream_sent_messages_total{") and x.endswith(" 5")
+               for x in lines)
+    assert any(x.startswith("netgen_port_speed_bits_per_second{") and x.endswith(" 400000000000")
+               for x in lines)
+    series = [x.rpartition(" ")[0] for x in lines if not x.startswith("#")]
+    assert len(series) == len(set(series))
+    json.dumps(series)
