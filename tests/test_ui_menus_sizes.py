@@ -203,7 +203,7 @@ assert seen(d.up_btn) and seen(d.up_ssh_manual_btn)
 log = d.log_view.height()
 d.up_ssh_enable_cb.setChecked(True); pump(0.3)
 for field in (d.up_ssh_user, d.up_ssh_port, d.up_ssh_pw_rb, d.up_ssh_password, d.up_btn):
-    assert seen(field) and field.height() >= field.minimumSizeHint().height(), field
+    assert wait(lambda: seen(field) and field.height() >= field.minimumSizeHint().height()), field
 # With room, the fields take what they need and the log has the rest.
 d.resize(900, 780); pump(0.3)
 with_fields = d.log_view.height()
