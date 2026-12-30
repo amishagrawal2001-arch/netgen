@@ -88,6 +88,22 @@ def test_release_without_a_server_package_names_the_version():
     assert str(e.value) == "v0.5.427 has no server package yet. Choose a file instead."
 
 
+def test_the_wheel_of_a_release(monkeypatch, tmp_path):
+    monkeypatch.setattr(sr, "ask_github", lambda *_a: V427)
+    newest = sr.NewestWheel()
+    rel = newest.look_up()
+    assert (rel.version, rel.name) == ("0.5.427", "ostg_trafficgen-0.5.427-py3-none-any.whl")
+    got = []
+    monkeypatch.setattr(sr, "download", lambda r, path, *_a: got.append((r, path)))
+    path = newest.download()
+    assert path.endswith("/" + rel.name) and newest.download() == path and got == [(rel, path)]
+    # A release without one, as while it is being published
+    monkeypatch.setattr(sr, "ask_github", lambda *_a: _v428())
+    with pytest.raises(sr.NoWheel) as e:
+        sr.fetch_latest_wheel()
+    assert str(e.value) == "v0.5.428 has no wheel to upgrade a server with. Choose a file instead."
+
+
 def test_package_still_uploading_counts_as_missing():
     with pytest.raises(sr.NoServerPackage):
         sr.parse_release(_v428(state="starter"))

@@ -1,8 +1,9 @@
 """Newest netgen-server package on GitHub: look it up, download it, and the
 small shell scripts a server runs to download and check it itself.
 
-Used by the client's "Fresh install via SSH" tab. No Qt import, so it can
-be tested and reused without a display.
+Used by the client's "Fresh install via SSH" tab, and for the wheel by its
+"Upgrade running server" tab. No Qt import, so it can be tested and reused
+without a display.
 
 Trust model: the package is unpacked and run as root on the server. The
 file name, address, size and sha256 come from GitHub's release API over
@@ -16,6 +17,7 @@ import errno
 import hashlib
 import os
 import re
+import tempfile
 from dataclasses import dataclass
 from shlex import quote as _shquote
 from typing import Callable, Optional
@@ -88,6 +90,12 @@ class NoServerPackage(ServerReleaseError):
         super().__init__(
             f"v{version} has no server package yet. Choose a file instead.")
         self.version = version
+
+
+class NoWheel(ServerReleaseError):
+    def __init__(self, version: str):
+        super().__init__(
+            f"v{version} has no wheel to upgrade a server with. Choose a file instead.")
 
 
 class BadReleaseData(ServerReleaseError):
@@ -200,6 +208,12 @@ def fetch_latest(timeout=(5, 10)) -> ServerRelease:
     return parse_release(ask_github(timeout))
 
 
+def fetch_latest_wheel(timeout=(5, 10)) -> ServerRelease:
+    """The same for the wheel, which upgrades a server that has netgen."""
+    return parse_release(ask_github(timeout), "ostg_trafficgen-", "-py3-none-any.whl",
+                         missing=NoWheel)
+
+
 def ask_github(timeout=(5, 10)):
     """What GitHub says about the newest release."""
     import requests
@@ -303,6 +317,35 @@ def _download(release, dest, progress, should_stop, timeout) -> None:
     finally:
         if response is not None:
             response.close()
+
+
+class NewestWheel:
+    """The wheel of the newest release, for an upgrade. It is looked up and
+    downloaded once, and stays on this computer as long as this object: the
+    upgrade can go on after a question, or over SSH. Both calls block."""
+
+    def __init__(self):
+        self.release: Optional[ServerRelease] = None
+        self.path = ""
+        self._folder = None
+
+    def look_up(self) -> ServerRelease:
+        if self.release is None:
+            self.release = fetch_latest_wheel()
+        return self.release
+
+    def download(self, progress=None, should_stop=None) -> str:
+        """Where it is now. A server takes a wheel only under its own name."""
+        release = self.look_up()
+        if not self.path:
+            try:
+                self._folder = self._folder or tempfile.TemporaryDirectory(prefix="netgen-wheel-")
+            except OSError as e:
+                raise DownloadFailed("This computer could not save the package.", str(e)) from e
+            path = os.path.join(self._folder.name, release.name)
+            download(release, path, progress, should_stop)
+            self.path = path
+        return self.path
 
 
 # ───────────────────────────────────────────────── scripts for the server

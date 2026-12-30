@@ -30,6 +30,7 @@ from utils.devices_tab_rows import device_key, keeps_view
 from utils.local_time import local_time
 from utils.pending_apply import applied
 from utils.qicon_loader import qicon
+from utils.qt_later import later
 from utils.server_errors import request_error_reason, response_reason
 from utils.table_look import set_table_look
 from utils.vxlan import tunnels_of
@@ -291,7 +292,7 @@ class VXLANHandler:
         layout.addWidget(action_bar)
 
         # Kick off initial refresh shortly after tab creation
-        QTimer.singleShot(200, self.refresh_vxlan_table)
+        later(200, self.parent, self.refresh_vxlan_table)
         # Ensure periodic monitoring starts even before VXLAN rows exist
         self.start_monitoring()
         # Through the snapshot: a fresh one re-renders keeping selection/scroll,

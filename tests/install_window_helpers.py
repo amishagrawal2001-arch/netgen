@@ -29,7 +29,7 @@ from utils import server_release
 def _offline(*a, **k):
     raise server_release.GitHubUnreachable()
 real_download = server_release.download
-server_release.fetch_latest = _offline
+server_release.fetch_latest = server_release.fetch_latest_wheel = _offline
 server_release.download = _offline
 
 def pump(times=4):

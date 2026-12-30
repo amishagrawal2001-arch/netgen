@@ -53,6 +53,15 @@ def fetch_latest(*a, **k):
         raise a
     return a
 sr.fetch_latest = fetch_latest
+# The same for the wheel of the Upgrade tab. By default there is none.
+wheel_lookups, wheel_answers = [], [sr.NoWheel('0.5.428')]
+def fetch_latest_wheel(*a, **k):
+    wheel_lookups.append(threading.current_thread() is threading.main_thread())
+    a = wheel_answers.pop(0) if len(wheel_answers) > 1 else wheel_answers[0]
+    if isinstance(a, Exception):
+        raise a
+    return a
+sr.fetch_latest_wheel = fetch_latest_wheel
 
 # Message boxes: recorded, answered with `reply`.
 boxes, reply = [], [QMessageBox.Yes]

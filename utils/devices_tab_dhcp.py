@@ -35,6 +35,7 @@ from PyQt5.QtWidgets import (
 
 from utils.devices_tab_background import in_background, tell
 from utils.local_time import local_time
+from utils.qt_later import later
 from utils.qthread_keepalive import keep
 from utils.server_errors import request_error_reason, response_reason
 from utils.table_look import set_table_look
@@ -1299,7 +1300,7 @@ class DHCPHandler:
         layout.addWidget(action_bar)
 
         # Kick off an initial status refresh once the UI finishes rendering
-        QTimer.singleShot(200, self.refresh_dhcp_status)
+        later(200, self.parent, self.refresh_dhcp_status)
         # At that time no server is selected, and later nobody asked: the tab
         # was empty until Refresh was clicked.
         _WhenShown(self.parent.dhcp_subtab, self.refresh_dhcp_status)
