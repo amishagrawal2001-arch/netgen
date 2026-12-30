@@ -16,6 +16,7 @@ from utils.devices_tab_background import in_background
 from utils.dpdk_orchestrator import install_reason
 from utils.install_log import Reader
 from utils.server_errors import login_problem
+from widgets.ai_style import light_fields
 from widgets.dpdk_cards import checks_html, colored
 from widgets.install_log_view import InstallLogView
 from widgets.scroll_body import in_scroll_area
@@ -73,6 +74,7 @@ class ToolInstallDialog(QDialog):
         self.go.clicked.connect(lambda _c=False: self._go())
         self.close_button = QPushButton("Close")
         self.close_button.setAutoDefault(False)
+        self.close_button.setProperty("quiet", True)
         self.close_button.clicked.connect(self.reject)
         self.doing.connect(self._show_doing)
 
@@ -95,6 +97,7 @@ class ToolInstallDialog(QDialog):
         self._timer = QTimer(self)
         self._timer.setInterval(1500)
         self._timer.timeout.connect(self._ask_log)
+        light_fields(self)
         self._other_server()
 
     @property

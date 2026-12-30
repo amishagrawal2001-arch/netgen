@@ -1,4 +1,4 @@
-"""v0.5.353 — UI cramp bundle: six dialogs get roomier minimum widths.
+"""v0.5.353 — UI cramp bundle: four dialogs get roomier minimum widths.
 
 Sweep-audit finding: multiple QDialog subclasses had explicit
 `setMinimumWidth` / `setMinimumSize` values that were LESS than the
@@ -9,9 +9,7 @@ dragged them wider by hand.
 Fixes:
 - DHCPPoolDialog (Add DHCP Pool) — no explicit width → 960
 - _L2ConfigDialog (Start L2 emulation session) — 560 → 880
-- AIChatDialog (NetGenAI Chat) — 520/600 → 780/820
 - _StatefulTcpConfigDialog (Start stateful-TCP session) — 560 → 760
-- AISettingsDialog (AI Settings) — 600/700 → 760/820
 - AttachDHCPPoolsDialog gateway_override_edit — setFixedWidth(240) →
   setMinimumWidth(500) so the 72-char placeholder fits inside the
   already-900px dialog.
@@ -35,9 +33,7 @@ def test_all_markers_present():
     """Every file touched by v0.5.353 must carry the audit marker
     so a future grep for `v0.5.353` finds them all."""
     assert "v0.5.353 (audit ui-cramp)" in _read("widgets/l2_emulation_tab.py")
-    assert "v0.5.353 (audit ui-cramp)" in _read("widgets/ai_chat_dialog.py")
     assert "v0.5.353 (audit ui-cramp)" in _read("widgets/stateful_tcp_tab.py")
-    assert "v0.5.353 (audit ui-cramp)" in _read("widgets/ai_settings_dialog.py")
     # devices_tab_dhcp.py carries TWO v0.5.353 markers (Add DHCP
     # Pool dialog + AttachDHCPPools gateway override field).
     assert _read("utils/devices_tab_dhcp.py").count("v0.5.353 (audit ui-cramp)") >= 2
@@ -57,24 +53,6 @@ def test_U1_l2_config_dialog_width_bumped_to_880():
     assert "self.setMinimumWidth(560)" not in init_body
 
 
-# --- U2: AI Chat dialog ---
-
-
-def test_U2_ai_chat_dialog_widths_bumped():
-    """AIChatDialog was 520 min / 600 resize — message_input
-    placeholder is 85 chars."""
-    src = _read("widgets/ai_chat_dialog.py")
-    cls_idx = src.index("class AIChatDialog(QDialog)")
-    init_body = src[cls_idx:cls_idx + 3000]
-    # New minimum size (width bumped, height preserved).
-    assert "self.setMinimumSize(780, 450)" in init_body
-    # Default resize also bumped so the window opens roomy.
-    assert "self.resize(820, 560)" in init_body
-    # Old values gone.
-    assert "self.setMinimumSize(520, 450)" not in init_body
-    assert "self.resize(600, 520)" not in init_body
-
-
 # --- U3: Stateful TCP config dialog ---
 
 
@@ -87,19 +65,6 @@ def test_U3_stateful_tcp_config_dialog_width_bumped_to_760():
     init_body = src[title_idx:title_idx + 1000]
     assert "self.setMinimumWidth(760)" in init_body
     assert "self.setMinimumWidth(560)" not in init_body
-
-
-# --- U4: AI Settings dialog ---
-
-
-def test_U4_ai_settings_dialog_widths_bumped():
-    src = _read("widgets/ai_settings_dialog.py")
-    cls_idx = src.index("class AISettingsDialog(QDialog)")
-    init_body = src[cls_idx:cls_idx + 3000]
-    assert "self.setMinimumSize(760, 500)" in init_body
-    assert "self.resize(820, 600)" in init_body
-    assert "self.setMinimumSize(600, 500)" not in init_body
-    assert "self.resize(700, 600)" not in init_body
 
 
 # --- U5: AttachDHCPPools gateway override field ---
@@ -145,9 +110,7 @@ def test_touched_files_ast_parse():
     import ast
     for rel in (
         "widgets/l2_emulation_tab.py",
-        "widgets/ai_chat_dialog.py",
         "widgets/stateful_tcp_tab.py",
-        "widgets/ai_settings_dialog.py",
         "utils/devices_tab_dhcp.py",
     ):
         ast.parse(_read(rel))

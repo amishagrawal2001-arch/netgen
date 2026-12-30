@@ -15,39 +15,11 @@ from widgets.ai_code import CodeTab
 from widgets.ai_diagnosis import DiagnosisTab
 from widgets.ai_install_dialog import NoAiLine
 from widgets.ai_plan import PlanTab
+from widgets.ai_style import NAME, STYLE, light_fields
 from widgets.ai_tests import TestsTab
 from widgets.ai_worker import server_of
-from widgets.scroll_body import in_scroll_area
+from widgets.scroll_body import in_scroll_area, wheel_only_scrolls
 
-STYLE = """
-QWidget#netgenAi, QWidget#netgenAi QDialog { background: #f4f6f9; color: #1f2933; }
-QLabel, QComboBox, QSpinBox, QCheckBox, QRadioButton, QGroupBox { font-size: 13px; }
-QLabel, QCheckBox, QRadioButton, QGroupBox { color: #1f2933; }
-QCheckBox:disabled, QRadioButton:disabled, QGroupBox:disabled, QLabel:disabled { color: #a3acba; }
-QLineEdit, QPlainTextEdit, QTextBrowser {
-    background: #ffffff; border: 1px solid #d0d6df; border-radius: 6px; padding: 5px 8px; font-size: 13px;
-    color: #1f2933; }
-QComboBox QLineEdit { border: none; padding: 0 2px; }
-QLineEdit:focus, QPlainTextEdit:focus { border: 1px solid #2563eb; }
-QComboBox QLineEdit:focus { border: none; }
-QLineEdit:disabled { background: #eef1f5; color: #8a94a5; }
-QPushButton { background: #2563eb; color: #ffffff; border: 1px solid #1d4ed8; border-radius: 6px; padding: 5px 14px;
-    font-size: 13px; font-weight: 600; min-height: 18px; }
-QPushButton:hover { background: #1d4ed8; }
-QPushButton:pressed { background: #153e9f; }
-QPushButton:disabled { background: #dfe4eb; color: #8a94a5; border-color: #dfe4eb; }
-QPushButton[quiet="true"] { background: #ffffff; color: #1f2933; border: 1px solid #d0d6df; font-weight: 500; }
-QPushButton[quiet="true"]:hover { background: #eef2f8; }
-QPushButton[quiet="true"]:disabled { color: #a3acba; background: #f4f6f9; }
-QPushButton[menu="true"] { padding-right: 26px; }
-QPushButton::menu-indicator { subcontrol-origin: padding; subcontrol-position: right center; right: 8px; }
-QTabWidget::pane { border: 1px solid #d0d6df; border-radius: 6px; background: #ffffff; top: -1px; }
-QTabBar::tab { background: #e9edf3; color: #5a6472; border: 1px solid #d0d6df; border-bottom: none; padding: 6px 11px;
-    margin-right: 2px; border-top-left-radius: 6px; border-top-right-radius: 6px; font-size: 12px; font-weight: 600; }
-QTabBar::tab:selected { background: #ffffff; color: #2563eb; }
-QTabBar::tab:hover:!selected { background: #ffffff; color: #1f2933; }
-QSplitter::handle { background: transparent; height: 6px; }
-"""
 CHAT, DIAGNOSIS, PLAN, TESTS, CODE = "chat", "troubleshooting", "plan", "tests", "code"
 
 
@@ -55,7 +27,7 @@ class AiWindow(QWidget):
     def __init__(self, client):
         super().__init__(None, Qt.Window)
         self.client = client
-        self.setObjectName("netgenAi")
+        self.setObjectName(NAME)
         self.setWindowTitle("Netgen AI")
         self.setAttribute(Qt.WA_QuitOnClose, False)     # the client ends with its own window
         self.setStyleSheet(STYLE)
@@ -65,6 +37,7 @@ class AiWindow(QWidget):
         self.server_box.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.server_box.setToolTip("Netgen AI runs on this server, and knows its devices, streams and ports.")
         self.server_box.activated.connect(self._pick)
+        wheel_only_scrolls(self, [self.server_box])     # not to another server without a click
         self.who = QLabel()
         self.who.setStyleSheet("color: #5a6472; font-size: 12px;")
         self.settings_button = QPushButton("Settings…")
@@ -100,6 +73,7 @@ class AiWindow(QWidget):
         layout.addLayout(top)
         layout.addWidget(self.no_ai)
         layout.addWidget(self.tabs, 1)
+        light_fields(self)
         QShortcut(QKeySequence.Close, self, self.close)
         room = (self.screen() if hasattr(self, "screen") else QApplication.primaryScreen()).availableGeometry()
         self.resize(min(980, room.width() - 40), min(740, room.height() - 60))
@@ -126,7 +100,7 @@ class AiWindow(QWidget):
         if wanted and choice != self._picked:
             self._picked = ""
         self.server_box.setCurrentIndex(self.server_box.findData(choice) if choice else -1)
-        self.server_box.setEnabled(len(listed) > 1)
+        self.server_box.setEnabled(bool(listed))
         self._other_server()
 
     def _pick(self, _index: int) -> None:

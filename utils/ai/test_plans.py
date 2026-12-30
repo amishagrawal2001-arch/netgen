@@ -81,6 +81,10 @@ def numbers(text: str) -> Dict[str, Any]:
     size = re.search(r"(\d{2,5})[\s-]*(?:bytes?|b)\b(?!\s*/)", text, re.I)
     if size and 64 <= int(size[1]) <= 9216:
         found["size"] = int(size[1])
+    bits = re.search(r"(\d[\d,]*(?:\.\d+)?)\s*([kmg])(?:bps\b|bits?\s*(?:/|per)\s*s)", text, re.I)
+    if bits and "pps" not in found:     # on the line: with preamble and gap
+        found["pps"] = max(1, int(_number(bits[1]) * {"k": 1e3, "m": 1e6, "g": 1e9}[bits[2].lower()]
+                                  / 8 / (found.get("size", 512) + 20)))
     time = re.search(r"(\d+(?:\.\d+)?)\s*(s|secs?|seconds?|m|mins?|minutes?)\b", text, re.I)
     if time:
         found["seconds"] = max(1, round(float(time[1]) * (60 if time[2][0].lower() == "m" else 1)))
@@ -94,10 +98,11 @@ def numbers(text: str) -> Dict[str, Any]:
 
 
 _PROTOCOLS = (("bgp", r"\bbgp\b"), ("ospf", r"\bospf"), ("isis", r"\bis-?is\b"))
-_TRAFFIC = re.compile(r"\b(traffic|packets?|loss|lost|lose|throughput|line[ -]?rate|pps|forward\w*|streams?|frames?|"
+_TRAFFIC = re.compile(r"\b(traffic|packets?|loss|lost|lose|throughput|line[ -]?rate|[kmg]?pps|[kmg]bps|forward\w*|streams?|frames?|"
                       r"\d+\s*bytes)\b", re.I)
 _REACH = re.compile(r"\b(gateway|reach\w*|ping\w*|arp|neighbou?r discovery|connectivity|answers?)\b", re.I)
-_LINK = re.compile(r"\b(link|port|interface)s?\b.*\b(up|down)\b|\b(up|down)\b.*\b(link|port|interface)s?\b", re.I)
+_LINK = re.compile(r"\b(link|port|interface)s?\b.*\b(up|down)\b|\b(up|down)\b.*\b(link|port|interface)s?\b|"
+                   r"\bha(?:s|ve) (?:a )?link\b", re.I)
 # These need something done to the network between two looks at it.
 _ACTION = re.compile(r"\b(flap\w*|fail ?over|fails?|failure|restart\w*|reboot\w*|converge\w*|recover\w*|withdraw\w*|"
                      r"re-?establish\w*|graceful|shut\w*|unplug\w*|upgrade\w*)\b", re.I)

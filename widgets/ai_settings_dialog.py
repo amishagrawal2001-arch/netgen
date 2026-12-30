@@ -14,6 +14,7 @@ from utils import ai_client
 from utils import telemetry_client as tc
 from utils.devices_tab_background import in_background, side_by_side
 from utils.wide_form import WideForm
+from widgets.ai_style import light_fields
 from widgets.ai_worker import NO_SERVER, server_of
 from widgets.scroll_body import scroll_body
 
@@ -40,6 +41,7 @@ class AISettingsDialog(QDialog):
         self._kept = dict(self.settings)
         self._build()
         scroll_body(self)
+        light_fields(self)
         self._look()
 
     # ------------------------------------------------------------- the window

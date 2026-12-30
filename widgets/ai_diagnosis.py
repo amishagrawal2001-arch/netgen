@@ -5,7 +5,6 @@ from __future__ import annotations
 import html
 from typing import Any, Callable, Dict
 
-from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
 )
@@ -77,6 +76,7 @@ class Solved(QDialog):
         self.what.setTabChangesFocus(True)
         self.what.setFixedHeight(110)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Cancel).setProperty("quiet", True)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         save = buttons.button(QDialogButtonBox.Save)
@@ -190,8 +190,9 @@ class DiagnosisTab(QWidget):
     def _keep(self) -> None:
         name = str(self.said.get("device_name") or self.said.get("device_id"))
         dialog = Solved(self.window(), name, (self.said.get("solutions") or [""])[0])
-        dialog.setAttribute(Qt.WA_DeleteOnClose)
-        if dialog.exec_() != QDialog.Accepted:
+        saved, text = dialog.exec_() == QDialog.Accepted, dialog.text()
+        dialog.deleteLater()
+        if not saved:
             return
         self.solved.setEnabled(False)
 
@@ -199,7 +200,7 @@ class DiagnosisTab(QWidget):
             self.solved.setEnabled(True)
             self.kept.setText(f"❌ {why}")
         self._ask("/api/ai/train-case", {
-            "device_id": self.said["device_id"], "solution": dialog.text(),
+            "device_id": self.said["device_id"], "solution": text,
             "root_cause": str(self.said.get("root_cause") or ""),
             "symptoms": {"description": self.symptoms.toPlainText().strip()}},
             lambda said: self.kept.setText("✅ " + str((said or {}).get("message") or "Saved.")), failed, 30)

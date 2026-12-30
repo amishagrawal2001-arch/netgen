@@ -138,6 +138,8 @@ def _tests(report: str) -> List[Dict[str, Any]]:
         for kind, name in (("skipped", "skipped"), ("failure", "failed"), ("error", "error")):
             for said in case.findall(kind):
                 outcome, why = name, said.get("message") or said.text or ""
+        if why == "collection failure":     # the script itself can't be read: _reason() says more
+            continue
         found.append({"name": case.get("name") or "", "outcome": outcome, "message": _short(why)[:2000],
                       "seconds": float(case.get("time") or 0)})
     return found

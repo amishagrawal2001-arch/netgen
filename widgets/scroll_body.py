@@ -39,11 +39,16 @@ class _PageArea(QScrollArea):
 
 def wheel_scrolls(area: QScrollArea) -> None:
     """The wheel moves the page and changes no field on its way."""
-    wheel = _WheelScrolls(area)
     for kind in (QAbstractSpinBox, QComboBox):
-        for field in area.widget().findChildren(kind):
-            field.setFocusPolicy(Qt.StrongFocus)    # not by the wheel
-            field.installEventFilter(wheel)
+        wheel_only_scrolls(area, area.widget().findChildren(kind))
+
+
+def wheel_only_scrolls(owner: QWidget, fields) -> None:
+    """Of these fields, none is changed by the wheel before it is clicked."""
+    wheel = _WheelScrolls(owner)
+    for field in fields:
+        field.setFocusPolicy(Qt.StrongFocus)    # not by the wheel
+        field.installEventFilter(wheel)
 
 
 def show_all(window: QWidget) -> None:

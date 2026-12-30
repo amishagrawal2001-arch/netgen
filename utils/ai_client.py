@@ -88,6 +88,7 @@ def chat(server: str, question: str, before: List[Dict[str, str]], device: str =
     # word. An empty line comes every few seconds, so a silence means trouble.
     with requests.post(f"{server}/api/ai/chat", json=body, stream=True, timeout=(8, 200)) as said:
         if said.status_code != 200:
+            said.content        # its reason, before the connection is closed
             raise Failed(response=said)
         if "ndjson" not in said.headers.get("Content-Type", ""):
             return _whole(said.json())       # an older server answers in one piece

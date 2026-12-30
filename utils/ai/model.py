@@ -150,8 +150,8 @@ def ask(chosen: Settings, messages: List[Dict[str, str]], shape: Optional[Dict[s
     in tokens. heard(text): each piece as it comes. cloud: the messages for a
     cloud AI, when it may not see everything."""
     if chosen.mode == "cloud" and not chosen.key:
-        raise NoAnswer(f"The mode is Cloud Only, but there is no API key yet. Enter it in {SETTINGS}, "
-                       f"or choose Local or Hybrid there.", nobody=True)
+        raise NoAnswer(f"A cloud AI is chosen, but there is no API key yet. Enter it in {SETTINGS}, "
+                       f"or choose the AI of the server there.", nobody=True)
     note = ""
     if chosen.key and chosen.mode != "local":
         try:

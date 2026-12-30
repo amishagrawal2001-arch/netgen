@@ -39,8 +39,8 @@ def reached(window, widget):
         if seen(widget):
             return True
 def ai():
-    from widgets.ai_unified_dialog import AIUnifiedDialog
-    return AIUnifiedDialog(w)
+    from widgets.ai_window import open_for
+    return open_for(w)
 def rdma():
     from widgets.rdma_blast_flow_dialog import RdmaBlastFlowDialog
     return RdmaBlastFlowDialog(URL, URL, server_tg_label="TG 0", client_tg_label="TG 0", parent=w)
@@ -75,7 +75,7 @@ d = shown({name}())
 assert d.width() <= 1280 and d.height() <= 640, ("opens", d.width(), d.height())
 d.resize(1000, 600); pump(0.3)
 assert d.height() == 600, d.height()
-if {name!r} != "topology":
+if {name!r} not in ("topology", "ai"):      # that one is no question to be answered
     assert seen(button(d, "Close"))
 """)
 
@@ -116,17 +116,16 @@ assert seen(d._bidir_check) and d._bidir_check.height() >= d._bidir_check.sizeHi
 
 
 def test_the_pages_of_the_ai_window():
-    """The menu goes to a page by its number, the troubleshooting by the page."""
     windows("""
 on_a_screen_of(680)
-d = shown(ai(), 900, 600)
+d = shown(ai(), 760, 560)
 names = [d.tabs.tabText(n).split(" ", 1)[1] for n in range(d.tabs.count())]
-assert names == ["Chat", "Troubleshooting", "Test Framework", "Test Plans",
-                 "Code Generator", "Device Testing"], names
-assert d.tabs.indexOf(d.test_framework_widget) == 2
+assert names == ["Chat", "Troubleshooting", "Test Plans", "Run Tests", "Code Generator"], names
+assert d.width() == 760, d.width()
 for n in range(d.tabs.count()):
     d.tabs.setCurrentIndex(n); pump(0.1)
     page = d.tabs.currentWidget()
+    assert page.horizontalScrollBar().maximum() == 0, names[n]
     fields = [f for f in page.findChildren((QPushButton, QLineEdit, QComboBox)) if f.isVisible()]
     assert fields
     for f in fields:
@@ -316,7 +315,6 @@ def test_no_text_is_cut_off():
 from PyQt5.QtCore import Qt
 from widgets.rfc2544_dialog import Rfc2544Dialog
 from widgets.license_dialog import LicenseDialog
-from widgets.ai_troubleshooting_dialog import AITroubleshootingDialog
 def cut(table):
     head = table.horizontalHeader()
     return [table.horizontalHeaderItem(c).text() for c in range(table.columnCount())
@@ -329,8 +327,4 @@ d.close(); d = shown(LicenseDialog(w))
 for label in d.findChildren(QLabel):
     assert label.wordWrap() or label.width() >= label.sizeHint().width(), label.text()
 assert "Restart" not in d._status_label.text()
-# The title takes one line, not a third of the window.
-d.close(); d = shown(AITroubleshootingDialog(w))
-title = [l for l in d.findChildren(QLabel) if "Troubleshooting" in l.text()][0]
-assert title.height() < 60, title.height()
 """)

@@ -121,7 +121,7 @@ def status():
     now = model.state(mine)
     here, cloud = now["local"], now["cloud"]
     if mine.mode == "cloud" and not cloud["key"]:
-        text = "The mode is Cloud Only, but there is no API key yet."
+        text = "A cloud AI is chosen, but there is no API key yet."
     elif not now["answers"] and not here["running"]:
         text = "This server has no AI yet, so nobody answers here."
     elif not now["answers"]:
