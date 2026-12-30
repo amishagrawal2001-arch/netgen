@@ -22,8 +22,9 @@ from widgets.scroll_body import in_scroll_area
 
 ABOUT = ("Two programs come onto this server: <b>Telegraf</b> collects from your switches, "
          "<b>Prometheus</b> stores the values and answers queries on port 9090, with a user and "
-         "a password. One netgen server is enough, it reads the others as well. The data stays "
-         "for 7 days, at most 10 GB; both can be changed in the server console.")
+         "a password. One netgen server is enough, it can read the others as well. The data "
+         "stays for 7 days, at most 10 GB; both can be changed in the server console. Nothing runs "
+         "until you press Start in the Telemetry tab.")
 
 
 class TelemetryInstallDialog(QDialog):
@@ -32,7 +33,6 @@ class TelemetryInstallDialog(QDialog):
     def __init__(self, window, servers: List[str], titles: Dict[str, str], first: str):
         super().__init__(window)
         self.setWindowTitle("Install Telemetry")
-        self._titles, self._servers = titles, servers
         self._stop = threading.Event()
         self._reader, self._shown = Reader(), 0
         self._step = "check"        # what the button does: "check", "bring", "install", "close"
@@ -279,27 +279,10 @@ class TelemetryInstallDialog(QDialog):
             self._show_step("check", "Check Again")
             return
         self.installed = True
-        others = [s for s in self._servers if s != self.server]
-        if not others:
-            self._done(reason, "")
-            return
-        self._say("Lets it read the other netgen servers…")
-        server = self.server
-
-        def work():
-            """Each by itself: one that does not answer must not stop the others."""
-            why = [tc.read_servers(server, [other]) for other in others]
-            return [w for w in why if w]
-        self._in_turn(work, lambda why, error: self._done(
-            reason, str(error) if error else " ".join(why or ())))
-
-    def _done(self, reason: str, others: str) -> None:
         self._working(False)
-        text = "Telemetry is installed. Now add your switches in the Telemetry tab."
-        for more in (tc.sentence(reason) if reason else "",
-                     f"Not every other netgen server can be read: {others}" if others else ""):
-            text += f" {more}" if more else ""
-        self._say(text, "warn" if reason or others else "ok")
+        self._say("Telemetry is installed. Add your switches in the Telemetry tab, and press Start "
+                  "there." + (f" {tc.sentence(reason)}" if reason else ""),
+                  "warn" if reason else "ok")
         self.close_button.hide()
         self._show_step("close", "Done")
 

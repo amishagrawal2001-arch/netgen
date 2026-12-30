@@ -132,7 +132,8 @@ def test_the_table_and_the_line_below(tab):
 
 def test_the_buttons_follow_the_choice(tab, servers):
     choose(tab, "switch-a")
-    assert tab.edit_button.isEnabled() and tab.pause_button.isEnabled()
+    assert tab.edit_button.isEnabled() and tab.stop_button.isEnabled()
+    assert not tab.start_button.isEnabled()
     choose(tab, "switch-a", "switch-c")
     assert not tab.edit_button.isEnabled() and tab.remove_button.isEnabled()
     # The choice stays when new answers come, also with another order.
@@ -141,23 +142,107 @@ def test_the_buttons_follow_the_choice(tab, servers):
     until(lambda: not tab._asking)
     assert {r.name for r in tab.chosen("switch")} == {"switch-a", "switch-c"}
     choose(tab, "switch-d")
-    assert tab.add_button.isEnabled() and not tab.pause_button.isEnabled()
+    assert tab.add_button.isEnabled() and not tab.start_button.isEnabled()
 
 
-def test_pause_asks_the_collector_for_each(tab, servers):
+def collector_is(tab, made, state, **more):
+    status = made.answers[A, "", "/api/telemetry/status"].data
+    made.set(A, "/api/telemetry/status", {**status, "state": state, **more})
+    tab.refresh()
+    until(lambda: not tab._asking)
+
+
+OFF = {"state": "off", "label": "Stopped", "started": False, "ago": None,
+       "text": "Nothing is read from it."}
+
+
+def test_nothing_runs_before_start(tab, servers, monkeypatch):
+    """Started with the first switch, after a question."""
+    collector_is(tab, servers, "stopped", text="The telemetry server is stopped.", switches=[
+        switch("switch-a", 11, **OFF), switch("switch-b", 12, **OFF)])
+    assert texts(tab)["TG 0 · tgen-a"][0] == "● Stopped" == texts(tab)["switch-a"][0]
+    assert tab.count.text() == "● no switch started, 1 more found"
+    assert tab.why.text() == "TG 0 · tgen-a: Nothing is read or stored. Select it and press Start."
+    assert tab.query_title.text().endswith("(stopped)")
+    servers.set(A, "/api/telemetry/switches/s11", {}, method="PUT")
+    servers.set(A, "/api/telemetry/run", {"ok": True})
+    asked = []
+    monkeypatch.setattr(QMessageBox, "exec_", lambda box: asked.append(box.text()) or 0)
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: None)
+    choose(tab, "switch-a")
+    assert tab.start_button.isEnabled() and not tab.stop_button.isEnabled()
+    tab.start_button.click()
+    assert asked == ["The telemetry server on TG 0 · tgen-a is stopped."] and not servers.sent("PUT")
+    monkeypatch.setattr(QMessageBox, "clickedButton", lambda box: box.buttons()[0])
+    tab.start_button.click()
+    until(lambda: not tab._busy)
+    assert [c[1:] for c in servers.calls if c[1] in ("PUT", "POST")] == [
+        ("PUT", "/api/telemetry/switches/s11", {"started": True}),
+        ("POST", "/api/telemetry/run", {"do": "start"})]
+    assert tab.status.text() == "TG 0 · tgen-a, switch-a: started."
+    # Both chosen: no question.
+    choose(tab, "TG 0 · tgen-a", "switch-a")
+    tab.start_button.click()
+    until(lambda: not tab._busy)
+    assert len(asked) == 2 and len(servers.sent("POST")) == 2
+
+
+def test_the_telemetry_server_stops_and_starts_again(tab, servers):
+    servers.set(A, "/api/telemetry/run", {"ok": True})
+    choose(tab, "TG 0 · tgen-a")
+    assert not tab.start_button.isEnabled() and not tab.remove_button.isEnabled()
+    assert not tab.edit_button.isEnabled() and not tab.values_button.isEnabled()
+    tab.stop_button.click()
+    until(lambda: not tab._busy)
+    assert servers.sent("POST")[-1][2] == {"do": "stop"}
+    collector_is(tab, servers, "problem", text="The database does not run: disk full.")
+    assert texts(tab)["TG 0 · tgen-a"][0] == "■ Does not run" and "disk full" in tab.why.text()
+    choose(tab, "TG 0 · tgen-a")
+    assert tab.start_button.isEnabled()
+    servers.set(A, "/api/telemetry/run", None, "The services did not start: no room", 503)
+    tab.start_button.click()
+    until(lambda: not tab._busy)
+    assert tab.status.text() == "TG 0 · tgen-a: The services did not start: no room."
+
+
+def test_another_netgen_server_is_started(tab, servers):
+    collector_is(tab, servers, "ready", servers=[{"name": "tgen-b", "address": B, "up": False,
+                                                  "started": False}])
+    servers.set(A, "/api/telemetry/servers", {"servers": []}, method="PUT")
+    choose(tab, "TG 1 · tgen-b")
+    tab.start_button.click()
+    until(lambda: not tab._busy)
+    assert servers.sent("PUT") == [(A, "/api/telemetry/servers", {"servers": [
+        {"name": "tgen-b", "address": B, "started": True}]})]
+
+
+def test_what_was_added_is_chosen_for_start(tab, servers, monkeypatch):
+    status = servers.answers[A, "", "/api/telemetry/status"].data
+    servers.set(A, "/api/telemetry/status", {**status, "switches": status["switches"] + [
+        switch("switch-d", 14, **OFF)]})
+    monkeypatch.setattr(SwitchDialog, "exec_", lambda dialog: setattr(
+        dialog, "saved", {"id": "s14", "name": "switch-d", "started": False}) or 1)
+    choose(tab, "switch-d")
+    tab.add()
+    assert tab.status.text() == "switch-d is saved. Press Start."
+    until(lambda: not tab._asking)
+    assert [r.name for r in tab.chosen("switch")] == ["switch-d"] and tab.start_button.isEnabled()
+
+
+def test_stop_asks_the_collector_for_each(tab, servers):
     for n in (11, 13):
         servers.set(A, f"/api/telemetry/switches/s{n}", {"id": f"s{n}"}, method="PUT")
     choose(tab, "switch-a", "switch-c")
-    tab.pause()
+    tab.stop()
     until(lambda: not tab._busy)
-    assert servers.sent("PUT") == [(A, f"/api/telemetry/switches/s{n}", {"paused": True}) for n in (11, 13)]
-    assert tab.status.text() == "switch-a, switch-c: paused."
+    assert servers.sent("PUT") == [(A, f"/api/telemetry/switches/s{n}", {"started": False}) for n in (11, 13)]
+    assert tab.status.text() == "switch-a, switch-c: stopped."
 
 
 def test_a_refusal_is_shown_in_words(tab, servers):
     servers.set(A, "/api/telemetry/switches/s11", None, "This needs the role operator", 403, "PUT")
     choose(tab, "switch-a")
-    tab.pause()
+    tab.stop()
     until(lambda: not tab._busy)
     assert tab.status.text() == "switch-a: This needs the role operator."
 
@@ -268,7 +353,7 @@ def test_add_asks_the_switch_before_it_saves(window, servers):
 
 
 def test_several_switches_need_the_login_only_once(tab, monkeypatch):
-    rows = [SimpleNamespace(kind="found", about={"name": n, "address": ip, "port": 32767})
+    rows = [SimpleNamespace(kind="found", started=False, about={"name": n, "address": ip, "port": 32767})
             for n, ip in (("sw-1", "198.51.100.21"), ("sw-2", "198.51.100.22"),
                           ("sw-3", "198.51.100.23"))]
     monkeypatch.setattr(tab, "chosen", lambda *_kinds: rows)
@@ -356,7 +441,7 @@ def finish(servers, log, code):
                 {"running": False, "log": log, "return_code": code})
 
 
-def test_install_and_read_the_other_servers(window, servers, monkeypatch):
+def test_install_starts_nothing(window, servers, monkeypatch):
     read = []
     monkeypatch.setattr(tc, "read_servers", lambda *a: read.append(a) or "")
     made = install_window(window, monkeypatch, servers)
@@ -368,7 +453,8 @@ def test_install_and_read_the_other_servers(window, servers, monkeypatch):
     finish(servers, "[INFO] Downloads Telegraf\nTELEMETRY-RESULT ok reason=\n", 0)
     made._ask_log()
     until(lambda: made.installed and made.go.text() == "Done")
-    assert read == [(B, [A])] and "installed" in made.status.text()
+    assert not read and "press Start" in made.status.text()
+    assert [p for _s, p, _b in servers.sent("POST")] == ["/api/admin/install_tool/telemetry"]
     assert "Downloads Telegraf" in made.log.toPlainText()
     made.go.click()
     assert not made.isVisible()
@@ -402,7 +488,6 @@ def test_a_server_without_internet_gets_the_files(window, servers, monkeypatch):
         progress(50)
         brought.append(server)
     monkeypatch.setattr(telemetry_bring, "bring", bring)
-    monkeypatch.setattr(tc, "read_servers", lambda *_a: "")
     made = install_window(window, monkeypatch, servers, NO_INTERNET)
     assert made.go.text() == "Download and Install" and "Use the client" not in made.checks.text()
     servers.set(B, "/api/admin/install_tool/telemetry", {"started": True})
@@ -555,7 +640,7 @@ def test_no_test_and_a_fault(tab, servers):
 SECRET = "central-Secret-3"
 WRITE = "/api/v1/write"
 CENTRAL = {"id": "d1", "name": "central", "address": "http://metrics.example:9090" + WRITE,
-           "login": "password", "user": "me", "has_secret": True, "any_certificate": False,
+           "login": "password", "user": "me", "has_secret": True, "any_certificate": False, "started": True,
            "state": "sending", "label": "Sending", "text": "", "ago": 2.0}
 
 
@@ -579,14 +664,14 @@ def test_a_telemetry_server_in_the_table(tab, servers, monkeypatch):
                               "change them.")
     assert tab.edit_button.isEnabled() and not tab.values_button.isEnabled()
     choose(tab, "central", "switch-a")
-    assert not tab.edit_button.isEnabled() and tab.pause_button.isEnabled()
+    assert not tab.edit_button.isEnabled() and tab.stop_button.isEnabled()
     for path in ("destinations/d1", "switches/s11"):
         servers.set(A, f"/api/telemetry/{path}", {}, method="PUT")
         servers.set(A, f"/api/telemetry/{path}", {}, method="DELETE")
-    tab.pause()
+    tab.stop()
     until(lambda: not tab._busy)
-    assert {(p, b["paused"]) for _s, p, b in servers.sent("PUT")} == {
-        ("/api/telemetry/destinations/d1", True), ("/api/telemetry/switches/s11", True)}
+    assert {(p, b["started"]) for _s, p, b in servers.sent("PUT")} == {
+        ("/api/telemetry/destinations/d1", False), ("/api/telemetry/switches/s11", False)}
     asked = []
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **_k: asked.append(a[2]) or QMessageBox.Yes)
     choose(tab, "central", "switch-a")

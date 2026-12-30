@@ -1,7 +1,8 @@
-"""Telemetry tab: which switches send their counters to the collector on a
-netgen server, which were found beside the servers, which telemetry servers of
-the user get everything too, and where the user's own client can query it. The
-answers are read by utils/telemetry_client.py.
+"""Telemetry tab: the telemetry server on a netgen server, the switches that it
+reads, those that were found beside the servers, the telemetry servers of the
+user that get everything too, and where the user's own client can query it.
+Like devices: what is added runs only after Start. The answers are read by
+utils/telemetry_client.py.
 """
 from __future__ import annotations
 
@@ -39,8 +40,8 @@ NOT_INSTALLED = ("Telemetry is not installed yet.\n\nIt reads the counters of yo
                  "netgen into one database, which you query with your own client.\n"
                  "One netgen server is enough: press Install Telemetry…\n\nYou have a Prometheus "
                  "or another telemetry server already? Press Add Telemetry Server…")
-NO_SWITCH = ("No switch yet.\n\nPress Add Switch… and give its address and login. "
-             "Switches that send LLDP to a netgen server are found by themselves.")
+# What has Start and Stop
+RUNS = ("collector", "switch", "server", "destination")
 
 
 def button(name: str, what, tip: str = "", look: str = NEUTRAL) -> QPushButton:
@@ -71,6 +72,7 @@ class TelemetryTab(QWidget):
         self._login: Optional[Dict[str, Any]] = None
         self._chosen_collector = ""
         self._install_next = False
+        self._choose_next: List[str] = []       # rows to select when they come
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(2, 2, 2, 2)
@@ -86,15 +88,17 @@ class TelemetryTab(QWidget):
             "Install Telemetry…", self.install, "Telegraf and Prometheus on one of your netgen "
             "servers, for all of them.", GREEN)
         self.edit_button = button("Edit…", self.edit, "Address, login and data.")
-        self.pause_button = button("Pause", self.pause)
+        self.start_button = button("Start", self.start, "What is added runs only after this.")
+        self.stop_button = button("Stop", self.stop, "It stays in the list, with what is stored "
+                                  "of it. Stop the telemetry server, and all of it stops.")
         self.remove_button = button("Remove", self.remove, "It is not read any more, or gets "
                                     "nothing more. What is stored stays until it is too old.")
-        self.values_button = button("Latest Values…", self.show_values,
+        self.values_button = button("Values…", self.show_values,
                                     "Everything that this switch sent last.")
         self.report_button = button("Test Report…", self.show_report, "Where the packets of a "
                                     "test were lost: sent, into and out of each switch, received.")
-        for one in (self.install_button, self.add_button, self.edit_button, self.pause_button,
-                    self.remove_button, self.values_button, self.report_button):
+        for one in (self.install_button, self.add_button, self.start_button, self.stop_button,
+                    self.edit_button, self.remove_button, self.values_button, self.report_button):
             bar.addWidget(one)
         self.status = StatusLine()
         self.status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -282,8 +286,6 @@ class TelemetryTab(QWidget):
             return "There is no server yet. Add one: Server → Add TGEN Chassis…"
         if not self._online():
             return "No server is online."
-        if self.collector():
-            return NO_SWITCH
         if not looks:
             return "Asking the servers…"
         if any(look["status"] for look in looks.values()):
@@ -321,8 +323,9 @@ class TelemetryTab(QWidget):
         self._show_why()
         status = (looks.get(collector) or {}).get("status") or {}
         self.query_box.setVisible(bool(can))
-        self.query_title.setText("<b>Query this server</b>" if collector else
-                                 "<b>Your own telemetry server</b>")
+        self.query_title.setText(
+            "<b>Your own telemetry server</b>" if not collector else "<b>Query this server</b>"
+            + (" (stopped)" if status.get("state") == "stopped" else ""))
         for one in (self.address, self.copy_button, self.login_button, self.connect_button):
             one.setVisible(bool(collector))
         if collector:
@@ -334,6 +337,8 @@ class TelemetryTab(QWidget):
 
     def _show_rows(self, rows: List[tc.Row]) -> None:
         chosen = set(self.chosen_keys())
+        if set(self._choose_next) & {r.key for r in rows}:
+            chosen, self._choose_next = set(self._choose_next), []
         self._rows = rows
         quiet = self.table.blockSignals(True)
         sort = capture_sort_state(self.table)
@@ -386,15 +391,9 @@ class TelemetryTab(QWidget):
     def _show_why(self) -> None:
         looks, collector = self.looks(), self.collector()
         look = looks.get(collector) or {}
-        status = look.get("status") or {}
         text, bad = "", True
         if look.get("error"):
             text = f"{self.title_of(collector)}: {tc.sentence(look['error'])}"
-        elif status.get("state") == "problem":
-            text = f"{self.title_of(collector)}: {status.get('text')}"
-        elif status.get("state") == "stopped":
-            text, bad = (f"Telemetry is stopped on {self.title_of(collector)}. "
-                         "Start it in the server console, card Telemetry."), False
         elif not collector and self._rows:
             text, bad = ("Telemetry is not installed yet. Press Install Telemetry…: one netgen "
                          "server is enough."), False
@@ -420,6 +419,7 @@ class TelemetryTab(QWidget):
 
     def _show_buttons(self) -> None:
         mine, servers = self.chosen("switch", "destination"), self.chosen("server")
+        runs = self.chosen(*RUNS)
         switches = [r for r in mine if r.kind == "switch"]
         free = not self._busy
         found = self.chosen("found", "found_server")
@@ -427,16 +427,17 @@ class TelemetryTab(QWidget):
                                 else "Add Switch…")
         self.add_button.setEnabled(free)
         self.server_button.setEnabled(free)
-        self.edit_button.setEnabled(free and len(mine) == 1 and not servers)
-        self.pause_button.setEnabled(free and bool(mine))
-        resume = bool(mine) and all(r.about.get("paused") for r in mine)
-        self.pause_button.setText("Resume" if resume else "Pause")
-        self.pause_button.setToolTip(
-            "Go on." if resume else "Read nothing from this switch, or send nothing to this "
-            "telemetry server, until you press Resume.")
+        self.edit_button.setEnabled(free and len(mine) == 1 and len(runs) == 1)
+        self.start_button.setEnabled(free and any(self._can_start(r) for r in runs))
+        self.stop_button.setEnabled(free and any(r.started for r in runs))
         self.remove_button.setEnabled(free and bool(mine + servers))
         self.values_button.setEnabled(len(switches) == 1 and len(mine) == 1)
         self._show_why()
+
+    @staticmethod
+    def _can_start(row: tc.Row) -> bool:
+        """A telemetry server that broke down can be started again."""
+        return not row.started or row.kind == "collector" and row.level == "bad"
 
     def _double_click(self, _item) -> None:
         if self.chosen("found", "found_server"):
@@ -448,8 +449,8 @@ class TelemetryTab(QWidget):
         if self.table.itemAt(place) is None:
             return
         menu = QMenu(self.table)
-        for one in (self.add_button, self.edit_button, self.pause_button, self.values_button,
-                    self.remove_button):
+        for one in (self.add_button, self.start_button, self.stop_button, self.edit_button,
+                    self.values_button, self.remove_button):
             if one.isEnabled() and not one.isHidden() and (
                     one is not self.add_button or self.chosen("found", "found_server")):
                 menu.addAction(one.text(), one.click)
@@ -488,6 +489,9 @@ class TelemetryTab(QWidget):
         window = TelemetryInstallDialog(self.main_window, can, {s: self.title_of(s) for s in can},
                                         first if first in can else can[0])
         window.exec_()
+        if window.installed:
+            self._chosen_collector = window.server
+            self._choose_next = ["collector"]
         self.refresh()
 
     def add(self) -> None:
@@ -500,24 +504,23 @@ class TelemetryTab(QWidget):
         switches = [r for r in found if r.kind == "found"]
         if servers:
             self._do(lambda: tc.read_servers(collector, servers),
-                     f"{self.title_of(collector)} reads "
-                     + ", ".join(self.title_of(s) for s in servers) + " as well.")
-        before = None
+                     ", ".join(self.title_of(s) for s in servers) + ": added. Press Start.")
+        before, added = None, []
         for row in switches or ([None] if not servers else []):
-            before = self._switch_window(collector, row.about if row else None, before)
+            before = self._switch_window(collector, row.about if row else None, before, added)
             if not before:
                 break
 
-    def _switch_window(self, collector: str, about, before=None):
-        """The settings that were saved, or None"""
+    def _switch_window(self, collector: str, about, before=None, added=None):
+        """The settings that were saved, or None. `added`: the rows of those
+        that were added together, to be selected for Start."""
         from widgets.telemetry_switch_dialog import SwitchDialog
         window = SwitchDialog(self.main_window, collector, self.title_of(collector), about)
         if before:
             window.begin_like(before)
         good = window.settings() if window.exec_() and window.saved else None
         if good:
-            self._say(f"{window.saved.get('name')} is saved. Its first values come in some seconds.")
-            self.refresh()
+            self._saved("switch", window.saved, [] if added is None else added)
         window.deleteLater()
         return good
 
@@ -538,9 +541,14 @@ class TelemetryTab(QWidget):
         from widgets.telemetry_server_dialog import TelemetryServerDialog
         window = TelemetryServerDialog(self.main_window, collector, self.title_of(collector), about)
         if window.exec_() and window.saved:
-            self._say(f"{window.saved.get('name')} is saved. It gets the next values.")
-            self.refresh()
+            self._saved("destination", window.saved, [])
         window.deleteLater()
+
+    def _saved(self, kind: str, one: Dict[str, Any], added: List[str]) -> None:
+        added.append(f"{kind} {one.get('id')}")
+        self._choose_next = list(added)
+        self._say(f"{one.get('name')} is saved." + ("" if one.get("started") else " Press Start."))
+        self.refresh()
 
     def _server_without_telemetry(self) -> None:
         box = QMessageBox(QMessageBox.Question, "Add Telemetry Server",
@@ -572,19 +580,48 @@ class TelemetryTab(QWidget):
         return ("/api/telemetry/switches/" if row.kind == "switch" else
                 "/api/telemetry/destinations/") + str(row.about["id"])
 
-    def pause(self) -> None:
-        collector, chosen = self.collector(), self.chosen("switch", "destination")
-        stop = not all(r.about.get("paused") for r in chosen)
+    def start(self) -> None:
+        rows = [r for r in self.chosen(*RUNS) if self._can_start(r)]
+        own = next((r for r in self._rows if r.kind == "collector"), None)
+        if rows and own is not None and not own.started and own not in rows:
+            box = QMessageBox(QMessageBox.Question, "Start",
+                              f"The telemetry server on {own.name} is stopped.", parent=self)
+            box.setInformativeText("Nothing is read or sent without it. Start it too?")
+            both = box.addButton("Start Both", QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Cancel)
+            box.setDefaultButton(both)
+            box.exec_()
+            yes = box.clickedButton() is both
+            box.deleteLater()
+            if not yes:
+                return
+            rows = [own, *rows]
+        self._run(rows, True)
+
+    def stop(self) -> None:
+        self._run([r for r in self.chosen(*RUNS) if r.started], False)
+
+    def _run(self, rows: List[tc.Row], start: bool) -> None:
+        collector = self.collector()
+        own = [r for r in rows if r.kind == "collector"]
+        servers = {str(r.about["address"]).rstrip("/"): start for r in rows if r.kind == "server"}
 
         def work():
-            for row in chosen:
-                said = tc.ask(collector, self._path_of(row), {"paused": stop}, "PUT", 30)
-                if said.error:
-                    return f"{row.name}: {tc.sentence(said.error)}"
-            return ""
-        if chosen:
-            names = ", ".join(r.name for r in chosen)
-            self._do(work, f"{names}: {'paused' if stop else 'goes on'}.")
+            for row in rows:
+                if row.kind in ("switch", "destination"):
+                    said = tc.ask(collector, self._path_of(row), {"started": start}, "PUT", 30)
+                    if said.error:
+                        return f"{row.name}: {tc.sentence(said.error)}"
+            why = tc.read_servers(collector, started=servers) if servers else ""
+            if own and not why:     # last: then it starts with all of them at once
+                why = tc.ask(collector, "/api/telemetry/run",
+                             {"do": "start" if start else "stop"}, seconds=180).error
+                why = f"{own[0].name}: {tc.sentence(why)}" if why else ""
+            return why
+        if rows:
+            names = ", ".join(r.name for r in rows)
+            self._say(f"{'Starts' if start else 'Stops'} {names}…")
+            self._do(work, f"{names}: {'started' if start else 'stopped'}.")
 
     def remove(self) -> None:
         collector = self.collector()

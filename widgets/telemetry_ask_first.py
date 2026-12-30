@@ -155,8 +155,8 @@ class AskFirstDialog(QDialog):
         if good:
             self._save()
         elif not refused and QMessageBox.question(
-                self, self.FAILS, f"{text}\n\nSave it all the same? netgen "
-                "tries again all the time.", QMessageBox.Yes | QMessageBox.No,
+                self, self.FAILS, f"{text}\n\nSave it all the same? Once "
+                "it is started, netgen tries again all the time.", QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No) == QMessageBox.Yes:
             self._save()
 

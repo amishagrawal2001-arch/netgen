@@ -92,7 +92,7 @@ def checked(given: Dict[str, Any], before: Optional[Dict[str, Any]] = None) -> D
     return {"name": name, "address": address, "login": login,
             "user": user if login == "password" else "",
             "secret": secret if login != "none" else "", "any_certificate": any_certificate,
-            "paused": bool(given.get("paused", before.get("paused", False)))}
+            "started": bool(given.get("started", before.get("started", False)))}
 
 
 def shown(one: Dict[str, Any]) -> Dict[str, Any]:
@@ -104,7 +104,7 @@ def settings_for(all_of_them: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The part remote_write of the settings of Prometheus"""
     found = []
     for one in all_of_them:
-        if one.get("paused"):
+        if not one.get("started"):
             continue
         # The id is what its numbers and its log call it by.
         entry: Dict[str, Any] = {"name": one["id"], "url": one["address"],
@@ -283,7 +283,7 @@ def _no_answer(exc: Any, host: str, port: int, seconds: float) -> Dict[str, Any]
 # ─── how it does ─────────────────────────────────────────────────────────────
 
 LABELS = {
-    "sending": "Sending", "paused": "Paused", "connecting": "Connecting", "stopped": "Not sent",
+    "sending": "Sending", "off": "Stopped", "connecting": "Connecting", "waiting": "Waiting",
     "behind": "Behind", "values_refused": "Values refused", "login_refused": "Login refused",
     "needs_tls": "Needs encryption", "no_tls": "No encryption", "certificate": "Certificate",
     "not_receiving": "Takes no data", "wrong_path": "Wrong path", "clock": "Wrong clock",
@@ -346,10 +346,10 @@ def state_of(one: Dict[str, Any], numbers: Optional[Dict[str, float]], running: 
              why_not: str, sender: str, last_error) -> Dict[str, Any]:
     """{"state", "label", "text", "ago"}. `running`: for how many seconds the
     database runs; `last_error()`: what its log says of this server."""
-    if one.get("paused"):
-        return _state("paused", "Nothing is sent to it now.")
+    if not one.get("started"):
+        return _state("off", "Nothing is sent to it.")
     if running is None:
-        return _state("stopped", why_not or "The database does not run.")
+        return _state("waiting", why_not or "The database does not run.")
     numbers = numbers or {}
     since = min(running, time.monotonic() - _SINCE.get(one["id"], float("-inf")))
     sent = numbers.get(_SENT_AT) or 0.0

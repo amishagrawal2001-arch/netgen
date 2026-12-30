@@ -12,14 +12,15 @@ NAMES = {A: "TG 0", B: "TG 1"}
 
 def seen(own="", ports=None, switches=None, servers=(), installed=False, **more):
     return {"status": {"installed": installed, "switches": switches or [], "servers": list(servers),
-                       "port": 9090, "server": own}, "ports": ports or {}, "own_name": own,
+                       "port": 9090, "server": own,
+                       "state": "ready" if installed else "not_installed"}, "ports": ports or {}, "own_name": own,
             "older": False, "error": "", "code": 200, "at": time.monotonic(), **more}
 
 
 def switch(name, n, state="receiving", **more):
     return {"id": f"s{n}", "name": name, "address": f"198.51.100.{n}", "port": 32767, "every": 10,
             "data": ["ports", "drops"], "own_paths": [], "state": state, "label": state.title(),
-            "text": "", "ago": 2.2, "hostname": "", "beside": [], **more}
+            "text": "", "ago": 2.2, "hostname": "", "beside": [], "started": True, **more}
 
 
 def lldp(name, address="", about="A switch", port=6030):
@@ -81,12 +82,48 @@ def test_a_switch_behind_another_one_is_found():
 
 def test_the_other_netgen_servers():
     looks = {A: seen("tgen-a", installed=True, servers=[
-        {"name": "tgen-b", "address": "http://198.51.100.2:5050", "up": True},
-        {"name": "tgen-x", "address": "http://198.51.100.3:5050", "up": False}]), B: seen("tgen-b")}
+        {"name": "tgen-b", "address": "http://198.51.100.2:5050", "up": True, "started": True},
+        {"name": "tgen-x", "address": "http://198.51.100.3:5050", "up": False, "started": True},
+        {"name": "tgen-y", "address": "http://198.51.100.4:5050", "up": False}]), B: seen("tgen-b")}
     said = rows(looks)
     assert said["TG 1 · tgen-b"][1:4] == ("server", "Receiving", "good")
     assert said["tgen-x"].level == "bad" and "no answer" in said["tgen-x"].text
+    assert (said["tgen-y"].label, said["tgen-y"].level) == ("Stopped", "off")
     assert tc.summary(said.values()) == ("no switch yet", "off")
+
+
+def test_the_telemetry_server_has_a_row():
+    def look(state, text="", switches=()):
+        made = {A: seen("tgen-a", installed=True, switches=list(switches),
+                        servers=[{"name": "tgen-b", "address": B, "up": False, "started": True}]),
+                B: seen("tgen-b")}
+        made[A]["status"].update(state=state, text=text)
+        return tc.rows_of(A, made, NAMES)
+    first, other = look("stopped")
+    assert first[:6] == ("collector", "collector", "Stopped", "off", "TG 0 · tgen-a", "tgen-a:9090")
+    assert not first.started and other.started and other.label == "Waiting"
+    assert tc.why_line([first, other], []) == (
+        "TG 0 · tgen-a: Nothing is read or stored. Select it and press Start.", False)
+    first, *_rest = look("ready")
+    assert (first.label, first.level, first.started) == ("Running", "good", True)
+    assert "Press Add Switch…" in tc.why_line([first], [])[0]
+    assert look("ready", switches=[switch("switch-a", 11)])[0].text == ""
+    assert "press Start" in look("ready", switches=[switch("switch-a", 11, started=False)])[0].text
+    rows_ = look("problem", "The database does not run: disk full.")
+    assert (rows_[0].label, rows_[0].level) == ("Does not run", "bad")
+    assert tc.why_line(rows_, [])[0].endswith("disk full.") and tc.summary(rows_[:1])[1] == "bad"
+
+
+def test_what_is_stopped_is_no_fault():
+    looks = {A: seen("tgen-a", switches=[
+        switch("switch-a", 11), switch("switch-b", 12, "off", started=False, label="Stopped",
+                                       text="Nothing is read from it.")], installed=True)}
+    said = rows(looks)
+    assert tc.summary(said.values()) == ("1 of 1 receiving", "good")
+    assert tc.why_line(list(said.values()), [said["switch-b"].key]) == (
+        "switch-b: Nothing is read from it. Press Start.", False)
+    looks[A]["status"]["switches"].pop(0)
+    assert tc.summary(rows(looks).values()) == ("no switch started", "off")
 
 
 def test_which_server_collects():
@@ -111,7 +148,8 @@ def test_reading_another_server(monkeypatch):
     def ask(server, path, body=None, method="", seconds=8, **more):
         asked.append((server, path, body))
         if path.endswith("status"):
-            return tc.Answer({"servers": [{"name": "old", "address": "http://198.51.100.8:5050"},
+            return tc.Answer({"servers": [{"name": "old", "address": "http://198.51.100.8:5050",
+                                           "started": True},
                                           {"name": "gone", "address": "http://198.51.100.9:5050"}]}, "", 200)
         if path.endswith("metrics_token"):
             return tc.Answer({"token": "t0ken", "server": "tgen-b", "at": "198.51.100.2:5050"}, "", 200)
@@ -119,9 +157,11 @@ def test_reading_another_server(monkeypatch):
     monkeypatch.setattr(tc, "ask", ask)
     assert tc.read_servers(A, [B], ["http://198.51.100.9:5050"]) == ""
     assert asked[-1] == (A, "/api/telemetry/servers", {"servers": [
-        {"name": "old", "address": "http://198.51.100.8:5050"},
+        {"name": "old", "address": "http://198.51.100.8:5050", "started": True},
         {"name": "tgen-b", "address": B, "addresses": ["http://198.51.100.2:5050"],
          "token": "t0ken"}]})
+    assert tc.read_servers(A, started={"http://198.51.100.8:5050": False}) == ""
+    assert [(s["name"], s["started"]) for s in asked[-1][2]["servers"]] == [("old", False), ("gone", False)]
     monkeypatch.setattr(tc, "ask", lambda server, path, *a, **k: tc.Answer(
         {"servers": []}, "", 200) if "status" in path else tc.Answer(None, "HTTP 404", 404))
     assert tc.read_servers(A, [B]) == "tgen-b runs an older netgen without telemetry."

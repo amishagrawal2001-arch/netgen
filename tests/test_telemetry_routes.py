@@ -19,15 +19,15 @@ def client():
     return srv.app.test_client()
 
 
-def test_add_look_pause_and_remove(collector, client):  # noqa: F811
+def test_add_look_stop_and_remove(collector, client):  # noqa: F811
     made = client.post("/api/telemetry/switches", json=SWITCH, headers=PAGE)
     assert made.status_code == 200 and PASSWORD not in made.get_data(as_text=True)
     path = f"/api/telemetry/switches/{made.get_json()['id']}"
-    paused = client.put(path, json={"paused": True}, headers=PAGE).get_json()
-    assert paused["paused"] is True and paused["name"] == "switch-a"
+    stopped = client.put(path, json={"started": False}, headers=PAGE).get_json()
+    assert stopped["started"] is False and stopped["name"] == "switch-a"
     said = client.get("/api/telemetry/status", headers=PAGE)
     assert PASSWORD not in said.get_data(as_text=True)
-    assert said.get_json()["switches"][0]["label"] == "Paused"
+    assert said.get_json()["switches"][0]["label"] == "Stopped"
     assert client.delete(path, headers=PAGE).status_code == 200
     gone = client.delete(path, headers=PAGE)
     assert gone.status_code == 404 and "not in the list any more" in gone.get_json()["error"]
@@ -51,9 +51,10 @@ def test_a_telemetry_server_elsewhere(collector, client, monkeypatch):  # noqa: 
         "name": "central", "address": "metrics.example:9090", "login": "token", "secret": PASSWORD})
     assert made.status_code == 200 and made.get_json()["has_secret"]
     path = f"/api/telemetry/destinations/{made.get_json()['id']}"
-    assert client.put(path, json={"paused": True}, headers=PAGE).get_json()["paused"]
+    assert made.get_json()["started"] is False
+    assert client.put(path, json={"started": True}, headers=PAGE).get_json()["started"]
     said = client.get("/api/telemetry/status", headers=PAGE)
-    assert said.get_json()["destinations"][0]["label"] == "Paused"
+    assert said.get_json()["destinations"][0]["label"] == "Connecting"
     moved = client.put(path, json={"address": "elsewhere.example"}, headers=PAGE)
     assert moved.status_code == 400 and "again" in moved.get_json()["error"]
     assert client.delete(path, headers=PAGE).status_code == 200
@@ -67,9 +68,9 @@ def test_a_telemetry_server_elsewhere(collector, client, monkeypatch):  # noqa: 
     ("post", "/api/telemetry/switches", {"name": ""}, 400, "Give the switch a name"),
     ("post", "/api/telemetry/switches", None, 400, "no settings"),
     ("post", "/api/telemetry/storage", {"days": 0, "gb": 1}, 400, "1 to 3650 days"),
-    ("post", "/api/telemetry/run", {"do": "explode"}, 400, "There is no 'explode'"),
+    ("post", "/api/telemetry/run", {"do": "delete_data"}, 400, "There is no 'delete_data'"),
     ("put", "/api/telemetry/servers", {"servers": "x"}, 400, "no list of servers"),
-    ("put", "/api/telemetry/switches/nope", {"paused": True}, 404, "not in the list"),
+    ("put", "/api/telemetry/switches/nope", {"started": True}, 404, "not in the list"),
     ("get", "/api/telemetry/switches/nope/values", None, 404, "not in the list"),
     ("post", "/api/telemetry/destinations", {"name": "x"}, 400, "address of the telemetry server"),
     ("post", "/api/telemetry/destinations/test", {"address": "ftp://x"}, 400, "not an address"),
@@ -151,7 +152,8 @@ def test_the_token_for_metrics_opens_only_metrics(collector, locked):  # noqa: F
     ("post", "/api/telemetry/destinations", "operator"),
     ("post", "/api/telemetry/destinations/test", "operator"),
     ("post", "/api/telemetry/login/new", "admin"),
-    ("post", "/api/telemetry/run", "admin"),
+    ("post", "/api/telemetry/run", "operator"),
+    ("post", "/api/telemetry/delete_data", "admin"),
     ("post", "/api/telemetry/storage", "admin"),
     ("put", "/api/telemetry/files/x", "admin"),
 ])

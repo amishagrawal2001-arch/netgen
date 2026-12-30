@@ -462,7 +462,7 @@ def checked_switch(given: Dict[str, Any], before: Optional[Dict[str, Any]] = Non
         "user": _text(given.get("user", before.get("user")), "The user name", 128).strip(),
         "password": password, "encryption": encryption, "every": every,
         "data": [key for key, *_rest in KINDS if key in data], "own_paths": own,
-        "paused": bool(given.get("paused", before.get("paused", False))),
+        "started": bool(given.get("started", before.get("started", False))),
     }
 
 

@@ -162,6 +162,10 @@ def _write(path: str, text: str, mode: int = 0o640) -> bool:
 
 # ─── settings ────────────────────────────────────────────────────────────────
 
+STOPPED = ("The telemetry server is stopped. Start it in the client in the Telemetry tab, or in the "
+           "server console.")
+
+
 def _settings_file() -> str:
     return _path(SETTINGS, "settings.json")
 
@@ -186,7 +190,7 @@ def settings() -> Dict[str, Any]:
             found = {}
     return {"port": PORT, "inner_port": INNER_PORT, "password": "", "hash": "",
             "keep_days": KEEP_DAYS, "keep_gb": KEEP_GB, "switches": [], "servers": [],
-            "destinations": [], "stopped": False, **found}
+            "destinations": [], "stopped": True, **found}
 
 
 def _save(new: Dict[str, Any]) -> None:
@@ -259,6 +263,8 @@ def _prometheus_yml(new: Dict[str, Any]) -> str:
     targets = [{"targets": [f"127.0.0.1:{new.get('netgen_port') or 5050}"],
                 "token": _own_metrics_token(), "scheme": "http"}]
     for server in new["servers"]:
+        if not server.get("started"):
+            continue
         address = urllib.parse.urlsplit(server["address"])
         targets.append({"targets": [address.netloc], "scheme": address.scheme,
                         "token": server.get("token") or ""})
@@ -287,7 +293,7 @@ def _prometheus_yml(new: Dict[str, Any]) -> str:
 
 
 def _telegraf_conf(new: Dict[str, Any]) -> str:
-    running = [s for s in new["switches"] if not s.get("paused")]
+    running = [s for s in new["switches"] if s.get("started")]
     slowest = max([s["every"] for s in running] or [0])
     return "\n".join([
         "# Written by netgen, which writes it again after every change.",
@@ -424,14 +430,17 @@ def prepare(netgen_port: int = 0) -> None:
             new["hash"] = _hash(new["password"])
         if netgen_port:
             new["netgen_port"] = netgen_port
-        for key, unit in (("port", DATABASE), ("inner_port", COLLECTOR)):
-            new[key] = free_port(new[key], unit)
-        new["stopped"] = False
+        _take_ports(new)
         _save(new)
-        _write(_path(SETTINGS, "service.env"), f"PORT={new['port']}\n", 0o644)
         write_all(reload=False)
         if _write_units() and not ROOT:
             _systemctl("daemon-reload")
+
+
+def _take_ports(new: Dict[str, Any]) -> None:
+    for key, unit in (("port", DATABASE), ("inner_port", COLLECTOR)):
+        new[key] = free_port(new[key], unit)
+    _write(_path(SETTINGS, "service.env"), f"PORT={new['port']}\n", 0o644)
 
 
 def free_port(wanted: int, unit: str = "") -> int:
@@ -460,11 +469,13 @@ def port_free(port: int) -> bool:
 
 
 def start(wait: float = 60.0) -> None:
-    """Start both; they also come up with the server. Raises NotThere."""
+    """Start both. From then on they also come up with the server, until
+    stop(). Raises NotThere."""
     with _LOCK:
         new = settings()
         if new["stopped"]:
             new["stopped"] = False
+            _take_ports(new)        # another program can have one of them by now
             _save(new)
         write_all(reload=False)
     _systemctl("enable", DATABASE, COLLECTOR)
@@ -566,7 +577,7 @@ def _ask(path: str, arguments: Dict[str, Any], seconds: float = 10.0) -> Any:
 def _page(path: str, arguments: Dict[str, Any], seconds: float) -> bytes:
     now = settings()
     if now["stopped"]:
-        raise NotThere("Telemetry is stopped on this server.")
+        raise NotThere(STOPPED)
     request = urllib.request.Request(
         f"http://127.0.0.1:{now['port']}{path}",
         urllib.parse.urlencode(arguments).encode() if arguments else None)
@@ -834,8 +845,8 @@ def _reach_now_and_then(address: str, port: int) -> Optional[Dict[str, str]]:
 
 
 _LABELS = {
-    "receiving": "Receiving", "paused": "Paused", "connecting": "Connecting",
-    "stopped": "Not collected", "login_refused": "Login refused", "not_allowed": "Not allowed",
+    "receiving": "Receiving", "off": "Stopped", "connecting": "Connecting",
+    "waiting": "Waiting", "login_refused": "Login refused", "not_allowed": "Not allowed",
     "no_tls": "No encryption", "certificate": "Certificate", "needs_tls": "Needs encryption",
     "no_such_data": "Data refused", "silent": "Not reachable", "refused": "Not reachable",
     "unknown_name": "Unknown name", "no_route": "Not reachable", "not_gnmi": "No gNMI",
@@ -848,10 +859,10 @@ def _state_of(switch: Dict[str, Any], seen: Optional[float], errors: Dict[str, L
     seconds the collector has run with these settings."""
     ago = None if seen is None else max(0.0, time.time() - seen)
     found: Dict[str, Any] = {"ago": ago}
-    if switch.get("paused"):
-        found.update(state="paused", text="No values are read from this switch now.")
+    if not switch.get("started"):
+        found.update(state="off", text="Nothing is read from it.")
     elif running is None:
-        found.update(state="stopped", text=why_not or "The collector does not run.")
+        found.update(state="waiting", text=why_not or "The collector does not run.")
     elif ago is not None and ago <= max(3 * switch["every"], 15) + SCRAPE:
         lost = _names(switch.get("missing") or [])
         found.update(state="receiving",
@@ -916,8 +927,7 @@ def status() -> Dict[str, Any]:
                 tzinfo=timezone.utc).timestamp()
             began = min(began, max(0.0, time.time() - loaded))
     errors = gnmi.errors_of(log)
-    why_not = "Telemetry is stopped on this server." if now["stopped"] else \
-        " ".join(problems)
+    why_not = "The telemetry server is stopped." if now["stopped"] else " ".join(problems)
     # Side by side: one that does not answer takes two or three seconds.
     with ThreadPoolExecutor(16) as several:
         switches = list(several.map(lambda s: {**shown(s), **_state_of(
@@ -925,7 +935,7 @@ def status() -> Dict[str, Any]:
             now["switches"]))
         destinations = list(several.map(_destination_state(
             units[DATABASE]["since"] if answers else None, why_not), now["destinations"]))
-    servers = [{"name": s["name"], "address": s["address"],
+    servers = [{"name": s["name"], "address": s["address"], "started": bool(s.get("started")),
                 "up": up.get(urllib.parse.urlsplit(s["address"]).netloc) == 1.0}
                for s in now["servers"]]
     beside = _beside() if answers else {}
@@ -944,7 +954,7 @@ def status() -> Dict[str, Any]:
     here = versions()
     return {
         "installed": True, "state": state,
-        "text": "Telemetry is stopped." if now["stopped"] else " ".join(problems) or
+        "text": STOPPED if now["stopped"] else " ".join(problems) or
         _summary(switches, receiving, servers, destinations),
         "collector": {"running": units[COLLECTOR]["running"], "version": here.get("telegraf", ""),
                       "since": units[COLLECTOR]["since"]},
@@ -975,18 +985,21 @@ def _beside() -> Dict[str, List[Dict[str, Any]]]:
 
 def _summary(switches: List[Dict[str, Any]], receiving: int, servers: List[Dict[str, Any]],
              destinations: List[Dict[str, Any]]) -> str:
-    wanted = [s for s in switches if s["state"] != "paused"]
+    wanted = [s for s in switches if s["state"] != "off"]
     if not switches:
         text = "No switch was added yet: that is done in the client, in the Telemetry tab."
+    elif not wanted:
+        text = "No switch is started: that is done in the client, in the Telemetry tab."
     elif receiving == len(wanted) and wanted:
         text = f"{receiving} switch{'es send' if receiving > 1 else ' sends'} data."
     else:
         text = f"{receiving} of {len(wanted)} switches send data."
+    servers = [s for s in servers if s["started"]]
     good = sum(s["up"] for s in servers)
     if servers:
         text += f" {good} of {len(servers)} other netgen servers answer." if good < len(servers) \
             else f" {good} more netgen server{'s are' if good > 1 else ' is'} read as well."
-    fails = [d["name"] for d in destinations if d["state"] not in ("sending", "paused",
+    fails = [d["name"] for d in destinations if d["state"] not in ("sending", "off",
                                                                    "connecting", "behind")]
     if fails:
         text += f" {', '.join(fails)} {'do' if len(fails) > 1 else 'does'} not get the data."
@@ -1092,7 +1105,8 @@ def _found_at(address: str, name: str, token: str) -> bool:
 def set_servers(given: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The other netgen servers whose numbers are stored here as well. With
     "addresses", the first one that works from here is taken: the client can
-    know a server by a name or by a VPN address that means nothing here."""
+    know a server by a name or by a VPN address that means nothing here.
+    Only those that are "started" are read."""
     found, seen = [], set()
     for server in given:
         some = [_server_address(a) for a in [server.get("address"), *(server.get("addresses") or ())]]
@@ -1104,17 +1118,21 @@ def set_servers(given: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         if place in seen:
             continue
         seen.add(place)
-        found.append({"name": name, "address": address, "token": token})
+        found.append({"name": name, "address": address, "token": token,
+                      "started": server.get("started")})
     with _LOCK:
         new = settings()
-        # A server that is only named keeps its token.
-        known = {s["address"]: s.get("token") for s in new["servers"]}
+        # What is not said about a server stays.
+        known = {s["address"]: s for s in new["servers"]}
         for server in found:
-            server["token"] = server["token"] or known.get(server["address"]) or ""
+            before = known.get(server["address"]) or {}
+            server["token"] = server["token"] or before.get("token") or ""
+            server["started"] = bool(before.get("started") if server["started"] is None
+                                     else server["started"])
         new["servers"] = found
         _save(new)
         write_all()
-    return [{"name": s["name"], "address": s["address"]} for s in found]
+    return [{k: s[k] for k in ("name", "address", "started")} for s in found]
 
 
 # ─── telemetry servers of the user, elsewhere ────────────────────────────────
@@ -1257,12 +1275,16 @@ def main(args: List[str]) -> int:
         prepare(int(os.environ.get("NETGEN_SERVER_PORT") or 0))
         print(settings()["port"])
         return 0
-    if args == ["start"]:
+    if args == ["restart"]:         # new programs run at once where the old ones did
+        if settings()["stopped"]:
+            print("stopped")
+            return 0
         try:
             start()
         except NotThere as exc:
             print(exc)
             return 1
+        print("running")
         return 0
     print(__doc__)
     return 2

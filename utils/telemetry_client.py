@@ -19,6 +19,7 @@ SHORT = {"ports": "ports", "drops": "drops", "queues": "queues",
          "sessions": "BGP, OSPF, IS-IS", "optics": "optics", "system": "CPU, memory"}
 SERVER_DATA = "Streams, loss, ports, devices"
 DESTINATION_DATA = "Telemetry server, gets all values"
+COLLECTOR_DATA = "Telemetry server, stores all values"
 FOUND_TEXT = "Select it and press Add Switch…"
 OLDER = "runs an older netgen without telemetry"
 # A computer sends LLDP as well. SONiC and others name their Linux too.
@@ -131,8 +132,8 @@ def ago_text(seconds: Optional[float]) -> str:
 
 class Row(NamedTuple):
     key: str            # stays the same from one look to the next
-    # "switch", "server" (a netgen one), "destination" (gets the numbers),
-    # "found", "found_server"
+    # "collector" (stores the numbers), "switch", "server" (another netgen
+    # one), "destination" (gets the numbers too), "found", "found_server"
     kind: str
     label: str
     level: str          # "good", "bad", "wait", "off", "found"
@@ -145,9 +146,13 @@ class Row(NamedTuple):
     text: str           # why it is so
     about: Dict[str, Any]
 
+    @property
+    def started(self) -> bool:
+        return bool(self.about.get("started"))
+
 
 def _level(state: str) -> str:
-    return {"receiving": "good", "sending": "good", "paused": "off", "stopped": "off",
+    return {"receiving": "good", "sending": "good", "off": "off", "waiting": "off",
             "connecting": "wait", "behind": "wait"}.get(state, "bad")
 
 
@@ -179,6 +184,8 @@ def rows_of(collector: str, looks: Dict[str, Dict[str, Any]], names: Dict[str, s
     old = time.monotonic() - seen_there.get("at", time.monotonic())
     beside = _beside_servers(looks, names)
     rows, used = [], set()
+    if status.get("installed"):
+        rows.append(_collector_row(collector, names, status))
     for switch in switches:
         places = []
         for key, seen in beside.items():
@@ -230,6 +237,22 @@ def rows_of(collector: str, looks: Dict[str, Dict[str, Any]], names: Dict[str, s
     return rows
 
 
+def _collector_row(server: str, names: Dict[str, str], status: Dict[str, Any]) -> Row:
+    state = status.get("state")
+    label, level = {"ready": ("Running", "good"), "stopped": ("Stopped", "off")}.get(
+        str(state), ("Does not run", "bad"))
+    title = " · ".join(filter(None, (names.get(server, server), status.get("server") or host_of(server))))
+    return Row("collector", "collector", label, level, title,
+               query_address(server, status).split("://")[-1], "", COLLECTOR_DATA, "", "",
+               (status.get("text") or "") if level == "bad" else
+               "Nothing is read or stored. Select it and press Start." if level == "off" else
+               "" if any(s.get("started") for s in status.get("switches") or ()) else
+               "No switch is started. Select those that you want and press Start."
+               if status.get("switches") else
+               "It has no switch to read yet. Press Add Switch… and give its address and login.",
+               {"started": state != "stopped"})
+
+
 def _found(name: str, address: str, said: Dict[str, Any], beside: str) -> Row:
     return Row(f"found {_bare(name) or address}", "found", "Found", "found", name, address, beside,
                FOUND_TEXT, "", "", "", {
@@ -249,21 +272,27 @@ def _server_rows(collector, looks, names, status) -> List[Row]:
         one = next((rest.pop(a) for a in list(rest) if a == server.rstrip("/")
                     or _bare(rest[a]["name"]) == _bare(seen["own_name"])), None)
         title = f"{names.get(server, server)} · {seen['own_name'] or host_of(server)}"
-        about = {"server": server, "own_name": seen["own_name"], "address": (one or {}).get("address")}
+        about = {"server": server, "own_name": seen["own_name"], "address": (one or {}).get("address"),
+                 "started": (one or {}).get("started")}
         rows.append(_read(title, one, about) if one else Row(
             f"server {server}", "found_server", "Found", "found", title, host_of(server), "",
             "A netgen server. Select it and press Add.", "", "", "", about))
-    return rows + [_read(one["name"], one, {"server": "", "own_name": one["name"],
-                                            "address": address})
-                   for address, one in rest.items()]
+    rows += [_read(one["name"], one, {"server": "", "own_name": one["name"], "address": address,
+                                      "started": one.get("started")})
+             for address, one in rest.items()]
+    if status.get("state") == "stopped":
+        rows = [r._replace(label="Waiting", level="off", text="The telemetry server is stopped.")
+                if r.started else r for r in rows]
+    return rows
 
 
 def _read(title, one, about) -> Row:
-    up = one.get("up")
-    return Row(f"server {about['server'] or one['address']}", "server",
-               "Receiving" if up else "Not reachable", "good" if up else "bad", title,
-               one["address"].split("://")[-1], "", SERVER_DATA, "5 s", "",
-               "" if up else f"The collector gets no answer from {one['address']}.", about)
+    label, level, text = \
+        ("Stopped", "off", "Nothing is read from it.") if not one.get("started") else \
+        ("Receiving", "good", "") if one.get("up") else \
+        ("Not reachable", "bad", f"The collector gets no answer from {one['address']}.")
+    return Row(f"server {about['server'] or one['address']}", "server", label, level, title,
+               one["address"].split("://")[-1], "", SERVER_DATA, "5 s", "", text, about)
 
 
 def summary(rows: Iterable[Row]) -> Tuple[str, str]:
@@ -273,40 +302,47 @@ def summary(rows: Iterable[Row]) -> Tuple[str, str]:
     good = sum(r.level == "good" for r in wanted)
     more = sum(r.kind == "found" for r in rows)
     text = f"{good} of {len(wanted)} receiving" if wanted else \
-        "none receiving" if any(r.kind == "switch" for r in rows) else "no switch yet"
+        "no switch started" if any(r.kind == "switch" for r in rows) else "no switch yet"
     if more:
         text += f", {more} more found" if any(r.kind == "switch" for r in rows) \
             else f", {more} found"
     away = sum(r.kind == "destination" and r.level == "bad" for r in rows)
     if away:
         text += f", {away} not sending"
-    return text, "bad" if good < len(wanted) or away else "good" if good else "off"
+    down = any(r.kind == "collector" and r.level == "bad" for r in rows)
+    return text, "bad" if good < len(wanted) or away or down else "good" if good else "off"
 
 
 def why_line(rows: List[Row], chosen: List[str]) -> Tuple[str, bool]:
     """(the reason below the table, whether it is a fault): that of the
-    selected row, else of the first one with a fault."""
+    selected row, else of the first one with a fault, else that nothing runs."""
     picked = [r for r in rows if r.key in chosen and r.text]
-    for row in picked or [r for r in rows if r.level == "bad" and r.text]:
+    for row in picked or [r for r in rows if r.level == "bad" and r.text] or \
+            [r for r in rows if r.kind == "collector" and r.text]:
         text = f"{row.name}: {row.text}"
         if row.kind in ("switch", "destination") and \
                 row.about.get("state") in ("login_refused", "not_allowed"):
             text += " Select it and press Edit… to change them."
+        elif row.label == "Stopped" and row.kind != "collector":
+            text += " Press Start."
         return text, row.level == "bad"
     return "", False
 
 
 # ─── the other netgen servers ────────────────────────────────────────────────
 
-def read_servers(collector: str, add: Iterable[str] = (), leave_out: Iterable[str] = ()) -> str:
-    """Let the collector store the numbers of these netgen servers as well, or
-    not any more. Returns a sentence why that failed, or ""."""
+def read_servers(collector: str, add: Iterable[str] = (), leave_out: Iterable[str] = (),
+                 started: Optional[Dict[str, bool]] = None) -> str:
+    """Add these netgen servers to those whose numbers the collector can
+    store, or leave some out, or start and stop them: {address: True}. An added
+    one is not started. Returns a sentence why that failed, or ""."""
     now = ask(collector, "/api/telemetry/status", seconds=15)
     if now.error:
         return sentence(now.error)
     leave_out = {a.rstrip("/") for a in leave_out if a}
-    servers = [{"name": s["name"], "address": s["address"]} for s in now.data.get("servers") or ()
-               if s["address"].rstrip("/") not in leave_out]
+    servers = [{"name": s["name"], "address": s["address"],
+                "started": (started or {}).get(s["address"].rstrip("/"), bool(s.get("started")))}
+               for s in now.data.get("servers") or () if s["address"].rstrip("/") not in leave_out]
     for server in add:
         said = ask(server, "/api/telemetry/metrics_token")
         if said.error:

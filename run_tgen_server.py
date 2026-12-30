@@ -30191,8 +30191,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       telemetry: ['Install telemetry on this server?', [
         'It reads the switches under test and stores what they say, together with the numbers of netgen. One server does it for all. That takes about 2 minutes and changes these things for everyone on this server:',
         ['Puts Telegraf and Prometheus into /opt/netgen-telemetry (210 MB to download). They run as a user of their own.',
-         'Starts both now and at every start of the server.',
-         'Opens a port for queries, usually 9090. It asks for a user and a password, which netgen makes.',
+         'Starts nothing yet. Press Start here, or in the client, when you want it. From then on it also starts with the server.',
+         'Opens a port for queries when it is started, usually 9090. It asks for a user and a password, which netgen makes.',
          'Keeps the data for 7 days and at most 10 GB. Both can be changed. 2 GB of the disk always stay free.'],
         'Nothing is changed on any switch. Which ones are read is set in the netgen client, in its Telemetry tab.']],
     };
@@ -30299,7 +30299,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     $('btn-install-telemetry').addEventListener('click', () => busyWhile($('btn-install-telemetry'), () => {
       const [title, lines] = TOOL_INSTALLS.telemetry, here = (tele || {}).installed, what = $('btn-install-telemetry').textContent;
       return startInstall('telemetry', '/api/admin/install_tool/telemetry', here ? `${what} on this server?` : title,
-        here ? ['Gets Telegraf and Prometheus again, in the versions that belong to this netgen, and starts both. That takes about 2 minutes. No value is stored in the last seconds of it.',
+        here ? ['Gets Telegraf and Prometheus again, in the versions that belong to this netgen. That takes about 2 minutes. Where telemetry runs, it starts again at the end, and no value is stored for some seconds.',
                 'The switches, the password and the stored data stay.'] : lines, here ? what.split(' ')[0] : 'Install');
     }));
     // For a page without https the browser has no clipboard of its own.
@@ -30347,7 +30347,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     }));
     $('btn-tele-delete').addEventListener('click', () => busyWhile($('btn-tele-delete'), async () => {
       if (!await ask({ title: 'Delete all stored telemetry?', ok: 'Delete', danger: true, type: 'delete', lines: [`${sizeMb(((tele || {}).stored || 0) / 1048576)} of data from all switches and netgen servers are deleted. It cannot be brought back.`, 'The switches and the password stay, and new values are stored at once.'] })) return;
-      report(await change('/api/telemetry/run', { do: 'delete_data' }, { limit: 180 }), 'The stored data is deleted.');
+      report(await change('/api/telemetry/delete_data', {}, { limit: 180 }), 'The stored data is deleted.');
       await refreshTelemetry();
     }));
 

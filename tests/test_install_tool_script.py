@@ -387,7 +387,7 @@ exit 22""")
 case "$3" in
   files) cat "$STATE/programs";;
   prepare) [ -e "$STATE/prepare" ] && { cat "$STATE/prepare" >&2; exit 1; }; cat "$STATE/port" 2>/dev/null || echo 9090;;
-  start) [ -e "$STATE/start" ] && { cat "$STATE/start"; exit 1; }; exit 0;;
+  restart) [ -e "$STATE/start" ] && { cat "$STATE/start"; exit 1; }; [ -e "$STATE/ran" ] && echo running || echo stopped;;
 esac""")
     run = tool.run
     tool.run = lambda *a: run(*a, env={"NETGEN_PYTHON": str(tool.bin / "netgen-python"),
@@ -407,8 +407,11 @@ def test_telemetry_on_a_fresh_server(telemetry):
     assert json.loads(telemetry.read("opt/netgen-telemetry/versions.json")) == {
         "telegraf": "1.2.3", "prometheus": "1.2.3"}
     assert left_over(telemetry) == []
-    # Again, over the ones that are there
-    assert telemetry.run("telemetry").rc == 0
+    assert "Nothing runs until you start it" in run.out and "run again" not in run.out
+    # Again, over the ones that are there and run
+    telemetry.set("ran")
+    run = telemetry.run("telemetry")
+    assert run.rc == 0 and "Telegraf and Prometheus run again." in run.out
 
 
 def test_telemetry_without_internet_from_what_the_client_brought(telemetry):

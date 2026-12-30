@@ -122,23 +122,33 @@ def storage():
     return jsonify({"keep_days": new["keep_days"], "keep_gb": new["keep_gb"]})
 
 
-@telemetry_bp.route("/api/telemetry/run", methods=["POST"])
-@require_role("admin")
-def run():
-    """{"do": "start" | "stop" | "delete_data"}"""
-    _installed()
-    do = _body().get("do")
-    work = {"start": telemetry.start, "stop": telemetry.stop,
-            "delete_data": telemetry.delete_data}.get(do)
-    if work is None:
-        raise Wrong(f"There is no {do!r}.")
+def _told(what: str, work: Callable[[], None]):
     try:
         work()
     except telemetry.NotThere:
-        _audit(f"telemetry_{do}", rc="fail")
+        _audit(f"telemetry_{what}", rc="fail")
         raise
-    _audit(f"telemetry_{do}", rc="ok")
+    _audit(f"telemetry_{what}", rc="ok")
     return jsonify({"ok": True})
+
+
+@telemetry_bp.route("/api/telemetry/run", methods=["POST"])
+@require_role("operator")       # like starting a switch
+def run():
+    """{"do": "start" | "stop"}: the database and the collector. Nothing
+    starts by itself after an install."""
+    _installed()
+    do = _body().get("do")
+    if do not in ("start", "stop"):
+        raise Wrong(f"There is no {do!r}.")
+    return _told(do, telemetry.start if do == "start" else telemetry.stop)
+
+
+@telemetry_bp.route("/api/telemetry/delete_data", methods=["POST"])
+@require_role("admin")
+def delete_data():
+    _installed()
+    return _told("delete_data", telemetry.delete_data)
 
 
 # ─── programs that the client brings ─────────────────────────────────────────
@@ -176,7 +186,8 @@ def add_switch():
 @telemetry_bp.route("/api/telemetry/switches/<switch_id>", methods=["PUT"])
 @require_role("operator")
 def edit_switch(switch_id):
-    """Only what is in the request changes: {"paused": true} is a pause."""
+    """Only what is in the request changes: {"started": true}
+    starts it."""
     _installed()
     switch = telemetry.save_switch(_body(), switch_id)
     _audit("telemetry_edit_switch", switch["name"], rc="ok")
@@ -244,7 +255,8 @@ def add_destination():
 @telemetry_bp.route("/api/telemetry/destinations/<one_id>", methods=["PUT"])
 @require_role("operator")
 def edit_destination(one_id):
-    """Only what is in the request changes: {"paused": true} is a pause."""
+    """Only what is in the request changes: {"started": true}
+    starts it."""
     _installed()
     one = telemetry.save_destination(_body(), one_id)
     _audit("telemetry_edit_destination", f"{one['name']}, {one['address']}", rc="ok")

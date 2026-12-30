@@ -431,7 +431,7 @@ TELEMETRY=/opt/netgen-telemetry
 BROUGHT=/var/tmp/netgen-telemetry-files
 
 # telemetry ARGS: the part of netgen that knows the versions, writes the
-# settings and starts both programs.
+# settings and starts both programs again.
 telemetry() {
     local python="${NETGEN_PYTHON:-/opt/netgen-server/netgen-venv/bin/python}"
     if [[ ! -x "$python" ]]; then
@@ -514,12 +514,17 @@ install_telemetry() {
     port="$(printf '%s' "$port" | tail -1)"
     log_success "Queries are answered on port $port, with a user and a password."
 
-    log_step "Part 3 of 3: Start"
-    if ! said="$(telemetry start 2>&1)"; then
+    log_step "Part 3 of 3: Services"
+    # Nothing starts by itself. Where telemetry ran before, it goes on.
+    if ! said="$(telemetry restart 2>&1)"; then
         printf '%s\n' "$said"
         fail "Telemetry is installed, but it does not run: $(printf '%s' "$said" | tail -1 | cut -c1-300)"
     fi
-    log_success "Telegraf and Prometheus run. They start with the server."
+    if [[ "$(printf '%s' "$said" | tail -1)" == running ]]; then
+        log_success "Telegraf and Prometheus run again."
+    else
+        log_success "Both are ready. Nothing runs until you start it: in the client in the Telemetry tab, or in the server console."
+    fi
     if [[ -d "$BROUGHT" ]]; then rm -rf "${BROUGHT:?}"; fi
     said=""
     if [[ "$port" != 9090 ]]; then

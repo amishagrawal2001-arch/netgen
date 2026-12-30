@@ -21,7 +21,7 @@ from utils.telemetry_gnmi import Wrong  # noqa: E402
 
 PASSWORD = 'Se"cre$t}'
 SWITCH = {"name": "switch-a", "address": "192.0.2.1", "port": 32767, "user": "reader",
-          "password": PASSWORD}
+          "password": PASSWORD, "started": True}
 
 
 class Prometheus(BaseHTTPRequestHandler):
@@ -118,7 +118,7 @@ def server(tmp_path, monkeypatch):
         (folder / name).chmod(0o755)
     telemetry.prepare(5050)
     now = telemetry.settings()
-    now["port"] = made.port
+    now.update(port=made.port, stopped=False)
     telemetry._save(now)
     monkeypatch.setattr(Prometheus, "answers", made.answers)
     monkeypatch.setattr(Prometheus, "login", f"netgen:{now['password']}")
@@ -207,9 +207,10 @@ def test_a_switch_is_added_changed_and_removed(server):
     telemetry.save_switch({"every": 30}, made["id"])
     (now,) = telemetry.settings()["switches"]
     assert (now["password"], now["every"], now["name"]) == (PASSWORD, 30, "switch-a")
-    telemetry.save_switch({"paused": True}, made["id"])
+    telemetry.save_switch({"started": False}, made["id"])
     assert "192.0.2.1:32767" not in server.read("etc/netgen-telemetry/telegraf.conf")
-    assert telemetry.status()["switches"][0]["label"] == "Paused"
+    said = telemetry.status()
+    assert said["switches"][0]["label"] == "Stopped" and "No switch is started" in said["text"]
     telemetry.remove_switch(made["id"])
     assert telemetry.settings()["switches"] == []
     with pytest.raises(KeyError):
@@ -334,7 +335,7 @@ def test_a_service_that_does_not_run(server):
     said = telemetry.status()
     assert said["state"] == "problem"
     assert "The database does not run: address already in use" in said["text"]
-    assert said["switches"][0]["label"] == "Not collected"
+    assert said["switches"][0]["label"] == "Waiting"
     server.answers["up"] = 503
     with pytest.raises(telemetry.NotThere, match="too much"):
         telemetry.query("up")
@@ -360,6 +361,48 @@ def test_stop_start_and_delete(server):
     server.fails["restart"] = "Unit is masked."
     with pytest.raises(telemetry.NotThere, match="masked"):
         telemetry.start(wait=1)
+
+
+def test_nothing_starts_by_itself(server, monkeypatch, capsys):
+    """An install, an added switch and an added server only wait for Start."""
+    (server.root / "etc/netgen-telemetry/settings.json").unlink()
+    server.runs.clear()
+    server.asked.clear()
+    telemetry.prepare(5050)
+    assert telemetry.main(["restart"]) == 0 and capsys.readouterr().out.strip() == "stopped"
+    said = telemetry.status()
+    assert said["state"] == "stopped" and "Start it in the client" in said["text"]
+    without = {k: v for k, v in SWITCH.items() if k != "started"}
+    made = telemetry.save_switch(without)
+    telemetry.save_destination({"name": "central", "address": "metrics.example"})
+    telemetry.set_servers([{"name": "tgen-b", "address": "http://192.0.2.9:5050"}])
+    telemetry.watch_disk()
+    assert not server.runs and not [a for a in server.asked if a[0] in ("start", "restart", "enable")]
+    now = telemetry.settings()
+    assert [now[k][0]["started"] for k in ("switches", "destinations", "servers")] == [False] * 3
+    now["port"] = server.port
+    telemetry._save(now)
+    monkeypatch.setattr(Prometheus, "login", f"netgen:{now['password']}")
+    monkeypatch.setattr(telemetry, "_take_ports", lambda new: None)     # the make-believe one
+    telemetry.start(wait=5)
+    said = telemetry.status()
+    assert said["state"] == "ready"
+    assert [said[k][0].get("state", "") for k in ("switches", "destinations")] == ["off", "off"]
+    for name in ("telegraf.conf", "prometheus.yml"):
+        text = server.read(f"etc/netgen-telemetry/{name}")
+        assert not any(w in text for w in ("192.0.2.1", "192.0.2.9", "metrics.example")), name
+    telemetry.save_switch({"started": True}, made["id"])
+    assert "192.0.2.1:32767" in server.read("etc/netgen-telemetry/telegraf.conf")
+    telemetry.set_servers([{"name": "tgen-b", "address": "http://192.0.2.9:5050", "started": True}])
+    telemetry.set_servers([{"name": "tgen-b", "address": "http://192.0.2.9:5050"}])     # stays so
+    assert "192.0.2.9:5050" in server.read("etc/netgen-telemetry/prometheus.yml")
+
+
+def test_new_programs_run_where_the_old_ones_did(server, capsys):
+    telemetry.prepare(5050)
+    assert telemetry.settings()["stopped"] is False
+    assert telemetry.main(["restart"]) == 0 and capsys.readouterr().out.strip() == "running"
+    assert len(server.runs) == 2
 
 
 def test_the_latest_values(server):
@@ -402,9 +445,10 @@ def test_the_pinned_files_are_complete():
 
 def test_other_netgen_servers(server):
     telemetry.set_servers([
-        {"name": "tgen-b", "address": "http://192.0.2.9:5050/", "token": "t" * 30},
+        {"name": "tgen-b", "address": "http://192.0.2.9:5050/", "token": "t" * 30,
+         "started": True},
         {"name": "twice", "address": "http://192.0.2.9:5050"},
-        {"name": "tgen-c", "address": "https://tgen-c:5051"}])
+        {"name": "tgen-c", "address": "https://tgen-c:5051", "started": True}])
     said = json.loads(server.read("etc/netgen-telemetry/prometheus.yml"))
     jobs = {j["job_name"]: j for j in said["scrape_configs"]}
     assert jobs["netgen"]["static_configs"] == [{"targets": ["127.0.0.1:5050"]}]

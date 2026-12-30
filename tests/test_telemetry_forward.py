@@ -117,7 +117,8 @@ def receiver():
 
 
 def to(address, **more):
-    return {"id": "d1", **forward.checked({"name": "central", "address": address, **more})}
+    return {"id": "d1", **forward.checked({
+        "name": "central", "address": address, "started": True, **more})}
 
 
 def test_one_value_arrives(receiver):
@@ -260,7 +261,8 @@ def test_the_collector_sends_there(server):  # noqa: F811
     telemetry.write_all()
     assert "remote_write" not in yml(server)
     one = telemetry.save_destination({"name": "central", "address": "metrics.example:9090",
-                                      "login": "password", "user": "me", "secret": SECRET})
+                                      "login": "password", "user": "me", "secret": SECRET,
+                                      "started": True})
     assert "secret" not in one and one["has_secret"] and SECRET not in json.dumps(one)
     sent, = yml(server)["remote_write"]
     assert sent["name"] == one["id"] and sent["url"] == "http://metrics.example:9090/api/v1/write"
@@ -269,9 +271,9 @@ def test_the_collector_sends_there(server):  # noqa: F811
     assert ("reload-or-restart", telemetry.DATABASE) in [tuple(a) for a in server.asked]
     assert SECRET not in json.dumps(telemetry.status())
 
-    telemetry.save_destination({"paused": True}, one["id"])
+    telemetry.save_destination({"started": False}, one["id"])
     assert "remote_write" not in yml(server)
-    telemetry.save_destination({"paused": False, "login": "token", "secret": "abc",
+    telemetry.save_destination({"started": True, "login": "token", "secret": "abc",
                                 "address": "https://metrics.example", "any_certificate": True},
                                one["id"])
     sent, = yml(server)["remote_write"]
@@ -315,10 +317,10 @@ def test_it_sends(how, receiver):
     said = how(3)
     assert (said["state"], said["label"], said["text"]) == ("sending", "Sending", "")
     assert 2 <= said["ago"] <= 5 and not receiver.got, "no test value while all is well"
-    how.one["paused"] = True
-    assert how(3)["label"] == "Paused"
-    how.one["paused"] = False
-    assert how(3, running=None)["label"] == "Not sent"
+    how.one["started"] = False
+    assert how(3)["label"] == "Stopped"
+    how.one["started"] = True
+    assert how(3, running=None)["label"] == "Waiting"
 
 
 def test_the_first_values(how, receiver):
@@ -360,14 +362,15 @@ def test_the_state_in_the_status(server, receiver, monkeypatch):  # noqa: F811
     receiver.status = 401
     monkeypatch.setattr(telemetry, "_page", lambda path, *_a: page(one["id"], 200).encode()
                         if path == "/metrics" else b'{"data": {"resultType": "vector", "result": []}}')
-    one = telemetry.save_destination({"name": "central", "address": receiver.address})
+    one = telemetry.save_destination({"name": "central", "address": receiver.address,
+                                      "started": True})
     assert telemetry.status()["destinations"][0]["label"] == "Connecting"
     forward._SINCE.clear()
     said = telemetry.status()
     assert said["destinations"][0]["label"] == "Login refused"
     assert said["text"].endswith("central does not get the data.")
     server.runs.pop(telemetry.DATABASE)
-    assert telemetry.status()["destinations"][0]["state"] == "stopped"
+    assert telemetry.status()["destinations"][0]["state"] == "waiting"
 
 
 def test_what_the_log_says_of_a_refusal(monkeypatch):
