@@ -196,8 +196,9 @@ def value_chart(history: History, name: str, labels: Optional[Dict[str, str]] = 
         return []
     highest = sorted(found, key=lambda v: -sum(n for _at, n in v[1]) / len(v[1]))[:MOST_LINES]
     note = f"The {MOST_LINES} highest of {len(found)}" if len(found) > MOST_LINES else ""
+    whole = "The switch" if len(found) > 1 else "Per second" if name.endswith("_total") else "Value"
     return [Chart(tc.value_name(name), value_unit(name), [
-        Line(where or ("Per second" if name.endswith("_total") else "Value"), points)
+        Line(where or whole, points)
         for where, points in found if any(points is h[1] for h in highest)], note)]
 
 

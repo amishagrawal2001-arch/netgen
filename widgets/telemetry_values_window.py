@@ -522,7 +522,7 @@ class ValuesWindow(QDialog):
                 key=lambda v: (-v[0], tc.natural(v[1])))
             more = max(0, len(lines) - MOST_ROWS)
             rows = [(f"{at} {where}", True, [
-                Cell(tc.clock(at, span), at), *([Cell(where, tc.natural(where))] if many else []),
+                Cell(tc.clock(at, span), at), *([Cell(where or "The switch", tc.natural(where))] if many else []),
                 number(value, ts.value_text(value, unit))])
                 for at, where, value in lines[:MOST_ROWS]]
         else:

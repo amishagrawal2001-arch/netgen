@@ -87,6 +87,8 @@ def test_one_value_at_all_of_its_places_or_at_one():
     [chart] = ts.value_chart(made, "switch_cpu_percent")
     assert (chart.title, chart.unit, chart.note) == ("CPU", "%", "The 8 highest of 10")
     assert [line.name for line in chart.lines] == [f"cpu {n}" for n in range(2, 10)]
+    [chart] = ts.value_chart(made, "switch_memory_used_bytes")
+    assert [line.name for line in chart.lines] == ["The switch", "RE0"]
     [chart] = ts.value_chart(made, "switch_memory_used_bytes", {})
     assert chart.lines == [ts.Line("Value", [(T0, 7.0)])], "that of the switch, not of a part"
     assert ts.value_chart(made, "switch_memory_used_bytes", {"component": "RE1"}) == []
