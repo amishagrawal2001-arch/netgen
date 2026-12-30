@@ -15,28 +15,6 @@ logger = logging.getLogger(__name__)
 class CodeAnalyzer:
     """Comprehensive code analysis and quality checking"""
     
-    def __init__(self, use_ai_api: bool = False, api_key: Optional[str] = None):
-        self.use_ai_api = use_ai_api
-        self.api_key = api_key
-        
-        # Initialize AI client if using cloud API
-        if use_ai_api and api_key:
-            try:
-                import openai
-                import os
-                # Support for OpenAI-compatible APIs (Groq, Together AI, etc.)
-                base_url = os.environ.get("OPENAI_API_BASE", None)
-                if base_url:
-                    self.ai_client = openai.OpenAI(api_key=api_key, base_url=base_url)
-                    logger.info(f"Using OpenAI-compatible API at: {base_url}")
-                else:
-                    self.ai_client = openai.OpenAI(api_key=api_key)
-            except ImportError:
-                logger.warning("OpenAI library not installed")
-                self.ai_client = None
-        else:
-            self.ai_client = None
-    
     def analyze(self, code: str, language: str = "python") -> Dict[str, Any]:
         """
         Comprehensive code analysis
@@ -120,8 +98,8 @@ class CodeAnalyzer:
         # AND dotted attribute calls (pickle.loads, yaml.load, subprocess.call).
         # The old code only checked ast.Name, so the dotted forms — which is HOW
         # those APIs are actually invoked — never matched.
-        dangerous_bare = {"eval", "exec", "compile", "__import__", "input"}
-        dangerous_dotted = {"pickle.loads", "yaml.load", "subprocess.call"}
+        dangerous_bare = {"eval", "exec", "compile", "__import__"}
+        dangerous_dotted = {"pickle.loads", "yaml.load", "os.system", "os.popen"}
 
         def _dotted_name(func: ast.AST) -> Optional[str]:
             """Reconstruct a dotted call target (e.g. `pkg.mod.fn`) or None."""
@@ -157,6 +135,8 @@ class CodeAnalyzer:
                             if head in dotted.split("."):
                                 name = full
                                 break
+            if any(k.arg == "shell" and isinstance(k.value, ast.Constant) and k.value.value for k in node.keywords):
+                name = "a shell (shell=True)"
             if name:
                 issues.append({
                     "type": "security",
@@ -435,7 +415,3 @@ class CodeAnalyzer:
             optimizations.append(issue.get("suggestion", ""))
         
         return [opt for opt in optimizations if opt]
-
-
-
-

@@ -1,510 +1,262 @@
-"""
-AI Settings Dialog
-Configure AI settings and preferences
-"""
+"""Settings of Netgen AI: who answers, with which model. The netgen server
+asks the model, not this client, so the models of the server are listed."""
+from __future__ import annotations
+
+import html
+from typing import Any, Dict, List
 
 from PyQt5.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QCheckBox, QComboBox,
-    QGroupBox, QMessageBox, QTextEdit, QWidget
+    QButtonGroup, QCheckBox, QComboBox, QDialog, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QRadioButton, QVBoxLayout,
 )
-from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
-from PyQt5.QtGui import QFont
-import json
-import os
-import logging
-import requests
 
+from utils import ai_client
+from utils import telemetry_client as tc
+from utils.devices_tab_background import in_background, side_by_side
 from utils.wide_form import WideForm
-from widgets.ai_worker import drop, failure, refusal
+from widgets.ai_worker import NO_SERVER, server_of
 from widgets.scroll_body import scroll_body
 
-logger = logging.getLogger(__name__)
-
-
-class OllamaModelsWorker(QThread):
-    """Asks Ollama for the models that it has"""
-    found = pyqtSignal(list)
-    failed = pyqtSignal(str)
-    
-    def __init__(self, url):
-        super().__init__()
-        self.url = url
-    
-    def run(self):
-        try:
-            response = requests.get(f"{self.url}/api/tags", timeout=3)
-        except Exception as e:
-            self.failed.emit(failure(e, self.url))
-            return
-        try:
-            self.found.emit([m["name"] for m in response.json()["models"] if m.get("name")])
-        except Exception:
-            self.failed.emit(f"There is no Ollama at {self.url}.")
-
-
-class SendSettingsWorker(QThread):
-    """Sends the cloud settings to each server, one after the other"""
-    sent = pyqtSignal(int, list)    # how many took them, why the others did not
-    
-    def __init__(self, servers, payload):
-        super().__init__()
-        self.servers = servers      # [(address, tg_id)]
-        self.payload = payload
-    
-    def run(self):
-        success_count = 0
-        failed_servers = []
-        for server_url, tg_id in self.servers:
-            try:
-                response = requests.post(f"{server_url}/api/ai/settings",
-                                         json=self.payload, timeout=5)
-                answer = response.json() if response.status_code == 200 else {}
-                if response.status_code != 200:
-                    problem = refusal(response)
-                else:
-                    problem = answer.get("message") if answer.get("persisted") is False else None
-            except Exception as e:
-                problem = failure(e, "it")
-            if problem:
-                logger.warning(f"AI settings not sent to TG {tg_id} ({server_url}): {problem}")
-                failed_servers.append(f"TG {tg_id} ({server_url}): {problem}")
-            else:
-                success_count += 1
-        self.sent.emit(success_count, failed_servers)
+ANSWERS = (("local", "The AI of the netgen server. What you ask stays on that server."),
+           ("cloud", "A cloud AI, with your key. What you ask goes to that company."),
+           ("hybrid", "The cloud AI, and the AI of the server when the cloud does not answer."))
+# Those that a netgen server accepts from a client.
+SERVICES = (("OpenAI", "", ("gpt-4o", "gpt-4o-mini", "gpt-4.1")),
+            ("Groq", "https://api.groq.com/openai/v1", ("llama-3.3-70b-versatile", "llama-3.1-8b-instant")),
+            ("OpenRouter", "https://openrouter.ai/api/v1", ()),
+            ("Azure OpenAI", None, ()))
+BEST = "Choose for me"
 
 
 class AISettingsDialog(QDialog):
-    """AI Settings Dialog"""
-    
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, server_url: str = "", client=None):
         super().__init__(parent)
-        self.setWindowTitle("AI Settings")
-        # v0.5.353 (audit ui-cramp): openai_base_url placeholder is
-        # 67 chars ("https://api.groq.com/openai/v1 (for Groq) or
-        # leave empty for OpenAI"). Bump so the placeholder is
-        # readable without dragging.
-        self.setMinimumSize(760, 500)
-        self.resize(820, 600)
-        
-        self.settings_file = os.path.expanduser("~/.ostg_ai_settings.json")
-        self.settings = self.load_settings()
-        self._models_worker = self._send_worker = None
-        # Not at each letter of the URL that is being typed.
-        self._typed = QTimer(self)
-        self._typed.setSingleShot(True)
-        self._typed.setInterval(700)
-        self._typed.timeout.connect(self.refresh_models)
-        
-        self.setup_ui()
-        scroll_body(self)   # its rows need more than these 600
-    
-    def load_settings(self):
-        """Load settings from file"""
-        default_settings = {
-            "use_ai_api": False,
-            "openai_api_key": "",
-            "openai_api_base": "",  # For Groq and other OpenAI-compatible APIs
-            "cloud_model": "",  # User-selected cloud model (for agent mode)
-            "use_local_llm": True,
-            "ollama_url": "http://localhost:11434",
-            "ollama_model": "llama3.2:latest",
-            "use_local_ml": True,
-            "preferred_ai_mode": "local",
-            "test_timeout": 300,
-            "code_generation_language": "python"
-        }
-        
-        if os.path.exists(self.settings_file):
-            try:
-                with open(self.settings_file, 'r') as f:
-                    loaded = json.load(f)
-                    default_settings.update(loaded)
-            except Exception as e:
-                logger.warning(f"Failed to load AI settings: {e}")
-        
-        return default_settings
-    
-    def save_settings(self):
-        """Save settings to file"""
-        try:
-            with open(self.settings_file, 'w') as f:
-                json.dump(self.settings, f, indent=2)
-            logger.info(f"AI settings saved successfully to {self.settings_file}")
-            logger.info(f"  - preferred_ai_mode: {self.settings.get('preferred_ai_mode', 'not set')}")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to save AI settings: {e}")
-            return False
-    
-    def setup_ui(self):
-        """Setup UI components"""
-        layout = QVBoxLayout(self)
-        
-        # Title
-        title = QLabel("🤖 AI Settings")
-        title_font = QFont()
-        title_font.setPointSize(16)
-        title_font.setBold(True)
-        title.setFont(title_font)
-        layout.addWidget(title)
-        
-        # AI Mode Selection
-        mode_group = QGroupBox("AI Mode")
-        mode_layout = WideForm()
-        
-        self.ai_mode = QComboBox()
-        self.ai_mode.addItems(["Local Only", "Cloud Only", "Hybrid (Local + Cloud)"])
-        mode_index = {"local": 0, "cloud": 1, "hybrid": 2}.get(
-            self.settings.get("preferred_ai_mode", "local"), 0
-        )
-        self.ai_mode.setCurrentIndex(mode_index)
-        # Log the initial loaded value
-        logger.info(f"AI Settings Dialog loaded with preferred_ai_mode: {self.settings.get('preferred_ai_mode', 'local')} (index: {mode_index})")
-        mode_layout.addRow("Preferred Mode:", self.ai_mode)
-        
-        mode_group.setLayout(mode_layout)
-        layout.addWidget(mode_group)
-        
-        # Cloud AI Settings
-        cloud_group = QGroupBox("Cloud AI (OpenAI)")
-        cloud_layout = WideForm()
-        
-        self.use_cloud_ai = QCheckBox("Enable Cloud AI")
-        self.use_cloud_ai.setChecked(self.settings.get("use_ai_api", False))
-        cloud_layout.addRow(self.use_cloud_ai)
-        
-        self.openai_key = QLineEdit()
-        self.openai_key.setEchoMode(QLineEdit.Password)
-        self.openai_key.setText(self.settings.get("openai_api_key", ""))
-        self.openai_key.setPlaceholderText("sk-... or gsk-... (for Groq)")
-        cloud_layout.addRow("API Key:", self.openai_key)
-        
-        self.openai_base_url = QLineEdit()
-        self.openai_base_url.setText(self.settings.get("openai_api_base", ""))
-        self.openai_base_url.setPlaceholderText("https://api.groq.com/openai/v1 (for Groq) or leave empty for OpenAI")
-        self.openai_base_url.textChanged.connect(self.update_cloud_models)  # Update models when URL changes
-        cloud_layout.addRow("API Base URL:", self.openai_base_url)
-        
-        # Cloud Model Selection (for agent mode)
+        self.setWindowTitle("Netgen AI Settings")
+        self.setMinimumSize(620, 420)
+        self.resize(720, 660)
+        self._client = client or parent
+        self.server_url = server_url or server_of(self._client)
+        self.settings = ai_client.settings()
+        self._kept = dict(self.settings)
+        self._build()
+        scroll_body(self)
+        self._look()
+
+    # ------------------------------------------------------------- the window
+
+    def _build(self) -> None:
+        kept = self.settings
+        who = QGroupBox("Who Answers")
+        rows = QVBoxLayout(who)
+        self.modes = QButtonGroup(self)
+        self.mode = {}
+        for value, text in ANSWERS:
+            button = self.mode[value] = QRadioButton(text)
+            button.setChecked(value == kept["preferred_ai_mode"])
+            self.modes.addButton(button)
+            rows.addWidget(button)
+        self.modes.buttonClicked.connect(lambda _b: self._mode_changed())
+
+        self.here = QGroupBox("AI of the Server")
+        form = WideForm(self.here)
+        self.model = QComboBox()
+        self.model.addItem(BEST, "")
+        if kept["ollama_model"]:
+            self.model.addItem(kept["ollama_model"], kept["ollama_model"])
+            self.model.setCurrentIndex(1)
+        form.addRow("Model:", self.model)
+        self.note = QLabel()
+        self.note.setWordWrap(True)
+        self.install = QPushButton("Install Netgen AI…")
+        self.install.setAutoDefault(False)
+        self.install.clicked.connect(lambda _on=False: self._install())
+        self.install.hide()
+        row = QHBoxLayout()
+        row.addWidget(self.note, 1)
+        row.addWidget(self.install)
+        form.addRow("", row)
+
+        self.cloud = QGroupBox("Cloud AI")
+        form = WideForm(self.cloud)
+        self.service = QComboBox()
+        for name, address, _models in SERVICES:
+            self.service.addItem(name, address)
+        self.address = QLineEdit(kept["openai_api_base"])
+        self.address.setPlaceholderText("https://…openai.azure.com/…")
+        base = kept["openai_api_base"].rstrip("/")
+        self.service.setCurrentIndex(next((i for i, s in enumerate(SERVICES) if s[1] == base), len(SERVICES) - 1))
+        self.key = QLineEdit(kept["openai_api_key"])
+        self.key.setEchoMode(QLineEdit.Password)
+        self.key.setPlaceholderText("The API key that you got from this service")
         self.cloud_model = QComboBox()
-        self.cloud_model.setEditable(True)  # Allow manual entry
-        self.cloud_model.setMinimumWidth(250)
-        self.update_cloud_models()  # Initialize with available models
-        # Restore saved model selection
-        saved_cloud_model = self.settings.get("cloud_model", "")
-        if saved_cloud_model:
-            # Check if saved model is in the list, if not add it
-            if self.cloud_model.findText(saved_cloud_model) == -1:
-                self.cloud_model.addItem(saved_cloud_model)
-            self.cloud_model.setCurrentText(saved_cloud_model)
-        cloud_layout.addRow("Cloud Model (Agent):", self.cloud_model)
-        
-        # Add info label
-        info_label = QLabel("💡 For Groq: Use gsk-... key and set Base URL to https://api.groq.com/openai/v1\n💡 Model selection is used for Agent Mode test plan generation")
-        info_label.setWordWrap(True)
-        info_label.setStyleSheet("color: #666; font-size: 10pt;")
-        cloud_layout.addRow("", info_label)
-        
-        cloud_group.setLayout(cloud_layout)
-        layout.addWidget(cloud_group)
-        
-        # Local AI Settings
-        local_group = QGroupBox("Local AI")
-        local_layout = WideForm()
-        
-        self.use_local_llm = QCheckBox("Enable Local LLM (Ollama)")
-        self.use_local_llm.setChecked(self.settings.get("use_local_llm", True))
-        local_layout.addRow(self.use_local_llm)
-        
-        self.ollama_url = QLineEdit()
-        self.ollama_url.setText(self.settings.get("ollama_url", "http://localhost:11434"))
-        self.ollama_url.textChanged.connect(lambda _: self._typed.start())  # Refresh when URL changes
-        local_layout.addRow("Ollama URL:", self.ollama_url)
-        
-        # Model selection with dropdown
-        model_layout = QHBoxLayout()
-        self.ollama_model = QComboBox()
-        self.ollama_model.setEditable(True)  # Allow manual entry if model not in list
-        self.ollama_model.setMinimumWidth(250)
-        self.ollama_model.setCurrentText(self.settings.get("ollama_model", ""))
-        model_layout.addWidget(self.ollama_model)
-        
-        refresh_btn = QPushButton("🔄 Refresh")
-        refresh_btn.setToolTip("Refresh list of available Ollama models")
-        refresh_btn.clicked.connect(self.refresh_models)
-        refresh_btn.setMaximumWidth(80)
-        model_layout.addWidget(refresh_btn)
-        
-        model_widget = QWidget()
-        model_widget.setLayout(model_layout)
-        local_layout.addRow("Ollama Model:", model_widget)
-        
-        self.ollama_note = QLabel()     # what came out of the last refresh
-        self.ollama_note.setWordWrap(True)
-        self.ollama_note.setStyleSheet("color: #666; font-size: 10pt;")
-        local_layout.addRow("", self.ollama_note)
-        self.refresh_models()  # Load available models
-        
-        self.use_local_ml = QCheckBox("Enable Local ML (scikit-learn)")
-        self.use_local_ml.setChecked(self.settings.get("use_local_ml", True))
-        local_layout.addRow(self.use_local_ml)
-        
-        local_group.setLayout(local_layout)
-        layout.addWidget(local_group)
-        
-        # Advanced Settings
-        advanced_group = QGroupBox("Advanced")
-        advanced_layout = WideForm()
-        
-        self.test_timeout = QLineEdit()
-        self.test_timeout.setText(str(self.settings.get("test_timeout", 300)))
-        advanced_layout.addRow("Test Timeout (seconds):", self.test_timeout)
-        
-        self.code_language = QComboBox()
-        self.code_language.addItems(["python", "bash", "go", "yaml", "json"])
-        self.code_language.setCurrentText(
-            self.settings.get("code_generation_language", "python")
-        )
-        advanced_layout.addRow("Default Code Language:", self.code_language)
-        
-        advanced_group.setLayout(advanced_layout)
-        layout.addWidget(advanced_group)
-        
-        # Buttons
-        button_layout = QHBoxLayout()
-        button_layout.addStretch()
-        
+        self.cloud_model.setEditable(True)
+        self.sees = QCheckBox("It may see the names, addresses and states of my devices and streams")
+        self.sees.setToolTip("Without this it only gets your question. netgen itself still shows what it measures.")
+        self.sees.setChecked(kept["cloud_sees_devices"] is True)
+        servers = [s["address"] for s in getattr(self._client, "server_interfaces", None) or () if s.get("address")]
+        self._servers = [a.rstrip("/") for a in servers]
+        where = QLabel("Your servers ask the cloud AI, so the key is saved on them too"
+                       + (f" ({len(servers)} in your list)" if servers else "") + ". Empty the field and save to "
+                       "remove it there.")
+        where.setWordWrap(True)
+        where.setStyleSheet("color: #5a6472;")
+        form.addRow("Service:", self.service)
+        form.addRow("Address:", self.address)
+        form.addRow("API key:", self.key)
+        form.addRow("Model:", self.cloud_model)
+        form.addRow("", self.sees)
+        form.addRow("", where)
+        self.service.currentIndexChanged.connect(lambda _i: self._service_changed())
+        self._service_changed(kept["cloud_model"])
+
+        self.result = QLabel()
+        self.result.setWordWrap(True)
         self.save_btn = QPushButton("Save")
-        self.save_btn.clicked.connect(self.save_and_close)
-        button_layout.addWidget(self.save_btn)
-        
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(self.reject)
-        button_layout.addWidget(cancel_btn)
-        
-        layout.addLayout(button_layout)
-    
-    def update_cloud_models(self):
-        """Update cloud model dropdown - show all available models"""
-        try:
-            base_url = self.openai_base_url.text().strip().lower()
-            current_text = self.cloud_model.currentText()
+        self.save_btn.setDefault(True)
+        self.save_btn.clicked.connect(lambda _on=False: self.save_and_close())
+        self.cancel = QPushButton("Cancel")
+        self.cancel.setAutoDefault(False)
+        self.cancel.setProperty("quiet", True)
+        self.cancel.clicked.connect(self.reject)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.result, 1)
+        buttons.addWidget(self.save_btn)
+        buttons.addWidget(self.cancel)
+        layout = QVBoxLayout(self)
+        for box in (who, self.here, self.cloud):
+            layout.addWidget(box)
+        layout.addStretch()
+        layout.addLayout(buttons)
+        self._mode_changed()
+
+    def chosen_mode(self) -> str:
+        return next(value for value, button in self.mode.items() if button.isChecked())
+
+    def _mode_changed(self) -> None:
+        self.cloud.setEnabled(self.chosen_mode() != "local")
+        self.here.setEnabled(self.chosen_mode() != "cloud")
+
+    def _service_changed(self, model: str = "") -> None:
+        name, address, models = SERVICES[self.service.currentIndex()]
+        self.address.setEnabled(address is None)
+        if address is not None:
+            self.address.setText(address or "https://api.openai.com/v1")
+        elif self.address.text().rstrip("/") in [s[1] for s in SERVICES] + ["https://api.openai.com/v1"]:
+            self.address.clear()
+        self.cloud_model.clear()
+        self.cloud_model.addItems([BEST, *models])
+        if model and model not in models:
+            self.cloud_model.addItem(model)
+        self.cloud_model.setCurrentText(model or BEST)
+
+    # -------------------------------------------------------- what the server has
+
+    def _look(self) -> None:
+        if not self.server_url:
+            self.note.setText(NO_SERVER)
+            return
+        self.note.setText("Asking the server for its models…")
+        in_background(self, lambda: ai_client.status(self.server_url), self._looked)
+
+    def _looked(self, said, error) -> None:
+        from widgets.l2_emulation_tab import server_name
+        name = html.escape(server_name(self._client, self.server_url))
+        if error or said.error or "local" not in said.data:
+            older = not error and said.code == 404
+            self.note.setText(f"{name}: " + (
+                "its netgen is older and does not say which models it has. Upgrade it." if older
+                else tc.sentence(html.escape(str(error or said.error or "the answer can't be read")))))
+            return
+        here = said.data["local"]
+        chosen = self.model.currentData()
+        self.model.clear()
+        self.model.addItem(f"{BEST} ({here['model']})" if here["model"] else BEST, "")
+        for model in here["models"]:
+            self.model.addItem(model, model)
+        if chosen and self.model.findData(chosen) < 0:
+            self.model.addItem(f"{chosen} (not on this server)", chosen)
+        self.model.setCurrentIndex(max(0, self.model.findData(chosen)))
+        self.install.setVisible(not here["models"])
+        self.note.setText(f"{name} has {len(here['models'])} model{'s' if len(here['models']) != 1 else ''}."
+                          if here["models"] else
+                          f"{name} has no language model yet." if here["running"] else f"{name} has no AI yet.")
+        offered = said.data["cloud"]["models"]
+        if offered and said.data["cloud"]["address"].rstrip("/") == self.address.text().rstrip("/"):
+            now = self.cloud_model.currentText()
             self.cloud_model.clear()
-            
-            # Add all available models (both Groq and OpenAI)
-            # Groq models
-            groq_models = [
-                "llama-3.1-8b-instant",  # Fast, good for agent
-                "llama-3.3-70b-versatile"  # Better quality
-            ]
-            
-            # OpenAI models
-            openai_models = [
-                "gpt-4",
-                "gpt-4-turbo",
-                "gpt-4o",
-                "gpt-3.5-turbo"
-            ]
-            
-            # Add Groq models with prefix
-            self.cloud_model.addItem("--- Groq Models ---")
-            for model in groq_models:
-                self.cloud_model.addItem(model)
-            
-            # Add OpenAI models with prefix
-            self.cloud_model.addItem("--- OpenAI Models ---")
-            for model in openai_models:
-                self.cloud_model.addItem(model)
-            
-            # Set default based on API base URL or saved model
-            all_models = groq_models + openai_models
-            saved_model = self.settings.get("cloud_model", "")
-            if saved_model and saved_model in all_models:
-                self.cloud_model.setCurrentText(saved_model)
-            elif current_text and current_text in all_models:
-                self.cloud_model.setCurrentText(current_text)
-            else:
-                # Default based on API base URL
-                if "groq" in base_url:
-                    self.cloud_model.setCurrentText("llama-3.1-8b-instant")
-                else:
-                    self.cloud_model.setCurrentText("gpt-4")
-        except Exception as e:
-            logger.error(f"Error updating cloud models: {e}")
-    
-    def refresh_models(self):
-        """Refresh list of available Ollama models"""
-        self._typed.stop()
-        drop(self._models_worker)   # asked at another address
-        ollama_url = self.ollama_url.text().strip() or "http://localhost:11434"
-        chosen = self.ollama_model.currentText()
-        self.ollama_note.setText(f"Asking {ollama_url} for its models...")
-        self._models_worker = OllamaModelsWorker(ollama_url)
-        self._models_worker.found.connect(lambda names: self._show_models(names, chosen))
-        self._models_worker.failed.connect(self._show_no_models)
-        self._models_worker.start()
-    
-    def _show_models(self, available_models, chosen):
-        """List the models that Ollama has. ``chosen`` was in the field when
-        they were asked for."""
-        if not available_models:
-            self._show_no_models("Ollama has no model yet.")
+            self.cloud_model.addItems([BEST, *offered])
+            self.cloud_model.setCurrentText(now)
+
+    def _install(self) -> None:
+        from widgets.ai_install_dialog import InstallFromAssistant, install_ai
+        install_ai(self._client, self.server_url, InstallFromAssistant, self)
+        self._look()
+
+    # ---------------------------------------------------------------- to save
+
+    def _wanted(self) -> Dict[str, Any]:
+        address = SERVICES[self.service.currentIndex()][1]
+        model = self.cloud_model.currentText().strip()
+        mode = self.chosen_mode()
+        return {**self.settings, "preferred_ai_mode": mode, "use_ai_api": mode != "local",
+                "openai_api_key": self.key.text().strip(),
+                "openai_api_base": address if address is not None else self.address.text().strip(),
+                "cloud_model": "" if model == BEST else model,
+                "ollama_model": self.model.currentData() or "", "cloud_sees_devices": self.sees.isChecked()}
+
+    def _say(self, text: str, color: str = "#b42318") -> None:
+        self.result.setText(text)
+        self.result.setStyleSheet(f"color: {color};")
+
+    def save_and_close(self) -> None:
+        wanted = self._wanted()
+        if wanted["preferred_ai_mode"] != "local":
+            if not wanted["openai_api_key"] and not self._kept["openai_api_key"]:
+                self._say("Enter the API key of the cloud AI, or choose the AI of the server.")
+                self.key.setFocus()
+                return
+            if not wanted["openai_api_base"] and SERVICES[self.service.currentIndex()][1] is None:
+                self._say("Enter the address of the cloud AI.")
+                self.address.setFocus()
+                return
+        why = ai_client.save(wanted)
+        if why:
+            self._say(why)
             return
-        current_text = self.ollama_model.currentText()
-        self.ollama_model.clear()
-        self.ollama_model.addItems(sorted(available_models))
-        if current_text != chosen:      # typed in the meantime
-            self.ollama_model.setCurrentText(current_text)
-        else:
-            saved_model = self.settings.get("ollama_model", "")
-            self.ollama_model.setCurrentText(next(
-                (m for m in (chosen, saved_model) if m in available_models), available_models[0]))
-        self.ollama_note.setText(f"Ollama has {len(available_models)} model(s).")
-    
-    def _show_no_models(self, why):
-        """Offer some usual names; the model in the field stays."""
-        current_text = self.ollama_model.currentText()
-        self.ollama_model.clear()
-        self.ollama_model.addItems(["llama3.2:latest", "llama3.3:latest", "llama2"])
-        if current_text:
-            self.ollama_model.setCurrentText(current_text)
-        self.ollama_note.setText(f"{why} The list only has some usual names.")
-        logger.warning(f"No list of Ollama models: {why}")
-    
-    def done(self, result):
-        """However the window is closed: a late answer shows nothing more."""
-        self._typed.stop()
-        drop(self._models_worker)
-        drop(self._send_worker)
-        super().done(result)
-    
-    def save_and_close(self):
-        """Save settings and close"""
-        # Update settings
-        self.settings["use_ai_api"] = self.use_cloud_ai.isChecked()
-        self.settings["openai_api_key"] = self.openai_key.text().strip()
-        self.settings["openai_api_base"] = self.openai_base_url.text().strip()
-        self.settings["cloud_model"] = self.cloud_model.currentText().strip()
-        self.settings["use_local_llm"] = self.use_local_llm.isChecked()
-        self.settings["ollama_url"] = self.ollama_url.text().strip()
-        self.settings["ollama_model"] = self.ollama_model.currentText().strip()
-        self.settings["use_local_ml"] = self.use_local_ml.isChecked()
-        
-        mode_map = {0: "local", 1: "cloud", 2: "hybrid"}
-        selected_index = self.ai_mode.currentIndex()
-        selected_mode = mode_map.get(selected_index, "local")
-        self.settings["preferred_ai_mode"] = selected_mode
-        logger.info(f"Saving preferred_ai_mode: {selected_mode} (index: {selected_index})")
-        
-        try:
-            self.settings["test_timeout"] = int(self.test_timeout.text())
-        except ValueError:
-            self.settings["test_timeout"] = 300
-        
-        self.settings["code_generation_language"] = self.code_language.currentText()
-        
-        # Save to local file
-        if not self.save_settings():
-            QMessageBox.warning(self, "Save Failed", "Failed to save settings. Please check permissions.")
-            return
-        
-        # Send settings to all available servers if cloud AI is enabled
-        if self.use_cloud_ai.isChecked() and self.openai_key.text().strip():
-            try:
-                # Get all available servers
-                server_list = []
-                
-                # Try to get from parent window's server_interfaces
-                if hasattr(self.parent(), 'server_interfaces'):
-                    server_list = self.parent().server_interfaces
-                elif hasattr(self.parent(), 'main_window') and hasattr(self.parent().main_window, 'server_interfaces'):
-                    server_list = self.parent().main_window.server_interfaces
-                elif hasattr(self.parent(), 'server_manager'):
-                    # Use ServerManager if available
-                    from utils.server_manager import ServerManager
-                    if isinstance(self.parent().server_manager, ServerManager):
-                        all_servers = self.parent().server_manager.get_all_servers()
-                        server_list = [{"address": s.address, "tg_id": s.tg_id} for s in all_servers]
-                elif hasattr(self.parent(), 'main_window') and hasattr(self.parent().main_window, 'server_manager'):
-                    from utils.server_manager import ServerManager
-                    if isinstance(self.parent().main_window.server_manager, ServerManager):
-                        all_servers = self.parent().main_window.server_manager.get_all_servers()
-                        server_list = [{"address": s.address, "tg_id": s.tg_id} for s in all_servers]
-                
-                # If no servers found, try single server URL as fallback
-                if not server_list:
-                    server_url = None
-                    if hasattr(self.parent(), 'server_url'):
-                        server_url = self.parent().server_url
-                    elif hasattr(self.parent(), 'main_window') and hasattr(self.parent().main_window, 'server_url'):
-                        server_url = self.parent().main_window.server_url
-                    else:
-                        import os
-                        server_url = os.environ.get("OSTG_SERVER_URL", "http://localhost:5051")
-                    
-                    if server_url:
-                        server_list = [{"address": server_url, "tg_id": 0}]
-                
-                # Prepare payload
-                payload = {
-                    "openai_api_key": self.openai_key.text().strip(),
-                    "openai_api_base": self.openai_base_url.text().strip() if self.openai_base_url.text().strip() else None
-                }
-                
-                self._send_worker = SendSettingsWorker(
-                    [(server["address"], server.get("tg_id", "?"))
-                     for server in server_list if server.get("address")], payload)
-                self._send_worker.sent.connect(self._show_sent)
-                self.save_btn.setEnabled(False)
-                self.save_btn.setText("Saving...")
-                self._send_worker.start()
-            except Exception as e:
-                logger.warning(f"Could not send AI settings to servers: {e}")
-                QMessageBox.warning(
-                    self,
-                    "Server Update Warning",
-                    f"Settings saved locally but could not update servers.\n\n"
-                    f"Error: {str(e)}\n\n"
-                    f"You may need to set environment variables on servers manually:\n"
-                    f"OPENAI_API_KEY and OPENAI_API_BASE"
-                )
-                self.accept()
-        else:
-            QMessageBox.information(self, "Settings Saved", "AI settings have been saved successfully.")
+        before, self._kept = self._kept, wanted
+        cloud = wanted["preferred_ai_mode"] != "local" and wanted["openai_api_key"]
+        removed = before["openai_api_key"] and not wanted["openai_api_key"]
+        if not (cloud or removed) or not self._servers:
             self.accept()
-    
-    def _show_sent(self, success_count, failed_servers):
-        """Say which servers have the settings, and close"""
-        if success_count > 0 and not failed_servers:
-            QMessageBox.information(
-                self,
-                "Settings Saved",
-                f"AI settings have been saved successfully to all {success_count} server(s)."
-            )
-        elif success_count > 0:
-            message = f"AI settings saved to {success_count} server(s).\n\n"
-            message += f"Failed to update {len(failed_servers)} server(s):\n"
-            message += "\n".join(failed_servers[:5])  # Show first 5 failures
-            if len(failed_servers) > 5:
-                message += f"\n... and {len(failed_servers) - 5} more"
-            QMessageBox.warning(self, "Partial Success", message)
-        elif failed_servers:
-            message = f"Settings saved locally but failed to update all {len(failed_servers)} server(s):\n\n"
-            message += "\n".join(failed_servers[:5])  # Show first 5 failures
-            if len(failed_servers) > 5:
-                message += f"\n... and {len(failed_servers) - 5} more"
-            message += "\n\nYou may need to set environment variables on servers manually."
-            QMessageBox.warning(self, "Server Update Failed", message)
-        else:
-            QMessageBox.warning(
-                self,
-                "No Servers Found",
-                "Settings saved locally but no servers found to update.\n\n"
-                "Please ensure servers are configured in the server tree."
-            )
-        self.accept()
+            return
+        self.save_btn.setEnabled(False)
+        self.cancel.setText("Close")
+        self._say("Saved here. Telling your servers…" if cloud else "Removed here. Telling your servers…", "#5a6472")
+        body = {"openai_api_key": wanted["openai_api_key"], "openai_api_base": wanted["openai_api_base"]}
 
+        def tell():
+            answers = side_by_side(lambda s: tc.ask(s, "/api/ai/settings", body, seconds=15), self._servers)
+            asked = self.server_url or self._servers[0]
+            return answers, ai_client.status(asked) if cloud else None
+        in_background(self, tell, lambda said, error: self._told(said, error, bool(cloud)))
 
-
-
+    def _told(self, said, error, cloud: bool) -> None:
+        from widgets.l2_emulation_tab import server_name
+        self.save_btn.setEnabled(True)
+        if error:
+            self._say(tc.sentence(str(error)))
+            return
+        answers, now = said
+        bad: List[str] = []
+        for server, answer in zip(self._servers, answers):
+            why = answer.error or (answer.data.get("message") if answer.data.get("persisted") is False else "")
+            if why:
+                bad.append(f"{server_name(self._client, server)}: {tc.sentence(why)}")
+        if cloud and not bad and now and not now.error and not now.data["cloud"]["models"]:
+            bad.append("The server can't use the cloud AI: the key is wrong, or the server has no way to the internet.")
+        if not bad:
+            self.accept()
+            return
+        good = len(answers) - len(bad)
+        self._say(("Saved here" + (f" and on {good} servers" if good > 1 else " and on 1 server" if good == 1 else "")
+                   + ". But: " if cloud else "Not everywhere: ") + " ".join(bad))

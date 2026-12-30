@@ -2082,32 +2082,6 @@ class DevicesTab(QWidget):
         self.bulk_edit_button.setStyleSheet(BTN_BASE)
         self.bulk_edit_button.clicked.connect(self._open_bulk_edit_dialog)
 
-        # NetGenAI button — keep the special blue treatment since it
-        # is a marketing/branded entry point, but adopt the same
-        # height (BTN_H) so it aligns with the rest of the row.
-        try:
-            from traffic_client.ai_menu_actions import TrafficGenClientAIMenuActions
-            self.ai_assistant_button = QPushButton("🤖 AI")
-            self.ai_assistant_button.setToolTip("Open NetGenAI, for the selected device if there is one")
-            self.ai_assistant_button.setFixedSize(54, BTN_H)
-            self.ai_assistant_button.setCursor(Qt.PointingHandCursor)
-            self.ai_assistant_button.setStyleSheet("""
-                QPushButton {
-                    background-color: #2563eb;
-                    color: white;
-                    font-weight: 600;
-                    font-size: 11px;
-                    border: 1px solid #1d4ed8;
-                    border-radius: 5px;
-                }
-                QPushButton:hover { background-color: #1d4ed8; }
-            """)
-            self.ai_assistant_button.clicked.connect(
-                lambda: self.open_ai_assistant_for_selected()
-            )
-        except ImportError:
-            self.ai_assistant_button = None
-
         # Group buttons logically with a separator (config left,
         # runtime control right), matching the streams action bar.
         button_list_left = [
@@ -2119,8 +2093,6 @@ class DevicesTab(QWidget):
             self.apply_button, self.ping_button, self.arp_button,
             self.manage_route_pools_button,
         ]
-        if self.ai_assistant_button:
-            button_list_right.append(self.ai_assistant_button)
 
         for b in button_list_left:
             btns.addWidget(b)
@@ -7872,50 +7844,17 @@ class DevicesTab(QWidget):
                                    f"{next_step} to configure on server and save to session.")
 
     def open_ai_assistant_for_selected(self):
-        """Open NetGenAI, with the selected device filled in if there is one"""
-        try:
-            from widgets.ai_unified_dialog import AIUnifiedDialog
-            from PyQt5.QtWidgets import QMessageBox
-            
-            selected_items = self.devices_table.selectedItems()
-            if not selected_items:
-                # A question needs no device; it only fills in the fields.
-                AIUnifiedDialog(self.main_window).exec_()
-                return
-            
-            # Get device from first selected row
-            row = selected_items[0].row()
-            device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
-            
-            # Find device info
-            device_info = self._device_of_row(row)
-            if not device_info:
-                QMessageBox.warning(
-                    self,
-                    "Device Not Found",
-                    f"Could not find device '{device_name}'."
-                )
-                return
-            
-            # Open AI assistant dialog with device_id (pre-fills fields automatically)
-            device_id = device_info.get("device_id")
-            dialog = AIUnifiedDialog(self.main_window, device_id=device_id)
-            dialog.exec_()
-        except ImportError as e:
-            from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.warning(
-                self,
-                "AI Not Available",
-                f"NetGenAI not available.\n{str(e)}"
-            )
-        except Exception as e:
-            from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.critical(
-                self,
-                "Error",
-                f"Failed to open NetGenAI:\n{str(e)}"
-            )
-    
+        """The window of Netgen AI, about the selected device if there is one"""
+        from traffic_client.ai_menu_actions import TrafficGenClientAIMenuActions
+        rows = [item.row() for item in self.devices_table.selectedItems()[:1]]
+        device = self._device_of_row(rows[0]) if rows else None
+        if not device:      # a question needs none
+            TrafficGenClientAIMenuActions.open_ai(self.main_window)
+            return
+        TrafficGenClientAIMenuActions.open_ai(
+            self.main_window, device=device.get("device_id"), name=str(device.get("Device Name") or ""),
+            server=self.get_server_url(silent=True, device_info=device) or "")
+
     def _protocols_dict_to_list(self, device):
         """v0.5.428: old sessions keep the protocol configs in a `protocols`
         dict. Edit Device works on a list and one key per protocol."""

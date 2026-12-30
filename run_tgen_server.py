@@ -34344,16 +34344,20 @@ def main(argv=None):
     _AI_SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9._\-]{1,128}\.py$")
     # v0.5.375 (audit ai-openai-api-base-ssrf): allowlist of hostname
     # substrings for openai_api_base. The default cloud endpoints
-    # (OpenAI, Azure OpenAI, OpenRouter) plus loopback for locally-
+    # (OpenAI, Azure OpenAI, OpenRouter, Groq) plus loopback for locally-
     # run Ollama / LM Studio / vLLM. Any other hostname → 400.
     # Operators who need a different provider must set the env var
     # OPENAI_API_BASE directly on the server (out-of-band trust
     # boundary), not accept a client POST.
     _AI_API_BASE_ALLOWED_SUFFIXES = (
         "api.openai.com",
+        # The names of Azure OpenAI. Not all of azure.com: anybody can get
+        # a name of a virtual machine there.
         "openai.azure.com",
-        "azure.com",  # covers *.openai.azure.com
+        "cognitiveservices.azure.com",
+        "services.ai.azure.com",
         "openrouter.ai",
+        "api.groq.com",     # the settings of the client offer it
         "localhost",
         "127.0.0.1",
         "::1",
@@ -34485,13 +34489,12 @@ def main(argv=None):
                     )
                     return jsonify({
                         "error": (
-                            "openai_api_base must point to an "
-                            "allowlisted provider "
-                            "(api.openai.com, azure.com, "
-                            "openrouter.ai) or loopback for a "
-                            "local LLM. To use a different "
-                            "hostname, set OPENAI_API_BASE on "
-                            "the server env directly."
+                            "This address is not allowed. Allowed are "
+                            "api.openai.com, *.openai.azure.com, "
+                            "openrouter.ai, api.groq.com and this "
+                            "server itself (localhost). For another "
+                            "service, set OPENAI_API_BASE in the "
+                            "environment of the server."
                         ),
                     }), 400
                 ai_settings["openai_api_base"] = _validated
@@ -34518,46 +34521,37 @@ def main(argv=None):
     
     # Initialize AI Troubleshooting (lazy import to avoid errors if not installed)
     try:
-        from utils.ai import NetworkTroubleshooter, ConfigKnowledgeBase
+        from utils.ai import ConfigKnowledgeBase
         ai_kb = ConfigKnowledgeBase(db_path="/opt/OSTG/ai_knowledge_base.db")
-        ai_troubleshooter = NetworkTroubleshooter(
-            knowledge_base=ai_kb,
-            use_ai_api=bool(get_ai_api_key()),
-            api_key=get_ai_api_key()
-        )
         logging.info("[AI] Network troubleshooting AI initialized")
     except ImportError:
         logging.warning("[AI] AI modules not available. Install with: pip install scikit-learn pandas numpy")
-        ai_troubleshooter = None
         ai_kb = None
     except Exception as e:
         logging.warning(f"[AI] Failed to initialize AI troubleshooting: {e}")
-        ai_troubleshooter = None
         ai_kb = None
     
+    from server import ai_calls
+
+    def _ports():
+        answer = get_interfaces()
+        return answer.get_json() if hasattr(answer, "get_json") else []
+    ai_calls.configure(
+        key=get_ai_api_key, base=get_ai_api_base, devices=device_db.get_all_devices,
+        streams=lambda: [row for row, _settings in _streams_of_a_day()], ports=_ports,
+        version=_STARTUP_NETGEN_VERSION, cases=ai_kb)
+
     # AI Troubleshooting API Endpoints
     @app.route("/api/ai/troubleshoot", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/troubleshoot
     def ai_troubleshoot():
-        """AI-powered network troubleshooting"""
-        if not ai_troubleshooter:
-            return jsonify({"error": "AI troubleshooting not available. Install dependencies: pip install scikit-learn pandas numpy"}), 503
-        
-        try:
-            data = request.get_json()
-            device_id = data.get("device_id")
-            symptoms = data.get("symptoms", {})
-            current_config = data.get("current_config")
-            
-            if not device_id:
-                return jsonify({"error": "device_id is required"}), 400
-            
-            diagnosis = ai_troubleshooter.diagnose(device_id, symptoms, current_config)
-            return jsonify(diagnosis), 200
-        except Exception as e:
-            logging.error(f"[AI TROUBLESHOOT] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """What is wrong with a device, and what helps"""
+        def of_a_real_device(device_id, symptoms, current_config):
+            from utils.ai.external_device_ai import ExternalDeviceAI
+            return ExternalDeviceAI().diagnose_external_device(
+                device_id, device_db.get_device(device_id) or {}, symptoms)
+        return ai_calls.troubleshoot(of_a_real_device)
+
     @app.route("/api/ai/add-config", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/add-config
     def ai_add_config():
@@ -34584,25 +34578,11 @@ def main(argv=None):
     @app.route("/api/ai/train-case", methods=["POST"])
     @require_role("admin")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/train-case
     def ai_train_case():
-        """Train AI from a resolved troubleshooting case"""
-        if not ai_troubleshooter:
-            return jsonify({"error": "AI troubleshooting not available"}), 503
-        
-        try:
-            data = request.get_json()
-            device_id = data.get("device_id")
-            symptoms = data.get("symptoms", {})
-            solution = data.get("solution")
-            
-            if not device_id or not solution:
-                return jsonify({"error": "device_id and solution are required"}), 400
-            
-            ai_troubleshooter.train_from_resolved_case(device_id, symptoms, solution)
-            return jsonify({"status": "success", "message": "Case trained successfully"}), 200
-        except Exception as e:
-            logging.error(f"[AI TRAIN] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """A case that somebody has solved"""
+        if not ai_kb:
+            return jsonify({"error": "The solved cases can't be kept: their database can't be opened."}), 503
+        return ai_calls.solved(ai_kb.add_troubleshooting_case)
+
     @app.route("/api/ai/import-ostg-configs", methods=["POST"])
     @require_role("admin")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/import-ostg-configs
     def ai_import_ostg_configs():
@@ -34612,8 +34592,10 @@ def main(argv=None):
         
         try:
             from utils.ai import import_device_configs_from_ostg
-            import_device_configs_from_ostg(knowledge_base=ai_kb)
-            return jsonify({"status": "success", "message": "Imported all OSTG device configurations"}), 200
+            taken = import_device_configs_from_ostg(knowledge_base=ai_kb)
+            return jsonify({"status": "success", "imported": taken, "message":
+                            f"The configurations of {taken} device{'' if taken == 1 else 's'} are taken."
+                            if taken else "This server has no devices with a configuration yet."}), 200
         except Exception as e:
             logging.error(f"[AI IMPORT] Error: {e}")
             return jsonify({"error": str(e)}), 500
@@ -34621,32 +34603,9 @@ def main(argv=None):
     @app.route("/api/ai/suggest-config-fix", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/suggest-config-fix
     def ai_suggest_config_fix():
-        """Suggest configuration fixes for an issue"""
-        if not ai_troubleshooter:
-            return jsonify({"error": "AI troubleshooting not available"}), 503
-        
-        try:
-            data = request.get_json()
-            device_id = data.get("device_id")
-            issue = data.get("issue")
-            current_config = data.get("current_config")
-            
-            if not device_id or not issue:
-                return jsonify({"error": "device_id and issue are required"}), 400
-            
-            # Get config from knowledge base if not provided
-            if not current_config:
-                current_config = ai_kb.get_device_config(device_id) if ai_kb else None
-            
-            if not current_config:
-                return jsonify({"error": "Device configuration not found"}), 404
-            
-            suggestions = ai_troubleshooter.suggest_config_fix(device_id, issue, current_config)
-            return jsonify(suggestions), 200
-        except Exception as e:
-            logging.error(f"[AI CONFIG FIX] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """What to change in the configuration of a device"""
+        return ai_calls.config_fix(lambda device: ai_kb.get_device_config(device) if ai_kb else None)
+
     # External Device Management API Endpoints
     @app.route("/api/device/add-external", methods=["POST"])
     @require_role("operator")
@@ -34796,364 +34755,56 @@ def main(argv=None):
     @app.route("/api/ai/device/discover", methods=["POST"])
     @require_role("operator")
     def ai_discover_devices():
-        """AI-powered device discovery on network"""
-        # v0.5.366 (audit route-auth-sweep + get_json-safety): pre-fix
-        # this used `request.get_json()` without `silent=True` — an
-        # empty or non-JSON body raised, which `data.get(...)` below
-        # then hit as AttributeError → 500. Now: silent parse to
-        # {} + operator role gate (discovery scans the network,
-        # not a viewer-tier action).
-        try:
-            data = request.get_json(silent=True) or {}
-            subnet = data.get("subnet", "192.168.1.0/24")
-            
-            # Simple network scan (can be enhanced with nmap, etc.)
-            import subprocess
-            import ipaddress
-            
-            discovered_devices = []
-            
-            # Parse subnet
-            try:
-                network = ipaddress.ip_network(subnet, strict=False)
-                # v0.5.358 (audit v6-hosts-generator-explosion, sweep):
-                # the pre-fix `prefixlen < 24` guard was v4-shaped.
-                # For a v6 subnet (auto-detected by ip_network), a /64
-                # trivially passes `< 24` → then `list(hosts())` tries
-                # to materialize 2^64-2 addresses and the request
-                # thread hangs. Family-aware guard + bounded iteration
-                # via itertools.islice below.
-                if network.version == 4 and network.prefixlen < 24:
-                    return jsonify({
-                        "error": "Subnet too large. Please use /24 or smaller."
-                    }), 400
-                if network.version == 6 and network.prefixlen < 120:
-                    return jsonify({
-                        "error": (
-                            "IPv6 subnet too large. Please use /120 "
-                            "or smaller (256 addresses max)."
-                        )
-                    }), 400
+        """The addresses of a network that answer"""
+        return ai_calls.discover()
 
-                # Scan first 10 hosts (for demo — use nmap for
-                # production). v0.5.358: bounded via itertools.islice
-                # so the generator is never fully materialized.
-                import itertools as _it
-                hosts = list(_it.islice(network.hosts(), 10))
-                
-                for host in hosts:
-                    # Ping test
-                    result = subprocess.run(
-                        ["ping", "-c", "1", "-W", "1", str(host)],
-                        capture_output=True,
-                        timeout=2
-                    )
-                    
-                    if result.returncode == 0:
-                        # Device is reachable
-                        device_info = {
-                            "ip": str(host),
-                            "reachable": True,
-                            "vendor": "Unknown",
-                            "type": "Unknown",
-                            "suggested_method": "ssh"
-                        }
-                        
-                        # Try to detect device type (simplified)
-                        # In production, use nmap, SNMP, banner grabbing, etc.
-                        try:
-                            # Check SSH port
-                            ssh_result = subprocess.run(
-                                ["nc", "-z", "-w", "1", str(host), "22"],
-                                capture_output=True,
-                                timeout=2
-                            )
-                            if ssh_result.returncode == 0:
-                                device_info["suggested_method"] = "ssh"
-                                device_info["ports"] = ["22"]
-                        except Exception:
-                            pass
-                        
-                        discovered_devices.append(device_info)
-                
-                return jsonify({
-                    "status": "success",
-                    "subnet": subnet,
-                    "devices": discovered_devices,
-                    "count": len(discovered_devices)
-                }), 200
-            
-            except ValueError:
-                return jsonify({"error": "Invalid subnet format"}), 400
-        
-        except Exception as e:
-            logging.error(f"[AI DEVICE DISCOVERY] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
-    # Initialize Test Framework
-    try:
-        from utils.ai import NetworkTestFramework, TestReportStorage, UserTestCaseManager
-        test_framework = NetworkTestFramework(
-            knowledge_base=ai_kb,
-            use_ai_api=bool(get_ai_api_key()),
-            api_key=get_ai_api_key()
-        )
-        test_report_storage = TestReportStorage()
-        test_case_manager = UserTestCaseManager()
-        
-        # Load user-defined test cases
-        user_test_cases = test_case_manager.get_all_test_cases()
-        for tc in user_test_cases:
-            test_framework.add_test_case(tc)
-        
-        logging.info(f"[AI TEST] Test framework initialized with {len(user_test_cases)} user-defined test cases")
-    except ImportError:
-        logging.warning("[AI TEST] Test framework not available")
-        test_framework = None
-        test_report_storage = None
-        test_case_manager = None
-    except Exception as e:
-        logging.warning(f"[AI TEST] Failed to initialize test framework: {e}")
-        test_framework = None
-        test_report_storage = None
-        test_case_manager = None
-    
     # Test Framework API Endpoints
     @app.route("/api/ai/test/suggest", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/suggest
     def ai_suggest_tests():
-        """Suggest test cases for a device"""
-        if not test_framework:
-            return jsonify({"error": "Test framework not available"}), 503
-        
-        try:
-            data = request.get_json()
-            device_id = data.get("device_id")
-            use_ai = data.get("use_ai", True)
-            
-            if not device_id:
-                return jsonify({"error": "device_id is required"}), 400
-            
-            suggestions = test_framework.suggest_test_cases(device_id, use_ai=use_ai)
-            
-            return jsonify({
-                "suggestions": [{
-                    "test_id": tc.test_id,
-                    "name": tc.name,
-                    "description": tc.description,
-                    "category": tc.category,
-                    "severity": tc.severity
-                } for tc in suggestions]
-            }), 200
-        except Exception as e:
-            logging.error(f"[AI TEST SUGGEST] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """The checks that make sense for a device"""
+        return ai_calls.suggest_checks()
+
     @app.route("/api/ai/test/run", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/run
     def ai_run_tests():
-        """Run a test suite"""
-        if not test_framework:
-            return jsonify({"error": "Test framework not available"}), 503
-        
-        try:
-            data = request.get_json()
-            device_id = data.get("device_id")
-            device_name = data.get("device_name", "")
-            test_ids = data.get("test_ids", [])
-            suite_name = data.get("suite_name", "Test Suite")
-            
-            if not device_id or not test_ids:
-                return jsonify({"error": "device_id and test_ids are required"}), 400
-            
-            report = test_framework.run_test_suite(test_ids, device_id, device_name, suite_name)
-            
-            # Save report
-            if test_report_storage:
-                test_report_storage.save_report(report)
-            
-            # Convert report to dict for JSON response
-            from dataclasses import asdict
-            report_dict = asdict(report)
-            
-            return jsonify(report_dict), 200
-        except Exception as e:
-            logging.error(f"[AI TEST RUN] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Check a device"""
+        return ai_calls.run_checks()
+
     @app.route("/api/ai/test/report/<report_id>", methods=["GET"])
     @require_role("viewer")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/report/<report_id>
     def ai_get_report(report_id):
-        """Get test report by ID"""
-        if not test_report_storage:
-            return jsonify({"error": "Test report storage not available"}), 503
-        
-        try:
-            format_type = request.args.get("format", "json")
-            report = test_report_storage.get_report(report_id)
-            
-            if not report:
-                return jsonify({"error": "Report not found"}), 404
-            
-            if format_type == "html":
-                report_obj = test_framework._generate_html_report(report) if test_framework else None
-                if report_obj:
-                    return report_obj, 200, {"Content-Type": "text/html"}
-            
-            return jsonify(report), 200
-        except Exception as e:
-            logging.error(f"[AI TEST REPORT] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """A report, as JSON or with ?format=html"""
+        return ai_calls.report_of(report_id)
+
     @app.route("/api/ai/test/reports/<device_id>", methods=["GET"])
     @require_role("viewer")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/reports/<device_id>
     def ai_get_device_reports(device_id):
-        """Get test reports for a device"""
-        if not test_report_storage:
-            return jsonify({"error": "Test report storage not available"}), 503
-        
-        try:
-            limit = int(request.args.get("limit", 10))
-            reports = test_report_storage.get_reports_for_device(device_id, limit)
-            return jsonify({"reports": reports}), 200
-        except Exception as e:
-            logging.error(f"[AI TEST REPORTS] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """The reports of a device, the newest first"""
+        return ai_calls.reports_of(device_id)
+
     @app.route("/api/ai/test/case/create", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/case/create
     def ai_create_test_case():
-        """Create a user-defined test case"""
-        if not test_case_manager:
-            return jsonify({"error": "Test case manager not available"}), 503
-        
-        try:
-            data = request.get_json()
-            from utils.ai import TestCase
-            
-            test_case = TestCase(
-                test_id=data.get("test_id"),
-                name=data.get("name"),
-                description=data.get("description", ""),
-                category=data.get("category", "custom"),
-                test_function=data.get("test_function"),
-                parameters=data.get("parameters", {}),
-                expected_result=data.get("expected_result"),
-                severity=data.get("severity", "medium"),
-                vendor_specific=data.get("vendor_specific"),
-                prerequisites=data.get("prerequisites", [])
-            )
-            
-            if test_case_manager.create_test_case(test_case):
-                # Add to framework
-                if test_framework:
-                    test_framework.add_test_case(test_case)
-                
-                return jsonify({"status": "success", "test_id": test_case.test_id}), 200
-            else:
-                return jsonify({"error": "Failed to create test case"}), 500
-        except Exception as e:
-            logging.error(f"[AI TEST CASE CREATE] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """An own check"""
+        return ai_calls.new_check()
+
     @app.route("/api/ai/test/case/list", methods=["GET"])
     @require_role("viewer")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/case/list
     def ai_list_test_cases():
-        """List all test cases (built-in and user-defined)"""
-        if not test_framework:
-            return jsonify({"error": "Test framework not available"}), 503
-        
-        try:
-            test_cases = []
-            for test_id, test_case in test_framework.test_cases.items():
-                test_cases.append({
-                    "test_id": test_case.test_id,
-                    "name": test_case.name,
-                    "description": test_case.description,
-                    "category": test_case.category,
-                    "severity": test_case.severity,
-                    "vendor_specific": test_case.vendor_specific
-                })
-            
-            return jsonify({"test_cases": test_cases}), 200
-        except Exception as e:
-            logging.error(f"[AI TEST CASE LIST] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """All checks"""
+        return ai_calls.list_checks()
+
     @app.route("/api/ai/test/case/<test_id>", methods=["GET", "PUT", "DELETE"])
     @require_role("admin")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/case/<test_id>
     def ai_manage_test_case(test_id):
-        """Get, update, or delete a test case"""
-        if not test_case_manager:
-            return jsonify({"error": "Test case manager not available"}), 503
-        
-        try:
-            if request.method == "GET":
-                test_case = test_case_manager.get_test_case(test_id)
-                if not test_case:
-                    return jsonify({"error": "Test case not found"}), 404
-                
-                from dataclasses import asdict
-                return jsonify(asdict(test_case)), 200
-            
-            elif request.method == "PUT":
-                data = request.get_json()
-                from utils.ai import TestCase
-                
-                test_case = TestCase(
-                    test_id=test_id,
-                    name=data.get("name"),
-                    description=data.get("description", ""),
-                    category=data.get("category", "custom"),
-                    test_function=data.get("test_function"),
-                    parameters=data.get("parameters", {}),
-                    expected_result=data.get("expected_result"),
-                    severity=data.get("severity", "medium"),
-                    vendor_specific=data.get("vendor_specific"),
-                    prerequisites=data.get("prerequisites", [])
-                )
-                
-                if test_case_manager.update_test_case(test_id, test_case):
-                    if test_framework:
-                        test_framework.add_test_case(test_case)
-                    return jsonify({"status": "success"}), 200
-                else:
-                    return jsonify({"error": "Failed to update test case"}), 500
-            
-            elif request.method == "DELETE":
-                if test_case_manager.delete_test_case(test_id):
-                    return jsonify({"status": "success"}), 200
-                else:
-                    return jsonify({"error": "Failed to delete test case"}), 500
-        
-        except Exception as e:
-            logging.error(f"[AI TEST CASE MANAGE] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
-    # Initialize Pytest Generator and Runner
-    try:
-        from utils.ai import PytestGenerator, PytestRunner, CodeGenerator
-        pytest_generator = PytestGenerator(
-            use_ai_api=bool(get_ai_api_key()),
-            api_key=get_ai_api_key()
-        )
-        pytest_runner = PytestRunner()
-        code_generator = CodeGenerator(
-            use_ai_api=bool(get_ai_api_key()),
-            api_key=get_ai_api_key()
-        )
-        logging.info("[AI PYTEST] Pytest generator and runner initialized")
-    except ImportError:
-        logging.warning("[AI PYTEST] Pytest modules not available")
-        pytest_generator = None
-        pytest_runner = None
-        code_generator = None
-    except Exception as e:
-        logging.warning(f"[AI PYTEST] Failed to initialize pytest modules: {e}")
-        pytest_generator = None
-        pytest_runner = None
-        code_generator = None
-    
+        """One check"""
+        return ai_calls.one_check(test_id)
+
+    # The scripts that are kept on this server
+    from utils.ai.pytest_runner import PytestRunner
+    pytest_runner = PytestRunner()
+
     # Pytest and Code Generation API Endpoints
     @app.route("/api/ai/pytest/generate", methods=["POST"])
     @require_role("admin")  # v0.5.375 (audit ai-subsystem-sec-hotfix):
@@ -35161,23 +34812,20 @@ def main(argv=None):
     # → write-anywhere primitive. Admin gate + _ai_safe_pytest_write_path
     # containment below closes it.
     def ai_generate_pytest():
-        """Generate pytest script"""
-        if not pytest_generator:
-            return jsonify({"error": "Pytest generator not available"}), 503
-
+        """pytest from requirements, kept on this server when asked for"""
+        answer, code = ai_calls.pytest_from_words()
+        if code != 200:
+            return answer, code
         try:
-            data = request.get_json()
-            test_requirements = data.get("test_requirements", {})
-            device_config = data.get("device_config")
+            data = request.get_json(silent=True) or {}
             save_file = data.get("save_file", False)
             file_path = data.get("file_path")
-
-            script = pytest_generator.generate_pytest_script(test_requirements, device_config)
+            script = answer.get_json()["pytest_script"]
 
             # Save if requested
             if save_file:
                 if not file_path:
-                    file_path = f"/opt/OSTG/pytest_scripts/test_{int(time.time())}.py"
+                    file_path = os.path.join(_AI_PYTEST_DIR, f"test_{int(time.time())}.py")
                 # v0.5.375: reject any file_path that escapes the
                 # pytest_scripts dir. Pre-fix
                 # `file_path="/etc/systemd/system/evil.service"` would
@@ -35195,7 +34843,9 @@ def main(argv=None):
                         ),
                     }), 400
                 file_path = _safe
-                pytest_generator.save_pytest_script(script, file_path)
+                os.makedirs(os.path.dirname(file_path), exist_ok=True)
+                with open(file_path, "w", encoding="utf-8") as kept:
+                    kept.write(script)
 
             return jsonify({
                 "script": script,
@@ -35212,9 +34862,6 @@ def main(argv=None):
     # netgen-server user). Admin gate + path containment below.
     def ai_run_pytest():
         """Run pytest script"""
-        if not pytest_runner:
-            return jsonify({"error": "Pytest runner not available"}), 503
-
         try:
             data = request.get_json()
             script_content = data.get("script_content")
@@ -35235,7 +34882,7 @@ def main(argv=None):
                         ),
                     }), 400
                 # Run from file
-                result = pytest_runner.run_pytest_file(_safe_path, additional_args)
+                result = pytest_runner.run_pytest_file(_safe_path, additional_args, ai_calls.for_scripts())
             elif script_content:
                 # v0.5.375: script_name (if supplied) must be a plain
                 # filename — used by pytest_runner to name a temp
@@ -35251,7 +34898,8 @@ def main(argv=None):
                         }), 400
                     script_name = _safe_name
                 # Run from content
-                result = pytest_runner.run_pytest_script(script_content, script_name, additional_args)
+                result = pytest_runner.run_pytest_script(
+                    script_content, script_name, additional_args, ai_calls.for_scripts())
             else:
                 return jsonify({"error": "script_content or script_path is required"}), 400
 
@@ -35264,9 +34912,6 @@ def main(argv=None):
     @require_role("viewer")  # v0.5.375: read-only list — viewer OK.
     def ai_list_pytest_scripts():
         """List pytest scripts"""
-        if not pytest_runner:
-            return jsonify({"error": "Pytest runner not available"}), 503
-
         try:
             scripts = pytest_runner.list_scripts()
             return jsonify({"scripts": scripts}), 200
@@ -35284,9 +34929,6 @@ def main(argv=None):
     # /api/ai/pytest/scripts (the listing endpoint).
     def ai_manage_pytest_script(script_name):
         """Get or delete pytest script"""
-        if not pytest_runner:
-            return jsonify({"error": "Pytest runner not available"}), 503
-
         # v0.5.375: reject any script_name that isn't a plain .py
         # filename before it can be joined onto the scripts dir.
         _safe = _ai_safe_script_name(script_name)
@@ -35319,1249 +34961,192 @@ def main(argv=None):
     @app.route("/api/ai/code/generate", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/code/generate
     def ai_generate_code():
-        """Generate code from prompt using LLM"""
-        try:
-            from utils.ai.local_ai_engine import LocalAIEngine
-            from utils.ai.advanced_code_generator import AdvancedCodeGenerator
-            import os
-            
-            data = request.get_json()
-            prompt = data.get("prompt")
-            language = data.get("language", "python")
-            code_type = data.get("code_type", "").lower()  # Function, Class, Script, Configuration, Template
-            context = data.get("context")
-            requirements = data.get("requirements")
-            
-            if not prompt:
-                return jsonify({"error": "prompt is required"}), 400
-            
-            # Use AdvancedCodeGenerator with LLM support (better timeout handling)
-            advanced_generator = AdvancedCodeGenerator(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY"),
-                use_local_llm=True
-            )
-            
-            # Build enhanced prompt for code generation with code_type guidance
-            code_type_instructions = {
-                "function": "Generate a standalone function (not a class method). Include function definition with parameters, docstring, and return statement.",
-                "class": "Generate a complete class with __init__ method, class methods, and proper structure. Include docstrings and type hints where appropriate.",
-                "script": "Generate an executable script with if __name__ == '__main__' block. Include command-line argument handling if needed.",
-                "configuration": "Generate configuration code (e.g., YAML/JSON structure, config parser, settings management).",
-                "template": "Generate a template or boilerplate code structure that can be customized."
-            }
-            
-            enhanced_prompt = f"Generate {language} code: {prompt}"
-            
-            # Add code type specific instructions
-            if code_type and code_type in code_type_instructions:
-                enhanced_prompt += f"\n\nCode Structure: {code_type_instructions[code_type]}"
-                logging.info(f"[AI CODE GENERATE] Using code_type: {code_type}")
-            
-            if context:
-                enhanced_prompt += f"\n\nContext: {json.dumps(context, indent=2)}"
-            if requirements:
-                enhanced_prompt += f"\n\nRequirements:\n" + "\n".join(f"- {r}" for r in requirements)
-            enhanced_prompt += "\n\nMake it complete, production-ready with proper imports, error handling, and documentation."
-            
-            # Try LLM first using LocalAIEngine (has better timeout handling)
-            try:
-                engine = LocalAIEngine(model_dir="/opt/OSTG/ai_models")
-                llm_response = engine._try_llm_response(enhanced_prompt, context)
-                if llm_response and len(llm_response.strip()) > 50 and "TODO: Implement" not in llm_response:
-                    logging.info(f"[AI CODE GENERATE] LLM generated code: {len(llm_response)} chars (type: {code_type})")
-                    return jsonify({"code": llm_response}), 200
-            except Exception as e:
-                logging.debug(f"[AI CODE GENERATE] LLM failed, using generator: {e}")
-            
-            # Fallback to AdvancedCodeGenerator (also tries LLM internally)
-            # Pass code_type as part of context if available
-            enhanced_context = context or {}
-            if code_type:
-                enhanced_context["code_type"] = code_type
-            code = advanced_generator.generate_code(language, prompt, enhanced_context, requirements)
-            
-            # If still template, try one more time with LocalAIEngine chat
-            if code and ("TODO: Implement" in code or len(code.strip()) < 100):
-                try:
-                    engine = LocalAIEngine(model_dir="/opt/OSTG/ai_models")
-                    chat_prompt = f"Generate {language} code for: {prompt}"
-                    if code_type and code_type in code_type_instructions:
-                        chat_prompt += f"\n\n{code_type_instructions[code_type]}"
-                    chat_response = engine.chat(chat_prompt, enhanced_context)
-                    if chat_response and len(chat_response.strip()) > 50 and "TODO: Implement" not in chat_response:
-                        logging.info(f"[AI CODE GENERATE] Chat generated code: {len(chat_response)} chars (type: {code_type})")
-                        return jsonify({"code": chat_response}), 200
-                except Exception as e:
-                    logging.debug(f"[AI CODE GENERATE] Chat fallback failed: {e}")
-            
-            return jsonify({"code": code}), 200
-        except Exception as e:
-            logging.error(f"[AI CODE GENERATE] Error: {e}", exc_info=True)
-            return jsonify({"error": str(e)}), 500
-    
+        return ai_calls.generate_code()
+
     @app.route("/api/ai/code/refactor", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/code/refactor
     def ai_refactor_code():
-        """Refactor code"""
-        if not code_generator:
-            return jsonify({"error": "Code generator not available"}), 503
-        
-        try:
-            data = request.get_json()
-            code = data.get("code")
-            refactoring_request = data.get("refactoring_request", "Improve code quality")
-            
-            if not code:
-                return jsonify({"error": "code is required"}), 400
-            
-            refactored = code_generator.refactor_code(code, refactoring_request)
-            return jsonify({"code": refactored}), 200
-        except Exception as e:
-            logging.error(f"[AI CODE REFACTOR] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Make code easier to read"""
+        return ai_calls.code_job("refactor")
+
     @app.route("/api/ai/code/fix", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/code/fix
     def ai_fix_code():
-        """Fix code errors"""
-        if not code_generator:
-            return jsonify({"error": "Code generator not available"}), 503
-        
-        try:
-            data = request.get_json()
-            code = data.get("code")
-            error_message = data.get("error_message")
-            
-            if not code:
-                return jsonify({"error": "code is required"}), 400
-            
-            fixed = code_generator.fix_code(code, error_message)
-            return jsonify({"code": fixed}), 200
-        except Exception as e:
-            logging.error(f"[AI CODE FIX] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Correct code"""
+        return ai_calls.code_job("fix")
+
     @app.route("/api/ai/code/explain", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/code/explain
     def ai_explain_code():
         """Explain code"""
-        if not code_generator:
-            return jsonify({"error": "Code generator not available"}), 503
-        
-        try:
-            data = request.get_json()
-            code = data.get("code")
-            
-            if not code:
-                return jsonify({"error": "code is required"}), 400
-            
-            explanation = code_generator.explain_code(code)
-            return jsonify({"explanation": explanation}), 200
-        except Exception as e:
-            logging.error(f"[AI CODE EXPLAIN] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        return ai_calls.code_job("explain", "explanation")
+
     @app.route("/api/ai/code/optimize", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/code/optimize
     def ai_optimize_code():
-        """Optimize code"""
-        if not code_generator:
-            return jsonify({"error": "Code generator not available"}), 503
-        
-        try:
-            data = request.get_json()
-            code = data.get("code")
-            
-            if not code:
-                return jsonify({"error": "code is required"}), 400
-            
-            optimized = code_generator.optimize_code(code)
-            return jsonify({"code": optimized}), 200
-        except Exception as e:
-            logging.error(f"[AI CODE OPTIMIZE] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Make code faster"""
+        return ai_calls.code_job("optimize")
+
     @app.route("/api/ai/code/test", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/code/test
     def ai_generate_test():
-        """Generate test script for code"""
-        if not code_generator:
-            return jsonify({"error": "Code generator not available"}), 503
-        
-        try:
-            data = request.get_json()
-            code = data.get("code")
-            test_type = data.get("test_type", "pytest")
-            
-            if not code:
-                return jsonify({"error": "code is required"}), 400
-            
-            test_script = code_generator.generate_test_script(code, test_type)
-            return jsonify({"test_script": test_script}), 200
-        except Exception as e:
-            logging.error(f"[AI CODE TEST] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Tests for code"""
+        return ai_calls.code_job("test", "test_script", "test_type", "pytest")
+
     @app.route("/api/ai/code/documentation", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/code/documentation
     def ai_code_documentation():
-        """Generate documentation for code"""
-        if not code_generator:
-            return jsonify({"error": "Code generator not available"}), 503
-        
-        try:
-            data = request.get_json()
-            code = data.get("code")
-            doc_format = data.get("format", "markdown")
-            
-            if not code:
-                return jsonify({"error": "code is required"}), 400
-            
-            documentation = code_generator.generate_documentation(code, doc_format)
-            return jsonify({"documentation": documentation}), 200
-        except Exception as e:
-            logging.error(f"[AI CODE DOC] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Documentation for code"""
+        return ai_calls.code_job("documentation", "documentation", "format", "markdown")
+
     # Advanced Code Generator Endpoints
     @app.route("/api/ai/code/generate-advanced", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/code/generate-advanced
     def ai_generate_advanced_code():
-        """Generate code in multiple languages with advanced features"""
-        try:
-            from utils.ai.advanced_code_generator import AdvancedCodeGenerator
-            import os
-            
-            advanced_generator = AdvancedCodeGenerator(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY"),
-                use_local_llm=True
-            )
-            
-            data = request.get_json()
-            language = data.get("language", "python")
-            prompt = data.get("prompt")
-            context = data.get("context")
-            requirements = data.get("requirements")
-            
-            if not prompt:
-                return jsonify({"error": "prompt is required"}), 400
-            
-            code = advanced_generator.generate_code(language, prompt, context, requirements)
-            return jsonify({"code": code, "language": language}), 200
-        except Exception as e:
-            logging.error(f"[AI ADVANCED CODE] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """The same as /api/ai/code/generate"""
+        return ai_calls.generate_code()
+
     @app.route("/api/ai/code/generate-network-script", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/code/generate-network-script
     def ai_generate_network_script():
-        """Generate network automation script"""
-        try:
-            from utils.ai.advanced_code_generator import AdvancedCodeGenerator
-            import os
-            
-            advanced_generator = AdvancedCodeGenerator(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY"),
-                use_local_llm=True
-            )
-            
-            data = request.get_json()
-            requirements = data.get("requirements", {})
-            
-            if not requirements.get("description"):
-                return jsonify({"error": "requirements.description is required"}), 400
-            
-            script = advanced_generator.generate_network_script(requirements)
-            return jsonify({"script": script, "library": requirements.get("library", "netmiko")}), 200
-        except Exception as e:
-            logging.error(f"[AI NETWORK SCRIPT] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """A script for the network"""
+        return ai_calls.network_script()
+
     @app.route("/api/ai/code/generate-config", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/code/generate-config
     def ai_generate_config():
-        """Generate device configuration template"""
-        try:
-            from utils.ai.advanced_code_generator import AdvancedCodeGenerator
-            import os
-            
-            advanced_generator = AdvancedCodeGenerator(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY"),
-                use_local_llm=True
-            )
-            
-            data = request.get_json()
-            vendor = data.get("vendor", "juniper")
-            requirements = data.get("requirements", {})
-            
-            if vendor not in ["juniper", "cisco", "arista", "nokia"]:
-                return jsonify({"error": f"Unsupported vendor: {vendor}"}), 400
-            
-            config = advanced_generator.generate_config_template(vendor, requirements)
-            return jsonify({"config": config, "vendor": vendor}), 200
-        except Exception as e:
-            logging.error(f"[AI CONFIG GENERATE] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """A configuration for a real switch"""
+        return ai_calls.switch_config()
+
     # Code Analyzer Endpoints
     @app.route("/api/ai/code/analyze", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/code/analyze
     def ai_analyze_code():
-        """Analyze code quality and security"""
-        try:
-            from utils.ai.code_analyzer import CodeAnalyzer
-            import os
-            
-            analyzer = CodeAnalyzer(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            code = data.get("code")
-            language = data.get("language", "python")
-            
-            if not code:
-                return jsonify({"error": "code is required"}), 400
-            
-            analysis = analyzer.analyze(code, language)
-            return jsonify(analysis), 200
-        except Exception as e:
-            logging.error(f"[AI CODE ANALYZE] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """What rules find in Python code"""
+        return ai_calls.analyze_code()
+
     @app.route("/api/ai/code/security-scan", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/code/security-scan
     def ai_security_scan():
-        """Scan code for security vulnerabilities"""
-        try:
-            from utils.ai.code_analyzer import CodeAnalyzer
-            import os
-            
-            analyzer = CodeAnalyzer(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            code = data.get("code")
-            language = data.get("language", "python")
-            
-            if not code:
-                return jsonify({"error": "code is required"}), 400
-            
-            vulnerabilities = analyzer.detect_vulnerabilities(code, language)
-            return jsonify({"vulnerabilities": vulnerabilities}), 200
-        except Exception as e:
-            logging.error(f"[AI SECURITY SCAN] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Risky calls in Python code"""
+        return ai_calls.analyze_code("vulnerabilities")
+
     @app.route("/api/ai/code/optimize-suggestions", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/code/optimize-suggestions
     def ai_optimize_suggestions():
-        """Get performance optimization suggestions"""
-        try:
-            from utils.ai.code_analyzer import CodeAnalyzer
-            import os
-            
-            analyzer = CodeAnalyzer(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            code = data.get("code")
-            language = data.get("language", "python")
-            
-            if not code:
-                return jsonify({"error": "code is required"}), 400
-            
-            suggestions = analyzer.suggest_optimizations(code, language)
-            return jsonify({"suggestions": suggestions}), 200
-        except Exception as e:
-            logging.error(f"[AI OPTIMIZE SUGGESTIONS] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Slow parts of Python code"""
+        return ai_calls.analyze_code("suggestions")
+
     # Unified Troubleshooter Endpoints
     @app.route("/api/ai/troubleshoot/unified", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/troubleshoot/unified
     def ai_troubleshoot_unified():
-        """Unified troubleshooting for all domains"""
-        try:
-            from utils.ai.unified_troubleshooter import UnifiedTroubleshooter
-            import os
-            
-            troubleshooter = UnifiedTroubleshooter(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            domain = data.get("domain", "network")
-            issue = data.get("issue", {})
-            
-            if domain not in ["network", "code", "system", "integration"]:
-                return jsonify({"error": f"Unsupported domain: {domain}"}), 400
-            
-            diagnosis = troubleshooter.troubleshoot(domain, issue)
-            return jsonify(diagnosis), 200
-        except Exception as e:
-            logging.error(f"[AI TROUBLESHOOT UNIFIED] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """A problem with a device, or with something else"""
+        if ((request.get_json(silent=True) or {}).get("domain") or "network") == "network":
+            return ai_troubleshoot()
+        return ai_calls.troubleshoot_other()
+
     @app.route("/api/ai/troubleshoot/code", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/troubleshoot/code
     def ai_troubleshoot_code():
-        """Troubleshoot code issues"""
-        try:
-            from utils.ai.unified_troubleshooter import UnifiedTroubleshooter
-            import os
-            
-            troubleshooter = UnifiedTroubleshooter(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            issue = data.get("issue", {})
-            
-            diagnosis = troubleshooter.troubleshoot("code", issue)
-            return jsonify(diagnosis), 200
-        except Exception as e:
-            logging.error(f"[AI TROUBLESHOOT CODE] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """The cause of an error"""
+        return ai_calls.troubleshoot_other("code")
+
     @app.route("/api/ai/troubleshoot/system", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/troubleshoot/system
     def ai_troubleshoot_system():
-        """Troubleshoot system issues"""
-        try:
-            from utils.ai.unified_troubleshooter import UnifiedTroubleshooter
-            import os
-            
-            troubleshooter = UnifiedTroubleshooter(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            issue = data.get("issue", {})
-            
-            diagnosis = troubleshooter.troubleshoot("system", issue)
-            return jsonify(diagnosis), 200
-        except Exception as e:
-            logging.error(f"[AI TROUBLESHOOT SYSTEM] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """The cause of an error"""
+        return ai_calls.troubleshoot_other("system")
+
     @app.route("/api/ai/troubleshoot/integration", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/troubleshoot/integration
     def ai_troubleshoot_integration():
-        """Troubleshoot integration issues"""
-        try:
-            from utils.ai.unified_troubleshooter import UnifiedTroubleshooter
-            import os
-            
-            troubleshooter = UnifiedTroubleshooter(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            issue = data.get("issue", {})
-            
-            diagnosis = troubleshooter.troubleshoot("integration", issue)
-            return jsonify(diagnosis), 200
-        except Exception as e:
-            logging.error(f"[AI TROUBLESHOOT INTEGRATION] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    def ai_generate_documentation():
-        """Generate documentation for code"""
-        if not code_generator:
-            return jsonify({"error": "Code generator not available"}), 503
-        
-        try:
-            data = request.get_json()
-            code = data.get("code")
-            doc_format = data.get("format", "markdown")
-            
-            if not code:
-                return jsonify({"error": "code is required"}), 400
-            
-            documentation = code_generator.generate_documentation(code, doc_format)
-            return jsonify({"documentation": documentation}), 200
-        except Exception as e:
-            logging.error(f"[AI CODE DOC] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """The cause of an error"""
+        return ai_calls.troubleshoot_other("integration")
+
     # Comprehensive Test Framework Endpoints
     @app.route("/api/ai/test/generate-unit", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/generate-unit
     def ai_generate_unit_tests():
-        """Generate unit tests from code"""
-        try:
-            from utils.ai.comprehensive_test_framework import ComprehensiveTestFramework
-            import os
-            
-            framework = ComprehensiveTestFramework(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            code = data.get("code")
-            test_framework = data.get("framework", "pytest")
-            
-            if not code:
-                return jsonify({"error": "code is required"}), 400
-            
-            tests = framework.generate_unit_tests(code, test_framework)
-            return jsonify({"tests": tests, "count": len(tests)}), 200
-        except Exception as e:
-            logging.error(f"[AI UNIT TESTS] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Tests for code"""
+        return ai_calls.code_job("test", "tests", "framework", "pytest")
+
     @app.route("/api/ai/test/generate-integration", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/generate-integration
     def ai_generate_integration_tests():
-        """Generate integration tests"""
-        try:
-            from utils.ai.comprehensive_test_framework import ComprehensiveTestFramework
-            import os
-            
-            framework = ComprehensiveTestFramework(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            components = data.get("components", [])
-            
-            if not components:
-                return jsonify({"error": "components is required"}), 400
-            
-            tests = framework.generate_integration_tests(components)
-            return jsonify({"tests": tests, "count": len(tests)}), 200
-        except Exception as e:
-            logging.error(f"[AI INTEGRATION TESTS] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Tests for parts that work together"""
+        return ai_calls.integration_tests()
+
     @app.route("/api/ai/test/generate-suite", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/generate-suite
     def ai_generate_test_suite():
-        """Generate complete test suite"""
-        try:
-            from utils.ai.comprehensive_test_framework import ComprehensiveTestFramework
-            import os
-            
-            framework = ComprehensiveTestFramework(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            code = data.get("code")
-            test_type = data.get("test_type", "unit")
-            options = data.get("options", {})
-            
-            if not code and test_type == "unit":
-                return jsonify({"error": "code is required for unit tests"}), 400
-            
-            suite = framework.generate_test_suite(code, test_type, options)
-            return jsonify({"suite": suite, "type": test_type}), 200
-        except Exception as e:
-            logging.error(f"[AI TEST SUITE] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Tests for code, as one file"""
+        return ai_calls.code_job("test", "suite", "framework", "pytest")
+
     @app.route("/api/ai/test/coverage", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/coverage
     def ai_analyze_test_coverage():
-        """Analyze test coverage"""
-        try:
-            from utils.ai.comprehensive_test_framework import ComprehensiveTestFramework
-            import os
-            
-            framework = ComprehensiveTestFramework(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            code = data.get("code")
-            tests = data.get("tests", [])
-            
-            if not code:
-                return jsonify({"error": "code is required"}), 400
-            
-            coverage = framework.analyze_test_coverage(code, tests)
-            return jsonify(coverage), 200
-        except Exception as e:
-            logging.error(f"[AI TEST COVERAGE] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Which functions the tests use"""
+        return ai_calls.tested_names()
+
     # Intelligent Device Manager Endpoints
     @app.route("/api/ai/device/provision", methods=["POST"])
     @require_role("admin")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/device/provision
     def ai_provision_device():
-        """Automated device provisioning"""
-        try:
-            from utils.ai.intelligent_device_manager import IntelligentDeviceManager
-            import os
-            
-            manager = IntelligentDeviceManager(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            device_spec = data.get("device_spec", {})
-            
-            if not device_spec:
-                return jsonify({"error": "device_spec is required"}), 400
-            
-            result = manager.provision_device(device_spec)
-            return jsonify(result), 200
-        except Exception as e:
-            logging.error(f"[AI DEVICE PROVISION] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Not possible any more, the answer says what to use"""
+        return ai_calls.provision()
+
     @app.route("/api/ai/device/manage-config", methods=["POST"])
     @require_role("admin")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/device/manage-config
     def ai_manage_device_config():
-        """Intelligent configuration management"""
-        try:
-            from utils.ai.intelligent_device_manager import IntelligentDeviceManager
-            import os
-            
-            manager = IntelligentDeviceManager(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            device_id = data.get("device_id")
-            config_changes = data.get("config_changes", {})
-            
-            if not device_id:
-                return jsonify({"error": "device_id is required"}), 400
-            
-            result = manager.manage_configuration(device_id, config_changes)
-            return jsonify(result), 200
-        except Exception as e:
-            logging.error(f"[AI DEVICE CONFIG] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Not possible, the answer says what to use"""
+        return ai_calls.change_config()
+
     @app.route("/api/ai/device/health/<device_id>", methods=["GET"])
     @require_role("viewer")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/device/health/<device_id>
     def ai_device_health(device_id):
-        """Get device health status"""
-        try:
-            from utils.ai.intelligent_device_manager import IntelligentDeviceManager
-            import os
-            
-            manager = IntelligentDeviceManager(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            health = manager.monitor_health(device_id)
-            return jsonify(health), 200
-        except Exception as e:
-            logging.error(f"[AI DEVICE HEALTH] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """How a device is"""
+        return ai_calls.health(device_id)
+
     @app.route("/api/ai/device/auto-remediate", methods=["POST"])
     @require_role("admin")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/device/auto-remediate
     def ai_auto_remediate_device():
-        """Automated issue remediation"""
-        try:
-            from utils.ai.intelligent_device_manager import IntelligentDeviceManager
-            import os
-            
-            manager = IntelligentDeviceManager(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            device_id = data.get("device_id")
-            issue = data.get("issue", {})
-            
-            if not device_id:
-                return jsonify({"error": "device_id is required"}), 400
-            
-            result = manager.auto_remediate(device_id, issue)
-            return jsonify(result), 200
-        except Exception as e:
-            logging.error(f"[AI AUTO REMEDIATE] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """What helps a device; nothing is changed"""
+        return ai_calls.remedy()
+
     # Proactive AI Assistant Endpoints
     @app.route("/api/ai/assistant/suggest", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/assistant/suggest
     def ai_assistant_suggest():
-        """Get proactive suggestions"""
-        try:
-            from utils.ai.proactive_assistant import ProactiveAIAssistant
-            import os
-            
-            assistant = ProactiveAIAssistant(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            context = data.get("context", {})
-            
-            suggestions = assistant.suggest_actions(context)
-            return jsonify({"suggestions": suggestions}), 200
-        except Exception as e:
-            logging.error(f"[AI ASSISTANT SUGGEST] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """What is worth doing now"""
+        return ai_calls.suggestions()
+
     @app.route("/api/ai/assistant/learn", methods=["POST"])
     @require_role("admin")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/assistant/learn
     def ai_assistant_learn():
-        """Learn from user actions"""
-        try:
-            from utils.ai.proactive_assistant import ProactiveAIAssistant
-            import os
-            
-            assistant = ProactiveAIAssistant(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            user_id = data.get("user_id", "default")
-            actions = data.get("actions", [])
-            
-            assistant.learn_preferences(user_id, actions)
-            return jsonify({"status": "success"}), 200
-        except Exception as e:
-            logging.error(f"[AI ASSISTANT LEARN] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Not possible, the answer says why"""
+        return ai_calls.nothing_learned()
+
     @app.route("/api/ai/assistant/personalize/<user_id>", methods=["GET"])
     @require_role("viewer")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/assistant/personalize/<user_id>
     def ai_assistant_personalize(user_id):
-        """Get personalized experience settings"""
-        try:
-            from utils.ai.proactive_assistant import ProactiveAIAssistant
-            import os
-            
-            assistant = ProactiveAIAssistant(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            personalization = assistant.personalize_experience(user_id)
-            return jsonify(personalization), 200
-        except Exception as e:
-            logging.error(f"[AI ASSISTANT PERSONALIZE] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Not possible, the answer says why"""
+        return ai_calls.nothing_learned()
+
     @app.route("/api/ai/assistant/contextual-help", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/assistant/contextual-help
     def ai_assistant_contextual_help():
-        """Get contextual help"""
-        try:
-            from utils.ai.proactive_assistant import ProactiveAIAssistant
-            import os
-            
-            assistant = ProactiveAIAssistant(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            context = data.get("context", {})
-            
-            help_info = assistant.get_contextual_help(context)
-            return jsonify(help_info), 200
-        except Exception as e:
-            logging.error(f"[AI ASSISTANT HELP] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """What helps where the user is"""
+        return ai_calls.help_here()
+
     # Network Analytics Endpoints
     # AI Chat Endpoint
     
-    def fix_formatting_with_llm(text, llm_client=None):
-        """
-        Use local LLM to fix formatting issues in AI responses.
-        This is a two-pass approach: first generate content, then fix formatting.
-        
-        Args:
-            text: Text that needs formatting fixes
-            llm_client: Optional LocalLLMClient instance. If None, will create one.
-            
-        Returns:
-            Text with improved formatting
-        """
-        if not text or not isinstance(text, str) or len(text.strip()) < 20:
-            return text
-        
-        try:
-            # Only use LLM formatting if client is provided (to avoid extra overhead)
-            if llm_client is None:
-                return text  # Skip LLM formatting if no client provided
-            
-            formatting_prompt = f"""Fix the markdown formatting in the following text. 
-Ensure proper markdown syntax:
-- Convert ** Text**: patterns to ### Text (headings)
-- Convert ** Text** patterns at start of lines to ## Text (headings)
-- Convert single-word ** Logging** or ** Logging to ### Logging (headings)
-- Use ## for main headings, ### for subheadings
-- Use **bold** only for emphasis, not headings
-- Fix concatenated title words: "SummaryTo" -> "Summary\\n\\nTo"
-- Fix list formatting: ensure proper spacing after dashes/bullets
-- Remove excessive separators (----, ====)
-- Fix numbered list formatting (1.**Text** -> 1. **Text**)
-- Remove trailing ** markers
-- Fix patterns like "Text:**" -> "Text:"
-- Ensure proper spacing in contractions (We'll not We' ll)
-- Add proper line breaks after title words (Summary, Plan, Guide, etc.)
+    @app.route("/api/ai/status", methods=["GET"])
+    @require_role("viewer")
+    def ai_status():
+        return ai_calls.status()
 
-Here's the text to fix:
-
-{text}
-
-Return only the corrected text, without any explanation."""
-            
-            formatted_text = llm_client.generate(formatting_prompt, system_prompt="You are a markdown formatting expert. Fix formatting issues while preserving all content and meaning.")
-            
-            if formatted_text and len(formatted_text.strip()) > len(text) * 0.5:  # Ensure we got a reasonable response
-                logging.debug(f"[AI CHAT] LLM-based formatting fix applied: {len(text)} -> {len(formatted_text)} chars")
-                return formatted_text
-            else:
-                logging.debug("[AI CHAT] LLM formatting fix returned insufficient result, using original")
-                return text
-        except Exception as e:
-            logging.warning(f"[AI CHAT] LLM-based formatting fix failed: {e}, using original text")
-            return text
-    
-    def normalize_ai_response(text):
-        """
-        Normalize AI response text to fix concatenated words and spacing issues.
-        This fixes common issues where LLMs generate text without proper spacing.
-        
-        Args:
-            text: Raw AI response text
-            
-        Returns:
-            Normalized text with proper spacing
-        """
-        if not text or not isinstance(text, str):
-            return text
-        from utils.ai_text import reads_well
-        if reads_well(text):        # what follows would only harm it
-            return text.strip()
-
-        import re
-
-        
-        # Comprehensive fix for concatenated words - based on actual observed issues
-        common_fixes = [
-            # Common two-word combinations observed in responses
-            (r'\b(something)(specific)\b', r'\1 \2'),
-            (r'\b(you)(\'d)(like)\b', r'\1\2 \3'),
-            (r'\b(with)(related)\b', r'\1 \2'),
-            (r'\b(like)(humans)\b', r'\1 \2'),
-            (r'\b(but)(I)(\'m)\b', r'\1 \2\3'),
-            (r'\b(with)(any)\b', r'\1 \2'),
-            (r'\b(there)(\'s)(any)(thing)\b', r'\1\2 \3\4'),
-            (r'\b(feel)(free)\b', r'\1 \2'),
-            (r'\b(help)(you)\b', r'\1 \2'),
-            (r'\b(help)(with)\b', r'\1 \2'),
-            (r'\b(assist)(with)\b', r'\1 \2'),
-            (r'\b(here)(to)\b', r'\1 \2'),
-            (r'\b(or)(emotions)\b', r'\1 \2'),
-            (r'\b(a)(specific)\b', r'\1 \2'),
-            (r'\b(can)(I)\b', r'\1 \2'),
-            (r'\b(do)(you)\b', r'\1 \2'),
-            (r'\b(are)(you)\b', r'\1 \2'),
-            (r'\b(is)(there)\b', r'\1 \2'),
-            (r'\b(what)(can)\b', r'\1 \2'),
-            (r'\b(how)(can)\b', r'\1 \2'),
-            (r'\b(would)(you)\b', r'\1 \2'),
-            (r'\b(could)(you)\b', r'\1 \2'),
-            (r'\b(should)(you)\b', r'\1 \2'),
-            (r'\b(will)(you)\b', r'\1 \2'),
-            (r'\b(looking)(for)\b', r'\1 \2'),
-            (r'\b(need)(help)\b', r'\1 \2'),
-            (r'\b(need)(assistance)\b', r'\1 \2'),
-            (r'\b(need)(to)\b', r'\1 \2'),
-            (r'\b(want)(to)\b', r'\1 \2'),
-            (r'\b(try)(to)\b', r'\1 \2'),
-            (r'\b(going)(to)\b', r'\1 \2'),
-            (r'\b(able)(to)\b', r'\1 \2'),
-            (r'\b(ready)(to)\b', r'\1 \2'),
-            (r'\b(happy)(to)\b', r'\1 \2'),
-            (r'\b(glad)(to)\b', r'\1 \2'),
-            (r'\b(sure)(to)\b', r'\1 \2'),
-            (r'\b(sure)(I)\b', r'\1 \2'),
-            # Fix contractions followed by words (but preserve valid contractions like 'll, 're, 've, 'd, 'm, 's, 't, n't)
-            # Only fix if the apostrophe is NOT followed by a valid contraction suffix
-            (r'(\w+\')(?!ll|re|ve|d|m|s|t|n\'t\b)([a-z]{2,})', r'\1 \2'),  # "there'sanything" -> "there's anything" but "We'll" stays "We'll"
-        ]
-        
-        normalized = text
-        for pattern, replacement in common_fixes:
-            normalized = re.sub(pattern, replacement, normalized, flags=re.IGNORECASE)
-        
-        # Fix lowercase-to-uppercase transitions (word boundaries)
-        # But avoid breaking contractions and code blocks
-        # Skip if inside code blocks (between ``` markers)
-        code_block_pattern = r'```.*?```'
-        code_blocks = re.finditer(code_block_pattern, normalized, flags=re.DOTALL)
-        non_code_parts = []
-        last_end = 0
-        for match in code_blocks:
-            # Process text before code block
-            before_code = normalized[last_end:match.start()]
-            before_code = re.sub(r'([a-z])([A-Z])', r'\1 \2', before_code)
-            non_code_parts.append(before_code)
-            # Keep code block as-is
-            non_code_parts.append(match.group(0))
-            last_end = match.end()
-        # Process remaining text after last code block
-        after_code = normalized[last_end:]
-        after_code = re.sub(r'([a-z])([A-Z])', r'\1 \2', after_code)
-        non_code_parts.append(after_code)
-        normalized = ''.join(non_code_parts)
-        
-        # Fix any spacing issues around apostrophes in contractions that might have been broken
-        # Restore common contractions that might have been incorrectly split
-        contraction_fixes = [
-            (r"(\w+)\s+'\s*(ll|re|ve|d|m|s|t)\b", r"\1'\2"),  # "We ' ll" -> "We'll"
-            (r"(\w+)\s+n\s+'\s+t\b", r"\1n't"),  # "do n ' t" -> "don't"
-            (r"(\w+)\s+'\s+(ll|re|ve|d|m|s|t)\b", r"\1'\2"),  # "there ' s" -> "there's" (but only if valid contraction)
-        ]
-        for pattern, replacement in contraction_fixes:
-            normalized = re.sub(pattern, replacement, normalized, flags=re.IGNORECASE)
-        
-        # Clean up markdown formatting issues
-        # Fix spacing around markdown syntax (but preserve code blocks)
-        code_block_pattern = r'```.*?```'
-        
-        # Fix spacing around bold markers
-        code_blocks = list(re.finditer(code_block_pattern, normalized, flags=re.DOTALL))
-        if code_blocks:
-            parts = []
-            last_end = 0
-            for match in code_blocks:
-                # Process text before code block
-                before_code = normalized[last_end:match.start()]
-                before_code = re.sub(r'\s+(\*\*)', r'\1', before_code)  # Remove space before **
-                before_code = re.sub(r'(\*\*)\s+', r'\1', before_code)  # Remove space after **
-                parts.append(before_code)
-                # Keep code block as-is
-                parts.append(match.group(0))
-                last_end = match.end()
-            # Process remaining text after last code block
-            after_code = normalized[last_end:]
-            after_code = re.sub(r'\s+(\*\*)', r'\1', after_code)  # Remove space before **
-            after_code = re.sub(r'(\*\*)\s+', r'\1', after_code)  # Remove space after **
-            parts.append(after_code)
-            normalized = ''.join(parts)
-        else:
-            # No code blocks, process entire text
-            normalized = re.sub(r'\s+(\*\*)', r'\1', normalized)
-            normalized = re.sub(r'(\*\*)\s+', r'\1', normalized)
-        
-        # Fix double spaces (but preserve code blocks)
-        code_blocks = list(re.finditer(code_block_pattern, normalized, flags=re.DOTALL))
-        if code_blocks:
-            parts = []
-            last_end = 0
-            for match in code_blocks:
-                before_code = normalized[last_end:match.start()]
-                before_code = re.sub(r' {2,}', ' ', before_code)  # Collapse multiple spaces
-                parts.append(before_code)
-                parts.append(match.group(0))
-                last_end = match.end()
-            after_code = normalized[last_end:]
-            after_code = re.sub(r' {2,}', ' ', after_code)
-            parts.append(after_code)
-            normalized = ''.join(parts)
-        else:
-            normalized = re.sub(r' {2,}', ' ', normalized)
-        
-        # Fix markdown formatting issues
-        # Fix triple asterisks (***) to double (**) - but preserve code blocks
-        code_blocks = list(re.finditer(code_block_pattern, normalized, flags=re.DOTALL))
-        if code_blocks:
-            parts = []
-            last_end = 0
-            for match in code_blocks:
-                before_code = normalized[last_end:match.start()]
-                # Fix triple asterisks to double (but not if it's part of a valid pattern)
-                before_code = re.sub(r'\*\*\*([^*]+?)\*\*\*', r'**\1**', before_code)  # ***text*** -> **text**
-                before_code = re.sub(r'\*\*\*([^*\n]+)', r'**\1**', before_code)  # ***text -> **text**
-                parts.append(before_code)
-                parts.append(match.group(0))
-                last_end = match.end()
-            after_code = normalized[last_end:]
-            after_code = re.sub(r'\*\*\*([^*]+?)\*\*\*', r'**\1**', after_code)
-            after_code = re.sub(r'\*\*\*([^*\n]+)', r'**\1**', after_code)
-            parts.append(after_code)
-            normalized = ''.join(parts)
-        else:
-            normalized = re.sub(r'\*\*\*([^*]+?)\*\*\*', r'**\1**', normalized)
-            normalized = re.sub(r'\*\*\*([^*\n]+)', r'**\1**', normalized)
-        
-        # Remove excessive separator lines (more than 3 dashes/equals in a row)
-        # But preserve code blocks
-        code_blocks = list(re.finditer(code_block_pattern, normalized, flags=re.DOTALL))
-        if code_blocks:
-            parts = []
-            last_end = 0
-            for match in code_blocks:
-                before_code = normalized[last_end:match.start()]
-                # Remove lines with only dashes/equals (more than 3)
-                before_code = re.sub(r'^[-=]{4,}$', '', before_code, flags=re.MULTILINE)
-                # Remove separator lines that appear at the start of a section (standalone)
-                before_code = re.sub(r'^[-=]{4,}\s*\n', '', before_code, flags=re.MULTILINE)
-                parts.append(before_code)
-                parts.append(match.group(0))
-                last_end = match.end()
-            after_code = normalized[last_end:]
-            after_code = re.sub(r'^[-=]{4,}$', '', after_code, flags=re.MULTILINE)
-            after_code = re.sub(r'^[-=]{4,}\s*\n', '', after_code, flags=re.MULTILINE)
-            parts.append(after_code)
-            normalized = ''.join(parts)
-        else:
-            normalized = re.sub(r'^[-=]{4,}$', '', normalized, flags=re.MULTILINE)
-            normalized = re.sub(r'^[-=]{4,}\s*\n', '', normalized, flags=re.MULTILINE)
-        
-        # Fix mixed markdown heading formats
-        # Fix patterns like "**Title**================### Subtitle" to proper markdown
-        code_blocks = list(re.finditer(code_block_pattern, normalized, flags=re.DOTALL))
-        if code_blocks:
-            parts = []
-            last_end = 0
-            for match in code_blocks:
-                before_code = normalized[last_end:match.start()]
-                # Fix "**Title**================### Subtitle" -> "## Title\n### Subtitle"
-                before_code = re.sub(r'\*\*([^*]+?)\*\*\s*={3,}\s*###\s*([^\n]+)', r'## \1\n### \2', before_code)
-                # Fix "**Title**================" -> "## Title"
-                before_code = re.sub(r'\*\*([^*]+?)\*\*\s*={3,}', r'## \1', before_code)
-                # Fix "**Title**--------------------" -> "## Title"
-                before_code = re.sub(r'\*\*([^*]+?)\*\*\s*-{3,}', r'## \1', before_code)
-                # Fix "**Title**------------------------" on same line -> "## Title"
-                before_code = re.sub(r'\*\*([^*]+?)\*\*[-=]{4,}', r'## \1', before_code)
-                # Fix separator lines that appear on the line immediately after a heading
-                before_code = re.sub(r'(^##\s+[^\n]+)\n[-=]{4,}\n', r'\1\n', before_code, flags=re.MULTILINE)
-                before_code = re.sub(r'(^###\s+[^\n]+)\n[-=]{4,}\n', r'\1\n', before_code, flags=re.MULTILINE)
-                before_code = re.sub(r'(^\*\*[^*]+\*\*)\n[-=]{4,}\n', r'\1\n', before_code, flags=re.MULTILINE)
-                # Fix text followed by separators on the same line
-                # Pattern 1: Plain text headings (starts with capital letter, looks like a title)
-                before_code = re.sub(r'^([A-Z][A-Za-z0-9\s]{2,50}?)\s*[-=]{4,}\s*\n', r'## \1\n', before_code, flags=re.MULTILINE)
-                # Pattern 2: "** Text**----------------" patterns (with space after **) -> "## Text"
-                before_code = re.sub(r'\*\*\s+([^*]+?)\s*\*\*[-=]{4,}', r'## \1', before_code)
-                before_code = re.sub(r'\*\*\s+([^*]+?)\s*\*\*\s*\n[-=]{4,}\s*\n', r'## \1\n', before_code, flags=re.MULTILINE)
-                # Fix "** Text**" at start of line (likely a heading) -> "## Text"
-                before_code = re.sub(r'^\*\*\s+([^*]+?)\s*\*\*\s*$', r'## \1', before_code, flags=re.MULTILINE)
-                # Fix bold text immediately followed by ###: "**Text###" -> "### Text" and separate the ### part
-                before_code = re.sub(r'\*\*([^*]+?)\*\*\s*###\s*([^\n]+)', r'### \1\n### \2', before_code, flags=re.MULTILINE)
-                # Fix numbered items with bold followed by ###: "1.**Text###" -> "1. ### Text"
-                before_code = re.sub(r'^(\d+\.)\s*\*\*([^*]+?)\*\*\s*###\s*([^\n]+)', r'\1 ### \2\n### \3', before_code, flags=re.MULTILINE)
-                # Fix numbered items with bold: "1.**Text" -> "1. ### Text"
-                before_code = re.sub(r'^(\d+\.)\s*\*\*([^*\n]+?)(?:\*\*|$)', r'\1 ### \2', before_code, flags=re.MULTILINE)
-                # Fix numbered items with text directly attached: "1.Text" -> "1. Text"
-                before_code = re.sub(r'^(\d+\.)([A-Za-z])', r'\1 \2', before_code, flags=re.MULTILINE)
-                # Fix numbered items with trailing dash: "1. Text-" -> "1. Text"
-                before_code = re.sub(r'^(\d+\.\s+[^\n]+?)-$', r'\1', before_code, flags=re.MULTILINE)
-                # Fix numbered items with bold and trailing dash: "1. **Text**-" or "1. ** Text**-" -> "1. Text"
-                before_code = re.sub(r'^(\d+\.)\s*\*\*\s*([^*\n]+?)\s*\*\*-$', r'\1 \2', before_code, flags=re.MULTILINE)
-                # Fix numbered items with bold (no trailing dash): "1. **Text**" or "1. ** Text**" -> "1. Text"
-                before_code = re.sub(r'^(\d+\.)\s*\*\*\s*([^*\n]+?)\s*\*\*\s*$', r'\1 \2', before_code, flags=re.MULTILINE)
-                # Fix "** Test Description:" or "** Verify..." patterns (likely subheadings) -> "### ..."
-                # Match bold text that starts with common action words or descriptive words
-                before_code = re.sub(r'\*\*\s+(Verify|Test|Check|Validate|Confirm|Ensure|Setup|Configure|Execute|Run|Create|Add|Remove|Delete|Update|Modify|Description|Steps|Requirements)\s*:?\s*([^*\n]*?)(?:\s*\*\*|$)', r'### \1\2', before_code, flags=re.IGNORECASE | re.MULTILINE)
-                # Fix "** Verify/Test/Check..." patterns without space after ** (likely subheadings) -> "### ..."
-                before_code = re.sub(r'\*\*([A-Z][a-z]+)\s+(Verify|Test|Check|Validate|Confirm|Ensure|Setup|Configure|Execute|Run|Create|Add|Remove|Delete|Update|Modify)\s+([^*\n]+?)(?:\s*\*\*|$)', r'### \1 \2 \3', before_code, flags=re.IGNORECASE | re.MULTILINE)
-                # Fix remaining "** Text" patterns at start of line -> "### Text"
-                before_code = re.sub(r'^\*\*\s*([A-Z][^*\n]{3,}?)(?:\s*\*\*|$)', r'### \1', before_code, flags=re.MULTILINE)
-                # Fix patterns like "** Text**:" -> "### Text"
-                # This handles cases where bold text ends with colon and should be a heading
-                before_code = re.sub(r'\*\*\s+([A-Z][^*\n]{2,}?)\s*\*\*:', r'### \1', before_code)
-                # Fix single-word headings like "** Logging" -> "### Logging"
-                before_code = re.sub(r'\*\*\s+([A-Z][a-z]+)\s*$', r'### \1', before_code, flags=re.MULTILINE)
-                # Fix patterns like "SummaryTo" -> "Summary\n\nTo" (common title words followed by capitalized word)
-                # Fix both at start of line and in middle of text
-                title_words = r'(Summary|Plan|Guide|Overview|Introduction|Conclusion|Example|Note|Warning|Error)'
-                before_code = re.sub(rf'^({title_words})([A-Z][a-z]+)', r'\1\n\n\2', before_code, flags=re.MULTILINE)
-                # Also fix when title word appears in middle: "Device Log SummaryTo" -> "Device Log Summary\n\nTo"
-                before_code = re.sub(rf'({title_words})([A-Z][a-z]+)', r'\1\n\n\2', before_code)
-                # Fix patterns like "System Logs**" -> "### System Logs" (text followed by ** at end)
-                before_code = re.sub(r'([A-Z][a-zA-Z\s]+)\*\*$', r'### \1', before_code, flags=re.MULTILINE)
-                # Fix patterns like "** Identify Root Cause**" -> "### Identify Root Cause" (looks like heading: multiple words or action words)
-                # Only match if it's 2+ words or starts with action words to avoid breaking valid bold text
-                action_words = r'(Identify|Implement|Monitor|Verify|Test|Check|Validate|Confirm|Ensure|Setup|Configure|Execute|Run|Create|Add|Remove|Delete|Update|Modify)'
-                before_code = re.sub(rf'\*\*\s+({action_words}\s+[^*]+?|\w+\s+\w+[^*]*?)\s*\*\*', r'### \1', before_code, flags=re.IGNORECASE)
-                # Fix concatenated words like "flappingBGP" -> "flapping BGP" (lowercase followed by uppercase)
-                before_code = re.sub(r'([a-z])([A-Z][a-z]+)', r'\1 \2', before_code)
-                # Fix patterns like "Text:**" -> "Text:"
-                before_code = re.sub(r'([A-Za-z0-9]):\*\*', r'\1:', before_code)
-                # Fix patterns where text is followed by newline(s) and colon: "Error Messages\n\n:" -> "**Error Messages:**"
-                before_code = re.sub(r'([A-Z][a-zA-Z\s]+)\n+\s*:\s*', r'**\1**: ', before_code)
-                # Fix patterns where bold text is followed by newline(s) and colon: "** Warning\n\n:" -> "**Warning:**"
-                before_code = re.sub(r'\*\*\s+([^*\n]+?)\s*\*\*\n+\s*:\s*', r'**\1**: ', before_code)
-                # Clean up extra whitespace around colons after bold
-                before_code = re.sub(r'\*\*([^*]+?)\*\*\s+:\s+', r'**\1**: ', before_code)
-                # Fix patterns like "Text*:" -> "**Text**:"
-                before_code = re.sub(r'([A-Z][a-zA-Z\s]+)\*:', r'**\1**:', before_code)
-                # Fix patterns like "*Text**:" -> "**Text**:"
-                before_code = re.sub(r'\*([^*\n]+?)\*\*:', r'**\1**:', before_code)
-                # Fix numbered items with ### immediately after: "2. ### Text" -> "2. Text"
-                before_code = re.sub(r'^(\d+\.)\s*###\s+', r'\1 ', before_code, flags=re.MULTILINE)
-                # Fix patterns like "** Text**:" -> "### Text"
-                # This handles cases where bold text ends with colon and should be a heading
-                before_code = re.sub(r'\*\*\s+([A-Z][^*\n]{2,}?)\s*\*\*:', r'### \1', before_code)
-                # Fix trailing ** at end of lines (stray bold markers)
-                before_code = re.sub(r'([^\*])\*\*\s*$', r'\1', before_code, flags=re.MULTILINE)
-                # Fix "+Result:" patterns -> "**Result:**"
-                before_code = re.sub(r'\+Result:\s*', r'**Result:** ', before_code, flags=re.IGNORECASE)
-                # Fix leading asterisks that should be bullet points: "* text" -> "- text"
-                before_code = re.sub(r'^\*\s+([^\*])', r'- \1', before_code, flags=re.MULTILINE)
-                parts.append(before_code)
-                parts.append(match.group(0))
-                last_end = match.end()
-            after_code = normalized[last_end:]
-            after_code = re.sub(r'\*\*([^*]+?)\*\*\s*={3,}\s*###\s*([^\n]+)', r'## \1\n### \2', after_code)
-            after_code = re.sub(r'\*\*([^*]+?)\*\*\s*={3,}', r'## \1', after_code)
-            after_code = re.sub(r'\*\*([^*]+?)\*\*\s*-{3,}', r'## \1', after_code)
-            parts.append(after_code)
-            normalized = ''.join(parts)
-        else:
-            normalized = re.sub(r'\*\*([^*]+?)\*\*\s*={3,}\s*###\s*([^\n]+)', r'## \1\n### \2', normalized)
-            normalized = re.sub(r'\*\*([^*]+?)\*\*\s*={3,}', r'## \1', normalized)
-            normalized = re.sub(r'\*\*([^*]+?)\*\*\s*-{3,}', r'## \1', normalized)
-            # Fix "**Title**------------------------" on same line -> "## Title"
-            normalized = re.sub(r'\*\*([^*]+?)\*\*[-=]{4,}', r'## \1', normalized)
-            # Fix separator lines that appear on the line immediately after a heading
-            normalized = re.sub(r'(^##\s+[^\n]+)\n[-=]{4,}\n', r'\1\n', normalized, flags=re.MULTILINE)
-            normalized = re.sub(r'(^###\s+[^\n]+)\n[-=]{4,}\n', r'\1\n', normalized, flags=re.MULTILINE)
-            normalized = re.sub(r'(^\*\*[^*]+\*\*)\n[-=]{4,}\n', r'\1\n', normalized, flags=re.MULTILINE)
-            # Fix text followed by separators on the same line
-            # Pattern 1: Plain text headings (starts with capital letter, looks like a title)
-            normalized = re.sub(r'^([A-Z][A-Za-z0-9\s]{2,50}?)\s*[-=]{4,}\s*\n', r'## \1\n', normalized, flags=re.MULTILINE)
-            # Pattern 2: "** Text**----------------" patterns (with space after **) -> "## Text"
-            normalized = re.sub(r'\*\*\s+([^*]+?)\s*\*\*[-=]{4,}', r'## \1', normalized)
-            normalized = re.sub(r'\*\*\s+([^*]+?)\s*\*\*\s*\n[-=]{4,}\s*\n', r'## \1\n', normalized, flags=re.MULTILINE)
-            # Fix "** Text**" at start of line (likely a heading) -> "## Text"
-            normalized = re.sub(r'^\*\*\s+([^*]+?)\s*\*\*\s*$', r'## \1', normalized, flags=re.MULTILINE)
-            # Fix bold text immediately followed by ###: "**Text###" -> "### Text" and separate the ### part
-            normalized = re.sub(r'\*\*([^*]+?)\*\*\s*###\s*([^\n]+)', r'### \1\n### \2', normalized, flags=re.MULTILINE)
-            # Fix numbered items with bold followed by ###: "1.**Text###" -> "1. ### Text"
-            normalized = re.sub(r'^(\d+\.)\s*\*\*([^*]+?)\*\*\s*###\s*([^\n]+)', r'\1 ### \2\n### \3', normalized, flags=re.MULTILINE)
-            # Fix numbered items with bold: "1.**Text" -> "1. ### Text"
-            normalized = re.sub(r'^(\d+\.)\s*\*\*([^*\n]+?)(?:\*\*|$)', r'\1 ### \2', normalized, flags=re.MULTILINE)
-            # Fix numbered items with text directly attached: "1.Text" -> "1. Text"
-            normalized = re.sub(r'^(\d+\.)([A-Za-z])', r'\1 \2', normalized, flags=re.MULTILINE)
-            # Fix numbered items with trailing dash: "1. Text-" -> "1. Text"
-            normalized = re.sub(r'^(\d+\.\s+[^\n]+?)-$', r'\1', normalized, flags=re.MULTILINE)
-            # Fix numbered items with bold and trailing dash: "1. **Text**-" or "1. ** Text**-" -> "1. Text"
-            normalized = re.sub(r'^(\d+\.)\s*\*\*\s*([^*\n]+?)\s*\*\*-$', r'\1 \2', normalized, flags=re.MULTILINE)
-            # Fix numbered items with bold (no trailing dash): "1. **Text**" or "1. ** Text**" -> "1. Text"
-            normalized = re.sub(r'^(\d+\.)\s*\*\*\s*([^*\n]+?)\s*\*\*\s*$', r'\1 \2', normalized, flags=re.MULTILINE)
-            # Fix "** Test Description:" or "** Verify..." patterns (likely subheadings) -> "### ..."
-            # Match bold text that starts with common action words or descriptive words
-            normalized = re.sub(r'\*\*\s+(Verify|Test|Check|Validate|Confirm|Ensure|Setup|Configure|Execute|Run|Create|Add|Remove|Delete|Update|Modify|Description|Steps|Requirements)\s*:?\s*([^*\n]*?)(?:\s*\*\*|$)', r'### \1\2', normalized, flags=re.IGNORECASE | re.MULTILINE)
-            # Fix "** Verify/Test/Check..." patterns without space after ** (likely subheadings) -> "### ..."
-            normalized = re.sub(r'\*\*([A-Z][a-z]+)\s+(Verify|Test|Check|Validate|Confirm|Ensure|Setup|Configure|Execute|Run|Create|Add|Remove|Delete|Update|Modify)\s+([^*\n]+?)(?:\s*\*\*|$)', r'### \1 \2 \3', normalized, flags=re.IGNORECASE | re.MULTILINE)
-            # Fix remaining "** Text" patterns at start of line -> "### Text"
-            normalized = re.sub(r'^\*\*\s*([A-Z][^*\n]{3,}?)(?:\s*\*\*|$)', r'### \1', normalized, flags=re.MULTILINE)
-            # Fix patterns like "** Text**:" -> "### Text"
-            # This handles cases where bold text ends with colon and should be a heading
-            normalized = re.sub(r'\*\*\s+([A-Z][^*\n]{2,}?)\s*\*\*:', r'### \1', normalized)
-            # Fix single-word headings like "** Logging" -> "### Logging"
-            normalized = re.sub(r'\*\*\s+([A-Z][a-z]+)\s*$', r'### \1', normalized, flags=re.MULTILINE)
-            # Fix patterns like "SummaryTo" -> "Summary\n\nTo" (common title words followed by capitalized word)
-            # Fix both at start of line and in middle of text
-            title_words = r'(Summary|Plan|Guide|Overview|Introduction|Conclusion|Example|Note|Warning|Error)'
-            normalized = re.sub(rf'^({title_words})([A-Z][a-z]+)', r'\1\n\n\2', normalized, flags=re.MULTILINE)
-            # Also fix when title word appears in middle: "Device Log SummaryTo" -> "Device Log Summary\n\nTo"
-            normalized = re.sub(rf'({title_words})([A-Z][a-z]+)', r'\1\n\n\2', normalized)
-            # Fix patterns like "System Logs**" -> "### System Logs" (text followed by ** at end)
-            normalized = re.sub(r'([A-Z][a-zA-Z\s]+)\*\*$', r'### \1', normalized, flags=re.MULTILINE)
-            # Fix patterns like "** Identify Root Cause**" -> "### Identify Root Cause" (looks like heading: multiple words or action words)
-            # Only match if it's 2+ words or starts with action words to avoid breaking valid bold text
-            action_words = r'(Identify|Implement|Monitor|Verify|Test|Check|Validate|Confirm|Ensure|Setup|Configure|Execute|Run|Create|Add|Remove|Delete|Update|Modify)'
-            normalized = re.sub(rf'\*\*\s+({action_words}\s+[^*]+?|\w+\s+\w+[^*]*?)\s*\*\*', r'### \1', normalized, flags=re.IGNORECASE)
-            # Fix concatenated words like "flappingBGP" -> "flapping BGP" (lowercase followed by uppercase)
-            normalized = re.sub(r'([a-z])([A-Z][a-z]+)', r'\1 \2', normalized)
-            # Fix patterns like "Text:**" -> "Text:"
-            normalized = re.sub(r'([A-Za-z0-9]):\*\*', r'\1:', normalized)
-            # Fix patterns where text is followed by newline(s) and colon: "Error Messages\n\n:" -> "**Error Messages:**"
-            normalized = re.sub(r'([A-Z][a-zA-Z\s]+)\n+\s*:\s*', r'**\1**: ', normalized)
-            # Fix patterns where bold text is followed by newline(s) and colon: "** Warning\n\n:" -> "**Warning:**"
-            normalized = re.sub(r'\*\*\s+([^*\n]+?)\s*\*\*\n+\s*:\s*', r'**\1**: ', normalized)
-            # Clean up extra whitespace around colons after bold
-            normalized = re.sub(r'\*\*([^*]+?)\*\*\s+:\s+', r'**\1**: ', normalized)
-            # Fix patterns like "Text*:" -> "**Text**:"
-            normalized = re.sub(r'([A-Z][a-zA-Z\s]+)\*:', r'**\1**:', normalized)
-            # Fix patterns like "*Text**:" -> "**Text**:"
-            normalized = re.sub(r'\*([^*\n]+?)\*\*:', r'**\1**:', normalized)
-            # Fix numbered items with ### immediately after: "2. ### Text" -> "2. Text"
-            normalized = re.sub(r'^(\d+\.)\s*###\s+', r'\1 ', normalized, flags=re.MULTILINE)
-            # Fix trailing ** at end of lines (stray bold markers)
-            normalized = re.sub(r'([^\*])\*\*\s*$', r'\1', normalized, flags=re.MULTILINE)
-            # Fix "+Result:" patterns -> "**Result:**"
-            normalized = re.sub(r'\+Result:\s*', r'**Result:** ', normalized, flags=re.IGNORECASE)
-            # Fix leading asterisks that should be bullet points: "* text" -> "- text"
-            normalized = re.sub(r'^\*\s+([^\*])', r'- \1', normalized, flags=re.MULTILINE)
-        
-        # Fix list formatting issues
-        # Fix dashes/bullets without space (e.g., "-Step" -> "- Step", "*Item" -> "* Item")
-        code_blocks = list(re.finditer(code_block_pattern, normalized, flags=re.DOTALL))
-        if code_blocks:
-            parts = []
-            last_end = 0
-            for match in code_blocks:
-                before_code = normalized[last_end:match.start()]
-                # Fix dash/bullet without space before text (but not if it's part of a separator line)
-                # Match any non-whitespace character except dash and asterisk (use \S with negative lookahead)
-                before_code = re.sub(r'^([-*])(?![-\*])(\S)', r'\1 \2', before_code, flags=re.MULTILINE)
-                parts.append(before_code)
-                parts.append(match.group(0))
-                last_end = match.end()
-            after_code = normalized[last_end:]
-            after_code = re.sub(r'^([-*])(?![-\*])(\S)', r'\1 \2', after_code, flags=re.MULTILINE)
-            parts.append(after_code)
-            normalized = ''.join(parts)
-        else:
-            normalized = re.sub(r'^([-*])([A-Za-z])', r'\1 \2', normalized, flags=re.MULTILINE)
-        
-        # Fix numbered list formatting (e.g., "1.**Text**" -> "1. **Text**")
-        code_blocks = list(re.finditer(code_block_pattern, normalized, flags=re.DOTALL))
-        if code_blocks:
-            parts = []
-            last_end = 0
-            for match in code_blocks:
-                before_code = normalized[last_end:match.start()]
-                # Fix numbered lists without space before bold (e.g., "1.**Text**" -> "1. **Text**")
-                before_code = re.sub(r'(\d+)\.\*\*([^*]+?)\*\*', r'\1. **\2**', before_code)
-                parts.append(before_code)
-                parts.append(match.group(0))
-                last_end = match.end()
-            after_code = normalized[last_end:]
-            after_code = re.sub(r'(\d+)\.\*\*([^*]+?)\*\*', r'\1. **\2**', after_code)
-            parts.append(after_code)
-            normalized = ''.join(parts)
-        else:
-            normalized = re.sub(r'(\d+)\.\*\*([^*]+?)\*\*', r'\1. **\2**', normalized)
-        
-        # Clean up excessive blank lines (more than 2 consecutive newlines)
-        normalized = re.sub(r'\n{3,}', '\n\n', normalized)
-        
-        
-        return normalized
-    
     @app.route("/api/ai/chat", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix):
     # F17 — pre-fix unauthenticated → attacker can burn the operator's
@@ -36569,868 +35154,92 @@ Return only the corrected text, without any explanation."""
     # responses downstream agent flows trust. Operator tier is the
     # minimum that makes sense (viewer role shouldn't consume tokens).
     def ai_chat():
-        """Handle AI chat messages using LLM (Ollama or Cloud API)"""
-        try:
-            import os
-            import json
-            
-            data = request.get_json()
-            message = data.get("message", "")
-            context = data.get("context", {})
-            ai_mode_preference = data.get("ai_mode_preference", "hybrid")  # Get preference from client
-            normalize_response = data.get("normalize_response", True)  # Default to True for backward compatibility
-            
-            if not message:
-                return jsonify({"error": "Message is required"}), 400
-            
-            # Determine mode preferences
-            use_cloud_only = (ai_mode_preference == "cloud")
-            use_local_only = (ai_mode_preference == "local")
-            
-            if use_cloud_only:
-                logging.info("[AI CHAT] Cloud Only mode enabled - will not fall back to local LLM")
-            elif use_local_only:
-                logging.info("[AI CHAT] Local Only mode enabled - will not use cloud API")
-            
-            # Try cloud API first (OpenAI/Groq) if available AND not in Local Only mode
-            api_key = get_ai_api_key()
-            api_base = get_ai_api_base()
-            
-            logging.info(f"[AI CHAT] Checking API availability - has_key: {bool(api_key)}, has_base: {bool(api_base)}, base: {api_base}, mode: {ai_mode_preference}")
-            
-            if api_key and not use_local_only:
-                try:
-                    import openai
-                    # Use OpenAI-compatible API (OpenAI, Groq, etc.)
-                    client = openai.OpenAI(
-                        api_key=api_key,
-                        base_url=api_base if api_base else None,
-                        timeout=30.0
-                    )
-                    
-                    # Determine which model to use
-                    models_to_try = ["gpt-4"]  # Default for OpenAI
-                    if api_base and "groq" in api_base.lower():
-                        # Try Groq models - try faster ones first
-                        models_to_try = [
-                            "llama-3.1-8b-instant",      # Fastest, most available
-                            "llama-3.1-70b-versatile",   # More capable
-                            "mixtral-8x7b-32768"         # Alternative
-                        ]
-                    
-                    # Enhanced system prompt with detailed formatting rules
-                    system_prompt = """You are NetGenAI, a networking-focused assistant.
-- Always interpret terms like interface, link, flap, BGP, OSPF, VLAN, MTU in the context of computer networking.
-- Provide concise, structured answers (bullets/steps) for network ops: troubleshooting, test plans, configs, and automation.
+        return ai_calls.chat()
 
-CRITICAL MARKDOWN FORMATTING RULES:
-1. Headings: Use ## for main headings, ### for subheadings. NEVER use **bold** for headings.
-   Example: ## Test Plan\\n### Test Cases (NOT **Test Plan**)
 
-2. Bold text: Use **bold** only for emphasis within sentences, NOT for headings.
-   Correct: This is **important**. Wrong: ** Configure logging**: (use ### Configure logging)
-
-3. Lists: Proper spacing after dashes: - Item (NOT -Item)
-
-4. Numbered lists: Space between number and content: 1. Step (NOT 1.Step or 1.**Step**)
-
-5. Code blocks: Use ```language tags
-
-6. NO separators: Never use ---- or ====
-
-7. Contractions: No spaces before apostrophes: We'll (NOT We' ll)
-
-8. Remove trailing ** markers
-
-If off-topic, ask for clarification."""
-                    
-                    # Try models in order until one works
-                    last_error = None
-                    for model in models_to_try:
-                        try:
-                            logging.info(f"[AI CHAT] Attempting cloud API call with model: {model}, base_url: {api_base}")
-                            
-                            # Check if client wants streaming (via query parameter or header)
-                            stream_requested = request.args.get('stream', 'false').lower() == 'true'
-                            
-                            if stream_requested:
-                                # Streaming response
-                                from flask import Response, stream_with_context
-                                import json as json_module
-                                
-                                def generate_stream():
-                                    full_response = ""
-                                    for chunk in client.chat.completions.create(
-                                        model=model,
-                                        messages=[
-                                            {"role": "system", "content": system_prompt},
-                                            {"role": "user", "content": message}
-                                        ],
-                                        temperature=0.7,
-                                        max_tokens=2000,
-                                        stream=True
-                                    ):
-                                        if chunk.choices[0].delta.content:
-                                            content = chunk.choices[0].delta.content
-                                            full_response += content
-                                            try:
-                                                logging.info(f"[AI CHAT][RAW_STREAM_CHUNK] {json_module.dumps(chunk.model_dump())}")
-                                            except Exception:
-                                                logging.info(f"[AI CHAT][RAW_STREAM_CHUNK] {chunk}")
-                                            # Send chunk to client
-                                            yield f"data: {json_module.dumps({'chunk': content, 'model': model, 'source': 'cloud_api'})}\n\n"
-                                    
-                                    # Normalize full response to fix concatenated words (if enabled)
-                                    if normalize_response:
-                                        full_response = normalize_ai_response(full_response)
-                                    
-                                    # Send final message with full response
-                                    yield f"data: {json_module.dumps({'done': True, 'response': full_response, 'model': model, 'source': 'cloud_api'})}\n\n"
-                                
-                                return Response(
-                                    stream_with_context(generate_stream()),
-                                    mimetype='text/event-stream',
-                                    headers={
-                                        'Cache-Control': 'no-cache',
-                                        'X-Accel-Buffering': 'no'
-                                    }
-                                )
-                            else:
-                                # Non-streaming response (original behavior)
-                                response = client.chat.completions.create(
-                                    model=model,
-                                    messages=[
-                                        {"role": "system", "content": system_prompt},
-                                        {"role": "user", "content": message}
-                                    ],
-                                    temperature=0.7,
-                                    max_tokens=2000
-                                )
-                                
-                                try:
-                                    logging.info(f"[AI CHAT][RAW_RESPONSE] {response.model_dump_json()}")
-                                except Exception:
-                                    logging.info(f"[AI CHAT][RAW_RESPONSE] {response}")
-                                
-                                ai_response = response.choices[0].message.content
-                                # Normalize response to fix concatenated words (if enabled)
-                                if normalize_response:
-                                    ai_response = normalize_ai_response(ai_response)
-                                logging.info(f"[AI CHAT] Cloud API response generated successfully (model: {model})")
-                                return jsonify({
-                                    "response": ai_response,
-                                    "model": model,
-                                    "source": "cloud_api"
-                                }), 200
-                        except Exception as model_error:
-                            last_error = model_error
-                            error_msg_str = str(model_error)
-                            # Check for common API URL errors and log helpful message
-                            if "404" in error_msg_str or "unknown_url" in error_msg_str or "not found" in error_msg_str.lower():
-                                if "groq" in api_base.lower() and "/v2" in api_base:
-                                    logging.error(f"[AI CHAT] Invalid Groq API URL detected: {api_base}. Groq uses /openai/v1, not /openai/v2.")
-                                    logging.error(f"[AI CHAT] Please update your API Base URL in AI Settings to: https://api.groq.com/openai/v1")
-                                else:
-                                    logging.warning(f"[AI CHAT] Model {model} failed with 404/URL error: {error_msg_str[:200]}")
-                            else:
-                                logging.warning(f"[AI CHAT] Model {model} failed: {error_msg_str[:200]}, trying next...")
-                            continue
-                    
-                    # If all models failed, handle gracefully instead of raising
-                    # This allows fallback to local LLM in hybrid mode
-                    if last_error:
-                        error_msg_str = str(last_error)
-                        # Check if it's a URL/404 error
-                        if "404" in error_msg_str or "unknown_url" in error_msg_str:
-                            logging.error(f"[AI CHAT] All cloud API models failed with URL/404 error. Falling back to local LLM in hybrid mode.")
-                            if "groq" in api_base.lower() and "/v2" in api_base:
-                                logging.error(f"[AI CHAT] For Groq, the correct URL is: https://api.groq.com/openai/v1 (not /v2)")
-                            # Don't raise - let it fall through to local LLM in hybrid mode
-                        else:
-                            # For other errors, log and continue to fallback
-                            logging.error(f"[AI CHAT] All cloud API models failed: {error_msg_str[:200]}. Falling back to local LLM in hybrid mode.")
-                    else:
-                        logging.error("[AI CHAT] All cloud API models failed with unknown error. Falling back to local LLM in hybrid mode.")
-                    
-                    # Don't raise exception - let it fall through to local LLM fallback
-                except Exception as e:
-                    error_msg = str(e)
-                    logging.error(f"[AI CHAT] Cloud API failed with error: {error_msg}")
-                    logging.error(f"[AI CHAT] Exception type: {type(e).__name__}")
-                    import traceback
-                    logging.error(f"[AI CHAT] Traceback: {traceback.format_exc()}")
-                    
-                    # Check for URL/404 errors and provide helpful message
-                    if "404" in error_msg or "unknown_url" in error_msg or "not found" in error_msg.lower():
-                        if "groq" in api_base.lower() and "/v2" in api_base:
-                            logging.error(f"[AI CHAT] ERROR: Invalid Groq API URL: {api_base}. Groq uses /openai/v1, not /openai/v2.")
-                            logging.error(f"[AI CHAT] Please update your API Base URL in AI Settings to: https://api.groq.com/openai/v1")
-                    
-                    # Don't raise - let it fall through to local LLM in hybrid mode
-                    
-                    # If Cloud Only mode, return error instead of falling back to local LLM
-                    if use_cloud_only:
-                        # Provide more helpful error message
-                        error_summary = "Cloud API failed"
-                        if "401" in error_msg or "authentication" in error_msg.lower() or "invalid api key" in error_msg.lower():
-                            error_summary = "Invalid API key or authentication failed"
-                        elif "connection" in error_msg.lower() or "timeout" in error_msg.lower():
-                            error_summary = "Connection to cloud API failed - check network"
-                        elif "rate limit" in error_msg.lower() or "429" in error_msg:
-                            error_summary = "API rate limit exceeded - please try again later"
-                        elif "model" in error_msg.lower() or "not found" in error_msg.lower():
-                            error_summary = "Model not available - check model name"
-                        
-                        return jsonify({
-                            "error": "Cloud API failed and Cloud Only mode is enabled",
-                            "response": f"{error_summary}. Please check:\n\n1. API key is correct\n2. API base URL is correct (for Groq: https://api.groq.com/openai/v1)\n3. Network connectivity\n4. API service status\n\nError details: {error_msg[:200]}",
-                            "model": "error",
-                            "source": "cloud_api_error"
-                        }), 500
-                    
-                    # Fall through to local LLM only if not in Cloud Only mode
-            
-            # Try local LLM (Ollama) if:
-            # 1. Local Only mode is enabled, OR
-            # 2. Cloud API failed/not available AND Cloud Only mode is not enabled
-            if use_local_only or (not use_cloud_only):
-                try:
-                    from utils.ai.local_ai_engine import LocalLLMClient
-                    
-                    # Load settings from file if available
-                    settings_file = os.path.expanduser("~/.ostg_ai_settings.json")
-                    ollama_url = "http://localhost:11434"
-                    ollama_model = None
-                    
-                    if os.path.exists(settings_file):
-                        try:
-                            with open(settings_file, 'r') as f:
-                                settings = json.load(f)
-                                ollama_url = settings.get("ollama_url", ollama_url)
-                                ollama_model = settings.get("ollama_model")
-                        except Exception:
-                            pass
-                    
-                    llm_client = LocalLLMClient(
-                        llm_type="ollama",
-                        base_url=ollama_url,
-                        model=ollama_model
-                    )
-                    
-                    # Enhanced system prompt with detailed formatting rules for local LLM
-                    system_prompt = """You are NetGenAI, a networking-focused assistant.
-- Always interpret terms like interface, link, flap, BGP, OSPF, VLAN, MTU in the context of computer networking.
-- Provide concise, structured answers (bullets/steps) for network ops: troubleshooting, test plans, configs, and automation.
-
-CRITICAL MARKDOWN FORMATTING RULES:
-1. Headings: Use ## for main headings, ### for subheadings. NEVER use **bold** for headings.
-   Example: ## Test Plan\\n### Test Cases (NOT **Test Plan**)
-
-2. Bold text: Use **bold** only for emphasis within sentences, NOT for headings.
-   Correct: This is **important**. Wrong: ** Configure logging**: (use ### Configure logging)
-
-3. Lists: Proper spacing after dashes: - Item (NOT -Item)
-
-4. Numbered lists: Space between number and content: 1. Step (NOT 1.Step or 1.**Step**)
-
-5. Code blocks: Use ```language tags
-
-6. NO separators: Never use ---- or ====
-
-7. Contractions: No spaces before apostrophes: We'll (NOT We' ll)
-
-8. Remove trailing ** markers
-
-If off-topic, ask for clarification."""
-                    
-                    ai_response = llm_client.generate(message, system_prompt=system_prompt)
-                    
-                    if ai_response and len(ai_response.strip()) > 10:
-                        # Optionally use LLM to fix formatting (two-pass approach)
-                        # Check if LLM-based formatting is enabled via environment variable or settings
-                        use_llm_formatting = os.environ.get("USE_LLM_FORMATTING", "false").lower() == "true"
-                        
-                        if use_llm_formatting:
-                            logging.debug("[AI CHAT] Using LLM-based formatting fix (two-pass)")
-                            ai_response = fix_formatting_with_llm(ai_response, llm_client)
-                        
-                        # Apply regex-based normalization if enabled (faster and catches edge cases)
-                        if normalize_response:
-                            ai_response = normalize_ai_response(ai_response)
-                        logging.info(f"[AI CHAT] Local LLM response generated (model: {llm_client.model})")
-                        return jsonify({
-                            "response": ai_response,
-                            "model": llm_client.model,
-                            "source": "local_llm"
-                        }), 200
-                except Exception as e:
-                    logging.warning(f"[AI CHAT] Local LLM failed: {e}")
-            
-            # Fallback to rule-based if LLM not available
-            from utils.ai.local_ai_engine import LocalAIEngine
-            engine = LocalAIEngine(model_dir="/opt/OSTG/ai_models")
-            response = engine.chat(message, context)
-            
-            # Normalize response to fix concatenated words if enabled (though rule-based should already be fine)
-            if normalize_response:
-                response = normalize_ai_response(response)
-            
-            return jsonify({
-                "response": response,
-                "model": "rule-based",
-                "source": "fallback"
-            }), 200
-            
-        except Exception as e:
-            logging.error(f"[AI CHAT] Error: {e}")
-            import traceback
-            logging.error(traceback.format_exc())
-            return jsonify({
-                "error": str(e),
-                "response": "I apologize, but I encountered an error. Please try again."
-            }), 500
-    
     @app.route("/api/ai/analytics/performance", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/analytics/performance
     def ai_analytics_performance():
-        """Analyze network performance"""
-        try:
-            from utils.ai.network_analytics import NetworkAnalytics
-            import os
-            from datetime import datetime, timedelta
-            
-            analytics = NetworkAnalytics(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            start_time_str = data.get("start_time")
-            end_time_str = data.get("end_time")
-            device_id = data.get("device_id")
-            
-            # Parse time range
-            if start_time_str and end_time_str:
-                start_time = datetime.fromisoformat(start_time_str.replace('Z', '+00:00'))
-                end_time = datetime.fromisoformat(end_time_str.replace('Z', '+00:00'))
-            else:
-                # Default to last 24 hours
-                end_time = datetime.now(timezone.utc)
-                start_time = end_time - timedelta(hours=24)
-            
-            analysis = analytics.analyze_performance((start_time, end_time), device_id)
-            return jsonify(analysis), 200
-        except Exception as e:
-            logging.error(f"[AI ANALYTICS PERFORMANCE] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Loss and rate of the streams"""
+        return ai_calls.performance()
+
     @app.route("/api/ai/analytics/traffic", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/analytics/traffic
     def ai_analytics_traffic():
-        """Analyze network traffic"""
-        try:
-            from utils.ai.network_analytics import NetworkAnalytics
-            import os
-            
-            analytics = NetworkAnalytics(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            filters = data.get("filters", {})
-            
-            analysis = analytics.analyze_traffic(filters)
-            return jsonify(analysis), 200
-        except Exception as e:
-            logging.error(f"[AI ANALYTICS TRAFFIC] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """The streams, the largest first"""
+        return ai_calls.traffic()
+
     @app.route("/api/ai/analytics/protocol/<protocol>", methods=["GET"])
     @require_role("viewer")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/analytics/protocol/<protocol>
     def ai_analytics_protocol(protocol):
-        """Analyze protocol performance"""
-        try:
-            from utils.ai.network_analytics import NetworkAnalytics
-            import os
-            from datetime import datetime, timedelta
-            
-            analytics = NetworkAnalytics(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            # Get time range from query params
-            hours = request.args.get("hours", 24, type=int)
-            end_time = datetime.now(timezone.utc)
-            start_time = end_time - timedelta(hours=hours)
-            
-            analysis = analytics.analyze_protocols(protocol, (start_time, end_time))
-            return jsonify(analysis), 200
-        except Exception as e:
-            logging.error(f"[AI ANALYTICS PROTOCOL] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """On how many devices a protocol is up"""
+        return ai_calls.protocol(protocol)
+
     @app.route("/api/ai/analytics/insights", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/analytics/insights
     def ai_analytics_insights():
-        """Generate insights from analytics data"""
-        try:
-            from utils.ai.network_analytics import NetworkAnalytics
-            import os
-            
-            analytics = NetworkAnalytics(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY")
-            )
-            
-            data = request.get_json()
-            analysis_data = data.get("data", {})
-            
-            insights = analytics.generate_insights(analysis_data)
-            return jsonify({"insights": insights}), 200
-        except Exception as e:
-            logging.error(f"[AI ANALYTICS INSIGHTS] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """The problems that netgen sees now"""
+        return ai_calls.insights()
+
     # Test Plan Generator Endpoints
     @app.route("/api/ai/test/plan/generate", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/plan/generate
     def ai_generate_test_plan():
-        """Generate comprehensive test plan from functional specification"""
-        try:
-            from utils.ai.test_plan_generator import TestPlanGenerator
-            import os
-            
-            data = request.get_json()
-            functional_spec = data.get("functional_spec", {})
-            ai_mode_preference = data.get("ai_mode_preference", "hybrid")
-            
-            if not functional_spec:
-                return jsonify({"error": "functional_spec is required"}), 400
-            
-            # Determine AI mode based on preference
-            api_key = get_ai_api_key()
-            api_base = get_ai_api_base()
-            use_cloud_only = (ai_mode_preference == "cloud")
-            use_local_only = (ai_mode_preference == "local")
-            
-            # Log API key status for debugging
-            api_key_present = bool(api_key)
-            # No part of the key: viewers can read the log.
-            logging.info(f"[AI TEST PLAN] API Key Status: present={api_key_present}")
-            logging.info(f"[AI TEST PLAN] API Base: {api_base or '(default - OpenAI)'}")
-            logging.info(f"[AI TEST PLAN] AI Mode Preference: {ai_mode_preference}, cloud_only={use_cloud_only}, local_only={use_local_only}")
-            
-            # Configure generator based on AI mode preference
-            use_ai_api = bool(api_key) and not use_local_only
-            use_local_llm = not use_cloud_only  # Use local LLM unless cloud-only is requested
-            
-            # Note: Standard Mode can work with templates even without LLM
-            # Only Agent Mode requires LLM, so we allow cloud-only mode to proceed
-            # even without API key - it will fall back to templates
-            # The generator will handle the fallback gracefully
-            
-            generator = TestPlanGenerator(
-                use_ai_api=use_ai_api,
-                api_key=api_key if use_ai_api else None,
-                api_base=api_base if use_ai_api else None,
-                use_local_llm=use_local_llm
-            )
-            
-            # Log warning if cloud-only mode but no API key (will use templates)
-            if use_cloud_only and not api_key:
-                logging.warning(f"[AI TEST PLAN] Cloud-only mode requested but no API key found. Will fall back to template generation.")
-                logging.warning(f"[AI TEST PLAN] To use cloud API, ensure API key is set via /api/ai/settings endpoint or OPENAI_API_KEY environment variable.")
-            
-            logging.info(f"[AI TEST PLAN] Mode preference: {ai_mode_preference}, use_ai_api: {use_ai_api}, use_local_llm: {use_local_llm}, api_key_present: {bool(api_key)}")
-            
-            test_plan = generator.generate_test_plan(functional_spec)
-            # Ensure test_plan is a dict and wrap in response format
-            if isinstance(test_plan, dict):
-                return jsonify({"test_plan": test_plan}), 200
-            elif isinstance(test_plan, str):
-                # If it's a string (error message), return as error
-                return jsonify({"error": test_plan, "test_plan": {}}), 200
-            else:
-                return jsonify({"test_plan": test_plan if test_plan else {}}), 200
-        except Exception as e:
-            logging.error(f"[AI TEST PLAN] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """A test plan from requirements"""
+        return ai_calls.plan()
+
     @app.route("/api/ai/test/plan/generate-unit", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/plan/generate-unit
     def ai_generate_unit_tests_from_spec():
-        """Generate unit tests from functional specification"""
-        try:
-            from utils.ai.test_plan_generator import TestPlanGenerator
-            import os
-            
-            generator = TestPlanGenerator(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY"),
-                use_local_llm=True
-            )
-            
-            data = request.get_json()
-            functional_spec = data.get("functional_spec", {})
-            test_framework = data.get("framework", "pytest")
-            
-            if not functional_spec:
-                return jsonify({"error": "functional_spec is required"}), 400
-            
-            unit_tests = generator.generate_unit_tests_from_spec(functional_spec, test_framework)
-            return jsonify({"unit_tests": unit_tests, "count": len(unit_tests)}), 200
-        except Exception as e:
-            logging.error(f"[AI UNIT TESTS FROM SPEC] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Kept for programs that use it: the tests are pytest functions"""
+        return ai_calls.pytest_from_words()
+
     @app.route("/api/ai/test/plan/generate-document", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/plan/generate-document
     def ai_generate_test_plan_document():
-        """Generate detailed test plan document (markdown)"""
-        try:
-            from utils.ai.test_plan_generator import TestPlanGenerator
-            import os
-            
-            generator = TestPlanGenerator(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY"),
-                use_local_llm=True
-            )
-            
-            data = request.get_json()
-            functional_spec = data.get("functional_spec", {})
-            
-            if not functional_spec:
-                return jsonify({"error": "functional_spec is required"}), 400
-            
-            document = generator.generate_detailed_test_plan_document(functional_spec)
-            return jsonify({"document": document, "format": "markdown"}), 200
-        except Exception as e:
-            logging.error(f"[AI TEST PLAN DOC] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """A test plan as Markdown"""
+        return ai_calls.plan_as_document()
+
     @app.route("/api/ai/test/plan/generate-pytest", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/plan/generate-pytest
     def ai_generate_pytest_from_test_plan():
-        """Generate pytest script from test plan"""
-        try:
-            from utils.ai.test_plan_generator import TestPlanGenerator
-            import os
-            
-            generator = TestPlanGenerator(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY"),
-                use_local_llm=True
-            )
-            
-            data = request.get_json()
-            test_plan = data.get("test_plan")
-            output_format = data.get("output_format", "file")
-            
-            if not test_plan:
-                return jsonify({"error": "test_plan is required"}), 400
-            
-            pytest_script = generator.generate_pytest_script_from_test_plan(test_plan, output_format)
-            return jsonify({"pytest_script": pytest_script, "format": "python"}), 200
-        except Exception as e:
-            logging.error(f"[AI PYTEST FROM PLAN] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """pytest for a test plan"""
+        return ai_calls.plan_as_pytest()
+
     @app.route("/api/ai/test/plan/generate-pytest-from-spec", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/plan/generate-pytest-from-spec
     def ai_generate_pytest_from_spec():
-        """Generate executable pytest script directly from functional specification"""
-        try:
-            from utils.ai.test_plan_generator import TestPlanGenerator
-            import os
-            
-            generator = TestPlanGenerator(
-                use_ai_api=bool(os.environ.get("OPENAI_API_KEY")),
-                api_key=os.environ.get("OPENAI_API_KEY"),
-                use_local_llm=True
-            )
-            
-            data = request.get_json()
-            functional_spec = data.get("functional_spec", {})
-            test_framework = data.get("framework", "pytest")
-            
-            if not functional_spec:
-                return jsonify({"error": "functional_spec is required"}), 400
-            
-            pytest_script = generator.generate_executable_pytest_from_spec(functional_spec, test_framework)
-            return jsonify({
-                "pytest_script": pytest_script,
-                "format": "python",
-                "framework": test_framework
-            }), 200
-        except Exception as e:
-            logging.error(f"[AI PYTEST FROM SPEC] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """pytest straight from requirements"""
+        return ai_calls.pytest_from_words()
+
     @app.route("/api/ai/test/plan/agent", methods=["POST"])
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/test/plan/agent
     def ai_test_plan_agent():
-        """AI Agent endpoint for autonomous test plan generation"""
-        try:
-            from utils.ai.test_plan_agent import TestPlanAgent, TestPlanAgentToolRegistry
-            import os
-            
-            data = request.get_json()
-            user_request = data.get("message", "")
-            context = data.get("context", {})
-            ai_mode_preference = data.get("ai_mode_preference", "hybrid")
-            user_selected_model = data.get("agent_model", "").strip()  # User-selected model from UI
-            
-            if not user_request:
-                return jsonify({"error": "message is required"}), 400
-            
-            # Get API configuration first
-            api_key = get_ai_api_key()
-            api_base = get_ai_api_base()
-            
-            # Initialize tool registry with API configuration
-            # We'll set the model later after determining it
-            tool_registry = TestPlanAgentToolRegistry(
-                api_key=api_key,
-                api_base=api_base
-            )
-            
-            # Setup LLM client (similar to chat endpoint)
-            use_cloud_only = (ai_mode_preference == "cloud")
-            use_local_only = (ai_mode_preference == "local")
-            
-            llm_client = None
-            agent_model = None  # Store model name separately
-            
-            # Check if cloud-only mode is enabled but API key is missing
-            if use_cloud_only and not api_key:
-                return jsonify({
-                    "error": "Cloud-only mode is enabled but no API key is configured.",
-                    "hint": "Please configure OPENAI_API_KEY environment variable or set API key in server settings. Agent mode requires cloud API with function calling support."
-                }), 503
-            
-            # Try cloud API first if available and not in Local Only mode
-            if api_key and not use_local_only:
-                try:
-                    import openai
-                    llm_client = openai.OpenAI(
-                        api_key=api_key,
-                        base_url=api_base if api_base else None,
-                        timeout=60.0
-                    )
-                    
-                    # Priority: 1) User-selected from UI, 2) Settings file, 3) Defaults
-                    if user_selected_model:
-                        agent_model = user_selected_model
-                        logging.info(f"[TEST PLAN AGENT] Using UI-selected model: {agent_model}")
-                    else:
-                        # Try to get from settings file
-                        try:
-                            settings_file = os.path.expanduser("~/.ostg_ai_settings.json")
-                            if os.path.exists(settings_file):
-                                with open(settings_file, 'r') as f:
-                                    client_settings = json.load(f)
-                                    settings_model = client_settings.get("cloud_model", "").strip()
-                                    if settings_model:
-                                        agent_model = settings_model
-                                        logging.info(f"[TEST PLAN AGENT] Using settings model: {agent_model}")
-                        except Exception as e:
-                            logging.debug(f"[TEST PLAN AGENT] Could not read user model preference: {e}")
-                    
-                    # Fallback to defaults if no model selected
-                    if not agent_model:
-                        if api_base and "groq" in api_base.lower():
-                            # Groq models - default to faster model for agent
-                            agent_model = "llama-3.1-8b-instant"
-                        else:
-                            # OpenAI - use GPT-4 for better function calling
-                            agent_model = "gpt-4"
-                        logging.info(f"[TEST PLAN AGENT] Using default model: {agent_model}")
-                    
-                    logging.info(f"[TEST PLAN AGENT] Using cloud model: {agent_model} at {api_base or 'OpenAI'}")
-                    
-                    # Update tool registry with the selected model
-                    tool_registry.model = agent_model
-                    
-                except Exception as e:
-                    logging.warning(f"[TEST PLAN AGENT] Cloud API initialization failed: {e}")
-                    llm_client = None
-                    # If cloud-only mode, provide specific error
-                    if use_cloud_only:
-                        return jsonify({
-                            "error": f"Cloud API initialization failed: {str(e)}",
-                            "hint": "Please check your API key and base URL configuration. Agent mode requires a working cloud API with function calling support."
-                        }), 503
-            
-            # Fallback to local LLM if cloud not available or in Local Only mode
-            if not llm_client and not use_cloud_only:
-                try:
-                    from utils.ai.local_ai_engine import LocalLLMClient
-                    
-                    settings_file = os.path.expanduser("~/.ostg_ai_settings.json")
-                    user_model = None
-                    user_url = os.environ.get("OLLAMA_URL", "http://localhost:11434")
-                    
-                    if os.path.exists(settings_file):
-                        try:
-                            with open(settings_file, 'r') as f:
-                                settings = json.load(f)
-                                user_model = settings.get("ollama_model")
-                                user_url = settings.get("ollama_url", user_url)
-                        except Exception:
-                            pass
-                    
-                    local_llm = LocalLLMClient(
-                        llm_type=os.environ.get("LOCAL_LLM_TYPE", "ollama"),
-                        base_url=user_url,
-                        model=user_model
-                    )
-                    
-                    # Create a wrapper to make local LLM compatible with OpenAI client interface
-                    # Note: Local LLM may not support function calling, so we'll need a fallback
-                    # For now, we'll try to use it if available
-                    class LocalLLMWrapper:
-                        def __init__(self, local_llm):
-                            self.local_llm = local_llm
-                            self.model = local_llm.model
-                        
-                        class ChatCompletion:
-                            def create(self, **kwargs):
-                                # For local LLM without function calling, we need different handling
-                                # This is a simplified wrapper - may need enhancement
-                                raise NotImplementedError("Local LLM function calling not fully supported yet")
-                    
-                    # For now, prefer cloud API for agent (function calling)
-                    if not llm_client:
-                        logging.warning("[TEST PLAN AGENT] Local LLM function calling not fully supported, preferring cloud API")
-                except Exception as e:
-                    logging.warning(f"[TEST PLAN AGENT] Local LLM not available: {e}")
-            
-            if not llm_client:
-                # Provide specific error message based on mode
-                if use_cloud_only:
-                    error_msg = "Cloud-only mode is enabled but cloud API is not available."
-                    hint_msg = (
-                        "Please check:\n"
-                        "1. OPENAI_API_KEY environment variable is set\n"
-                        "2. API key is valid and has credits\n"
-                        "3. OPENAI_API_BASE is correct (if using Groq/Together AI)\n"
-                        "4. Network connectivity to API endpoint\n\n"
-                        "Alternatively, disable Agent Mode or change AI mode preference to 'hybrid' or 'local'."
-                    )
-                else:
-                    error_msg = "No LLM client available. Please configure OpenAI API key or ensure Ollama is running."
-                    hint_msg = "Agent mode requires LLM with function calling support (OpenAI GPT-4 or compatible)"
-                
-                return jsonify({
-                    "error": error_msg,
-                    "hint": hint_msg
-                }), 503
-            
-            # Initialize agent with model name
-            agent = TestPlanAgent(tool_registry, llm_client, model=agent_model)
-            
-            # Execute agent request
-            result = agent.execute(user_request, context)
-            
-            return jsonify({
-                "response": result.get("response", ""),
-                "test_plan": result.get("test_plan"),
-                "steps": result.get("steps", []),
-                "iterations": result.get("iterations", 0),
-                "state": result.get("state", "error")
-            }), 200
-        
-        except Exception as e:
-            logging.error(f"[TEST PLAN AGENT] Error: {str(e)}", exc_info=True)
-            return jsonify({"error": str(e)}), 500
-    
+        """A test plan from one text"""
+        return ai_calls.plan_from_words()
+
     # Pytest Device Execution Endpoints
     @app.route("/api/ai/pytest/execute-devices", methods=["POST"])
     @require_role("admin")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/pytest/execute-devices
     def ai_execute_pytest_for_devices():
-        """Execute pytest script against external devices"""
-        try:
-            from utils.ai.pytest_device_runner import PytestDeviceRunner
-            
-            runner = PytestDeviceRunner()
-            
-            data = request.get_json()
-            pytest_script = data.get("pytest_script")
-            device_ids = data.get("device_ids", [])
-            test_config = data.get("test_config", {})
-            
-            if not pytest_script:
-                return jsonify({"error": "pytest_script is required"}), 400
-            
-            if not device_ids:
-                return jsonify({"error": "device_ids is required"}), 400
-            
-            results = runner.execute_pytest_for_devices(pytest_script, device_ids, test_config)
-            return jsonify(results), 200
-        except Exception as e:
-            logging.error(f"[AI PYTEST DEVICES] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Run a pytest script for devices of this server, or for switches"""
+        return ai_calls.run_tests()
+
     @app.route("/api/ai/pytest/execute-device-type", methods=["POST"])
     @require_role("admin")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/pytest/execute-device-type
     def ai_execute_pytest_for_device_type():
-        """Execute pytest script for all devices of a specific type"""
-        try:
-            from utils.ai.pytest_device_runner import PytestDeviceRunner
-            
-            runner = PytestDeviceRunner()
-            
-            data = request.get_json()
-            pytest_script = data.get("pytest_script")
-            device_type = data.get("device_type")
-            test_config = data.get("test_config", {})
-            
-            if not pytest_script:
-                return jsonify({"error": "pytest_script is required"}), 400
-            
-            if not device_type:
-                return jsonify({"error": "device_type is required"}), 400
-            
-            if device_type not in ["juniper", "cisco", "arista", "nokia"]:
-                return jsonify({"error": f"Unsupported device type: {device_type}"}), 400
-            
-            results = runner.execute_pytest_for_device_type(pytest_script, device_type, test_config)
-            return jsonify(results), 200
-        except Exception as e:
-            logging.error(f"[AI PYTEST DEVICE TYPE] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Run a pytest script for all devices of one type"""
+        return ai_calls.run_tests(of_type=True)
+
     @app.route("/api/ai/pytest/generate-device-specific", methods=["POST"])
     @require_role("admin")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/pytest/generate-device-specific
     def ai_generate_device_specific_pytest():
-        """Generate vendor-specific pytest script"""
-        try:
-            from utils.ai.pytest_device_runner import PytestDeviceRunner
-            
-            runner = PytestDeviceRunner()
-            
-            data = request.get_json()
-            base_pytest_script = data.get("pytest_script")
-            device_type = data.get("device_type")
-            
-            if not base_pytest_script:
-                return jsonify({"error": "pytest_script is required"}), 400
-            
-            if not device_type:
-                return jsonify({"error": "device_type is required"}), 400
-            
-            enhanced_script = runner.generate_device_specific_pytest(base_pytest_script, device_type)
-            return jsonify({
-                "pytest_script": enhanced_script,
-                "device_type": device_type
-            }), 200
-        except Exception as e:
-            logging.error(f"[AI PYTEST DEVICE SPECIFIC] Error: {e}")
-            return jsonify({"error": str(e)}), 500
-    
+        """Kept for programs that use it: a script is the same for all vendors"""
+        data = request.get_json(silent=True) or {}
+        if not data.get("pytest_script") or not data.get("device_type"):
+            return jsonify({"error": "pytest_script and device_type are required"}), 400
+        return jsonify({"pytest_script": data["pytest_script"], "device_type": data["device_type"]}), 200
+
     # AI Model Management Endpoints
     @app.route("/api/ai/model/backup", methods=["POST"])
     @require_role("admin")  # v0.5.375: state-mutating disk write.
@@ -37482,9 +35291,11 @@ If off-topic, ask for clarification."""
             from pathlib import Path
             import shutil
             
-            data = request.get_json()
-            version = data.get("version", "2.0")
-            
+            data = request.get_json(silent=True) or {}
+            version = _ai_safe_model_version(str(data.get("version") or "2.0"))
+            if version is None:
+                return jsonify({"error": "version may have letters, digits and . _ - only, up to 64 of them"}), 400
+
             # Get training data
             kb_path = "/opt/OSTG/ai_knowledge_base.db"
             if not Path(kb_path).exists():
@@ -37520,15 +35331,12 @@ If off-topic, ask for clarification."""
             
             if len(training_data) < 10:
                 return jsonify({
-                    "error": f"Not enough training data: {len(training_data)} cases (need 10+)"
+                    "error": f"There are {len(training_data)} solved cases, and it takes 10. "
+                             "Netgen AI shows the solved cases of a device without any training."
                 }), 400
             
             # Train model
-            local_ai = LocalAIEngine()
-            model = local_ai._train_troubleshooting_model(training_data)
-            
-            if not model:
-                return jsonify({"error": "Training failed"}), 500
+            LocalAIEngine()._train_troubleshooting_model(training_data)
             
             # Save with version
             MODEL_DIR = Path("/opt/OSTG/ai_models")
@@ -37554,6 +35362,7 @@ If off-topic, ask for clarification."""
                 "training_cases": len(training_data),
                 "file": str(versioned_file.name)
             }
+            metadata["troubleshooting_classifier"]["current_version"] = version
             
             with open(metadata_file, 'w') as f:
                 json.dump(metadata, f, indent=2)

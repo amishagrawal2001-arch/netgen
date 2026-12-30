@@ -28,6 +28,12 @@ In a program of your own:
     netgen = Netgen("http://tgen-1:5050")
     stream = netgen.start("ens1f0", "ens1f1", pps=1000, seconds=10)
     print(netgen.wait(stream))
+
+A router with BGP on a port, for as long as the program needs it:
+
+    router = netgen.add_router("ens1f0", "192.0.2.10/24", "192.0.2.1", vlan=100, bgp=(65001, 65100))
+    print("BGP is up" if netgen.wait_for(router, "bgp") else "BGP is down")
+    netgen.remove_router(router)
 """
 import argparse
 import ipaddress
@@ -168,6 +174,46 @@ class Netgen:
             elif show:
                 show(now)
             time.sleep(1)
+
+    def add_router(self, port, address, gateway, vlan=None, bgp=None, ospf_area=None,
+                   name="python-router"):
+        """Put an emulated router on a port. address: like "192.0.2.10/24".
+        bgp: (its AS, the AS of the gateway), and the gateway is its neighbor.
+        ospf_area: like "0.0.0.0". Returns what wait_for() and
+        remove_router() take."""
+        try:
+            own = ipaddress.IPv4Interface(address)
+        except ValueError:
+            raise NetgenError("%s is not an IPv4 address with a mask." % address) from None
+        router = {"device_id": str(uuid.uuid4()), "device_name": name,
+                  "interface": port, "vlan": str(vlan or 0),
+                  "ipv4": str(own.ip), "ipv4_mask": str(own.network.prefixlen),
+                  "ipv4_gateway": gateway, "protocols": []}
+        if bgp:
+            router["protocols"].append("BGP")
+            router["bgp_config"] = {"bgp_asn": bgp[0], "bgp_remote_asn": bgp[1],
+                                    "bgp_neighbor_ipv4": gateway,
+                                    "bgp_update_source_ipv4": str(own.ip), "ipv4_enabled": True}
+        if ospf_area is not None:
+            router["protocols"].append("OSPF")
+            router["ospf_config"] = {"area_id": ospf_area, "ipv4_enabled": True}
+        self.call("POST", "/api/device/apply", router, timeout=180)
+        return router["device_id"]
+
+    def wait_for(self, router, protocol="bgp", seconds=90):
+        """Wait until "bgp", "ospf" or "isis" of a router has a neighbor.
+        Returns False when it has none after this time."""
+        end = time.time() + seconds
+        while True:
+            now = self.call("GET", "/api/%s/status/%s" % (protocol, router), timeout=60)
+            if now.get(protocol + "_established"):
+                return True
+            if time.time() > end:
+                return False
+            time.sleep(2)
+
+    def remove_router(self, router):
+        return self.call("POST", "/api/device/remove", {"device_id": router}, timeout=180)
 
 
 def look(netgen):

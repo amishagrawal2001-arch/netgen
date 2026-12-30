@@ -1,0 +1,49 @@
+"""Whether a netgen server has an AI for the assistant (Netgen AI): Ollama with
+a language model on that server, or a cloud AI that it asks."""
+from typing import NamedTuple
+
+from utils import ai_client
+from utils import telemetry_client as tc
+
+
+class Look(NamedTuple):
+    state: str      # "ready", "none", "no_model", "no_key", "older" (can't install it from here), "unknown"
+    text: str       # for the user
+
+
+def look(server: str) -> Look:
+    """Asks the server. Not in the window's thread. Never raises."""
+    said = ai_client.status(server)
+    if said.error or "answers" not in said.data:
+        return _look_of_an_older_one(server)
+    now = said.data
+    text = str(now.get("text") or "")
+    if now["answers"]:
+        return Look("ready", text)
+    if ai_client.settings()["preferred_ai_mode"] == "cloud":
+        return Look("no_key", text)
+    return Look("no_model" if now["local"]["running"] else "none", text)
+
+
+def installed(server: str) -> bool:
+    """Its own AI, whatever a cloud AI could do"""
+    said = ai_client.status(server)
+    if said.error or "local" not in said.data:
+        return _look_of_an_older_one(server).state == "ready"
+    return bool(said.data["local"]["models"])
+
+
+def _look_of_an_older_one(server: str) -> Look:
+    said = tc.ask(server, "/api/admin/deps", seconds=20)
+    rows = said.data.get("packages") if isinstance(said.data, dict) else None
+    row = next((r for r in rows or () if isinstance(r, dict) and r.get("name") == "Ollama"), None)
+    if said.error or row is None:
+        return Look("unknown", tc.sentence(said.error or "The server doesn't say whether it has an AI"))
+    if "install" not in row and not row.get("installed"):
+        return Look("older", "This server has no AI yet, and its netgen is too old to install one from "
+                             "here. Upgrade it first: Install → Install / Upgrade Server….")
+    if not row.get("installed"):
+        return Look("none", "This server has no AI yet, so nobody answers here.")
+    if row.get("install"):
+        return Look("no_model", "The AI of this server has no language model yet, so it can't answer.")
+    return Look("ready", "")

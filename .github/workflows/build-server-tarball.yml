@@ -474,7 +474,11 @@ jobs:
           du -sh "$ROOT/netgen-venv"
           find "$ROOT/netgen-venv" -type d -name __pycache__ -exec rm -rf {} +
           find "$ROOT/netgen-venv" -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete
-          find "$ROOT/netgen-venv/lib" -type d -name tests -prune -exec rm -rf {} + || true
+          # scikit-learn loads numpy/_core/tests/_natype.py.
+          find "$ROOT/netgen-venv/lib" -type f -path '*/numpy/_core/tests/*' \
+            ! -name __init__.py ! -name _natype.py -delete || true
+          find "$ROOT/netgen-venv/lib" -type d -name tests ! -path '*/numpy/_core/tests' \
+            -prune -exec rm -rf {} + || true
           find "$ROOT/netgen-venv/lib" -type d -name test -prune -exec rm -rf {} + || true
           # The venv's include/ is only needed when compiling C ext
           # modules INSIDE the venv (we don't).
