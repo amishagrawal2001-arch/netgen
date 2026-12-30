@@ -380,16 +380,17 @@ ALSO = {
 
 def unnamed(metric, switch):
     """A switch can send more than it was asked for, or under a shorter path:
-    then Telegraf gives it no name but the path."""
+    then Telegraf gives it an empty name, and the field has the whole path."""
+    path = metric.name or (list(metric.fields.keys()) + [""])[0]
     for start, kind in ALSO.items():
-        if ("/" + metric.name.lstrip("/")).startswith(start):
+        if ("/" + path.lstrip("/")).startswith(start):
             return kind(metric, switch)
     return own(metric, switch)
 
 
 def apply(metric):
     switch = metric.tags.get("switch", "")
-    if not switch or (metric.name not in KINDS and "/" not in metric.name):
+    if not switch or (metric.name and metric.name not in KINDS and "/" not in metric.name):
         return metric
     out = KINDS.get(metric.name, unnamed)(metric, switch)
     # When something came last: once a second and switch is enough.
@@ -557,7 +558,7 @@ def split_origin(path: str) -> Tuple[str, str]:
 def normalizer() -> str:
     return ("[[processors.starlark]]\n"
             '  namepass = ["port", "queue", "pfc", "session", "neighbor", "optic", "cpu", '
-            '"memory", "host", "own", "*/*"]\n'
+            '"memory", "host", "own", "", "*/*"]\n'
             f"  source = '''{NORMALIZE}'''\n")
 
 

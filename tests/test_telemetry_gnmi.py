@@ -147,15 +147,19 @@ def test_every_kind_has_paths_and_a_name():
     everything = gnmi.paths_for(gnmi.KIND_NAMES)
     assert len(everything) == len(set(everything))
     kinds = tomllib.loads(gnmi.normalizer())["processors"]["starlark"][0]["namepass"]
-    assert {what for what, _path in everything} | {"own", "*/*"} == set(kinds)
+    assert {what for what, _path in everything} | {"own", "", "*/*"} == set(kinds)
 
 
-@pytest.mark.parametrize("name", ["interfaces/interface/state", "/interfaces/interface/state"])
-def test_what_a_switch_sends_under_a_shorter_path(named, name):
+@pytest.mark.parametrize("name, before", [
+    ("", "interfaces/interface/state/"),        # so it comes from Telegraf 1.41
+    ("interfaces/interface/state", ""), ("/interfaces/interface/state", "")])
+def test_what_a_switch_sends_under_a_shorter_path(named, name, before):
     """A real one answers so to .../state/counters. It has no name then."""
-    assert named(name, {"name": "p1"}, {"high_speed": 400000, "init_time": 0}) == {
+    assert named(name, {"name": "p1", "path": "/interfaces/interface/state"}, {
+        before + "high_speed": 400000, before + "init_time": 0}) == {
         "switch_port_speed_bits_per_second{port=p1}": 400000000000}
     assert named("a/b", {"path": "/a/b"}, {"c": 5}) == {"switch_own_c{}": 5}, "never lost"
+    assert named("", {"path": "/a/b"}, {"a/b/c": 5}) == {"switch_own_a_b_c{}": 5}
 
 
 BGP = ("session", gnmi.PATHS["sessions"][0][1])
