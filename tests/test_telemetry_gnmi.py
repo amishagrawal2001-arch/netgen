@@ -179,3 +179,19 @@ def test_a_port_that_answers_and_one_that_does_not():
         port = listening.getsockname()[1]
         assert gnmi.reach("127.0.0.1", port, 1.0) is None
     assert gnmi.reach("127.0.0.1", port, 1.0)["code"] == "refused"
+
+
+def test_a_stored_password_goes_nowhere_else():
+    before = gnmi.checked_switch(SWITCH) if "gnmi" in globals() else None
+    assert before["password"] == "x"
+    same = gnmi.checked_switch({"name": "other", "every": 30}, before)
+    assert same["password"] == "x"
+    assert gnmi.checked_switch({"encryption": "tls"}, before)["password"] == "x"
+    for change in ({"address": "198.51.100.99"}, {"port": 1234}):
+        with pytest.raises(gnmi.Wrong, match="Type the password again"):
+            gnmi.checked_switch(change, before)
+        assert gnmi.checked_switch({**change, "password": "y"}, before)["password"] == "y"
+    safe = gnmi.checked_switch({**SWITCH, "encryption": "tls"})
+    for less in ("none", "tls-unchecked"):
+        with pytest.raises(gnmi.Wrong, match="Type the password again"):
+            gnmi.checked_switch({"encryption": less}, safe)

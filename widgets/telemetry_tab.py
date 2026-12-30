@@ -432,14 +432,14 @@ class TelemetryTab(QWidget):
     # ------------------------------------------------------------ what it does
 
     def _do(self, work, done: str) -> None:
-        """work() returns why it failed, or "". In the background."""
+        """work() returns a sentence why it failed, or "". In the background."""
         self._busy = True
         self._show_buttons()
 
         def answered(why, error):
             self._busy = False
-            why = why or (str(error) if error else "")
-            self._say(tc.sentence(why) if why else done, bool(why))
+            why = why or (tc.sentence(str(error)) if error else "")
+            self._say(why or done, bool(why))
             self._show_buttons()
             self.refresh()
         in_background(self, work, answered)
@@ -502,7 +502,7 @@ class TelemetryTab(QWidget):
                 said = tc.ask(collector, f"/api/telemetry/switches/{row.about['id']}",
                               {"paused": stop}, "PUT", 30)
                 if said.error:
-                    return f"{row.name}: {said.error}"
+                    return f"{row.name}: {tc.sentence(said.error)}"
             return ""
         if chosen:
             names = ", ".join(r.name for r in chosen)
@@ -526,7 +526,7 @@ class TelemetryTab(QWidget):
                 said = tc.ask(collector, f"/api/telemetry/switches/{row.about['id']}",
                               method="DELETE", seconds=30)
                 if said.error and said.code != 404:
-                    return f"{row.name}: {said.error}"
+                    return f"{row.name}: {tc.sentence(said.error)}"
             return tc.read_servers(collector, (), [r.about["address"] for r in servers]) \
                 if servers else ""
         self._do(work, f"{names}: removed.")

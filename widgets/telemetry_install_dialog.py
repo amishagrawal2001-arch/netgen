@@ -288,7 +288,7 @@ class TelemetryInstallDialog(QDialog):
             why = [tc.read_servers(server, [other]) for other in others]
             return [w for w in why if w]
         self._in_turn(work, lambda why, error: self._done(
-            reason, str(error) if error else " ".join(tc.sentence(w) for w in why or ())))
+            reason, str(error) if error else " ".join(why or ())))
 
     def _done(self, reason: str, others: str) -> None:
         self._working(False)

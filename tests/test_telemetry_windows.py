@@ -1,0 +1,555 @@
+"""The Telemetry tab and its windows, with servers that are made up here."""
+import json
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox
+
+from tests.test_telemetry_client import A, B, lldp, switch
+from utils import telemetry_bring, telemetry_client as tc
+from widgets import telemetry_switch_dialog
+from widgets.telemetry_grafana_dialog import GrafanaDialog
+from widgets.telemetry_install_dialog import TelemetryInstallDialog
+from widgets.telemetry_report_window import ReportWindow
+from widgets.telemetry_switch_dialog import SwitchDialog
+from widgets.telemetry_tab import TelemetryTab
+from widgets.telemetry_values_window import ValuesWindow
+
+PASSWORD = "switch-Secret-1"
+CHECKS = {"can_start": True, "summary": "The install can start.",
+          "checks": [{"id": "internet", "name": "Internet", "state": "ok", "text": "There."}]}
+NO_INTERNET = {"can_start": False, "summary": "1 thing to fix first.", "checks": [
+    {"id": "internet", "name": "Internet", "state": "stop", "can_bring": True, "text": "No answer.",
+     "fix": "Use the client."}]}
+
+
+class Servers:
+    """Answers instead of utils.telemetry_client.ask, and remembers what was asked."""
+
+    def __init__(self):
+        self.calls, self.answers, self.lock = [], {}, threading.Lock()
+        self.set(A, "/api/telemetry/status", {
+            "installed": True, "state": "ready", "text": "", "port": 9090, "server": "tgen-a",
+            "servers": [], "switches": [
+                switch("switch-a", 11), switch("switch-c", 13, "login_refused", ago=None, label="Login refused",
+                       text="The switch refused the user name or the password.", user="reader",
+                       has_password=True, encryption="none")]})
+        self.set(B, "/api/telemetry/status", {"installed": False, "switches": [], "servers": [],
+                                              "server": "tgen-b", "state": "not_installed"})
+        self.set(A, "/api/telemetry/neighbors", {"ports": {"ens5": [lldp("switch-a", "198.51.100.11")]}})
+        self.set(B, "/api/telemetry/neighbors", {"ports": {"ens5": [lldp("switch-d", "198.51.100.14")]}})
+        self.set(A, "/api/telemetry/login", {"user": "netgen", "password": "db-Secret-2", "port": 9090})
+
+    def set(self, server, path, data=None, error="", code=200, method=""):
+        self.answers[server, method, path] = tc.Answer(data, error, code)
+
+    def ask(self, server, path, body=None, method="", seconds=8):
+        with self.lock:
+            self.calls.append((server, method or ("GET" if body is None else "POST"), path, body))
+        answer = self.answers.get((server, method, path)) or self.answers.get((server, "", path))
+        if callable(answer):
+            return answer(body)
+        return answer or tc.Answer(None, f"nothing here for {path}", 500)
+
+    def sent(self, method):
+        return [(s, p, b) for s, m, p, b in self.calls if m == method]
+
+
+@pytest.fixture
+def servers(monkeypatch):
+    made = Servers()
+    monkeypatch.setattr(tc, "ask", made.ask)
+    monkeypatch.setattr(telemetry_switch_dialog, "ask", made.ask)
+    return made
+
+
+@pytest.fixture
+def window(qapp):
+    made = QMainWindow()
+    made.server_interfaces = [{"tg_id": "0", "address": A, "online": True},
+                              {"tg_id": "1", "address": B, "online": True}]
+    made.show()
+    yield made
+    for child in QApplication.topLevelWidgets():
+        if child is not made and child.parent() is made:
+            child.close()
+    made.close()
+    made.deleteLater()
+
+
+def until(true, what="", seconds=5):
+    end = time.monotonic() + seconds
+    while not true():
+        assert time.monotonic() < end, what or "It did not happen in time."
+        QApplication.processEvents()
+        time.sleep(0.005)
+
+
+@pytest.fixture
+def tab(window, servers):
+    made = TelemetryTab(window)
+    made.main_window = window
+    window.setCentralWidget(made)
+    made.refresh()
+    until(lambda: not made._asking and len(made._looks) == 2)
+    yield made
+    made.cleanup_threads()
+    until(lambda: not made._asking)
+
+
+def texts(tab):
+    return {tab.table.item(r, 1).text(): [tab.table.item(r, c).text() for c in range(7)]
+            for r in range(tab.table.rowCount())}
+
+
+def choose(tab, *names):
+    tab.table.clearSelection()
+    model = tab.table.selectionModel()
+    for row in range(tab.table.rowCount()):
+        if tab.table.item(row, 1).text() in names:
+            model.select(tab.table.model().index(row, 0), model.Select | model.Rows)
+    assert len(tab.chosen_keys()) == len(names)
+
+
+# ------------------------------------------------------------------ the tab
+
+def test_the_table_and_the_line_below(tab):
+    said = texts(tab)
+    assert said["switch-a"][0] == "● Receiving" and said["switch-a"][3] == "TG 0, ens5"
+    assert said["switch-c"][0] == "■ Login refused" and said["switch-c"][6] == "never"
+    assert said["switch-d"][0] == "○ Found"
+    assert tab.count.text() == "● 1 of 2 receiving, 1 more found"
+    assert "refused the user name or the password" in tab.why.text()
+    assert tab.address.text() == "http://tgen-a:9090"
+    assert tab.add_button.isVisible() and not tab.install_button.isVisible()
+    assert not tab.edit_button.isEnabled()
+
+
+def test_the_buttons_follow_the_choice(tab, servers):
+    choose(tab, "switch-a")
+    assert tab.edit_button.isEnabled() and tab.pause_button.isEnabled()
+    choose(tab, "switch-a", "switch-c")
+    assert not tab.edit_button.isEnabled() and tab.remove_button.isEnabled()
+    # The choice stays when new answers come, also with another order.
+    tab.table.sortItems(1, Qt.DescendingOrder)
+    tab.refresh()
+    until(lambda: not tab._asking)
+    assert {r.name for r in tab.chosen("switch")} == {"switch-a", "switch-c"}
+    choose(tab, "switch-d")
+    assert tab.add_button.isEnabled() and not tab.pause_button.isEnabled()
+
+
+def test_pause_asks_the_collector_for_each(tab, servers):
+    for n in (11, 13):
+        servers.set(A, f"/api/telemetry/switches/s{n}", {"id": f"s{n}"}, method="PUT")
+    choose(tab, "switch-a", "switch-c")
+    tab.pause()
+    until(lambda: not tab._busy)
+    assert servers.sent("PUT") == [(A, f"/api/telemetry/switches/s{n}", {"paused": True}) for n in (11, 13)]
+    assert tab.status.text() == "switch-a, switch-c: paused."
+
+
+def test_a_refusal_is_shown_in_words(tab, servers):
+    servers.set(A, "/api/telemetry/switches/s11", None, "This needs the role operator", 403, "PUT")
+    choose(tab, "switch-a")
+    tab.pause()
+    until(lambda: not tab._busy)
+    assert tab.status.text() == "switch-a: This needs the role operator."
+
+
+def test_remove_asks_first(tab, servers, monkeypatch):
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda *a, **_k: asked.append(a[2]) or QMessageBox.No)
+    choose(tab, "switch-a")
+    tab.remove()
+    assert "switch-a" in asked[0] and not servers.sent("DELETE")
+    monkeypatch.setattr(QMessageBox, "question", lambda *_a, **_k: QMessageBox.Yes)
+    servers.set(A, "/api/telemetry/switches/s11", {}, method="DELETE")
+    tab.remove()
+    until(lambda: not tab._busy)
+    assert [p for _s, p, _b in servers.sent("DELETE")] == ["/api/telemetry/switches/s11"]
+
+
+def test_another_netgen_server_is_read_without_a_window(tab, monkeypatch):
+    read = []
+    monkeypatch.setattr(tc, "read_servers", lambda *a: read.append(a) or "")
+    choose(tab, "TG 1 · tgen-b")
+    assert tab.add_button.text() == "Add"
+    tab.add()
+    until(lambda: not tab._busy)
+    assert read == [(A, [B])]
+
+
+def test_a_server_that_does_not_answer_keeps_its_rows(tab, servers):
+    servers.set(A, "/api/telemetry/status", None, "no answer", 0)
+    tab.refresh()
+    until(lambda: not tab._asking)
+    assert "switch-a" in texts(tab) and tab.count.text() == "● no answer"
+    assert "no answer" in tab.why.text().lower()
+
+
+def test_not_installed_and_older_servers(tab, servers):
+    servers.set(A, "/api/telemetry/status", servers.answers[B, "", "/api/telemetry/status"].data)
+    tab.refresh()
+    until(lambda: not tab._asking)
+    assert tab.install_button.isVisible() and not tab.add_button.isVisible()
+    assert not tab.query_box.isVisible() and "Install Telemetry" in tab.why.text()
+    assert set(texts(tab)) == {"switch-a", "switch-d"}
+    for server in (A, B):
+        servers.set(server, "/api/telemetry/status", None, "not found", 404)
+    tab._looks.clear()
+    tab.refresh()
+    until(lambda: not tab._asking)
+    assert tab._empty._label.isVisible() and "older netgen" in tab._empty._label.text()
+    assert not tab.install_button.isVisible()
+
+
+def test_no_server(window, servers, qapp):
+    window.server_interfaces = []
+    tab = TelemetryTab(window)
+    tab.main_window = window
+    window.setCentralWidget(tab)
+    tab.refresh()
+    assert "There is no server yet" in tab._empty._label.text() and not servers.calls
+    tab.cleanup_threads()
+
+
+def test_the_login_is_only_there_when_asked_for(tab):
+    assert not tab.login_text.isVisible() and not tab.password_button.isVisible()
+    tab._toggle_login()
+    until(lambda: tab.login_text.isVisible())
+    assert "db-Secret-2" in tab.login_text.text()
+    tab._copy_password()
+    assert QApplication.clipboard().text() == "db-Secret-2"
+    tab._toggle_login()
+    assert not tab.login_text.isVisible() and "db-Secret-2" not in tab.login_text.text()
+
+
+def test_a_viewer_reads_why_there_is_no_login(tab, servers):
+    servers.set(A, "/api/telemetry/login", None, "forbidden", 403)
+    tab._toggle_login()
+    until(lambda: tab.status.text())
+    assert not tab.login_text.isVisible()
+
+
+# ----------------------------------------------------------- Add / Edit Switch
+
+def test_add_asks_the_switch_before_it_saves(window, servers):
+    made = SwitchDialog(window, A, "TG 0", {"name": "switch-d", "address": "198.51.100.14", "port": 6030})
+    made.show()
+    servers.set(A, "/api/telemetry/switches/test", {"ok": True, "text": "The switch answers.", "missing": []})
+    servers.set(A, "/api/telemetry/switches", {"id": "s14", "name": "switch-d"})
+    made.user.setText("reader")
+    made.password.setText(PASSWORD)
+    made.save()
+    until(lambda: made.saved)
+    paths = [p for _s, p, _b in servers.sent("POST")]
+    assert paths == ["/api/telemetry/switches/test", "/api/telemetry/switches"]
+    body = servers.sent("POST")[1][2]
+    assert (body["port"], body["password"], body["encryption"]) == (6030, PASSWORD, "none")
+    assert body["data"] == ["ports", "drops", "queues", "sessions"]
+
+
+def test_a_switch_that_refuses_is_only_saved_on_a_yes(window, servers, monkeypatch):
+    made = SwitchDialog(window, A, "TG 0", {"name": "switch-d", "address": "198.51.100.14"})
+    made.show()
+    servers.set(A, "/api/telemetry/switches/test", {"ok": False, "text": "The switch refused the login."})
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **_k: asked.append(a[2]) or QMessageBox.No)
+    monkeypatch.setattr(QMessageBox, "exec_", lambda *_a: QMessageBox.No)
+    made.password.setText(PASSWORD)
+    made.save()
+    until(lambda: "refused the login" in made.said.text() and not made._busy)
+    assert [p for _s, p, _b in servers.sent("POST")] == ["/api/telemetry/switches/test"]
+    assert made.saved is None and made.isVisible()
+
+
+def test_edit_sends_no_password_that_was_not_typed(window, servers):
+    known = servers.answers[A, "", "/api/telemetry/status"].data["switches"][1]
+    made = SwitchDialog(window, A, "TG 0", known)
+    made.show()
+    assert made.password.text() == "" and made.password.placeholderText() == "Not changed"
+    assert "password" not in made.settings()
+    made.every.setValue(30)
+    servers.set(A, "/api/telemetry/switches/s13", {"id": "s13", "name": "switch-c"}, method="PUT")
+    made.save()                         # how often needs no test
+    until(lambda: made.saved)
+    (_server, path, body), = servers.sent("PUT")
+    assert path.endswith("/s13") and body["every"] == 30 and "password" not in body
+
+
+@pytest.mark.parametrize("field, value, says", [
+    ("address", "", "address of the switch"), ("name", "", "a name")])
+def test_what_is_missing_is_named(window, servers, field, value, says):
+    made = SwitchDialog(window, A, "TG 0", {"name": "switch-d", "address": "198.51.100.14"})
+    getattr(made, field).setText(value)
+    made.save()
+    assert says in made.said.text() and not servers.calls
+
+
+def test_all_fields_are_in_sight(window):
+    made = SwitchDialog(window, A, "TG 0", {"name": "switch-d", "address": "198.51.100.14"})
+    made.show()
+    QApplication.processEvents()
+    for field in (made.port, made.encryption_note, made.own):
+        assert field.visibleRegion().boundingRect().width() == field.width()
+
+
+# ------------------------------------------------------------------ to install
+
+def install_window(window, monkeypatch, servers, checks=CHECKS):
+    servers.set(B, "/api/admin/install_tool/telemetry/log", {"running": False, "log": ""})
+    servers.set(B, "/api/admin/install_checks/telemetry?fresh=1", checks)
+    made = TelemetryInstallDialog(window, [B, A], {A: "TG 0", B: "TG 1"}, B)
+    made.show()
+    until(lambda: made.go.isEnabled())
+    return made
+
+
+def finish(servers, log, code):
+    servers.set(B, "/api/admin/install_tool/telemetry/log",
+                {"running": False, "log": log, "return_code": code})
+
+
+def test_install_and_read_the_other_servers(window, servers, monkeypatch):
+    read = []
+    monkeypatch.setattr(tc, "read_servers", lambda *a: read.append(a) or "")
+    made = install_window(window, monkeypatch, servers)
+    assert made.go.text() == "Install" and "can start" in made.checks.text()
+    servers.set(B, "/api/admin/install_tool/telemetry", {"started": True})
+    servers.set(B, "/api/admin/install_tool/telemetry/log", {"running": True, "log": "[INFO] Downloads"})
+    made.go.click()
+    until(lambda: made.log.isVisible())
+    finish(servers, "[INFO] Downloads Telegraf\nTELEMETRY-RESULT ok reason=\n", 0)
+    made._ask_log()
+    until(lambda: made.installed and made.go.text() == "Done")
+    assert read == [(B, [A])] and "installed" in made.status.text()
+    assert "Downloads Telegraf" in made.log.toPlainText()
+    made.go.click()
+    assert not made.isVisible()
+
+
+def test_a_failed_install_says_why(window, servers, monkeypatch):
+    made = install_window(window, monkeypatch, servers)
+    servers.set(B, "/api/admin/install_tool/telemetry", {"started": True})
+    finish(servers, "[ERROR] x\nTELEMETRY-RESULT failed reason=The disk is full.\n", 1)
+    made.go.click()
+    until(lambda: "The disk is full." in made.status.text())
+    assert made.go.text() == "Check Again" and made.go.isEnabled() and not made.installed
+
+
+def test_an_install_that_runs_already_is_followed(window, servers):
+    servers.set(B, "/api/admin/install_tool/telemetry/log", {"running": True, "log": "[INFO] Step 1\n"})
+    made = TelemetryInstallDialog(window, [B], {B: "TG 1"}, B)
+    made.show()
+    until(lambda: "Step 1" in made.log.toPlainText())
+    assert not made.go.isEnabled() and not servers.sent("POST")
+    finish(servers, "[INFO] Step 1\nTELEMETRY-RESULT ok reason=\n", 0)
+    made._ask_log()
+    until(lambda: made.go.text() == "Done")
+
+
+def test_a_server_without_internet_gets_the_files(window, servers, monkeypatch):
+    brought = []
+
+    def bring(server, say, progress, stop):
+        say("Copies Telegraf to the server")
+        progress(50)
+        brought.append(server)
+    monkeypatch.setattr(telemetry_bring, "bring", bring)
+    monkeypatch.setattr(tc, "read_servers", lambda *_a: "")
+    made = install_window(window, monkeypatch, servers, NO_INTERNET)
+    assert made.go.text() == "Download and Install" and "Use the client" not in made.checks.text()
+    servers.set(B, "/api/admin/install_tool/telemetry", {"started": True})
+    finish(servers, "TELEMETRY-RESULT ok reason=\n", 0)
+    made.go.click()
+    until(lambda: made.go.text() == "Done")
+    assert brought == [B]
+
+
+def test_a_failed_download_can_be_tried_again(window, servers, monkeypatch):
+    def bring(*_a):
+        raise telemetry_bring.NotBrought("This computer can't reach dl.example.")
+    monkeypatch.setattr(telemetry_bring, "bring", bring)
+    made = install_window(window, monkeypatch, servers, NO_INTERNET)
+    made.go.click()
+    until(lambda: "reach dl.example" in made.status.text())
+    assert made.go.text() == "Try Again" and made.go.isEnabled() and not servers.sent("POST")
+
+
+def test_something_else_missing_stops_it(window, servers, monkeypatch):
+    both = {**NO_INTERNET, "checks": NO_INTERNET["checks"] + [
+        {"id": "disk", "name": "Disk space", "state": "stop", "text": "100 MB free."}]}
+    made = install_window(window, monkeypatch, servers, both)
+    assert made.go.text() == "Check Again" and "100 MB free" in made.checks.text()
+
+
+# ------------------------------------------------- the files for such a server
+
+@pytest.fixture
+def small_server():
+    got = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_PUT(self):
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            got[self.path] = data
+            answer = b'{"error": "The file is damaged"}' if b"bad" in data else b"{}"
+            self.send_response(400 if b"bad" in data else 200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, *_a):
+            pass
+    http = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=http.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{http.server_port}", got
+    http.shutdown()
+    http.server_close()
+
+
+def file(name, here=False, data=b"x" * 600000):
+    return {"program": name, "name": f"{name}.tar.gz", "url": f"https://dl.example/{name}.tar.gz",
+            "size": len(data), "sha256": "0" * 64, "here": here}
+
+
+def test_only_missing_files_are_brought(small_server, monkeypatch):
+    server, got = small_server
+
+    def download(release, dest, progress, should_stop):
+        with open(dest, "wb") as f:
+            f.write(b"x" * release.size)
+        progress(release.size, release.size)
+    monkeypatch.setattr(telemetry_bring, "download", download)
+    said, shown = [], []
+    telemetry_bring.bring(server, said.append, shown.append, lambda: False,
+                          [file("telegraf"), file("prometheus", here=True)])
+    assert list(got) == ["/api/telemetry/files/telegraf.tar.gz"]
+    assert got["/api/telemetry/files/telegraf.tar.gz"] == b"x" * 600000
+    assert said[0].startswith("Downloads Telegraf from dl.example")
+    assert shown == sorted(shown) and shown[-1] == 100
+
+
+def test_why_a_file_was_not_taken(small_server, monkeypatch):
+    server, _got = small_server
+    monkeypatch.setattr(telemetry_bring, "download",
+                        lambda release, dest, *_a: open(dest, "wb").write(b"bad"))
+    with pytest.raises(telemetry_bring.NotBrought, match="The file is damaged"):
+        telemetry_bring.bring(server, print, lambda _p: None, lambda: False,
+                              [file("telegraf", data=b"bad")])
+
+
+# ------------------------------------------------------------------ the report
+
+REPORT = {"state": "ready", "level": "bad", "verdict": "570 packets lost, all of them in switch-a.",
+          "steps": [{"name": "Sent by tgen-a", "port": "ens5", "count": 1000000, "unit": "packets"},
+                    {"name": "Out of switch-a", "port": "e2", "count": 999430, "unit": "packets",
+                     "fewer": 570, "why": "dropped in queue 3"},
+                    {"name": "Received by tgen-b", "port": "ens5", "count": 999430, "unit": "packets"}],
+          "facts": [{"name": "Drops", "text": "<in queue 3>", "level": "warn"}], "notes": ["A note."]}
+
+
+def stream(**more):
+    return {"id": "1", "name": "storage", "port": "ens5", "to_port": "ens5", "to_url": B,
+            "sent": 1000000, "received": 999430, "unit": "packets", "began_ago": 700,
+            "ended_ago": 100, "settings": {"frame_size": 1500}, **more}
+
+
+def report(tab, servers, tests=(stream(),), answer=REPORT, **chosen):
+    servers.set(A, "/api/telemetry/tests", {"server": "tgen-a", "neighbors": {}, "tests": list(tests)})
+    servers.set(B, "/api/telemetry/tests", {"server": "tgen-b", "neighbors": {}, "tests": []})
+    servers.set(A, "/api/telemetry/report", answer)
+    made = ReportWindow(tab.main_window, tab, **chosen)
+    made.show()
+    return made
+
+
+def test_the_report_and_its_file(tab, servers, tmp_path, monkeypatch):
+    made = report(tab, servers)
+    until(lambda: made._shown)
+    assert made.verdict.text() == REPORT["verdict"] and len(made.way.steps) == 3
+    assert "&lt;in queue 3&gt;" in made.facts.text() and "A note." in made.facts.text()
+    made.copy()
+    assert "570 packets lost" in QApplication.clipboard().text()
+    path = tmp_path / "report.html"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a, **_k: (str(path), ""))
+    made.save()
+    text = path.read_text(encoding="utf-8")
+    assert "570 packets lost" in text and "1500" in text and "<in queue 3>" not in text
+    made.grab()                         # the drawing
+
+
+def test_the_stream_that_was_asked_for_comes_first(tab, servers):
+    made = report(tab, servers, (stream(ended_ago=5), stream(id="2", name="backup", port="ens6")),
+                  stream="2")
+    until(lambda: made._shown)
+    assert "backup" in made._shown["title"]
+
+
+def test_it_waits_for_the_last_counts(tab, servers):
+    made = report(tab, servers, answer={"state": "waiting", "seconds": 1, "text": "Waits for it."})
+    until(lambda: "Waits for it" in made.verdict.text())
+    assert not made.save_button.isEnabled() and made._timer.isActive()
+    servers.set(A, "/api/telemetry/report", REPORT)
+    until(lambda: made._shown)
+
+
+def test_no_test_and_a_fault(tab, servers):
+    made = report(tab, servers, ())
+    until(lambda: "No test in the last 24 hours" in made.verdict.text())
+    assert not made.copy_button.isEnabled()
+    servers.set(A, "/api/telemetry/tests", None, "timed out", 0)
+    made.look()
+    until(lambda: "timed out" in made.status.text())
+
+
+# ----------------------------------------------------- values, Grafana, the menu
+
+def test_the_values_with_a_filter(window, servers):
+    servers.set(A, "/api/telemetry/switches/s11/values", {"values": [
+        {"name": "switch_port_in_packets_total", "labels": {"port": "e1"}, "value": 5000, "rate": 10.0},
+        {"name": "switch_queue_dropped_packets_total", "labels": {"port": "e2", "queue": "3"},
+         "value": 0, "rate": 0}]})
+    made = ValuesWindow(window, A, "s11", "switch-a")
+    made.show()
+    until(lambda: made._rows)
+
+    def seen():
+        return [made.table.item(r, 1).text() for r in range(made.table.rowCount())
+                if not made.table.isRowHidden(r)]
+    assert len(seen()) == 2
+    made.filter.setText("queue 3")
+    assert len(seen()) == 1 and "e2" in seen()[0]
+    made.not_zero.setChecked(True)
+    assert not seen()
+    servers.set(A, "/api/telemetry/switches/s11/values", None, "no answer", 0)
+    made.refresh()
+    until(lambda: "from before" in made.status.text())
+
+
+def test_the_dashboard_file_has_no_login(window, tmp_path, monkeypatch):
+    path = tmp_path / "board.json"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a, **_k: (str(path), ""))
+    monkeypatch.setattr(QMessageBox, "information", lambda *_a, **_k: None)
+    made = GrafanaDialog(window, "http://tgen-a:9090", {"user": "netgen", "password": "db-Secret-2"})
+    made.show()
+    made.save()
+    assert json.loads(path.read_text())["panels"]
+    assert "db-Secret-2" not in path.read_text() and "tgen-a" not in path.read_text()
+    assert made.fields["Password"].text() == "db-Secret-2"
+
+
+def test_a_file_that_can_not_be_saved(window, tmp_path, monkeypatch):
+    said = []
+    monkeypatch.setattr(QFileDialog, "getSaveFileName",
+                        lambda *_a, **_k: (os.path.join(str(tmp_path), "no", "x.json"), ""))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **_k: said.append(a[2]))
+    GrafanaDialog(window, "http://x", {"user": "u", "password": "p"}).save()
+    assert "could not be saved" in said[0]

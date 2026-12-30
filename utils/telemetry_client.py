@@ -280,21 +280,23 @@ def why_line(rows: List[Row], chosen: List[str]) -> Tuple[str, bool]:
 
 def read_servers(collector: str, add: Iterable[str] = (), leave_out: Iterable[str] = ()) -> str:
     """Let the collector store the numbers of these netgen servers as well, or
-    not any more. Returns why that failed, or ""."""
+    not any more. Returns a sentence why that failed, or ""."""
     now = ask(collector, "/api/telemetry/status", seconds=15)
     if now.error:
-        return now.error
+        return sentence(now.error)
     leave_out = {a.rstrip("/") for a in leave_out if a}
     servers = [{"name": s["name"], "address": s["address"]} for s in now.data.get("servers") or ()
                if s["address"].rstrip("/") not in leave_out]
     for server in add:
         said = ask(server, "/api/telemetry/metrics_token")
         if said.error:
-            return f"{host_of(server)}: {OLDER if said.older else said.error}"
+            return f"{host_of(server)} {OLDER}." if said.older else \
+                f"{host_of(server)}: {sentence(said.error)}"
         servers = [s for s in servers if _bare(s["name"]) != _bare(said.data.get("server"))]
         servers.append({"name": said.data.get("server") or host_of(server),
                         "address": reachable(server), "token": said.data.get("token") or ""})
-    return ask(collector, "/api/telemetry/servers", {"servers": servers}, "PUT").error
+    why = ask(collector, "/api/telemetry/servers", {"servers": servers}, "PUT").error
+    return sentence(why) if why else ""
 
 
 def reachable(server: str) -> str:

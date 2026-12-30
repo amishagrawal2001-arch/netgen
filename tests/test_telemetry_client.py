@@ -116,7 +116,7 @@ def test_reading_another_server(monkeypatch):
         {"name": "tgen-b", "address": "http://198.51.100.2:5050", "token": "t0ken"}]})
     monkeypatch.setattr(tc, "ask", lambda server, path, *a, **k: tc.Answer(
         {"servers": []}, "", 200) if "status" in path else tc.Answer(None, "HTTP 404", 404))
-    assert tc.read_servers(A, [B]) == "tgen-b: runs an older netgen without telemetry"
+    assert tc.read_servers(A, [B]) == "tgen-b runs an older netgen without telemetry."
 
 
 def test_the_address_for_another_server(monkeypatch):
