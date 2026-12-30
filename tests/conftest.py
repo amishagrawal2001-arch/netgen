@@ -137,6 +137,18 @@ def config_dir(project_root):
 # ────────────────────────────────────────────────────────── GUI scaffolding
 
 
+@pytest.fixture(autouse=True)
+def _closed_windows_go():
+    """A window that a test closed is deleted, as in the client. That is left
+    to the loop of events there, which the tests don't have: its timers went on,
+    and later tests waited for what it asked."""
+    yield
+    if "PyQt5.QtWidgets" in sys.modules:
+        from PyQt5.QtCore import QCoreApplication, QEvent
+        if QCoreApplication.instance() is not None:
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
 @pytest.fixture(scope="session")
 def qapp():
     """Session-scoped offscreen QApplication for headless GUI tests.
