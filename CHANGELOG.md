@@ -2,6 +2,41 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [Unreleased]
+
+Netgen AI: one window for all of it, a button that is always there, and an
+install from the client. Its answers come from what netgen measures. Upgrade
+the client and the servers together.
+
+### New
+
+- **Install → Install Netgen AI…** puts Ollama and a language model onto one of your netgen servers, not onto your computer. What it needs is checked first: rights, disk, memory, internet. The log runs along, and at the end the AI is asked one question, to be sure that it answers.
+- **The button Netgen AI is at the top right of the window**, in every tab. It was in the Devices tab only. A device that is selected there is chosen in the AI window, too. It is also under Tools → Netgen AI.
+- **One window instead of seven**: Chat, Troubleshooting, Test Plans, Run Tests, Code Generator. It stays open beside the main window, keeps the conversation, shows an answer while it is written, and Stop ends it. It says on top which server answers, with which model, or what to do when none does.
+- **What netgen knows needs no language model.** Troubleshooting names what is wrong with a device and what helps, from the states that the server measures: gateway, BGP, OSPF, IS-IS, DHCP, VXLAN, streams with loss. A language model only adds the explanation. What solved a problem can be kept, and is shown the next time.
+- **From requirements to results.** A sentence for each requirement becomes a test plan, a pytest script and a run on the server, with real devices and real packets. A test that only a person can judge says so, and does not pass by itself.
+- **Scripts are checked** before you see them: syntax, modules that are missing, and calls that netgen does not have. What netgen's own Python example can do is used for scripts that work with netgen.
+- **Settings…** shows the models of the netgen server, and where the AI comes from: this server, a cloud AI, or both. A cloud AI is told about your devices only when you allow it. Groq can be used.
+- The Python example makes routers, too: `add_router`, `wait_for` BGP, OSPF or IS-IS, `remove_router`.
+- `GET /api/ai/status` says who would answer. The chapter on AI in `API_GUIDE.md` has what each call takes and gives.
+
+### Fixed
+
+- The chat knew nothing of the devices and streams unless one was selected, and forgot what was said before.
+- When a cloud AI was chosen and could not be reached, or had no key, the answer was a general text without the reason.
+- The settings asked the computer of the user for language models, not the server that answers.
+- Troubleshooting without a language model said the same for every device. Its cases, the tests of a device, the numbers in the analytics and the list of found devices were partly invented or always empty. What nobody measured is said to be not measured now.
+- "Configuration applied successfully" was said without a change. A call that changes nothing says so now, and commands from a language model are never sent to a switch.
+- pytest scripts ran with another Python than the one of the server, or not at all, and an error in a script counted as a success.
+- scikit-learn could not be loaded on servers that were installed with the server package.
+- Finding devices looked at 10 addresses only.
+- The key of a cloud AI stayed on a server after it was removed in the client, and other users of the server could read its file. The key is no longer sent to any address below `azure.com`, where everybody can have a machine, but only to those of the AI services there.
+
+### Gone
+
+- The menus Train Model and Model Management. They trained a small classifier that no answer used. Its calls (`/api/ai/model/…`) are still there.
+- Agent Mode, which only worked with a cloud AI, and buttons that did nothing.
+
 ## [0.5.438] - 2026-12-30
 
 The API guides are up to date, and a Python program shows how the API is used.

@@ -597,7 +597,7 @@ laptop, the client can drive the whole install for you:</p>
     assets to the host, runs <code>netgen-install</code> over
     SSH, and streams the live log inline (with error extraction
     so failures don't make you scroll a 1000-line log)</li>
-<li>When done, <b>Tools → Add TGen Chassis</b> → enter the server
+<li>When done, <b>Server → Add TGEN Chassis…</b> → enter the server
     URL → green LED = ready</li>
 </ol>
 
@@ -686,11 +686,24 @@ RDMA…</b>. Installs <code>rdma-core</code>, <code>perftest</code>,
     — <code>chmod +x</code> and run</td></tr>
 </table>
 
-<p>First launch → <b>Tools → Add TGen Chassis</b> → enter
+<p>First launch → <b>Server → Add TGEN Chassis…</b> → enter
 <code>http://&lt;server&gt;:5050</code> → Save. Green LED next to
 the server name = healthy. Add stream → Apply → Start.</p>
 
+<h2>Step 4 — Netgen AI (optional)</h2>
+
+<p>In the client: <b>Install → Install Netgen AI…</b>, choose a server. It puts
+Ollama and the language model llama3.2 on <b>that netgen server</b>, not on your
+computer. What it needs is checked first; about 4 GB are downloaded. Then the
+button <b>Netgen AI</b> at the top right of the client opens its window: chat,
+troubleshooting, test plans, pytest and scripts. netgen's own part, such as what
+is wrong with a device, works without it. A cloud AI can answer instead:
+<b>Tools → Netgen AI → Settings…</b>.</p>
+
 <h2>Upgrades</h2>
+
+<p>From the client: <b>Install → Install / Upgrade Server…</b>, tab <b>Upgrade
+running server</b>. It takes the newest release from GitHub.</p>
 
 <p>From the admin console: <b>Tools → Upgrade Wheel</b> → drag the
 new <code>.whl</code> in. Server restarts itself when pip is done.</p>
@@ -1923,8 +1936,9 @@ protocol name in the URL.</p>
 </code></pre>
 
 <p>OSPF: <code>/api/ospf/status/&lt;id&gt;</code> · IS-IS:
-<code>/api/isis/status/&lt;id&gt;</code> — same response shape with
-protocol-specific fields.</p>
+<code>/api/isis/status/&lt;id&gt;</code>. They have it one level deeper:
+<code>ospf_status.ospf_established</code> and
+<code>isis_status.isis_established</code>.</p>
 
 <h3>Refresh (force-check)</h3>
 <p>Each protocol has a <code>force-check</code> endpoint that re-probes
@@ -3271,6 +3285,46 @@ for switch in netgen.call("GET", "/api/telemetry/status")["switches"]:
   <tr><td class="method">POST</td><td><code>/api/pcap/upload</code></td>
       <td>Bring a PCAP file that a stream shall send.</td></tr>
 </table>
+
+<h2>31. Netgen AI</h2>
+
+<p>It answers from what this server measures, and from netgen's guides. For the
+words a language model is needed: Install → Install Netgen AI… puts one on the
+server, or a cloud AI answers. Without one, a call that needs it answers 503
+with the reason. All its calls are in <code>API_GUIDE.md</code>, chapter 20.</p>
+
+<table>
+  <tr><th>Method</th><th>Endpoint</th><th>Purpose</th></tr>
+  <tr><td class="method">GET</td> <td><code>/api/ai/status</code></td>
+      <td>Who would answer: <code>answers</code>, <code>text</code>, and the
+          models.</td></tr>
+  <tr><td class="method">POST</td><td><code>/api/ai/chat</code></td>
+      <td>Ask: <code>message</code>, and optionally <code>devices</code>,
+          <code>history</code>, <code>stream</code>.</td></tr>
+  <tr><td class="method">POST</td><td><code>/api/ai/troubleshoot</code></td>
+      <td>What is wrong with <code>device_id</code>, and what helps. With
+          <code>"explain": false</code> no language model is asked.</td></tr>
+  <tr><td class="method">POST</td><td><code>/api/ai/test/plan/generate</code></td>
+      <td>A test plan: <code>functional_spec</code> with <code>title</code> and
+          <code>requirements</code>, one for each test.</td></tr>
+  <tr><td class="method">POST</td><td><code>/api/ai/test/plan/generate-pytest</code></td>
+      <td>A pytest script for a <code>test_plan</code>.</td></tr>
+  <tr><td class="method">POST</td><td><code>/api/ai/pytest/execute-devices</code></td>
+      <td>Run a <code>pytest_script</code> on the server, for
+          <code>device_ids</code>: its devices, or addresses of switches.</td></tr>
+  <tr><td class="method">POST</td><td><code>/api/ai/code/generate</code></td>
+      <td>A script from a description: <code>prompt</code>,
+          <code>language</code>. <code>problems</code> has what netgen's check
+          found wrong with it.</td></tr>
+</table>
+
+<pre>from netgen_example import Netgen
+netgen = Netgen("http://tgen-1:5050")
+script = netgen.call("POST", "/api/ai/test/plan/generate-pytest-from-spec", {
+    "functional_spec": {"requirements": ["BGP of leaf-1 comes up within 60 seconds"]}})["pytest_script"]
+result = netgen.call("POST", "/api/ai/pytest/execute-devices", {"pytest_script": script}, timeout=400)
+for test in result["tests"]:
+    print(test["outcome"], test["name"], test["message"])</pre>
 """
 
 

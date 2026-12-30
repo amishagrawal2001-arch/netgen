@@ -26,6 +26,8 @@ VXLAN. Then Apply and Start. The sub-tabs BGP, OSPF, ISIS, DHCP and VXLAN show t
 - Stateful TCP tab: real TCP connections. Topology tab: a drawing of devices and streams.
 - Telemetry tab: values of real switches by gNMI (after Install > Install Telemetry...).
 - Capture menu: Start Packet Capture, All Captures… Replay: the stream's tab PCAP Replay.
+- Netgen AI (button at the top right, or Tools > Netgen AI): Chat, Troubleshooting, Test Plans, Run Tests, \
+Code Generator. Its Settings... choose who answers.
 - Tools menu: DPDK > Setup DPDK..., DPDK > Blast a Flow..., RDMA > Setup RDMA..., RDMA > Blast a RDMA \
 Flow..., RFC 2544 Throughput Test..., Test Report...
 - Install menu: Install / Upgrade Server..., Install Telemetry..., Install Netgen AI..., About Netgen Client...

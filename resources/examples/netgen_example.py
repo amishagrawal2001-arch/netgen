@@ -182,9 +182,12 @@ class Netgen:
         ospf_area: like "0.0.0.0". Returns what wait_for() and
         remove_router() take."""
         try:
+            if "/" not in address:
+                raise ValueError
             own = ipaddress.IPv4Interface(address)
         except ValueError:
-            raise NetgenError("%s is not an IPv4 address with a mask." % address) from None
+            raise NetgenError("%s is not an IPv4 address with a mask, "
+                              "like 192.0.2.10/24." % address) from None
         router = {"device_id": str(uuid.uuid4()), "device_name": name,
                   "interface": port, "vlan": str(vlan or 0),
                   "ipv4": str(own.ip), "ipv4_mask": str(own.network.prefixlen),
@@ -206,7 +209,8 @@ class Netgen:
         end = time.time() + seconds
         while True:
             now = self.call("GET", "/api/%s/status/%s" % (protocol, router), timeout=60)
-            if now.get(protocol + "_established"):
+            now = now.get(protocol + "_status") if protocol != "bgp" else now
+            if now and now.get(protocol + "_established"):
                 return True
             if time.time() > end:
                 return False

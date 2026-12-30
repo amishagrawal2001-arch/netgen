@@ -1832,7 +1832,7 @@ class TrafficGeneratorClient(
         install_ai_action = QAction("Install Netgen AI...", self)
         install_ai_action.setToolTip(
             "Ollama with a language model on one of your netgen servers: "
-            "it answers in the AI assistant, without a cloud service."
+            "it answers in Netgen AI, without a cloud service."
         )
         install_ai_action.triggered.connect(
             lambda _checked=False: self.show_install_ai())

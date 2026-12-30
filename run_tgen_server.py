@@ -25324,7 +25324,7 @@ def _big_deps():
          perftest.get("version", "") if rdma else "",
          perftest["note"] if half else "", "" if rdma else "rdma"),
         ("Ollama", "optional",
-         "Answers in the AI assistant without a cloud service.",
+         "Answers in Netgen AI without a cloud service.",
          ollama_here, ollama.get("version", ""),
          "It runs, but it has no language model yet, so it can't answer."
          if no_model else "",
@@ -30193,7 +30193,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
          'Starts it now and at every start of the server. Docker adds its own firewall rules.'],
         'Nothing is replaced or removed. netgen uses it at once and needs no restart.']],
       ollama: ['Install Ollama on this server?', [
-        'It answers in the AI assistant without a cloud service. That takes 5 to 20 minutes, depends on the internet line, and changes these things for everyone on this server:',
+        'It answers in Netgen AI without a cloud service. That takes 5 to 20 minutes, depends on the internet line, and changes these things for everyone on this server:',
         ['Downloads Ollama from GitHub (1.8 GB) and puts it into /usr/local.',
          'Downloads the language model llama3.2 (2 GB).',
          'Starts it now and at every start of the server. It answers only programs on this server.'],
@@ -34285,7 +34285,8 @@ def main(argv=None):
             logging.debug(f"[AI SETTINGS] API key found: source={'ai_settings' if ai_settings.get('openai_api_key') else 'environment'}")
         else:
             if not getattr(get_ai_api_key, '_warned', False):
-                logging.warning("[AI SETTINGS] API key not found. Cloud AI features will be disabled. Set OPENAI_API_KEY or configure via client Settings. Local Ollama can still be used.")
+                logging.info("[AI SETTINGS] No API key for a cloud AI is set. That is fine: the AI of this server "
+                             "answers when it is installed (client: Install > Install Netgen AI...).")
                 get_ai_api_key._warned = True
         
         return key

@@ -290,7 +290,7 @@ class ToolInstallDialog(QDialog):
             return
         self.installed = True
         self._working(False)
-        self._say(self.done_text(str(said.get("log"))) + (f" {tc.sentence(reason)}" if reason else ""),
+        self._say(f"{self.done_text(str(said.get('log')))} {tc.sentence(reason) if reason else ''}".strip(),
                   "warn" if reason else "ok")
         self.close_button.hide()
         self._show_step("close", self.DONE)

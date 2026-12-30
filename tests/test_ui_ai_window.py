@@ -3,6 +3,7 @@ and it never stops the client while a server is slow. It says in plain words
 who answers, or why nobody does. No AI model runs here, all answers are made
 up."""
 import json
+import re
 import textwrap
 
 import pytest
@@ -258,6 +259,25 @@ def test_the_install_from_the_first_check_to_the_open_window():
     assert out["ready"] == ["Install", 1] and out["before"] == [] and out["started"] == 1
     assert out["end"][0] == "Open Netgen AI" and "installed and answers" in out["end"][1]
     assert out["who"].startswith("The AI of this server answers") and out["waited"] == [] and out["boxes"] == []
+
+
+def test_an_install_whose_model_is_missing_does_not_say_that_it_answers():
+    out = run('''
+    from widgets.ai_install_dialog import AiInstallDialog
+    why = "Ollama runs, but its language model llama3.2 could not be downloaded."
+    S.answers["/api/ai/status"] = {"answers": False, "text": "none", "local": {"running": False, "models": []}}
+    S.answers["/api/admin/install_checks/ollama"] = {"can_start": True, "summary": "", "checks": []}
+    TOOL = "/api/admin/install_tool/ollama"; S.answers[TOOL + "/log"] = {"running": False, "log": ""}
+    S.answers[TOOL] = {"started": True}
+    seen = {}
+    def go():
+        d = app.activeModalWidget(); wait(lambda: d.go.isEnabled())
+        S.answers[TOOL + "/log"] = {"running": False, "return_code": 0, "log": f"OLLAMA-RESULT ok reason={why}\\n"}
+        d.go.click(); wait(lambda: d.installed); seen["end"] = d.status.text(); d.go.click()
+    QTimer.singleShot(200, go); install_menu()["Install Netgen AI..."].trigger()
+    say(**seen, why=why, boxes=BOXES)
+    ''')
+    assert re.sub("<[^>]+>", "", out["end"]) == out["why"] and out["boxes"] == []
 
 
 # ---------------------------------------------------------------- the settings

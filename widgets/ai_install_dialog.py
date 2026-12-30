@@ -10,6 +10,7 @@ from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButto
 
 from utils import ai_server
 from utils.devices_tab_background import in_background
+from utils.dpdk_orchestrator import install_reason
 from widgets.ai_worker import NO_SERVER, server_of
 from widgets.tool_install_dialog import ToolInstallDialog
 
@@ -31,8 +32,9 @@ class AiInstallDialog(ToolInstallDialog):
     def already_there(self, server: str) -> str:
         return "Netgen AI is on this server already." if ai_server.installed(server) else ""
 
-    def done_text(self, _log: str) -> str:
-        return "Netgen AI is installed and answers."
+    def done_text(self, log: str) -> str:
+        # The script asked it a question. With a reason it has no answer to that.
+        return "" if install_reason(log, self.REASON) else "Netgen AI is installed and answers."
 
 
 class InstallFromAssistant(AiInstallDialog):
