@@ -47,7 +47,7 @@ from utils import host_packages as _host_packages
 from utils import systemd_scope as _systemd_scope
 from utils import hugepages as _hugepages
 from utils import own_calls
-from utils import packet_captures
+from utils import packet_captures, pcap_files
 from utils.other_sites import from_browser as _from_browser
 from utils.other_sites import other_site as _other_site
 from utils.other_sites import strange_name as _strange_name
@@ -18077,20 +18077,16 @@ def get_interface_rx_engine_advice(iface_name):
 _CAPTURE_IFACE_RE = re.compile(r"^[A-Za-z0-9._@:-]{1,64}$")
 
 
+def _data_folder() -> str:
+    """Where the database is: an upgrade keeps what is there."""
+    return os.path.dirname(os.path.abspath(device_db.db_path))
+
+
 def _capture_root() -> str:
     """v0.5.365: canonical captures/ root. Files are written /
     read only from here; realpath resolves symlinks so a rogue
     symlink INSIDE captures/ can't escape."""
-    _root = os.path.realpath(os.path.join(os.getcwd(), "captures"))
-    os.makedirs(_root, exist_ok=True)
-    return _root
-
-
-def _pcap_upload_root() -> str:
-    """v0.5.365: canonical uploads/pcaps/ root, same shape."""
-    _root = os.path.realpath(os.path.join(os.getcwd(), "uploads", "pcaps"))
-    os.makedirs(_root, exist_ok=True)
-    return _root
+    return pcap_files.captures(_data_folder())
 
 
 def _safe_within(base: str, candidate: str) -> Optional[str]:
@@ -18127,7 +18123,7 @@ def start_capture():
     interface = str(data.get("interface", "eth0")).strip()
     if not _CAPTURE_IFACE_RE.match(interface):
         return jsonify({"error": "invalid interface name"}), 400
-    _default_name = f"{interface}_{int(time.time())}.pcap"
+    _default_name = f"{interface}_{time.strftime('%Y%m%d-%H%M%S')}.pcap"
     _raw_name = str(data.get("filename") or _default_name)
     filename = secure_filename(_raw_name) or _default_name
     if not filename.endswith(".pcap"):
@@ -18137,11 +18133,48 @@ def start_capture():
     filepath = os.path.join(capture_dir, filename)
     if _safe_within(capture_dir, filepath) is None:
         return jsonify({"error": "filename escapes captures/ root"}), 400
+    expression = " ".join(str(data.get("filter") or "").split())
+    if len(expression) > 1000:
+        return jsonify({"error": "the filter is too long"}), 400
+    limits = {}
+    for key, name, most in (("packets", "max_packets", 10 ** 9), ("seconds", "max_seconds", 7 * 86400),
+                            ("beginning", "max_bytes_of_each", 262144)):
+        try:
+            limits[key] = int(data.get(name) or 0)
+        except (TypeError, ValueError):
+            limits[key] = -1
+        if not 0 <= limits[key] <= most:
+            return jsonify({"error": f"{name} must be a number from 0 to {most:,}"}), 400
 
-    error = packet_captures.start(interface, filepath)
+    error = packet_captures.start(interface, filepath, expression, **limits)
     if error:
         return jsonify({"error": error}), 400
     return jsonify({"message": "Capture started", "filepath": filepath})
+
+
+@app.route("/api/capture/list", methods=["GET"])
+@require_role("operator")
+def list_captures():
+    """All captures that the server has, also those that run."""
+    folder = _capture_root()
+    return jsonify({"captures": packet_captures.listed(folder), "free": pcap_files.free(folder),
+                    "now": time.time()})
+
+
+@app.route("/api/capture/delete", methods=["POST"])
+@require_role("operator")
+def delete_captures():
+    paths = (request.get_json(silent=True) or {}).get("filepaths")
+    if not isinstance(paths, list) or not paths:
+        return jsonify({"error": "filepaths required"}), 400
+    safe = [_safe_within(_capture_root(), str(path)) for path in paths]
+    if not all(path and path.endswith(".pcap") for path in safe):
+        return jsonify({"error": "Capture file not found"}), 404
+    try:
+        return jsonify({"deleted": packet_captures.delete(safe)})
+    except OSError as error:
+        return jsonify({"error": f"it could not be deleted: {error.strerror}"}), 500
+
 
 @app.route("/api/capture/stop", methods=["POST"])
 @require_role("operator")
@@ -18188,7 +18221,8 @@ def capture_summary():
         return jsonify({"error": "Capture file not found"}), 404
 
     try:
-        packets = rdpcap(_safe)
+        # Not the whole file: one can have 2 GB.
+        packets = rdpcap(_safe, count=10_000)
         total = len(packets)
 
         protocol_counter = Counter()
@@ -18212,6 +18246,7 @@ def capture_summary():
 
         return jsonify({
             "total_packets": total,
+            "only_the_first": total == 10_000,
             "protocols": dict(protocol_counter),
             "ip_flows": ip_summary[:20]  # Return first 20 flows for preview
         })
@@ -18221,39 +18256,58 @@ def capture_summary():
         return jsonify({"error": "Failed to parse pcap file"}), 500
 
 
+def _pcap_name(raw):
+    """secure_filename strips path separators and traversal, for example of
+    "../../etc/cron.d/pwn"."""
+    from werkzeug.utils import secure_filename
+    return raw and (secure_filename(str(raw)) or "file.pcap")   # it takes only ASCII
+
+
+@app.route("/api/pcap/file", methods=["GET"])
+@require_role("operator")
+def find_pcap():
+    """Whether the server has this file already, or room for it. The client
+    asks before it sends one."""
+    name, digest = _pcap_name(request.args.get("name")), request.args.get("sha256") or ""
+    size = request.args.get("size", 0, type=int)
+    if not name or not re.fullmatch("[0-9a-f]{64}", digest):
+        return jsonify({"error": "name and sha256 required"}), 400
+    path = pcap_files.find(_data_folder(), digest, name)
+    if path:
+        return jsonify({"filepath": path})
+    why = "it has more than 2 GB" if size > pcap_files.LARGEST else pcap_files.why_no_room(
+        _data_folder(), size)
+    return (jsonify({"error": why}), 507) if why else jsonify({"filepath": ""})
+
+
 @app.route("/api/pcap/upload", methods=["POST"])
 @require_role("operator")
 def upload_pcap():
-    # v0.5.365 (audit capture-routes-hardening, S3): pre-fix,
-    # `file.filename` was written straight into path — a
-    # multipart upload with `filename="../../etc/cron.d/pwn"`
-    # placed attacker-controlled bytes wherever the netgen
-    # process could write. Now: secure_filename strips path
-    # separators + traversal; final path is re-checked with
-    # `_safe_within` as defense in depth.
-    from werkzeug.utils import secure_filename
-    if 'file' not in request.files:
-        return jsonify({"error": "No file part"}), 400
-
-    file = request.files['file']
-    _raw = file.filename or ""
-    if _raw == '':
-        return jsonify({"error": "No selected file"}), 400
-
-    filename = secure_filename(_raw)
-    if not filename:
+    """A file for PCAP Replay: the body itself, with ?name=. Clients up to
+    0.5.434 send a form, of up to MAX_CONTENT_LENGTH."""
+    if request.mimetype == "multipart/form-data":
+        if 'file' not in request.files:
+            return jsonify({"error": "No file part"}), 400
+        stream, raw = request.files['file'].stream, request.files['file'].filename or ""
+        if raw == '':
+            return jsonify({"error": "No selected file"}), 400
+    else:
+        try:
+            request.max_content_length = pcap_files.LARGEST
+        except AttributeError:      # Flask before 3.1
+            pass
+        stream, raw = request.stream, request.args.get("name")
+    name = _pcap_name(raw)
+    if not name:
         return jsonify({"error": "invalid filename"}), 400
-
-    pcap_dir = _pcap_upload_root()
-    filepath = os.path.join(pcap_dir, filename)
-    if _safe_within(pcap_dir, filepath) is None:
-        return jsonify({"error": "filename escapes uploads/pcaps/ root"}), 400
-    file.save(filepath)
-
-    return jsonify({
-        "message": "PCAP uploaded",
-        "filepath": f"uploads/pcaps/{filename}"
-    })
+    why = pcap_files.why_no_room(_data_folder(), request.content_length or 0)
+    if why:
+        return jsonify({"error": why}), 507
+    try:
+        path = pcap_files.keep(_data_folder(), stream, name)
+    except OSError as error:
+        return jsonify({"error": f"it could not be stored: {error.strerror or error}"}), 500
+    return jsonify({"message": "PCAP uploaded", "filepath": path})
 
 
 @app.route("/health", methods=["GET"])
@@ -34050,6 +34104,11 @@ def main(argv=None):
         logging.warning(
             f"[WORKDIR-SAFE SELFHEAL] Unexpected error: {e}"
         )
+
+    try:
+        pcap_files.take_over(_data_folder())
+    except Exception as e:
+        logging.warning(f"[PCAP] the files in / stay there: {e}")
 
     # If a wheel upgrade changed Dockerfile.frr (e.g. v0.2.27 adding
     # dhclient/dnsmasq for DHCP), the running netgen-frr image is stale —

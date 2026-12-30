@@ -8,7 +8,7 @@ import uuid
 logger = logging.getLogger(__name__)
 
 from PyQt5.QtWidgets import (
-    QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget, QStackedWidget, QSpinBox,
+    QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget, QStackedWidget, QSpinBox, QDoubleSpinBox,
     QTableWidgetItem, QDialog, QLineEdit, QComboBox, QDialogButtonBox, QWidget, QMessageBox,
     QHeaderView, QRadioButton, QGroupBox, QGridLayout, QTabWidget, QScrollArea, QCheckBox, QInputDialog, QSplitter,
     QAction, QMenu, QTreeWidget, QTreeWidgetItem, QTextBrowser,
@@ -31,6 +31,8 @@ from utils.stream_input import (
 from utils import udp_ports
 from utils.dpdk_tx_worker import dpdk_compatibility_check, dpdk_leaves_out
 from utils.rdma_stream_engine import PERFTEST_PORT, peer_command, split_peer
+from utils import pcap
+from utils.devices_tab_background import in_background
 from utils.pcap import as_recorded, settings_of, why_no_file
 from utils.stream_hints import (
     duration_of, frame_text, last_of, pps_of, rate_of, rate_text, size_of, these,
@@ -7687,20 +7689,48 @@ class AddStreamDialog(QDialog):
         self.pcap_loop_count.setValue(1)
         self._put(grid, 3, 0, "Loops", self.pcap_loop_count, "How often the file is sent.")
         self.pcap_rate_mode = QComboBox()
-        self.pcap_rate_mode.addItem("As recorded", "Original Timing")       # as they are stored
-        self.pcap_rate_mode.addItem("As fast as possible", "Line Rate")
+        for text, mode in (("As recorded", pcap.RECORDED), ("Faster or slower", pcap.RECORDED),
+                           ("Frames per second", pcap.RATE), ("As fast as possible", pcap.FASTEST)):
+            self.pcap_rate_mode.addItem(text, mode)       # as they are stored
         self._put(grid, 3, 1, "Timing", self.pcap_rate_mode,
                   "The time between the frames. As recorded: a file with one frame sends it once a second.")
+        self.pcap_speed, self.pcap_pps = QDoubleSpinBox(), QSpinBox()
+        self.pcap_speed.setRange(.01, 1000)
+        self.pcap_speed.setValue(2)
+        self.pcap_speed.setPrefix("× ")
+        self.pcap_pps.setRange(1, 10_000_000)
+        self.pcap_pps.setValue(1000)
+        self.pcap_pps.setGroupSeparatorShown(True)
+        self._pcap_rates = {
+            1: (self._put(grid, 4, 1, "Speed", self.pcap_speed,
+                          "2: in half of the time. 0.5: in twice the time."), self.pcap_speed),
+            2: (self._put(grid, 4, 1, "Rate", self.pcap_pps, "Frames per second"), self.pcap_pps)}
+        self.pcap_dst_mac, self.pcap_src_mac = QLineEdit(), QLineEdit()
+        for pair, (text, field, tip) in enumerate((
+                ("Destination MAC", self.pcap_dst_mac,
+                 "Send all frames to this address, such as that of the router under test."),
+                ("Source MAC", self.pcap_src_mac, "Send all frames with this address as their sender."))):
+            field.setPlaceholderText("As in the file")
+            self._put(grid, 5, pair, text, field, tip)
         layout.addWidget(group)
         layout.addStretch(1)
+        self._pcap_read = {}        # {path: (what is in it, or why it can't be sent)}
         self.toggle_pcap_controls()
 
         self.pcap_file_path.textChanged.connect(self.validate_pcap_file)
+        self.pcap_rate_mode.currentIndexChanged.connect(self._show_pcap_rate)
+
+    def _show_pcap_rate(self, _changed=None):
+        for number, widgets in self._pcap_rates.items():
+            for one in widgets:
+                one.setVisible(self.pcap_rate_mode.currentIndex() == number)
 
     def toggle_pcap_controls(self, _on=None):
         enabled = self.enable_pcap_checkbox.isChecked()
-        for w in (self.pcap_file_path, self.browse_pcap_button, self.pcap_loop_count, self.pcap_rate_mode):
+        for w in (self.pcap_file_path, self.browse_pcap_button, self.pcap_loop_count, self.pcap_rate_mode,
+                  self.pcap_speed, self.pcap_pps, self.pcap_dst_mac, self.pcap_src_mac):
             w.setEnabled(enabled)
+        self._show_pcap_rate()
         self.pcap_metadata_label.setVisible(enabled)
         self.validate_pcap_file()
         if hasattr(self, "_hint_timer"):        # the window is complete
@@ -7708,8 +7738,15 @@ class AddStreamDialog(QDialog):
             self._ports_changed()       # its loss is not measured
             self._refresh_hints()
 
+    def replay(self, path):
+        """Start with this file"""
+        self.enable_pcap_checkbox.setChecked(True)
+        self.pcap_file_path.setText(path)
+        self.stream_name.setText(os.path.splitext(os.path.basename(path))[0])
+        self._show_field(self.pcap_file_path)
+
     def browse_pcap_file(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Select PCAP File", "", "PCAP Files (*.pcap *.pcapng);;All Files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Select PCAP File", "", "PCAP Files (*.pcap *.pcapng *.cap);;All Files (*)")
         if path:
             self.pcap_file_path.setText(path)
 
@@ -7718,20 +7755,35 @@ class AddStreamDialog(QDialog):
             return None
         # A stream of another computer can still be changed. Start says it.
         kept = text.strip() and text.strip() == self._pcap_of_stream
-        return not kept and why_no_file(text.strip()) or (
+        return not kept and (why_no_file(text.strip()) or self._pcap_read.get(text.strip(), ("", ""))[1]) or (
             "can't be sent by RDMA. Choose Scapy on the tab Engine."
             if self.engine_combo.currentData() == "rdma" else None)
 
     def validate_pcap_file(self, _text=None):
         path = self.pcap_file_path.text().strip()
         why = why_no_file(path)
-        if not why:
-            size = os.path.getsize(path)
-            modified = QDateTime.fromSecsSinceEpoch(int(os.path.getmtime(path))).toString("yyyy-MM-dd HH:mm:ss")
-            name = os.path.basename(path)
-            self.pcap_metadata_label.setText(f"📄 <b>{name}</b> — {size:,} bytes, modified: {modified}")
-        else:
-            self.pcap_metadata_label.setText(f"The file {why}" if path else "Choose the file to send.")
+        if why:
+            return self.pcap_metadata_label.setText(f"The file {why}" if path else "Choose the file to send.")
+        modified = QDateTime.fromSecsSinceEpoch(int(os.path.getmtime(path))).toString("yyyy-MM-dd HH:mm:ss")
+        about = (f"📄 <b>{html.escape(os.path.basename(path))}</b> — {os.path.getsize(path):,} bytes, "
+                 f"modified: {modified}")
+        if self.enable_pcap_checkbox.isChecked() and path not in self._pcap_read:
+            self._read_pcap(path)
+        said, wrong = self._pcap_read.get(path, ("", ""))
+        self.pcap_metadata_label.setText(
+            about + "<br>" + html.escape(said or (f"The file {wrong}" if wrong else "Reading the file…")))
+
+    def _read_pcap(self, path):
+        """Say what is in the file. One of 2 GB takes some seconds."""
+        self._pcap_read[path] = "", ""
+
+        def answered(said, error):
+            wrong = str(error or "").replace(f"The PCAP file {os.path.basename(path)} ", "")
+            self._pcap_read[path] = said, wrong
+            if self.pcap_file_path.text().strip() == path:
+                self.validate_pcap_file()
+                self._mark_wrong()
+        in_background(self, lambda: pcap.what_is_in(path), answered)
 
     # ----------------------------- Packet View -----------------------------
 
@@ -8191,6 +8243,9 @@ class AddStreamDialog(QDialog):
             ("Load (%)", "stream_load_percentage", number),
             ("Duration (Seconds)", "stream_duration_field", number),
             ("PCAP file", "pcap_file_path", lambda _field: self._wrong_pcap),
+            *((name, field, lambda _field: lambda text: self.enable_pcap_checkbox.isChecked()
+               and text.strip() and validate_mac(text) or None)
+              for name, field in (("PCAP destination MAC", "pcap_dst_mac"), ("PCAP source MAC", "pcap_src_mac"))),
             ("RDMA peer address", "rdma_peer_field", host),
             ("RDMA peer port", "rdma_port_field", number),
         ]:
@@ -8706,9 +8761,13 @@ class AddStreamDialog(QDialog):
             except (TypeError, ValueError):
                 self.pcap_loop_count.setValue(1)
         if hasattr(self, "pcap_rate_mode"):
+            speed, rate = pcap.speed_of(pcap_stream), pcap.rate_of(pcap_stream)
             self.pcap_rate_mode.setCurrentIndex(
-                0 if as_recorded(pcap_stream) else 1
-            )
+                2 if rate else 3 if not as_recorded(pcap_stream) else int(speed != 1))
+            self.pcap_speed.setValue(speed if speed != 1 else 2)
+            self.pcap_pps.setValue(int(rate) or 1000)
+            self.pcap_dst_mac.setText(str(pcap_stream.get("pcap_dst_mac") or ""))
+            self.pcap_src_mac.setText(str(pcap_stream.get("pcap_src_mac") or ""))
 
         for counter in self._counters:
             counter.forget()
@@ -9193,15 +9252,17 @@ class AddStreamDialog(QDialog):
 
         # ---------- PCAP ----------
         pcap_stream = {
-            "pcap_enabled": getattr(self, "enable_pcap_checkbox", None).isChecked() if hasattr(self,
-                                                                                               "enable_pcap_checkbox") else False,
-            "pcap_file_path": getattr(self, "pcap_file_path", None).text().strip() if hasattr(self,
-                                                                                              "pcap_file_path") else "",
-            "pcap_loop_count": getattr(self, "pcap_loop_count", None).value() if hasattr(self,
-                                                                                         "pcap_loop_count") else 1,
-            "pcap_rate_mode": getattr(self, "pcap_rate_mode", None).currentData() if hasattr(self,
-                                                                                             "pcap_rate_mode") else "Original Timing",
+            "pcap_enabled": self.enable_pcap_checkbox.isChecked(),
+            "pcap_file_path": self.pcap_file_path.text().strip(),
+            "pcap_loop_count": self.pcap_loop_count.value(),
+            "pcap_rate_mode": self.pcap_rate_mode.currentData(),
         }
+        for key, value in (("pcap_speed", self.pcap_rate_mode.currentIndex() == 1 and self.pcap_speed.value()),
+                           ("pcap_pps", self.pcap_rate_mode.currentIndex() == 2 and self.pcap_pps.value()),
+                           ("pcap_dst_mac", self.pcap_dst_mac.text().strip()),
+                           ("pcap_src_mac", self.pcap_src_mac.text().strip())):
+            if value:
+                pcap_stream[key] = value
 
         # ---------- protocol_data (only fill what exists to avoid AttributeError) ----------
         protocol_data = {}
@@ -9592,6 +9653,9 @@ class AddStreamDialog(QDialog):
         recorded = settings_of(stream_data)
         if recorded:
             line("PCAP file", str(recorded.get("pcap_file_path") or "—"))
+            for name, key in (("Destination MAC", "pcap_dst_mac"), ("Source MAC", "pcap_src_mac")):
+                if recorded.get(key):
+                    line(name, recorded[key])
             line("Frames", f"{rate_of(stream_data)}, {ends[:1].lower()}{ends[1:]}")
             return self._show_packet_view()
         line("Frames", f"{size_of(stream_data)}, {rate_of(stream_data)}, "

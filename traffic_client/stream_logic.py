@@ -11,7 +11,9 @@ from PyQt5.QtWidgets import QApplication
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QTableWidgetItem
 from utils.qicon_loader import r_icon
+from traffic_client.pcap_upload import PcapUpload
 from traffic_client.start_notes import StartNotes
+from utils.pcap import for_today
 from utils.stream_ports import counted_elsewhere, for_server, split_port
 from utils.wait_for_worker import run_and_wait
 
@@ -148,9 +150,10 @@ class _Together:
         if self._several:
             payload["hold"] = uuid.uuid4().hex
             self._asked.append((server_url, payload["hold"]))
-        # Its receiver takes a stream two seconds, and ten at most.
-        return self._client._post_traffic_async(
-            server_url, action, payload, timeout=(timeout[0], timeout[1] + 10 * len(streams)))
+        # Its receiver takes a stream two seconds, and ten at most. A PCAP file
+        # is read before the answer.
+        return self._client._post_traffic_async(server_url, action, payload, timeout=(
+            timeout[0], timeout[1] + 10 * len(streams) + sum(map(self._client._pcap_time, streams))))
 
     def go(self):
         for server_url, hold in self._asked:
@@ -218,42 +221,6 @@ class _HttpGetWorker(QThread):
     def run(self):
         try:
             self.response = requests.get(self._url, timeout=self._timeout)
-        except Exception as e:
-            self.error = e
-
-
-class _PcapUploadWorker(QThread):
-    """One-shot QThread for streaming PCAP file uploads.
-
-    Same pattern as _TrafficPostWorker / _HttpGetWorker but for
-    multipart file uploads. Opens the file inside run() (i.e. on the
-    worker thread) so the local file handle is closed before we read
-    the response back, and the UI thread never owns the descriptor.
-
-    Previously upload_pcap_to_server did a synchronous
-    requests.post(files=..., timeout=15) on the UI thread, so the app
-    froze for the full upload duration whenever the user started a
-    PCAP-replay stream — which can be tens of seconds for moderately
-    large captures over a slow link, and the 15s socket timeout
-    silently truncated bigger ones.
-    """
-
-    def __init__(self, url, local_path, timeout, parent=None):
-        super().__init__(parent)
-        self._url = url
-        self._local_path = local_path
-        self._timeout = timeout
-        self.response = None
-        self.error = None
-
-    def run(self):
-        try:
-            filename = os.path.basename(self._local_path)
-            with open(self._local_path, "rb") as f:
-                files = {"file": (filename, f)}
-                self.response = requests.post(
-                    self._url, files=files, timeout=self._timeout
-                )
         except Exception as e:
             self.error = e
 
@@ -455,12 +422,38 @@ class TrafficGenClientStreamLogic:
         return find_port_key({key: 1 for key, streams in self.streams.items() if streams},
                              port_text)
 
-    def _pcap_was_sent(self, stream, server_path):
-        """Remember where the server keeps the PCAP file of this stream."""
+    def _bring_pcap(self, stream, server_url, server):
+        """Send the PCAP file of this stream to its server, when it has one.
+        What went wrong, or ""."""
+        pcap = _pcap_of(stream)
+        if not pcap.get("pcap_enabled"):
+            return ""
+        local = pcap.get("pcap_file_path") or ""
+        if not os.path.isfile(local):
+            return f"{local} is not there" if local else "no file is chosen"
+        busy, sid = self._streams_in_flight(), stream["stream_id"]
+        busy.add(sid)       # a second click on Start would send it once more
+        worker = PcapUpload(server_url, local, for_today(pcap))
+        worker.percent.connect(lambda percent: self.statusBar().showMessage(
+            f"Sending {os.path.basename(local)} to {server}: {percent} %", 3000))
+        run_and_wait(worker)
+        self._keepalive_worker(worker)
+        busy.discard(sid)
+        if worker.why:
+            logger.error(f"[PCAP] {local} not sent to {server_url}: {worker.why}")
+            return worker.why
         if not hasattr(self, "_pcap_on_server"):
             self._pcap_on_server = {}  # { stream_id: (user's file, server's file) }
-        self._pcap_on_server[stream["stream_id"]] = (
-            _pcap_of(stream).get("pcap_file_path"), server_path)
+        self._pcap_on_server[sid] = local, worker.path
+        return ""
+
+    def _pcap_time(self, stream):
+        """How many seconds a server can take to read the PCAP file"""
+        local, _ = getattr(self, "_pcap_on_server", {}).get(stream.get("stream_id"), ("", ""))
+        try:
+            return os.path.getsize(local) // 20_000_000 if _pcap_of(stream).get("pcap_enabled") else 0
+        except OSError:
+            return 0
 
     def _pcap_there(self, stream):
         """Where the server has the PCAP file of this stream, "" when it does
@@ -919,22 +912,12 @@ class TrafficGenClientStreamLogic:
             row_by_id[stream_id] = row_idx
             sid_to_port[stream_id] = port_key
 
-            # PCAP upload (if enabled)
-            pcap_cfg = _pcap_of(matched_stream)
-            if pcap_cfg.get("pcap_enabled", False):
-                local_pcap = pcap_cfg.get("pcap_file_path")
-                if not local_pcap or not os.path.isfile(local_pcap):
-                    QMessageBox.warning(self, "Missing PCAP File",
-                                        f"The PCAP file for stream '{stream_name}' is missing.")
-                    continue
-
-                server_pcap = self.upload_pcap_to_server(local_pcap, server_url)
-                if not server_pcap:
-                    QMessageBox.warning(self, "PCAP Upload Failed",
-                                        f"Could not upload PCAP for stream '{stream_name}'.")
-                    continue
-
-                self._pcap_was_sent(matched_stream, server_pcap)
+            why = self._bring_pcap(matched_stream, server_url, f"TG {tx_tg_id}")
+            if why:
+                QMessageBox.warning(self, "PCAP File Not Sent",
+                                    f"The PCAP file of the stream '{stream_name}' did not get to "
+                                    f"TG {tx_tg_id}: {why}.\n\nThe stream was not started.")
+                continue
 
             # normalize transmit rate + duration
             try:
@@ -2000,22 +1983,11 @@ class TrafficGenClientStreamLogic:
                         s["stream_id"] = str(uuid.uuid4())
                     s["interface"] = _normalize_interface(port_label)
 
-                    # PCAP handling
-                    pcap_cfg = _pcap_of(s)
-                    if pcap_cfg.get("pcap_enabled", False):
-                        local_pcap = pcap_cfg.get("pcap_file_path")
-                        if not local_pcap or not os.path.isfile(local_pcap):
-                            logger.error(f"[PCAP] Missing file for '{name}' on {port_label}")
-                            not_sent.setdefault("The PCAP file is missing", []).append(
-                                f"{name} on {port_label}")
-                            continue
-                        server_pcap = self.upload_pcap_to_server(local_pcap, server_url)
-                        if not server_pcap:
-                            logger.error(f"[PCAP] Upload failed for '{name}' on {port_label}")
-                            not_sent.setdefault("The PCAP file could not be uploaded", []).append(
-                                f"{name} on {port_label}")
-                            continue
-                        self._pcap_was_sent(s, server_pcap)
+                    why = self._bring_pcap(s, server_url, f"TG {tx_tg_id}")
+                    if why:
+                        not_sent.setdefault(f"The PCAP file did not get to TG {tx_tg_id}: {why}", []).append(
+                            f"{name} on {port_label}")
+                        continue
 
                     # Normalize rate/duration
                     try:
@@ -2725,18 +2697,14 @@ class TrafficGenClientStreamLogic:
                 # A PCAP file that the server does not have yet, such as one
                 # that was chosen in Edit, goes there first.
                 for s in list(running_streams):
-                    pcap = _pcap_of(s)
-                    if not pcap.get("pcap_enabled") or self._pcap_there(s):
+                    if self._pcap_there(s):
                         continue
-                    path = self.upload_pcap_to_server(
-                        pcap.get("pcap_file_path") or "", server_addr)
-                    if path:
-                        self._pcap_was_sent(s, path)
-                    else:
+                    why = self._bring_pcap(s, server_addr, port_label.split(" - ")[0])
+                    if why:
                         running_streams.remove(s)
                         self._apply_errors.append(
-                            f"{s.get('name')} on {port_label}: its PCAP file "
-                            f"could not be sent, so it was not restarted")
+                            f"{s.get('name')} on {port_label}: its PCAP file did not get to the "
+                            f"server, so it was not restarted: {why}")
 
                 # Restart running streams on the server
                 if running_streams:
@@ -2941,7 +2909,7 @@ class TrafficGenClientStreamLogic:
 
             _worker.done.connect(_on_done)
             # Permanent keepalive — same pattern used by
-            # _post_traffic_async and _PcapUploadWorker. Without
+            # _post_traffic_async and _bring_pcap. Without
             # this, the QThread wrapper can be GC'd before the
             # HTTP call returns → SIGABRT on PyQt5 + Python 3.14.
             try:
@@ -2952,44 +2920,6 @@ class TrafficGenClientStreamLogic:
             _worker.start()
         except Exception as e:
             logger.error(f"Error sending stream update to server: {e}")
-
-    def upload_pcap_to_server(self, local_path, server_url, timeout=120):
-        """Upload a PCAP file to the server and return the server-side path or None.
-
-        Hits the UI freeze path when called from start_stream /
-        start_all_streams for PCAP-replay streams. Pumps a local Qt
-        event loop while a worker thread does the actual upload, so
-        the user keeps seeing live stats / chart while a 100MB PCAP
-        crawls up a slow link. Bumped the timeout from 15s → 120s by
-        default (large captures legitimately need it; the audit
-        flagged the 15s as way too tight).
-        """
-        if not os.path.isfile(local_path):
-            logger.error(f"PCAP file not found: {local_path}")
-            return None
-
-        upload_url = f"{server_url}/api/pcap/upload"
-        worker = _PcapUploadWorker(upload_url, local_path, timeout)
-        run_and_wait(worker)
-        response = worker.response
-        err = worker.error
-        # Permanent keepalive — see _post_traffic_async / _keepalive_worker.
-        if hasattr(self, "_keepalive_worker"):
-            self._keepalive_worker(worker)
-
-        if err is not None:
-            logger.error(f"[UPLOAD] Exception uploading PCAP: {err}")
-            return None
-        if response is None or not response.ok:
-            sc = getattr(response, "status_code", "?")
-            body = getattr(response, "text", "")[:200] if response else ""
-            logger.error(f"[UPLOAD] Failed to upload PCAP: {sc} {body}")
-            return None
-        try:
-            return response.json().get("filepath")
-        except Exception as e:
-            logger.error(f"[UPLOAD] Could not parse response JSON: {e}")
-            return None
 
     # ───────── v0.5.168 orphan worker handling ─────────
 

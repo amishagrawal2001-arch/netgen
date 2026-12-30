@@ -48,6 +48,7 @@ All nine carry the shared marker `v0.5.365 (audit …)`.
 from __future__ import annotations
 
 import ast
+import os
 import re
 import sys
 from pathlib import Path
@@ -152,8 +153,27 @@ def test_S3_upload_pcap_hardened():
     fn_idx = src.index("def upload_pcap(")
     _next = src.index("\ndef ", fn_idx + 1)
     body = src[fn_idx:_next]
-    assert "secure_filename" in body
-    assert "_safe_within(pcap_dir, filepath)" in body
+    assert "name = _pcap_name(raw)" in body
+    assert "pcap_files.keep(_data_folder(), stream, name)" in body
+    for path in ("/api/pcap/file", "/api/capture/list", "/api/capture/delete"):
+        decos = _decorators_for_route(src, path)
+        assert decos and any("require_role('operator')" in d for d in decos), path
+
+
+def test_S3_a_name_does_not_leave_the_folder(tmp_path, monkeypatch):
+    import io
+    import run_tgen_server as server
+    from utils import pcap_files
+    monkeypatch.setattr(server.device_db, "db_path", str(tmp_path / "data" / "database.db"))
+    monkeypatch.setattr(pcap_files, "KEEP_FREE", 1)
+    (tmp_path / "data").mkdir()
+    client, folder = server.app.test_client(), os.path.realpath(tmp_path / "data" / "uploads" / "pcaps")
+    for name in ("../../../evil.pcap", "/etc/cron.d/evil", "..", "a/../../b.pcap"):
+        for answer in (client.post("/api/pcap/upload", query_string={"name": name}, data=b"1234"),
+                       client.post("/api/pcap/upload", data={"file": (io.BytesIO(b"5678"), name)})):
+            assert answer.status_code == 200, answer.json
+            assert os.path.realpath(answer.json["filepath"]).startswith(folder + os.sep)
+    assert sorted(os.listdir(tmp_path)) == ["data"] and os.listdir(tmp_path / "data") == ["uploads"]
 
 
 def test_S4_capture_summary_hardened():
@@ -165,16 +185,15 @@ def test_S4_capture_summary_hardened():
     body = src[fn_idx:_next]
     assert "_safe_within(_capture_root(), filepath)" in body
     # rdpcap call must use the sanitized path, not the raw one.
-    assert "rdpcap(_safe)" in body
+    assert "rdpcap(_safe, count=" in body
 
 
 def test_capture_helpers_defined_at_module_level():
-    """`_safe_within`, `_capture_root`, `_pcap_upload_root`,
+    """`_safe_within`, `_capture_root`,
     `_CAPTURE_IFACE_RE` all need to live at module level so all
     four routes share the same allowlist definition."""
     src = _server_src()
     assert "def _capture_root()" in src
-    assert "def _pcap_upload_root()" in src
     assert "def _safe_within(" in src
     assert "_CAPTURE_IFACE_RE = re.compile" in src
 

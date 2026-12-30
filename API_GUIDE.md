@@ -886,11 +886,14 @@ curl -X POST -H "Authorization: Bearer $NETGEN_AUTH_TOKEN" \
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/api/capture/start` | Start packet capture. |
-| POST | `/api/capture/stop` | Stop packet capture. |
+| POST | `/api/capture/start` | Start packet capture: `interface`, and optionally `filename`, `filter` (tcpdump), `max_packets`, `max_seconds`, `max_bytes_of_each`. |
+| POST | `/api/capture/stop` | Stop packet capture. Returns the file, its packets and how many were dropped. |
+| GET | `/api/capture/list` | All captures of the server, also those that run, and its free space. |
+| POST | `/api/capture/delete` | Delete captures: `filepaths`. |
 | GET | `/api/capture/download` | Download capture file. |
-| GET | `/api/capture/summary` | Capture summary. |
-| POST | `/api/pcap/upload` | Upload PCAP file (multipart/form-data). |
+| GET | `/api/capture/summary` | Capture summary, of the first 10,000 packets. |
+| GET | `/api/pcap/file` | Whether the server has a PCAP file already: `name`, `sha256`, `size`. |
+| POST | `/api/pcap/upload` | Upload PCAP file: the file as the body with `?name=`, up to 2 GB, or multipart/form-data. |
 
 ---
 

@@ -1515,6 +1515,12 @@ class TrafficGeneratorClient(
         self.save_capture_action.setEnabled(False)
         capture_menu.addAction(self.save_capture_action)
 
+        capture_menu.addSeparator()
+        self.captures_action = QAction("All Captures…", self)
+        self.captures_action.setToolTip("Capture on several ports, with a filter, and see what the servers have")
+        self.captures_action.triggered.connect(self.open_captures)
+        capture_menu.addAction(self.captures_action)
+
         # View menu — toggles for detachable/closable panes. Populated later
         # in __init__ once the dock widgets exist (via _wire_view_menu_dock_toggles).
         self.view_menu = QMenu("&View", self)
