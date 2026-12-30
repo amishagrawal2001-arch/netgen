@@ -71,7 +71,7 @@ def _seen(state: facts.Facts, rows: List[Row]) -> List[str]:
 _HOW_TO = re.compile(r"\bhow\b(?! (many|much|long))|\bwhere\b|\bcan (i|netgen|it)\b|\bsteps?\b|\bset ?up\b|\bconfigure\b|"
                      r"\bwhat (is|are|does)\b(?! (wrong|the (state|loss|rate|problem)))|\bexplain\b", re.I)
 _STATE = re.compile(r"\b(which|why|what|status|state|loss|lost|lose|losing|down|up|run|running|problems?|wrong|my|now|"
-                    r"how many|how much|is|are|do|does|any)\b", re.I)
+                    r"how many|how much|is|are|do|does|any|summar\w+|overview)\b", re.I)
 _REPAIR = re.compile(r"\b(fix|solve|repair|resolve|correct|bring|get)\b", re.I)
 _NETGEN_WORK = re.compile(r"\b(netgen|streams?|traffic|tgen|loss|rfc ?2544|devices?|routers?|bgp|ospf|is-?is|vxlan|dhcp|"
                           r"evpn|rdma|dpdk|telemetry|capture|pcap|multicast|igmp|bfd|vrrp|lldp|api)\b", re.I)
@@ -158,7 +158,7 @@ def _named(state: facts.Facts, question: str, about: Iterable[Row], turns: List[
 
 def without_ai(state: facts.Facts, rows: List[Row], measured: str, chapters, why: Exception) -> Reply:
     """Nobody can answer. netgen still knows something."""
-    measured = measured or "\n".join(f"- {f.what} **What helps:** {' '.join(f.do)}" for f in state.problems()[:4])
+    measured = measured or "\n".join(facts.lines(state.problems(), 4))
     parts = [str(why)]
     if measured:
         parts.append(f"What netgen itself sees:\n\n{measured}")

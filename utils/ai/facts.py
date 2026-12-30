@@ -17,6 +17,7 @@ class Finding(NamedTuple):
     what: str               # one sentence
     do: List[str]           # what helps, the best one first
     sure: float             # 0 to 1
+    who: str = ""           # the device or the stream
 
 
 def _dict(value: Any) -> Row:
@@ -227,7 +228,7 @@ def of_device(row: Row, rows: Iterable[Row] = (), ports: Iterable[Row] = (),
             found.append(Finding(f"The VXLAN tunnel of {name} is not up: {why or words}.", [
                 "Check that the far end of the tunnel answers a ping, and that VNI and UDP port are the same there."],
                 .75 if why else .5))
-    return sorted(found, key=lambda f: -f.sure)
+    return sorted((f._replace(who=name) for f in found), key=lambda f: -f.sure)
 
 
 # What FRR says in lastErrorCodeSubcode, and what helps.
@@ -331,6 +332,10 @@ def stream_line(stream: Row) -> str:
 
 
 def of_stream(stream: Row, ports: Iterable[Row] = ()) -> List[Finding]:
+    return [f._replace(who=str(stream.get("stream_name") or "")) for f in _of_stream(stream, ports)]
+
+
+def _of_stream(stream: Row, ports: Iterable[Row]) -> List[Finding]:
     name, port = stream.get("stream_name") or "The stream", stream.get("interface")
     state = next((p for p in ports if p.get("name") == port), None)
     if stream.get("status") == "Running" and state is not None and state.get("operstate") == "down":
@@ -354,6 +359,25 @@ def of_stream(stream: Row, ports: Iterable[Row] = ()) -> List[Finding]:
 
 # ---------------------------------------------------------------- all together
 
+def lines(found: List[Finding], most: int, helps: str = "**What helps:**") -> List[str]:
+    """The problems as a list. When there are more than `most`, those with the
+    same cause are one line: a trunk without its VLANs silences a hundred
+    gateways, and must not hide the one stream that loses everything."""
+    def told(f: Finding) -> str:
+        return f"- {f.what} {helps} {' '.join(f.do)}"
+    if len(found) <= most:
+        return [told(f) for f in found]
+    kinds: Dict[str, List[Finding]] = {}
+    for f in found:         # the same but for names and numbers
+        kinds.setdefault(re.sub(r"\S*\d\S*", "#", f.do[-1] if f.do else f.what), []).append(f)
+    out = []
+    for same in list(kinds.values())[:most]:
+        others = [who for who in dict.fromkeys(f.who for f in same) if who and who != same[0].who]
+        out.append(told(same[0]) + (f" The same problem on {_some(others, 8)}." if others else ""))
+    rest = sum(map(len, list(kinds.values())[most:]))
+    return out + ([f"- and {rest} more problem{'s' if rest != 1 else ''}"] if rest else [])
+
+
 def _some(names: List[str], most: int = 12) -> str:
     return ", ".join(names[:most]) + (f" and {len(names) - most} more" if len(names) > most else "")
 
@@ -364,7 +388,8 @@ _SUBJECTS = (
     ("streams", r"\b(streams?|traffic|loss|lost|packets?|throughput)\b"),
     ("ports", r"\b(ports?|links?|interfaces?|cards?|nics?)\b"),
     ("problems", r"\b(problems?|wrong|issues?|errors?|fail\w*|broken|health\w*|why|(all|everything) (ok|fine|good|well)|"
-                 r"status|state)\b"))
+                 r"status|state|fix|repair)\b"))
+_ALL_OF_IT = re.compile(r"\b(summar\w+|overview)\b")
 
 
 class Facts(NamedTuple):
@@ -395,6 +420,8 @@ class Facts(NamedTuple):
         if about:
             return "\n".join(out)
         asked = [name for name, pattern in _SUBJECTS if re.search(pattern, words)]
+        if _ALL_OF_IT.search(words) and not asked:
+            asked = ["devices", "streams", "problems"]
         if "protocols" in asked or "devices" in asked:
             out += self._protocols([p for p in ("BGP", "OSPF", "IS-IS", "DHCP", "VXLAN")
                                     if p.lower().replace("-", "") in words.replace("-", "")])
@@ -409,7 +436,8 @@ class Facts(NamedTuple):
             found = self.problems()
             if "problems" in asked and not found:
                 out.append("- netgen sees no problem.")
-            out += [f"- {f.what} **What helps:** {' '.join(f.do)}" for f in found[:4]] if "problems" in asked else []
+            if "problems" in asked:
+                out += lines(found, 4)
         return "\n".join(out)
 
     def _used(self) -> set:
@@ -419,8 +447,8 @@ class Facts(NamedTuple):
     def _protocols(self, wanted: List[str]) -> List[str]:
         if not self.devices:
             return ["- This server has no devices yet."]
-        off = [_name(d) for d in self.devices if not _running(d)]
-        out = [f"- Devices that run: {_some([_name(d) for d in self.devices if _running(d)]) or 'none'}"]
+        off, on = ([_name(d) for d in self.devices if _running(d) is up] for up in (False, True))
+        out = [f"- Devices that run ({len(on)} of {len(self.devices)}): {_some(on) or 'none'}"]
         if off:
             out.append(f"- Devices that do not run: {_some(off)}")
         states: Dict[str, Dict[Any, List[str]]] = {}
@@ -438,7 +466,8 @@ class Facts(NamedTuple):
         if not self.streams:
             return ["- This server had no streams in the last 24 hours."]
         going = [s for s in self.streams if s.get("status") == "Running"]
-        out = [f"- Streams that run: {_some([str(s.get('stream_name')) for s in going]) or 'none'}"]
+        out = [f"- Streams that run ({len(going)} of {len(self.streams)}): "
+               f"{_some([str(s.get('stream_name')) for s in going]) or 'none'}"]
         shares = [(s, lost(s)) for s in going or self.streams]
         when = "" if going else " (streams of the last 24 hours)"
         bad = [f"{s.get('stream_name')} **{p:.3g} %**" for s, p in shares if _really(s, p)]
@@ -453,9 +482,27 @@ class Facts(NamedTuple):
 
     def text(self, about: Iterable[Row] = (), most: int = 25) -> str:
         """For the language model. about: devices of the question, first and
-        with what is wrong. most: lines of each kind."""
+        with what is wrong. most: lines of each kind. What matters most is on
+        top, as who asks may cut the end off."""
         about = list(about)
         out = [f"netgen server, version {self.version}"]
+        found = [f for d in about if _ours(d) for f in of_device(d, self.devices, self.ports)] or self.problems()
+        out.append("\nPROBLEMS THAT NETGEN SEES:" if found else "\nPROBLEMS THAT NETGEN SEES: none")
+        out += lines(found, 6, "What helps:")
+        by_state: Dict[Tuple[str, str], List[str]] = {}
+        for d in self.devices:
+            for name, up, _words in protocols(d) if _running(d) else ():
+                word = "not known" if up is None else "UP" if up else "DOWN"
+                by_state.setdefault((name, word), []).append(_name(d))
+        shares = [(s, lost(s)) for s in self.streams]
+        totals = [f"{name} is {word} on: {_some(names)}" for (name, word), names in sorted(by_state.items())]
+        for words, names in (("Streams that lost packets", [
+                f"{s.get('stream_name')} ({part:.3g} %)" for s, part in shares if _really(s, part)]),
+                ("Streams without loss", [str(s.get("stream_name")) for s, part in shares
+                                          if part is not None and not _really(s, part)])):
+            if self.streams:
+                totals.append(f"{words}: {_some(names) or 'none'}")
+        out += ["", *totals] if totals else []
         used = {str(d.get("interface")) for d in self.devices} | {str(s.get("interface")) for s in self.streams}
         ports = [p for p in self.ports if p.get("operstate") == "up" or p.get("name") in used]
         ports.sort(key=lambda p: (p.get("name") not in used, str(p.get("name"))))
@@ -463,11 +510,6 @@ class Facts(NamedTuple):
         out += [f"- {p.get('name')}: {p.get('operstate') or 'unknown'}" + (
             f", {p['speed'] // 1000}G" if (p.get("speed") or 0) >= 1000 else "") + f", MTU {p.get('mtu') or '?'}"
             for p in ports[:12]]
-        by_state: Dict[Tuple[str, str], List[str]] = {}
-        for d in self.devices:
-            for name, up, _words in protocols(d) if _running(d) else ():
-                word = "not known" if up is None else "UP" if up else "DOWN"
-                by_state.setdefault((name, word), []).append(_name(d))
         rest = [d for d in self.devices if d not in about]
         rest.sort(key=lambda d: (all(up is not False for _n, up, _w in protocols(d)), _name(d)))
         run = sum(map(_running, self.devices))
@@ -476,21 +518,10 @@ class Facts(NamedTuple):
         out += [f"- {line(d)}" for d in (about + rest)[:max(most, len(about))]]
         if len(about + rest) > most:
             out.append(f"- and {len(about + rest) - most} more")
-        out += [f"{name} is {word} on: {_some(names)}" for (name, word), names in sorted(by_state.items())]
         order = {"Running": 0}
         streams = sorted(self.streams, key=lambda s: str(s.get("updated_at") or ""), reverse=True)
         streams.sort(key=lambda s: order.get(str(s.get("status")), 1))
         going = sum(s.get("status") == "Running" for s in streams)
         out.append(f"\nSTREAMS ({len(streams)} in all, {going} running):" if streams else "\nSTREAMS: there are none yet")
         out += [f"- {stream_line(s)}" for s in streams[:max(8, going) if going < most else most]]
-        shares = [(s, lost(s)) for s in streams]
-        for words, names in (("Streams that lost packets", [
-                f"{s.get('stream_name')} ({part:.3g} %)" for s, part in shares if _really(s, part)]),
-                ("Streams without loss", [str(s.get("stream_name")) for s, part in shares
-                                          if part is not None and not _really(s, part)])):
-            if streams:
-                out.append(f"{words}: {_some(names) or 'none'}")
-        found = [f for d in about if _ours(d) for f in of_device(d, self.devices, self.ports)] or self.problems()
-        out.append("\nPROBLEMS THAT NETGEN SEES:" if found else "\nPROBLEMS THAT NETGEN SEES: none")
-        out += [f"- {f.what} What helps: {' '.join(f.do)}" for f in found[:6]]
         return "\n".join(out)

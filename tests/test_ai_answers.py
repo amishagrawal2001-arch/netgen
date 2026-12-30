@@ -317,6 +317,50 @@ def test_what_a_sentence_means(text, kind, values):
     assert found.kind == kind and {k: found.values.get(k) for k in values} == values, found
 
 
+def many():
+    """A big server: what is wrong must not get lost among what is fine"""
+    rows = [device(f"router{n}", up=n not in (17, 63), device_id=f"d{n}", vlan=n, ipv4_address=f"198.18.{n}.2",
+                   ipv4_gateway=f"198.18.{n}.1", ipv6_address=f"2001:db8:{n}::2", ospf_state="Established",
+                   ospf_established=1, ospf_config={"area_id": "0.0.0.0"}, isis_state="Up", isis_established=1,
+                   isis_config={"area_id": "49.0001"}) for n in range(104)]
+    streams = [stream(f"flow{n}", received=0 if n == 7 else 1000, status="Running", stream_id=str(n)) for n in range(20)]
+    return facts.Facts("1", rows, streams, PORTS)
+
+
+def test_what_is_wrong_is_not_cut_off_on_a_big_server():
+    whole = many().text([], most=20)
+    given = assistant._short(whole, 6500)
+    assert len(whole) > 7000 >= len(given)
+    for word in ("BGP of router17", "BGP of router63", "flow7: nothing arrives", "BGP is DOWN on: router17, router63",
+                 "Streams that lost packets: flow7 (100 %)", "104 in all, 104 running"):
+        assert word in given, word
+
+
+@pytest.mark.parametrize("question", ["Summarize this server in three sentences", "Give me an overview"])
+def test_an_overview_has_the_numbers_of_netgen(question):
+    said = assistant.chat(model.Settings(mode="local", ollama_url="http://127.0.0.1:9"), question, [], many()).text
+    for word in ("Devices that run (104 of 104)", "**down** on router17, router63", "Streams that run (20 of 20)",
+                 "With loss: flow7 **100 %**", "BGP of router17"):
+        assert word in said, word
+
+
+def test_the_same_problem_of_many_devices_hides_no_other_one():
+    state = many()
+    for row in state.devices:
+        row.update(arp_ipv4_resolved=0, last_arp_check="now")
+    said = state.measured("What should I fix first?").split("\n")
+    assert len(said) == 3 and "The same problem on router1, router2" in said[0] and "and 95 more" in said[0]
+    assert "flow7: nothing arrives" in said[1] and "BGP of router17" in said[2] and "on router63." in said[2]
+    assert "flow7: nothing arrives" in state.text([], most=20)
+
+
+def test_a_few_problems_are_told_one_by_one_and_too_many_are_counted():
+    found = [facts.Finding(f"{n} is broken.", [f"Repair {word}."], .5, str(n))
+             for n, word in enumerate("abcdef")]
+    assert len(facts.lines(found[:4], 4)) == 4
+    assert facts.lines(found, 4)[-1] == "- and 2 more problems"
+
+
 def test_the_guides_answer_how_to_questions():
     found = guide.about("How do I send at line rate with DPDK?")
     assert found[0].guide.startswith("DPDK") and "Step 1" in found[0].text

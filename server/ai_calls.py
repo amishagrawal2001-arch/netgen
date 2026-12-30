@@ -63,8 +63,10 @@ def answered(fn):
     return told
 
 
-def body() -> Dict[str, Any]:
+def body(needed: bool = True) -> Dict[str, Any]:
     said = request.get_json(silent=True)
+    if said is None and not needed:
+        return {}
     if not isinstance(said, dict):
         raise Wrong("The request has no JSON object.")
     return said
@@ -564,13 +566,13 @@ def _device(now: facts.Facts, wanted: Any) -> Optional[dict]:
 
 @answered
 def performance():
-    said, now = request.get_json(silent=True) or {}, state()
+    said, now = body(needed=False), state()
     return jsonify(measured.performance(now, _device(now, said.get("device_id")))), 200
 
 
 @answered
 def traffic():
-    said, now = request.get_json(silent=True) or {}, state()
+    said, now = body(needed=False), state()
     wishes = said.get("filters") if isinstance(said.get("filters"), dict) else {}
     _device(now, wishes.get("device_id"))
     return jsonify(measured.traffic(now, wishes)), 200
@@ -660,7 +662,7 @@ def change_config():
 @answered
 def discover():
     """The addresses of a network that answer a ping, all of them asked at once"""
-    said = request.get_json(silent=True) or {}
+    said = body(needed=False)
     wanted = text_of(said, "subnet")
     if not wanted:
         raise Wrong("subnet is required, for example 192.0.2.0/24")

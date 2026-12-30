@@ -35043,7 +35043,8 @@ def main(argv=None):
     @require_role("operator")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/troubleshoot/unified
     def ai_troubleshoot_unified():
         """A problem with a device, or with something else"""
-        if ((request.get_json(silent=True) or {}).get("domain") or "network") == "network":
+        said = request.get_json(silent=True)
+        if not isinstance(said, dict) or (said.get("domain") or "network") == "network":
             return ai_troubleshoot()
         return ai_calls.troubleshoot_other()
 
@@ -35236,8 +35237,8 @@ def main(argv=None):
     @require_role("admin")  # v0.5.375 (audit ai-subsystem-sec-hotfix): default tier for /api/ai/pytest/generate-device-specific
     def ai_generate_device_specific_pytest():
         """Kept for programs that use it: a script is the same for all vendors"""
-        data = request.get_json(silent=True) or {}
-        if not data.get("pytest_script") or not data.get("device_type"):
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not data.get("pytest_script") or not data.get("device_type"):
             return jsonify({"error": "pytest_script and device_type are required"}), 400
         return jsonify({"pytest_script": data["pytest_script"], "device_type": data["device_type"]}), 200
 
