@@ -8,6 +8,7 @@ import uuid
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 import logging
 from utils import server_login, session_file as session_files
+from utils.qt_later import later
 from utils.server_errors import body_reason, response_reason
 from utils.stream_ports import stream_key
 
@@ -3315,8 +3316,8 @@ class TrafficGenClientMenuAction():
             server["online"] = bool(server.get("interfaces"))
             # The two values belong to this turn of the loop: with
             # several servers only the last one was asked, for all.
-            QTimer.singleShot(100, lambda a=server.get("address"), s=server:
-                              self._fetch_interfaces_async(a, s))
+            later(100, self, lambda a=server.get("address"), s=server:
+                  self._fetch_interfaces_async(a, s))
 
     def restart_server(self):
         """Restart TGEN service on selected server(s) via SSH/systemctl."""
