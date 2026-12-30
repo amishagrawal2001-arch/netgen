@@ -10,7 +10,8 @@ from urllib.parse import parse_qs
 import pytest
 from PyQt5.QtCore import QPoint, Qt
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox
+from PyQt5.QtWidgets import (
+    QApplication, QFileDialog, QMainWindow, QMessageBox, QStyle, QStyleOptionComboBox)
 
 from tests.test_telemetry_client import A, B, lldp, switch
 from utils import telemetry_bring, telemetry_client as tc
@@ -22,7 +23,7 @@ from widgets.telemetry_report_window import ReportWindow
 from widgets.telemetry_server_dialog import TelemetryServerDialog
 from widgets.telemetry_switch_dialog import SwitchDialog
 from widgets.telemetry_tab import TelemetryTab
-from widgets.telemetry_values_window import GRAPH, NOW, OVER_TIME, ValuesWindow
+from widgets.telemetry_values_window import GRAPH, NOW, OVER_TIME, Choice, ValuesWindow
 
 PASSWORD = "switch-Secret-1"
 CHECKS = {"can_start": True, "summary": "The install can start.",
@@ -1199,7 +1200,62 @@ def test_the_values_over_time_as_a_table(values, servers):
     values.tabs.setCurrentWidget(values.kinds[3])
     table = values.kind.times.table
     until(table.rowCount)
-    assert header() == ["Time", "Port up"]
+    assert header() == ["Time", "Port in, bytes"], "it comes from one port only"
+    values.what.setCurrentIndex(values.what.findData("switch_port_out_discards_total"))
+    values.what.activated.emit(0)
+    until(lambda: "Where" in header())
+    assert header() == ["Time", "Where", "Port out, discards"] and table.item(0, 1).text() == "e9"
+
+
+def test_all_values_are_chosen_in_two_short_lists(values):
+    """First which one, then where. In one list it was as wide as the screen."""
+    values.tabs.setCurrentWidget(values.kinds[3])
+    assert values.what.isHidden() and values.picker.isHidden()
+    values.show_view(GRAPH)
+    assert values.what.isVisible() and values.picker.isVisible()
+    what = [values.what.itemText(n) for n in range(values.what.count())]
+    assert what == sorted(set(what)) and "Port up" in what and "Neighbour" not in what
+    until(lambda: values.kind.charts.drawn)
+    values.what.setCurrentIndex(what.index("Port up"))
+    values.what.activated.emit(0)
+    assert [values.picker.itemText(n) for n in range(values.picker.count())] == [
+        "All 4", "e9", "e10", "e11", "lo0"]
+    until(lambda: titles(values) == [["e9", "e10", "e11", "lo0"]])
+    values.picker.setCurrentIndex(3)
+    values.picker.activated.emit(3)
+    until(lambda: titles(values) == [["e11"]])
+    row = next(r for r in range(values.everything.table.rowCount())
+               if values.everything.table.item(r, 5).text() == "switch_port_speed_bits_per_second")
+    values.show_view(NOW)
+    values.everything.table.selectRow(row)
+    values.show_view(GRAPH)
+    assert values.what.currentText() == "Port speed" and values.picker.currentText() == "e10"
+    until(lambda: titles(values) == ["Port speed"])
+    # A name is not something over time: the graph stays with what it had.
+    row = next(r for r in range(values.everything.table.rowCount())
+               if values.everything.table.item(r, 5).text() == "switch_neighbor_info")
+    values.show_view(NOW)
+    values.everything.table.selectRow(row)
+    assert values.everything.table.item(row, 1).text() == "e10 to tgen-a, ens5"
+    assert "neighbor: tgen-a.lab.example" in values.everything.table.item(row, 1).toolTip()
+    values.show_view(GRAPH)
+    assert values.what.currentText() == "Port speed"
+
+
+def test_a_long_list_stays_small(qapp):
+    made = Choice(300)
+    made.fill([(f"entry {n} " + "long " * 60, str(n)) for n in range(200)], "7")
+    made.resize(300, 26)
+    made.show()
+    made.showPopup()
+    QApplication.processEvents()
+    popup = made.view().window()
+    assert made.currentData() == "7" and popup.width() <= 340 and popup.height() < 600
+    assert not made.style().styleHint(QStyle.SH_ComboBox_Popup, QStyleOptionComboBox(), made), \
+        "that of macOS takes no size"
+    assert made.itemData(7, Qt.ToolTipRole).startswith("entry 7 long")
+    made.hidePopup()
+    made.close()
 
 
 @pytest.mark.parametrize("answer, word", [

@@ -208,13 +208,32 @@ def test_values_in_words():
         {"name": "switch_port_speed_bits_per_second", "labels": {"port": "e1"}, "value": 4e11,
          "rate": None, "time": 1_800_000_000}]}
     assert [r[:4] for r in tc.value_rows(said)] == [
-        ("Port in, packets", "port e1", "1,234,567 packets", "10.5"),
-        ("Port up", "port e1", "down", ""),
-        ("Optic in power", "component e1, channel 0", "-1.23 dBm", ""),
-        ("Neighbor", "neighbor switch-b", "connected", ""),
-        ("Port speed", "port e1", "400 Gbit/s", "")]
+        ("Port in, packets", "e1", "1,234,567 packets", "10.5"),
+        ("Port up", "e1", "down", ""),
+        ("Optic in power", "e1, channel 0", "-1.23 dBm", ""),
+        ("Neighbour", "switch-b", "connected", ""),
+        ("Port speed", "e1", "400 Gbit/s", "")]
     # Its time is shown on the clock of this computer, 60 seconds ahead of the server's.
     assert [r[4] for r in tc.value_rows(said, 60)] == ["—"] * 4 + [tc.clock(1_800_000_060)]
+
+
+@pytest.mark.parametrize("name, labels, text", [
+    ("switch_neighbor_info", {"port": "et-0/0/6:0", "neighbor": "spine-1.lab.example", "neighbor_port": "824",
+                              "neighbor_port_name": "et-0/0/1", "neighbor_address": "192.0.2.1",
+                              "neighbor_about": "Networks, Inc. a very long text " * 9},
+     "et-0/0/6:0 to spine-1, et-0/0/1"),
+    ("switch_queue_used_bytes", {"queue": "3", "port": "e1"}, "e1, queue 3"),
+    ("switch_session_up", {"neighbor": "10.0.0.2", "protocol": "BGP"}, "BGP 10.0.0.2"),
+    ("switch_cpu_percent", {"cpu": "RE0:CPU0"}, "cpu RE0:CPU0"),
+    ("switch_memory_used_bytes", {}, ""),
+    ("switch_own_x", {"path": "/a", "name": "e1", "unit_name": "b"}, "name e1, unit name b")])
+def test_where_a_value_is_from_in_few_words(name, labels, text):
+    assert tc.where_text(name, labels) == text
+
+
+def test_the_names_of_memory():
+    assert [tc.value_name(f"switch_memory_{n}_bytes") for n in ("all", "used")] == [
+        "Memory total", "Memory used"]
 
 
 def test_a_time_with_its_day_when_that_is_not_clear():

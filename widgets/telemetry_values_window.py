@@ -81,6 +81,32 @@ def rate(bits: Optional[float], speed: Optional[float]) -> Cell:
     return number(bits, text)
 
 
+class Choice(QComboBox):
+    """A list to choose from that stays small, however many and long its
+    entries are. That of macOS is as wide as the longest one, over the whole
+    screen, and shows all of them."""
+
+    def __init__(self, width: int):
+        super().__init__()
+        self.setStyleSheet("QComboBox { combobox-popup: 0; }")
+        self.setMaxVisibleItems(16)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMinimumContentsLength(12)
+        self.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.setMaximumWidth(width)
+
+    def fill(self, entries: List[Tuple[str, str]], chosen: Any) -> None:
+        """`entries`: (text, key). Without `chosen` among them it is the first."""
+        if entries != [(self.itemText(n), self.itemData(n)) for n in range(self.count())]:
+            quiet = self.blockSignals(True)
+            self.clear()
+            for number_, (text, key) in enumerate(entries):
+                self.addItem(text, key)
+                self.setItemData(number_, text, Qt.ToolTipRole)
+            self.blockSignals(quiet)
+        self.setCurrentIndex(max(0, self.findData(chosen)))
+
+
 class Page(QWidget):
     """A table with the lines of one kind"""
 
@@ -196,7 +222,7 @@ class ValuesWindow(QDialog):
         self._saving = False
         self._ahead = 0.0           # how much this computer's clock is ahead of the server's
         self._looking, self._looked, self._shown = None, 0.0, None
-        self._rows: Dict[str, Tuple[str, Dict[str, str]]] = {}     # of All Values
+        self._rows: Dict[str, Tuple[str, str, Dict[str, str]]] = {}     # of All Values
 
         self.summary = QLabel("Asking the server…")
         self.summary.setWordWrap(True)
@@ -224,10 +250,9 @@ class ValuesWindow(QDialog):
         self.filter.textChanged.connect(self._apply_filter)
         self.all_ports = QCheckBox("Also ports that are down")
         self.all_ports.toggled.connect(self._fill)
-        self.picker = QComboBox()
-        self.picker.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.picker.setMinimumContentsLength(16)
-        self.picker.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.what = Choice(260)         # in All Values: which one
+        self.what.activated.connect(self._what_picked)
+        self.picker = Choice(460)       # which port, queue or place
         self.picker.activated.connect(self._picked)
 
         self.ports = Page([("Port", 104), ("State", 76), ("Speed", 62), ("Connected to", 200),
@@ -277,6 +302,7 @@ class ValuesWindow(QDialog):
             top.addWidget(button)
         top.addWidget(self.range)
         top.addWidget(self.filter, 1)
+        top.addWidget(self.what, 1)
         top.addWidget(self.picker, 1)
         top.addWidget(self.all_ports)
         top.addStretch(0)
@@ -321,6 +347,7 @@ class ValuesWindow(QDialog):
         kind.setCurrentIndex(self.view)
         self.filter.setVisible(now)
         self.all_ports.setVisible(kind.kind == "ports")
+        self.what.setVisible(not now and kind.kind == "values")
         self.picker.setVisible(not now and kind.kind != "neighbors")
         if self._now is None:
             return
@@ -342,6 +369,11 @@ class ValuesWindow(QDialog):
         self._show_details()
         self._look()
 
+    def _what_picked(self, _number: int) -> None:
+        """Another value: first at all of its places"""
+        self._fill_picker("")
+        self._picked(0)
+
     def _fill_picker(self, choose: Optional[str] = None) -> None:
         """`choose`: the line that is selected in the table"""
         if self._now is None:
@@ -357,18 +389,25 @@ class ValuesWindow(QDialog):
         elif kind == "neighbors":
             entries, choose = [("", "")], ""
         else:
-            entries = [(", ".join(filter(None, (tc.value_name(name), where))), key)
-                       for key, (name, where, _labels) in self._rows.items()]
-        old = [(self.picker.itemText(n), self.picker.itemData(n))
-               for n in range(self.picker.count())]
-        chosen = self.picker.currentData() if choose is None else choose
-        if entries != old:
-            quiet = self.picker.blockSignals(True)
-            self.picker.clear()
-            for text, key in entries:
-                self.picker.addItem(text, key)
-            self.picker.blockSignals(quiet)
-        self.picker.setCurrentIndex(max(0, self.picker.findData(chosen)))
+            names = {name: tc.value_name(name) for name, _where, _labels in self._rows.values()
+                     if ts.can_be_drawn(name)}
+            name = self._rows[choose][0] if choose in self._rows else ""
+            if name not in names:       # one that says nothing over time, or none
+                name, choose = self.what.currentData(), "" if choose == "" else None
+            self.what.fill(sorted(((text, name) for name, text in names.items()),
+                                  key=lambda e: tc.natural(e[0])), name)
+            name = self.what.currentData()
+            entries = sorted(((where or "The switch", key) for key, (one, where, _labels)
+                              in self._rows.items() if one == name), key=lambda e: tc.natural(e[0]))
+            if len(entries) > 1:
+                entries.insert(0, (f"All {len(entries)}", ""))
+        self.picker.fill(entries, self.picker.currentData() if choose is None else choose)
+
+    def _value(self, key: str) -> Tuple[str, Optional[Dict[str, str]]]:
+        """(name, labels) of what is chosen in All Values. Labels are None for
+        all of its places."""
+        name, _where, labels = self._rows.get(key, (self.what.currentData() or "", "", None))
+        return name, labels
 
     # ------------------------------------------------------------- to ask
 
@@ -407,8 +446,10 @@ class ValuesWindow(QDialog):
     def _wanted(self) -> Tuple[Kind, str, int, int]:
         """(tab, what is chosen there, minutes, in how many steps). A table of
         all ports has a line for each at each moment, so it has fewer moments."""
-        key = self.picker.currentData() or ""
-        many = self.view == OVER_TIME and not key and self.kind.kind in ("ports", "queues")
+        key = self.picker.currentData() or (
+            self.what.currentData() if self.kind.kind == "values" else "") or ""
+        many = self.view == OVER_TIME and not self.picker.currentData() \
+            and self.kind.kind != "neighbors"
         return self.kind, key, self.minutes, 60 if many else 240
 
     def _look(self) -> None:
@@ -421,11 +462,11 @@ class ValuesWindow(QDialog):
         kind, key, minutes, points = wanted
         where: Dict[str, str] = {}
         if kind.kind == "values":
-            if key not in self._rows:
+            name, labels = self._value(key)
+            if not name:
                 kind.say("The switch has sent nothing yet.")
                 return
-            name, _where, where = self._rows[key]
-            names = [name]
+            names, where = [name], labels or {}
         else:
             names = ts.names_for(kind.kind)
             if key:
@@ -459,10 +500,13 @@ class ValuesWindow(QDialog):
         span, more = history.end - history.start, 0
         heads: List[Tuple[str, int]] = []
         rows: List[Tuple[str, bool, List[Cell]]] = []
-        if kind.kind == "neighbors":
-            found = ts.strips(history)
+        name, labels = self._value(key) if kind.kind == "values" else (
+            "switch_session_up" if kind.kind == "neighbors" else "", None)
+        if name.endswith("_up"):
+            found = ts.strips(history, name, labels)
             what: List[Any] = [found] if found else []
-            heads = [("Since", 150), ("Neighbour", 320), ("State", 180), ("For", 140)]
+            heads = [("Since", 150), ("Neighbour" if kind.kind == "neighbors" else "Where", 320),
+                     ("State", 180), ("For", 140)]
             rows = [(f"{at} {name}", True, [
                 Cell(tc.clock(at, span), at), Cell(name, tc.natural(name)),
                 Cell(ts.state_text(up), 2, "note") if up is None else
@@ -470,12 +514,17 @@ class ValuesWindow(QDialog):
                 Cell(tc.span_text(lasts), lasts, right=True)])
                 for at, name, up, lasts in ts.changes(found)]
         elif kind.kind == "values":
-            what = ts.value_chart(history, self._rows[key][0]) if key in self._rows else []
-            for chart in what:
-                heads = [("Time", 150), (chart.title, 240)]
-                rows = [(str(at), True, [Cell(tc.clock(at, span), at), number(
-                    value, " ".join(filter(None, (tc.number_text(value), chart.unit))))])
-                    for at, value in reversed(chart.lines[0].points)]
+            what, unit = ts.value_chart(history, name, labels), ts.value_unit(name)
+            many = labels is None
+            heads = [("Time", 150), *([("Where", 320)] if many else []), (tc.value_name(name), 240)]
+            lines = sorted(((at, where, value) for where, points in ts.values_of(
+                history, name, labels) for at, value in points),
+                key=lambda v: (-v[0], tc.natural(v[1])))
+            more = max(0, len(lines) - MOST_ROWS)
+            rows = [(f"{at} {where}", True, [
+                Cell(tc.clock(at, span), at), *([Cell(where, tc.natural(where))] if many else []),
+                number(value, ts.value_text(value, unit))])
+                for at, where, value in lines[:MOST_ROWS]]
         else:
             only: Optional[List[str]] = [key] if key else None
             if not key and kind.kind == "ports":
@@ -509,8 +558,8 @@ class ValuesWindow(QDialog):
             if history.mean and any(s["name"].endswith("_total") for s in history.series) else "",
             f"The first one is from {tc.clock(min(times), span)}." if times
             and min(times) - history.start > 2 * history.step else "",
-            f"{more:,} older lines are only in the report." if more and self.view == OVER_TIME
-            else ""))))
+            f"{more:,} older lines are left out: choose one for all of its values."
+            if more and self.view == OVER_TIME else ""))))
 
     # ------------------------------------------------------------- the report
 
@@ -624,8 +673,11 @@ class ValuesWindow(QDialog):
             labels = had.get("labels") or {}
             key = " ".join([name, *(f"{k}={v}" for k, v in sorted(labels.items()))])
             self._rows[key] = (name, where, labels)
+            place = Cell(where, tc.natural(where))
+            place.setToolTip("\n".join(f"{k.replace('_', ' ')}: {v}"
+                                       for k, v in labels.items() if v))
             lines.append((key, not (self.not_zero.isChecked() and value.split(" ")[0] == "0"), [
-                Cell(what), Cell(where, tc.natural(where)), number(had.get("value"), value),
+                Cell(what), place, number(had.get("value"), value),
                 number(had.get("rate"), per_second), self._time(had.get("time")), Cell(name)]))
         self.everything.fill(lines)
         for page, title, count in ((self.neighbors, "Neighbours", len(now.neighbors)),

@@ -79,6 +79,24 @@ def test_a_neighbour_that_goes_down_and_is_not_heard():
     assert ts.changes([strip])[1][3] == 30, "it says for how long nothing was received"
 
 
+def test_one_value_at_all_of_its_places_or_at_one():
+    made = history(*(series("switch_cpu_percent", [n, n + 2], cpu=str(n)) for n in range(10)),
+                   series("switch_memory_used_bytes", [5], component="RE0"),
+                   series("switch_memory_used_bytes", [7]),
+                   series("switch_port_up", [1, 1], port="e10"), series("switch_port_up", [0], port="e9"))
+    [chart] = ts.value_chart(made, "switch_cpu_percent")
+    assert (chart.title, chart.unit, chart.note) == ("CPU", "%", "The 8 highest of 10")
+    assert [line.name for line in chart.lines] == [f"cpu {n}" for n in range(2, 10)]
+    [chart] = ts.value_chart(made, "switch_memory_used_bytes", {})
+    assert chart.lines == [ts.Line("Value", [(T0, 7.0)])], "that of the switch, not of a part"
+    assert ts.value_chart(made, "switch_memory_used_bytes", {"component": "RE1"}) == []
+    assert [s.name for s in ts.strips(made, "switch_port_up")] == ["e9", "e10"]
+    assert [s.name for s in ts.strips(made, "switch_port_up", {"port": "e10"})] == ["e10"]
+    assert ts.value_text(1234567.0, ts.value_unit("switch_memory_used_bytes")) == "1,234,567 bytes"
+    assert ts.value_unit("switch_port_in_packets_total") == "packets a second"
+    assert not ts.can_be_drawn("switch_neighbor_info") and not ts.can_be_drawn("switch_port_ifindex")
+
+
 def test_the_table_over_time():
     made = history(series("switch_port_in_bytes_total", [1, 2], port="e10"),
                    series("switch_port_in_bytes_total", [3, 4], port="e9"),
@@ -200,7 +218,7 @@ def test_the_table_for_a_spreadsheet():
         series("switch_session_up", [0], protocol="BGP", neighbor="-x")))
     rows = list(csv.DictReader(io.StringIO(text)))
     assert rows[0] == {"Time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(T0)), "Port": "",
-                       "Queue": "", "Neighbour": "", "Part": "component x1, channel 0",
+                       "Queue": "", "Neighbour": "", "Part": "x1, channel 0",
                        "What": "Optic in power", "Value": "-1.5", "Unit": "dBm",
                        "Name in the database": "switch_optic_in_power_dbm"}
     assert [r["Port"] for r in rows] == ["", "", "'=cmd()", "e10"], "no formulas"

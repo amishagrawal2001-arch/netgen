@@ -145,6 +145,9 @@ class ReportWindow(QDialog):
         self.test_box = QComboBox()
         self.test_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.test_box.setMinimumContentsLength(30)
+        # The list of macOS would show all tests, as wide as the longest name.
+        self.test_box.setStyleSheet("QComboBox { combobox-popup: 0; }")
+        self.test_box.setMaxVisibleItems(16)
         self.test_box.activated.connect(lambda _index: self._ask_report())
         self.again = self._button("Refresh", self.look, "Look for new tests, and count again.")
         self.copy_button = self._button("Copy", self.copy, "The report as text")

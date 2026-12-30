@@ -167,20 +167,47 @@ def added(parts: List[List[Point]]) -> List[Point]:
     return sorted(sums.items())
 
 
-def value_chart(history: History, name: str) -> List[Chart]:
-    """One value of "All Values" """
+def can_be_drawn(name: str) -> bool:
+    """Whether a value says something over time: names and numbers of ports don't."""
+    return not name.endswith(("_info", "_ifindex"))
+
+
+def values_of(history: History, name: str, labels: Optional[Dict[str, str]] = None
+              ) -> List[Tuple[str, List[Point]]]:
+    """[(where, its points)] of one value: everywhere, or where the labels are
+    exactly these. The switch's own memory has none, that of a part has one."""
+    return sorted(((tc.where_text(name, one["labels"]), one["points"]) for one in history.series
+                   if one["name"] == name and one["points"]
+                   and (labels is None or one["labels"] == labels)), key=lambda v: tc.natural(v[0]))
+
+
+def value_unit(name: str) -> str:
     unit = next((u for end, u in tc._UNITS if name.endswith(end)), "")
-    counts = name.endswith("_total")
-    return [Chart(tc.value_name(name), f"{unit or 'more'} a second" if counts else unit,
-                  [Line("Per second" if counts else "Value", s["points"])])
-            for s in history.series if s["name"] == name and s["points"]][:1]
+    if name.endswith("_total"):
+        return f"{unit or 'more'} a second"
+    return {"bytes": "B"}.get(unit, unit)
 
 
-def strips(history: History) -> List[Strip]:
-    """When each neighbour was up"""
+def value_chart(history: History, name: str, labels: Optional[Dict[str, str]] = None
+                ) -> List[Chart]:
+    """One value, everywhere or at one place"""
+    found = values_of(history, name, labels)
+    if not found:
+        return []
+    highest = sorted(found, key=lambda v: -sum(n for _at, n in v[1]) / len(v[1]))[:MOST_LINES]
+    note = f"The {MOST_LINES} highest of {len(found)}" if len(found) > MOST_LINES else ""
+    return [Chart(tc.value_name(name), value_unit(name), [
+        Line(where or ("Per second" if name.endswith("_total") else "Value"), points)
+        for where, points in found if any(points is h[1] for h in highest)], note)]
+
+
+def strips(history: History, name: str = "switch_session_up",
+           labels: Optional[Dict[str, str]] = None) -> List[Strip]:
+    """When each neighbour, or what else has such a value, was up"""
     found = []
     for one in history.series:
-        if one["name"] != "switch_session_up" or not one["points"]:
+        if one["name"] != name or not one["points"] or (
+                labels is not None and one["labels"] != labels):
             continue
         parts: List[Tuple[float, float, bool]] = []
         for at, value in one["points"]:
@@ -192,9 +219,7 @@ def strips(history: History) -> List[Strip]:
                     parts[-1] = (parts[-1][0], min(parts[-1][1], at), parts[-1][2])
                 parts.append((at, at + history.step, up))
         parts[-1] = (parts[-1][0], min(parts[-1][1], history.end), parts[-1][2])
-        labels = one["labels"]
-        found.append(Strip(f"{labels.get('protocol', '')} {labels.get('neighbor', '')}".strip(),
-                           parts))
+        found.append(Strip(tc.where_text(name, one["labels"]) or "Value", parts))
     return sorted(found, key=lambda s: tc.natural(s.name))
 
 
@@ -212,6 +237,13 @@ def rate_text(value: Optional[float], unit: str) -> str:
         text = text.rstrip("0").rstrip(".") if digits else text
         return text if text not in ("0", "-0") else "under 0.01"
     return tc.scaled(value, "") if value else "0"
+
+
+def value_text(value: float, unit: str) -> str:
+    """One value of All Values, as exact as in its table"""
+    if unit == "bit/s":
+        return tc.scaled(value, unit)
+    return " ".join(filter(None, (tc.number_text(value), {"B": "bytes"}.get(unit, unit))))
 
 
 def table(history: History, kind: str, only: Optional[Iterable[str]] = None
@@ -336,7 +368,7 @@ def draw(chart: Chart, start: float, end: float, step: float, width: float,
     if chart.unit == "a second" and not low and not high:       # drops, errors
         return Drawing(width, 26, [
             Mark("text", [(0, 13)], "title", chart.title),
-            Mark("text", [(len(chart.title) * CHAR * 1.18 + 10, 13)], "quiet",
+            Mark("text", [(len(chart.title) * CHAR * 1.18 + 14, 13)], "quiet",
                  "none in this time")], (0, 0, 0, 0), lambda at: 0.0, lambda v: 0.0)
     # The power of an optic is near its own value, not near zero.
     own = low < 0 or chart.unit in ("dBm", "°C", "V", "mA")
@@ -345,7 +377,7 @@ def draw(chart: Chart, start: float, end: float, step: float, width: float,
     labels = [tick_text(v, step_y, chart.unit) for v in y_ticks]
     left = max(46.0, max(len(t) for t in labels) * CHAR + 12)     # the same one for most
     marks = [Mark("text", [(0, 13)], "title", chart.title),
-             Mark("text", [(len(chart.title) * CHAR * 1.18 + 10, 13)], "quiet",
+             Mark("text", [(len(chart.title) * CHAR * 1.18 + 14, 13)], "quiet",
                   ", ".join(filter(None, (chart.unit, chart.note))))]
     top = 26.0
     if len(chart.lines) > 1:            # one line needs no legend
@@ -479,8 +511,8 @@ def csv_file(history: History) -> str:
             next((u for end, u in tc._UNITS if name.endswith(end)), "")
         what = tc.value_name(name).replace("bytes", "load") if load else tc.value_name(name)
         beside = " ".join(filter(None, (labels.get("protocol"), labels.get("neighbor"))))
-        part = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in labels.items() if v and k not in (
-            "port", "queue", "protocol", "neighbor", "path", "source"))
+        part = tc.where_text(name, {k: v for k, v in labels.items() if k not in (
+            "port", "queue", "protocol", "neighbor")})
         for at, value in one["points"]:
             rows.append((at, labels.get("port", ""), labels.get("queue", ""), beside, part, what,
                          f"{value * (8 if load else 1):.10g}", unit, name))

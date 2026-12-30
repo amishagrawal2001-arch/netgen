@@ -429,6 +429,7 @@ _UNITS = (("_bits_per_second", "bit/s"), ("_bytes_total", "bytes"), ("_packets_t
           ("_errors_total", "errors"), ("_discards_total", "packets"), ("_dbm", "dBm"),
           ("_celsius", "°C"), ("_percent", "%"), ("_volts", "V"), ("_ma", "mA"), ("_bytes", "bytes"))
 _WORDS = {"in": "in,", "out": "out,", "pfc": "PFC", "ecn": "ECN", "cpu": "CPU", "fcs": "FCS",
+          "neighbor": "neighbour",
           "ifindex": "number of the port (ifIndex)"}
 
 
@@ -458,7 +459,8 @@ def value_name(name: str) -> str:
     """"Port in, packets" of switch_port_in_packets_total"""
     if name.startswith("switch_own_"):
         return "Own path: " + name[len("switch_own_"):]
-    words = re.sub(r"_(total|dbm|celsius|percent|volts|ma|bits_per_second)$", "", name)
+    words = re.sub(r"_(total|dbm|celsius|percent|volts|ma|bits_per_second|bytes)$", "", name)
+    words = re.sub(r"^switch_memory_all$", "memory_total", words)
     words = re.sub(r"^switch_", "", words).split("_")
     words = [w for n, w in enumerate(words) if not (w == "info" and n == len(words) - 1)]
     # "Port in, packets", but "Optic in power"
@@ -561,10 +563,7 @@ def overview(said: Dict[str, Any]) -> Overview:
             neighbors.append(NeighborLine(labels.get("protocol") or "", labels.get("neighbor") or "",
                                           bool(value), row.get("time")))
         elif name == "switch_neighbor_info" and port:
-            who, there = labels.get("neighbor") or "", labels.get("neighbor_port_name") \
-                or labels.get("neighbor_port") or ""
-            who = who if re.fullmatch(r"[\d.]+|.*:.*", who) else who.split(".")[0]
-            ports.setdefault(port, {})["beside"] = ", ".join(filter(None, (who, there)))
+            ports.setdefault(port, {})["beside"] = _beside(labels)
         elif name.startswith("switch_queue_") and port:
             queues.setdefault((port, labels.get("queue") or ""), {})[name[13:]] = \
                 (value, row.get("rate"))
@@ -644,6 +643,26 @@ def clock(at: Optional[float], span: float = 0) -> str:
     return time.strftime("%d %b %H:%M:%S", then).lstrip("0")
 
 
+def _beside(labels: Dict[str, str]) -> str:
+    """What a cable goes to: "switch-b, et-0/0/1" """
+    who = labels.get("neighbor") or ""
+    who = who if re.fullmatch(r"[\d.]+|.*:.*", who) else who.split(".")[0]
+    return ", ".join(filter(None, (
+        who, labels.get("neighbor_port_name") or labels.get("neighbor_port"))))
+
+
+def where_text(name: str, labels: Dict[str, str]) -> str:
+    """Where a value is from, short: "et-0/0/1, queue 3", "BGP 10.0.0.2" """
+    if name == "switch_neighbor_info" and labels.get("port"):
+        return f"{labels['port']} to {_beside(labels)}"
+    clear = [labels[k] for k in ("port", "component") if labels.get(k)] + [
+        " ".join(filter(None, (labels.get("protocol"), labels.get("neighbor"))))]
+    known = ("port", "component", "protocol", "neighbor", "path", "source")
+    more = sorted((k not in ("queue", "priority"), k, v) for k, v in labels.items()
+                  if v and k not in known)
+    return ", ".join(filter(None, clear + [f"{k.replace('_', ' ')} {v}" for _n, k, v in more]))
+
+
 def value_rows(said: Dict[str, Any], ahead: float = 0) -> List[Tuple[str, str, str, str, str, str]]:
     """[(what, where, value, per second, time, name in the database)]. `ahead`:
     how much the clock of this computer is ahead of that of the server."""
@@ -658,11 +677,7 @@ def value_rows(said: Dict[str, Any], ahead: float = 0) -> List[Tuple[str, str, s
             unit = next((u for end, u in _UNITS if name.endswith(end)), "")
             value = scaled(row.get("value"), unit) if unit == "bit/s" else " ".join(
                 filter(None, (number_text(row.get("value")), unit)))
-        first = ("port", "component", "queue", "priority", "protocol", "neighbor")
-        where = sorted((first.index(k) if k in first else len(first), k, v)
-                       for k, v in labels.items() if v and k not in ("path", "source"))
-        out.append((value_name(name),
-                    ", ".join(f"{k.replace('_', ' ')} {v}" for _n, k, v in where), value,
+        out.append((value_name(name), where_text(name, labels), value,
                     number_text(row["rate"]) if row.get("rate") is not None else "",
                     clock(row["time"] + ahead) if row.get("time") else "—", name))
     return out
