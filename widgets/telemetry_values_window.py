@@ -193,6 +193,7 @@ class ValuesWindow(QDialog):
         self.setWindowTitle(f"Values: {name}")
         self.server, self.switch_id, self.name, self.note = server, switch_id, name, note
         self._asking, self._said, self._now = False, None, None
+        self._saving = False
         self._ahead = 0.0           # how much this computer's clock is ahead of the server's
         self._looking, self._looked, self._shown = None, 0.0, None
         self._rows: Dict[str, Tuple[str, Dict[str, str]]] = {}     # of All Values
@@ -395,7 +396,7 @@ class ValuesWindow(QDialog):
         first = self._now is None
         self._said, self._now = answer.data, tc.overview(answer.data)
         self._ahead = time.time() - answer.data["now"] if answer.data.get("now") else 0.0
-        self.save_button.setEnabled(True)
+        self.save_button.setEnabled(not self._saving)
         self.ports.empty.set_message("The switch has sent nothing about its ports yet.")
         self._fill()
         if self.view == NOW:
@@ -461,9 +462,10 @@ class ValuesWindow(QDialog):
         if kind.kind == "neighbors":
             found = ts.strips(history)
             what: List[Any] = [found] if found else []
-            heads = [("Since", 150), ("Neighbour", 320), ("State", 120), ("For", 140)]
+            heads = [("Since", 150), ("Neighbour", 320), ("State", 180), ("For", 140)]
             rows = [(f"{at} {name}", True, [
                 Cell(tc.clock(at, span), at), Cell(name, tc.natural(name)),
+                Cell(ts.state_text(up), 2, "note") if up is None else
                 Cell("● Up", 1, "ok") if up else Cell("■ Down", 0, "bad"),
                 Cell(tc.span_text(lasts), lasts, right=True)])
                 for at, name, up, lasts in ts.changes(found)]
@@ -529,11 +531,12 @@ class ValuesWindow(QDialog):
             as_csv = True
         elif not os.path.splitext(path)[1]:
             path += ".csv" if as_csv else ".html"
-        minutes = self.minutes
+        minutes, self._saving = self.minutes, True
         self.save_button.setEnabled(False)
         self.status.setText(f"Makes the report of the {self.range.currentText().lower()}…")
 
         def saved(why, error):
+            self._saving = False
             self.save_button.setEnabled(True)
             why = str(error) if error else why
             self.status.setText("The report was not saved." if why else f"Saved: {path}")

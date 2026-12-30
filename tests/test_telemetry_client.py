@@ -183,6 +183,17 @@ def test_three_digits_are_enough(value, text):
     assert tc.scaled(value, "bit/s") == text
 
 
+def test_ports_inside_of_the_switch_are_left_out():
+    """They send zeros for a while after the collector was started."""
+    def of(port, *counts):
+        return [{"name": "switch_port_up", "labels": {"port": port}, "value": 1}] + [
+            {"name": "switch_port_in_packets_total", "labels": {"port": port}, "value": n} for n in counts]
+    said = {"values": of("irb", 0) + of("gr-0/0/0", 0) + of("lo0") + of("et-0/0/1", 0) + of("mgmt-0", 5)
+            + of("vlan100", 7)}
+    assert [p.port for p in tc.overview(said).ports if p.busy] == ["et-0/0/1", "mgmt-0", "vlan100"]
+    assert tc.overview(said).text == "3 of 3 ports up"
+
+
 def test_an_overview_of_nothing():
     assert tc.overview({}) == tc.Overview([], [], [], "", "good")
 

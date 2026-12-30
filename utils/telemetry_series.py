@@ -248,10 +248,22 @@ def line_name(labels: Dict[str, str]) -> str:
     return labels.get("port", "") + (f" queue {labels['queue']}" if labels.get("queue") else "")
 
 
-def changes(found: List[Strip]) -> List[Tuple[float, str, bool, float]]:
-    """[(since when, neighbour, up, how long)], the newest first"""
-    return sorted(((begin, strip.name, up, end - begin) for strip in found
-                   for begin, end, up in strip.parts), key=lambda r: (-r[0], tc.natural(r[1])))
+def changes(found: List[Strip]) -> List[Tuple[float, str, Optional[bool], float]]:
+    """[(since when, neighbour, up, how long)], the newest first. up is None
+    while nothing was received: it did not come up again after that."""
+    out: List[Tuple[float, str, Optional[bool], float]] = []
+    for strip in found:
+        before = None
+        for begin, end, up in strip.parts:
+            if before is not None and begin > before:
+                out.append((before, strip.name, None, begin - before))
+            out.append((begin, strip.name, up, end - begin))
+            before = end
+    return sorted(out, key=lambda r: (-r[0], tc.natural(r[1])))
+
+
+def state_text(up: Optional[bool]) -> str:
+    return "Nothing received" if up is None else "Up" if up else "Down"
 
 
 # ─── a chart as marks ────────────────────────────────────────────────────────
@@ -598,7 +610,7 @@ def report_html(switch: str, address: str, latest: Dict[str, Any], history: Hist
                         "Neighbours over time"),
                     "<details><summary>These changes as a table</summary><div class=scroll>",
                     _table_html(["Since", "Neighbour", "State", "For"], [
-                        [tc.clock(at, span), name, "Up" if up else "Down", tc.span_text(lasts)]
+                        [tc.clock(at, span), name, state_text(up), tc.span_text(lasts)]
                         for at, name, up, lasts in changes(found)]), "</div></details>"]
     busiest = sorted(ports, key=lambda p: -((p.in_bits or 0) + (p.out_bits or 0)))[:MOST_PORTS]
     if len(ports) > len(busiest):

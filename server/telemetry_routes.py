@@ -3,6 +3,7 @@ of a test. The work is in utils/telemetry*.py. Installing it is a job like the
 others: /api/admin/install_tool/telemetry."""
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 from functools import wraps
@@ -216,7 +217,18 @@ def remove_switch(switch_id):
 @require_role("viewer")
 def values(switch_id):
     _installed()
-    return jsonify(telemetry.values(switch_id))
+    return _packed(telemetry.values(switch_id))
+
+
+def _packed(data):
+    """Hundreds of kB of numbers get a twentieth of that: over a VPN the client
+    would wait seconds for them."""
+    answer = jsonify(data)
+    answer.vary.add("Accept-Encoding")
+    if "gzip" in request.headers.get("Accept-Encoding", ""):
+        answer.set_data(gzip.compress(answer.get_data(), 5))
+        answer.headers["Content-Encoding"] = "gzip"
+    return answer
 
 
 @telemetry_bp.route("/api/telemetry/switches/<switch_id>/history", methods=["GET"])
@@ -229,7 +241,7 @@ def history(switch_id):
         where = json.loads(asked.get("where") or "{}")
     except ValueError:
         raise Wrong("where has to be JSON, for example {\"port\": \"et-0/0/1\"}.") from None
-    return jsonify(telemetry.history(
+    return _packed(telemetry.history(
         switch_id, asked.get("minutes") or 60, filter(None, (asked.get("names") or "").split(",")),
         where, asked.get("points") or 240))
 

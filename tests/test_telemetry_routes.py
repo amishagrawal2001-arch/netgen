@@ -1,5 +1,6 @@
 """/api/telemetry/* and /metrics of the real server: who may do what, and what
 an error looks like. How the collector works is in test_telemetry.py."""
+import gzip
 import json
 
 import pytest
@@ -93,6 +94,20 @@ def test_a_telemetry_server_elsewhere(collector, client, monkeypatch):  # noqa: 
 def test_an_error_is_a_sentence(collector, client, method, path, body, code, word):  # noqa: F811
     said = getattr(client, method)(path, json=body, headers=PAGE)
     assert said.status_code == code and word in said.get_json()["error"]
+
+
+def test_many_values_are_packed(collector, client, monkeypatch):  # noqa: F811
+    asked, many = [], {"series": [{"points": [[n, 1.5] for n in range(5000)]}]}
+    monkeypatch.setattr(telemetry, "history", lambda *a: asked.append(a) or many)
+    monkeypatch.setattr(telemetry, "values", lambda *a: many)
+    for path in ("values", "history?names=switch_port_up,&where={\"port\":\"e1\"}&minutes=5&points=9"):
+        path = f"/api/telemetry/switches/s1/{path}"
+        plain = client.get(path, headers=PAGE)
+        packed = client.get(path, headers={**PAGE, "Accept-Encoding": "gzip, deflate"})
+        assert plain.get_json() == many and packed.headers["Content-Encoding"] == "gzip"
+        assert json.loads(gzip.decompress(packed.data)) == many and len(packed.data) < len(plain.data) / 3
+    assert [(a[0], a[1], list(a[2]), a[3], a[4]) for a in asked[:1]] == [
+        ("s1", "5", ["switch_port_up"], {"port": "e1"}, "9")]
 
 
 def test_the_login_for_other_clients(collector, client):  # noqa: F811

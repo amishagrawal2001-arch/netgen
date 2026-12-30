@@ -475,6 +475,10 @@ def number_text(value: Any) -> str:
     return f"{value:.2f}".rstrip("0").rstrip(".")
 
 
+_INSIDE = re.compile(r"(lo|irb|bvi|vlan|gre?-|gre?\d|tunnel|lt-|mt-|pim|vtep|vxlan|nve|dsc|tap|esi|fti|"
+                     r"jsrv|null)", re.I)
+
+
 class PortLine(NamedTuple):
     """A port of a switch: the counters of it that came. None: it sends none."""
     port: str
@@ -495,8 +499,9 @@ class PortLine(NamedTuple):
     @property
     def inside(self) -> bool:
         """It is up and has nothing to tell: lo0, irb and others that are only
-        inside of the switch."""
-        return bool(self.up) and not self.totals and not self.beside
+        inside of the switch. Some send zeros when the collector starts."""
+        return bool(self.up) and not self.beside and (not self.totals or (
+            not any(self.totals.values()) and bool(_INSIDE.match(self.port))))
 
     @property
     def busy(self) -> bool:

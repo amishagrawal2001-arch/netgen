@@ -1235,7 +1235,10 @@ def test_the_report_of_a_switch(values, tmp_path, monkeypatch, name, kind, writt
         asked.append(a), (str(tmp_path / name), kind))[1])
     values.range.setCurrentIndex(values.range.findData(60))
     values.save_button.click()
+    values._answered(tc.Answer(values._said, "", 200), None)
+    assert not values.save_button.isEnabled(), "new values come while the report is made"
     until(lambda: values.status.text().startswith("Saved"))
+    assert values.save_button.isEnabled()
     assert asked[0][1] == "Report of the last 1 hour" and "netgen-telemetry-switch-a-" in asked[0][2]
     assert values.status.text() == f"Saved: {tmp_path / written}"
     text = (tmp_path / written).read_text(encoding="utf-8")

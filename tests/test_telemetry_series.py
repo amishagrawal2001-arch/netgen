@@ -75,7 +75,8 @@ def test_a_neighbour_that_goes_down_and_is_not_heard():
     assert strip.parts == [(T0, T0 + 20, True), (T0 + 20, T0 + 40, False), (T0 + 40, T0 + 50, True),
                            (T0 + 80, T0 + 100, True)]
     assert ts.changes([strip])[-1] == (T0, "BGP 10.0.0.2", True, 20.0)
-    assert [c[2] for c in ts.changes([strip])] == [True, True, False, True]
+    assert [c[2] for c in ts.changes([strip])] == [True, None, True, False, True]
+    assert ts.changes([strip])[1][3] == 30, "it says for how long nothing was received"
 
 
 def test_the_table_over_time():
