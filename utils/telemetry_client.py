@@ -122,6 +122,14 @@ def data_text(switch: Dict[str, Any]) -> str:
     return text[:1].upper() + text[1:]
 
 
+def progress_text(said: Dict[str, Any]) -> str:
+    """Which data a switch has sent so far, while it is tested"""
+    came, refused = said.get("came") or [], said.get("refused") or []
+    waits = [k for k in said.get("wanted") or [] if k not in came and k not in refused]
+    return " · ".join(f"{what} {', '.join(SHORT.get(k, k) for k in kinds)}" for what, kinds in (
+        ("Here:", came), ("Refused:", refused), ("Still to come:", waits)) if kinds)
+
+
 def ago_text(seconds: Optional[float]) -> str:
     if seconds is None:
         return "never"

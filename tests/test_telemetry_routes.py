@@ -160,6 +160,7 @@ def test_the_token_for_metrics_opens_only_metrics(collector, locked):  # noqa: F
     ("get", "/api/telemetry/metrics_token", "operator"),
     ("post", "/api/telemetry/switches", "operator"),
     ("post", "/api/telemetry/switches/test", "operator"),
+    ("get", "/api/telemetry/switches/test/abc", "operator"),
     ("post", "/api/telemetry/destinations", "operator"),
     ("put", "/api/telemetry/found", "operator"),
     ("post", "/api/telemetry/destinations/test", "operator"),

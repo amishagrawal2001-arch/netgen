@@ -175,6 +175,13 @@ def test_switch():
     return jsonify(telemetry.test_switch(said, str(said.get("id") or "")))
 
 
+@telemetry_bp.route("/api/telemetry/switches/test/<called>", methods=["GET"])
+@require_role("operator")
+def test_progress(called):
+    """How far the test is that was begun with {"progress": called}"""
+    return jsonify(telemetry.test_progress(called))
+
+
 @telemetry_bp.route("/api/telemetry/switches", methods=["POST"])
 @require_role("operator")
 def add_switch():

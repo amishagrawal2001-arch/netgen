@@ -490,6 +490,70 @@ def test_add_asks_the_switch_before_it_saves(window, servers):
     assert body["data"] == ["ports", "drops", "queues", "sessions"]
 
 
+@pytest.mark.parametrize("older", [False, True])
+def test_the_window_says_how_far_the_test_is(window, servers, older):
+    """It was silent for half a minute after Add Switch."""
+    made = SwitchDialog(window, A, "TG 0", {"name": "switch-d", "address": "198.51.100.14"})
+    made.show()
+    made._clock.setInterval(20)
+    ends, saves = threading.Event(), threading.Event()
+    servers.answers[A, "POST", "/api/telemetry/switches/test"] = lambda _b: (
+        ends.wait(5), tc.Answer({"ok": True, "text": "The switch answers.", "missing": []}, "", 200))[1]
+    servers.answers[A, "POST", "/api/telemetry/switches"] = lambda _b: (
+        saves.wait(5), tc.Answer({"id": "s14", "name": "switch-d"}, "", 200))[1]
+    far = {"text": "The switch sends values. Waits for the rest…", "seconds": 3,
+           "wanted": ["ports", "drops", "queues", "sessions"], "came": ["ports", "drops"],
+           "refused": ["queues"]}
+    ask, looks = servers.ask, []
+
+    def with_progress(server, path, body=None, method="", seconds=8):
+        if "/switches/test/" in path:
+            looks.append(path)
+            return tc.Answer({"error": "The requested URL was not found on the server."}, "x", 404) \
+                if older else tc.Answer(far, "", 200)
+        return ask(server, path, body, method, seconds)
+    tc.ask = with_progress          # the fixture puts the old one back
+    assert not made.bar.isVisible()
+    made.save()
+    assert made.bar.isVisible() and "Asks the switch" in made.said.text(), "at once"
+    assert not made.save_button.isEnabled() and made.cancel_button.isEnabled()
+    if older:
+        made._began -= 12
+        until(lambda: looks and "12 s" in made.said.text() and not made._looking)
+        until(lambda: not made._called)
+        assert len(looks) == 1 and made.bar.maximum() == 0, "it is not asked again and again"
+    else:
+        until(lambda: "Waits for the rest" in made.said.text())
+        assert "Here: ports, drops · Refused: queues · Still to come: BGP, OSPF, IS-IS" in made.said.text()
+        assert (made.bar.value(), made.bar.maximum()) == (3, 4)
+        (_server, _path, body), = servers.sent("POST")
+        assert looks[0].endswith("/" + body["progress"])
+    ends.set()
+    until(lambda: "Adds it to the list" in made.said.text())
+    assert made.bar.isVisible() and "Here:" not in made.said.text()
+    assert "progress" not in servers.sent("POST")[-1][2] or len(servers.sent("POST")) == 1
+    saves.set()
+    until(lambda: made.saved)
+    assert not made._clock.isActive()
+
+
+def test_the_window_is_closed_while_it_tests(window, servers):
+    made = SwitchDialog(window, A, "TG 0", {"name": "switch-d", "address": "198.51.100.14"})
+    made.show()
+    ends = threading.Event()
+    servers.answers[A, "POST", "/api/telemetry/switches/test"] = lambda _b: (
+        ends.wait(5), tc.Answer({"ok": True, "text": "", "missing": []}, "", 200))[1]
+    made.save()
+    made.reject()
+    assert not made._clock.isActive()
+    ends.set()
+    until(lambda: servers.calls)
+    for _ in range(30):
+        QApplication.processEvents()
+        time.sleep(0.005)
+    assert made.saved is None and len(servers.sent("POST")) == 1, "nothing is added after Cancel"
+
+
 def test_several_switches_need_the_login_only_once(tab, monkeypatch):
     rows = [SimpleNamespace(kind="found", started=False, hidden=False, about={"name": n, "address": ip, "port": 32767})
             for n, ip in (("sw-1", "198.51.100.21"), ("sw-2", "198.51.100.22"),

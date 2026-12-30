@@ -24,7 +24,8 @@ OWN_PATH = "/interfaces/interface/state/counters"
 class SwitchDialog(AskFirstDialog):
     PATH = "/api/telemetry/switches"
     WHAT = "Switch"
-    ASKS = "Asks the switch, this takes some seconds…"
+    ASKS = "Asks the switch. This can take up to a minute…"
+    TELLS = True
     FAILS = "The Switch Sends Nothing"
     NO_TEST = ("name", "every")     # the login and the paths are the same
 

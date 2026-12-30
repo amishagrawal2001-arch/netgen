@@ -3,11 +3,14 @@ anything is saved. Add Switch and Add Telemetry Server are made of it."""
 from __future__ import annotations
 
 import html
+import time
+import uuid
 from typing import Any, Dict, Optional
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import (
-    QDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget)
+    QDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+    QVBoxLayout, QWidget)
 
 from utils import telemetry_client as tc
 from utils.devices_tab_background import in_background
@@ -21,6 +24,7 @@ class AskFirstDialog(QDialog):
     ASKS = ""           # what is said while it is asked
     FAILS = ""          # the title of the question when it does not work
     NO_TEST: tuple = ("name",)      # a change of these needs no new test
+    TELLS = False       # the server says how far the test is: PATH/test/<name of it>
 
     def __init__(self, window, server: str, about: Optional[Dict[str, Any]] = None):
         super().__init__(window)
@@ -30,6 +34,13 @@ class AskFirstDialog(QDialog):
         self._before = about if self.known_id else {}
         self._tested: Any = None        # the settings that the last good test had
         self._busy = False
+        self._doing, self._began, self._called = "", 0.0, ""
+        self._far: Dict[str, Any] = {}      # how far the test is, as the server said last
+        self._looking = False
+        self._clock = QTimer(self)
+        self._clock.setInterval(500)
+        self._clock.timeout.connect(self._tick)
+        self.finished.connect(lambda _result: self._clock.stop())
         self.setWindowTitle(f"{'Edit' if self.known_id else 'Add'} {self.WHAT}")
         self.setMinimumWidth(620)
 
@@ -47,13 +58,21 @@ class AskFirstDialog(QDialog):
         self.said.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.said.setMinimumHeight(self.said.fontMetrics().height() * 2 + 6)
         self.said.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        keeps = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        keeps.setRetainSizeWhenHidden(True)     # else the buttons move
+        self.bar.setSizePolicy(keeps)
+        self.bar.hide()
         self.test_button = self._button("Test Connection", self.test)
         self.save_button = self._button("Save" if self.known_id else f"Add {self.WHAT}", self.save)
         self.save_button.setDefault(True)
         self.cancel_button = self._button("Cancel", self.reject)
         line = QHBoxLayout()
         line.addWidget(self.test_button)
-        line.addStretch(1)
+        line.addSpacing(12)
+        line.addWidget(self.bar, 1)
+        line.addSpacing(12)
         line.addWidget(self.save_button)
         line.addWidget(self.cancel_button)
         layout = QVBoxLayout(self)
@@ -93,16 +112,48 @@ class AskFirstDialog(QDialog):
 
     # ---------------------------------------------------------------- the test
 
-    def _say(self, kind: str, text: str) -> None:
-        self.said.setText(colored(kind, html.escape(text), self))
+    def _say(self, kind: str, text: str, more: str = "") -> None:
+        self.said.setText(colored(kind, html.escape(text), self)
+                          + (f"<br>{html.escape(more)}" if more else ""))
 
-    def _ask(self, path: str, body: Any, method: str, then, seconds: float) -> None:
+    def _tick(self) -> None:
+        """What happens now, for how long, and what has come so far"""
+        waits, far = int(time.monotonic() - self._began), self._far
+        self._say("busy", (far.get("text") or self._doing) + (f"  {waits} s" if waits else ""),
+                  tc.progress_text(far))
+        wanted = len(far.get("wanted") or ())
+        ready = len(far.get("came") or ()) + len(far.get("refused") or ())
+        self.bar.setRange(0, wanted if ready else 0)        # 0 to 0: it only moves
+        self.bar.setValue(ready)
+        if not self._called or self._looking:
+            return
+        self._looking, called = True, self._called
+
+        def answered(answer, _error):
+            self._looking = False
+            if called != self._called:
+                return              # of a test that has ended
+            if answer and answer.code == 404:
+                self._called = ""   # an older netgen: the seconds are all there is
+            elif answer and answer.data and not answer.error:
+                self._far = answer.data
+        in_background(self, lambda: tc.ask(
+            self.server, f"{self.PATH}/test/{called}", seconds=4), answered)
+
+    def _ask(self, path: str, body: Any, method: str, then, seconds: float, doing: str) -> None:
         self._busy = True
+        self._doing, self._began, self._far = doing, time.monotonic(), {}
+        self._called = (body or {}).get("progress") or ""
+        self._tick()
+        self.bar.show()
+        self._clock.start()
         self.test_button.setEnabled(False)
         self.save_button.setEnabled(False)
 
         def answered(answer, error):
-            self._busy = False
+            self._busy, self._called = False, ""
+            self._clock.stop()
+            self.bar.hide()
             self.test_button.setEnabled(True)
             self.save_button.setEnabled(True)
             then(answer or tc.Answer(None, str(error), 0))
@@ -118,7 +169,6 @@ class AskFirstDialog(QDialog):
             self._say("bad", missing)
             return
         asked = self.settings()
-        self._say("note", self.ASKS)
 
         def answered(answer):
             said = answer.data if isinstance(answer.data, dict) else {}
@@ -130,7 +180,8 @@ class AskFirstDialog(QDialog):
                       else "ok", ("✓ " if good else "✗ ") + text)
             if then:
                 then(good, text, bool(answer.error))
-        self._ask(self.PATH + "/test", {**asked, "id": self.known_id}, "POST", answered, 180)
+        self._ask(self.PATH + "/test", {**asked, "id": self.known_id, **(
+            {"progress": uuid.uuid4().hex} if self.TELLS else {})}, "POST", answered, 180, self.ASKS)
 
     # ---------------------------------------------------------------- to save
 
@@ -168,5 +219,6 @@ class AskFirstDialog(QDialog):
             self.saved = answer.data
             self.accept()
         path = self.PATH + (f"/{self.known_id}" if self.known_id else "")
-        self._say("note", "Saves…")
-        self._ask(path, self.settings(), "PUT" if self.known_id else "POST", answered, 30)
+        self._ask(path, self.settings(), "PUT" if self.known_id else "POST", answered, 30,
+                  "Saves…" if self.known_id else "It works. Adds it to the list…"
+                  if self._tested else "Adds it to the list…")

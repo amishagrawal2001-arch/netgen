@@ -335,6 +335,49 @@ for part in conf.split("[[inputs.gnmi]]")[1:]:
     assert str(server.root) not in left, "nothing of it runs on"
 
 
+def test_what_a_switch_refuses_by_name_is_left_out_at_once(server):
+    """The real one does so, one path after the other. Each path by itself took
+    more than half a minute."""
+    server.telegraf("""
+import time
+for path in ("/qos/interfaces/interface/output/queues/queue/state",
+             "/qos/interfaces/interface/input/priority-group/state"):
+    if path in conf:
+        print("2026-12-30T04:00:00Z E! [inputs.gnmi::test] Error in plugin: aborted gNMI subscription: rpc error: "
+              "code = InvalidArgument desc = Unsupported subscription path, " + path, flush=True)
+        time.sleep(60)
+assert conf.count("[[inputs.gnmi]]") == 1, "nothing is asked for by itself"
+print("> switch_port,port=p1,switch=test in_packets_total=5i,out_discards_total=1i 1", flush=True)
+time.sleep(.6)
+print("> switch_session,switch=test,protocol=BGP,neighbor=n1 up=1i 1", flush=True)
+print("> switch_host,switch=test,hostname=sw-1 info=1i 1", flush=True)
+time.sleep(60)
+""")
+    seen = []
+
+    def watch():
+        while not seen or seen[-1]:
+            time.sleep(0.02)
+            now = telemetry.test_progress("abc")
+            if now and (not seen or now["came"] != seen[-1]["came"]):
+                seen.append(now)
+            elif seen and not now:
+                return
+    looks = threading.Thread(target=watch, daemon=True)
+    looks.start()
+    began = time.monotonic()
+    said = telemetry.test_switch({**SWITCH, "progress": "abc"})
+    assert time.monotonic() - began < 10, "it ends when everything is there"
+    assert said["ok"] and said["missing"] == ["queues"] and said["hostname"] == "sw-1", said
+    looks.join(5)
+    assert [s["came"] for s in seen][-2:] == [["ports", "drops"], ["ports", "drops", "sessions"]]
+    assert seen[-2]["refused"] == ["queues"] and seen[-1]["wanted"] == list(gnmi.DEFAULT_KINDS)
+    assert PASSWORD not in json.dumps(seen) and telemetry.test_progress("abc") == {}
+    telemetry.save_switch(SWITCH)
+    asks = server.read("etc/netgen-telemetry/telegraf.conf").split("[[processors")[0]
+    assert "/bgp/" in asks and "/qos/" not in asks
+
+
 def test_what_is_late_is_asked_for_once_more(server):
     server.telegraf("""
 if "/state/counters" in conf:

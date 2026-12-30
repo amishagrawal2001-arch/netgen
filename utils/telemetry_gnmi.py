@@ -707,6 +707,16 @@ def errors_of(output: str) -> Dict[str, List[str]]:
     return found
 
 
+def is_named(path: str, said: str) -> bool:
+    """Whether an error names this path, one above it or one below it."""
+    path = split_origin(path)[1]
+    for name in re.findall(r"/[A-Za-z][^\s,;\"']*", re.sub(r"\[[^\]]*\]", "", said)):
+        name = name.rstrip("/.:)")
+        if (path + "/").startswith(name + "/") or (name + "/").startswith(path + "/"):
+            return True
+    return False
+
+
 def refused(kinds: Iterable[str], paths: Iterable[Sequence[str]]) -> List[str]:
     """Which of the kinds the switch has no path for. `paths`: those that it
     accepted in the test; none of them: there was no test."""

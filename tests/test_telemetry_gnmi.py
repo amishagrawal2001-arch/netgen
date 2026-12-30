@@ -180,6 +180,17 @@ def test_why_a_kind_does_not_come(missing, paths, text):
     assert gnmi.lost_text("The switch", missing, [list(p) for p in paths]) == text
 
 
+@pytest.mark.parametrize("said, yes", [
+    ("Unsupported subscription path, /qos/interfaces/interface/output/queues/queue/state", True),
+    ("Unsupported subscription path, /interfaces/interface/state/counters", False),
+    ('invalid path "/qos/interfaces": no such module', True),
+    ("path /qos/interfaces/interface[name=*]/output/queues/queue/state/transmit-pkts not found", True),
+    ("/qo is unknown", False), ("the switch says and/or nothing", False), ("", False)])
+def test_the_path_that_an_error_names(said, yes):
+    assert gnmi.is_named("/qos/interfaces/interface/output/queues/queue/state", said) is yes
+    assert gnmi.is_named("openconfig:/qos/interfaces/interface/output/queues/queue/state", said) is yes
+
+
 def test_what_telegraf_prints():
     out = ("2026-12-30T04:00:00Z I! Starting Telegraf\n"
            "> switch_port,port=et-0/0/1\\ x,switch=a\\,b in_packets_total=5i,up=1 17000\n"

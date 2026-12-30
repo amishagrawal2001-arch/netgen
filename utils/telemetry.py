@@ -34,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from utils import telemetry_forward as forward, telemetry_gnmi as gnmi
 from utils.telemetry_gnmi import Wrong
@@ -706,9 +706,10 @@ _STOPPABLE = ('exec 3>&1 >/dev/null 2>&1; "$@" >&3 2>&1 3>&- & exec 3>&-; read -
               'kill -9 $!; wait')
 
 
-def _telegraf_try(conf: str, seconds: int, until: str = "") -> str:
+def _telegraf_try(conf: str, seconds: int,
+                  each: Callable[[str], Optional[float]] = lambda line: None) -> str:
     """What Telegraf prints when it runs with these settings for a moment.
-    `until`: it ends with a line that has this pattern."""
+    `each(line)`: in how many seconds it can end, or None to go on."""
     folder = _path(SETTINGS)
     fd, path = tempfile.mkstemp(dir=folder, prefix=".try-", suffix=".conf")
     try:
@@ -727,16 +728,22 @@ def _telegraf_try(conf: str, seconds: int, until: str = "") -> str:
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
             stdin=subprocess.PIPE, cwd="/",
             env={"PATH": "/usr/bin:/bin", "HOME": "/", "GOMAXPROCS": "4"}, **as_user)
-        too_long = threading.Timer(seconds + 20, run.stdin.close)
-        too_long.start()
+        ends = [threading.Timer(seconds + 20, run.stdin.close)]
+        ends[0].start()
         out = []
         try:
             for line in run.stdout:
-                out.append(line)
-                if until and re.search(until, line):
-                    break
+                if line.endswith("\n"):     # else it was ended in the middle of it
+                    out.append(line)
+                    more = each(line)
+                    if more == 0:
+                        break
+                    if more and len(ends) == 1:
+                        ends.append(threading.Timer(more, run.stdin.close))
+                        ends[1].start()
         finally:
-            too_long.cancel()
+            for timer in ends:
+                timer.cancel()
             run.stdin.close()
             run.stdout.close()
             run.wait()
@@ -750,60 +757,124 @@ _TEST_AGENT = "[agent]\n  omit_hostname = true\n"
 _ONE_TEST = threading.Semaphore(3)
 
 
+class Try:
+    """How far the test of a switch is, for the window that waits for it"""
+
+    def __init__(self, switch: Dict[str, Any]):
+        self.text = f"Connects to {switch['address']}, port {switch['port']}…"
+        self.wanted, self.began = list(switch["data"]), time.monotonic()
+        self.came: List[str] = []
+        self.refused: List[str] = []
+
+    def said(self) -> Dict[str, Any]:
+        return {"text": self.text, "wanted": self.wanted, "came": self.came,
+                "refused": self.refused, "seconds": round(time.monotonic() - self.began, 1)}
+
+
+# {what the window calls its test: how far it is}, only while it runs
+_TRIES: Dict[str, Try] = {}
+
+
+def test_progress(called: str) -> Dict[str, Any]:
+    """{} when there is no such test, or when it has ended."""
+    now = _TRIES.get(called)
+    return now.said() if now else {}
+
+
 def test_switch(given: Dict[str, Any], switch_id: str = "") -> Dict[str, Any]:
     """Ask a switch before it is saved. {"ok", "code", "text", "have",
     "missing", "hostname", "ports"}: `ok` says that the login works and values
-    come."""
+    come. With "progress" in `given`, test_progress() tells of it meanwhile."""
     before = _find(settings(), switch_id) if switch_id else {}
     switch = {**gnmi.checked_switch({"name": "test", **given}, before), "id": "test"}
     if not installed():
         raise Wrong("Telemetry is not installed on this server yet.")
-    trouble = gnmi.reach(switch["address"], switch["port"])
-    if trouble:
-        return {"ok": False, **trouble}
-    with _ONE_TEST:
-        return _test_reached(switch)
+    called, so_far = str(given.get("progress") or "")[:64], Try(switch)
+    if called:
+        _TRIES[called] = so_far
+    try:
+        trouble = gnmi.reach(switch["address"], switch["port"])
+        if trouble:
+            return {"ok": False, **trouble}
+        so_far.text = "It answers. Waits until other tests have ended…"
+        with _ONE_TEST:
+            return _test_reached(switch, so_far)
+    finally:
+        _TRIES.pop(called, None)
 
 
-def _test_reached(switch: Dict[str, Any]) -> Dict[str, Any]:
-    def ask(paths, seconds=8, until=""):
+def _test_reached(switch: Dict[str, Any], so_far: Try) -> Dict[str, Any]:
+    everything: List[tuple] = []        # all values of all requests
+    names: set = set()
+
+    def each(line):
+        if re.search(rf"\bE! .*({gnmi.NO_SUCH_DATA})", line):
+            return 0
+        new = {name for name, _labels, _value in gnmi.values_of(line)}
+        if not new:
+            return None
+        names.update(new)
+        came = gnmi.kinds_in(names)
+        so_far.came = [k for k in switch["data"] if k in came]
+        so_far.text = "The switch sends values. Waits for the rest…"
+        # Its name and its neighbours come last and are not worth more time.
+        return 1.5 if not set(switch["data"]) - set(came) - set(so_far.refused) and (
+            not switch["own_paths"] or any(n.startswith("switch_own_") for n in names)) else None
+
+    def ask(paths, seconds=12):
         out = _telegraf_try(_TEST_AGENT + gnmi.input_for(switch, paths, every=2)
-                            + gnmi.normalizer(), seconds, until)
+                            + gnmi.normalizer(), seconds, each)
         said = [e for errors in gnmi.errors_of(out).values() for e in errors]
-        return gnmi.values_of(out), \
-            gnmi.explain(said[-1], switch["address"], switch["port"]) if said else None
+        values = gnmi.values_of(out)
+        everything.extend(values)
+        return values, gnmi.explain(said[-1], switch["address"], switch["port"]) \
+            if said else None, said[-1] if said else ""
 
+    so_far.text = "It answers. Logs in and asks for the data…"
     paths = gnmi.paths_for(switch["data"], switch["own_paths"])
-    values, trouble = ask(paths, until=f" E! .*({gnmi.NO_SUCH_DATA})")
+    values, trouble, said = ask(paths)
     if trouble and trouble["code"] == "encoding":
         switch["encoding"] = "json_ietf"
-        values, trouble = ask(paths)
-    by_themselves = []
-    if trouble and trouble["code"] in ("no_such_data", "other", "lost") and not values:
-        # One path that a switch does not have can end the whole request.
-        paths, by_themselves = _paths_that_work(switch, paths)
-        values, trouble = ask(paths) if paths else (values, trouble)
+        values, trouble, said = ask(paths)
+    # One path that a switch does not have can end the whole request. Most of
+    # them name it: the rest is asked for without it.
+    while trouble and trouble["code"] == "no_such_data":
+        left = [p for p in paths if not gnmi.is_named(p[1], said)]
+        if len(left) in (0, len(paths)):
+            break
+        paths = left
+        so_far.refused = gnmi.refused(switch["data"], paths)
+        values, trouble, said = ask(paths)
+    by_themselves = bool(trouble) and not values and \
+        trouble["code"] in ("no_such_data", "other", "lost")
+    if by_themselves:
+        paths, one_by_one = _paths_that_work(switch, paths, so_far)
+        everything.extend(one_by_one)
+        so_far.refused = gnmi.refused(switch["data"], paths) if paths else []
+        if paths:
+            so_far.text = "Asks for all that it has at once…"
+            values, trouble, said = ask(paths, 8)
     if not values:
         return {"ok": False, **(trouble or gnmi.explain(""))}
     # Asked for everything at once, a switch can take longer than this test for
     # some of it: what came when it was asked for less counts too.
-    values = values + by_themselves
-    late = [k for k in switch["data"] if k not in gnmi.kinds_in(v[0] for v in values)]
-    late = [p for p in gnmi.paths_for(late) if p in paths and p[0] != "port"]
+    late = [k for k in switch["data"] if k not in gnmi.kinds_in(v[0] for v in everything)]
+    late = [p for k in late for p in gnmi.PATHS[k] if p in paths and p[0] != "port"]
     if late and not by_themselves:
-        values = values + ask(late)[0]
-    names = {name for name, _labels, _value in values}
+        so_far.text = "Asks once more for what has not come yet…"
+        ask(late, 6)
+    names = {name for name, _labels, _value in everything}
     have = [k for k in gnmi.kinds_in(names) if k in switch["data"]]
     missing = [k for k in switch["data"] if k not in have]
     own_missing = bool(switch["own_paths"]) and not any(n.startswith("switch_own_")
                                                         for n in names)
-    hostname = next((labels.get("hostname", "") for name, labels, _value in values
+    hostname = next((labels.get("hostname", "") for name, labels, _value in everything
                      if name == "switch_host_info"), "")
     found = {"ok": bool(have) or bool(switch["own_paths"]) and not own_missing, "code": "",
              "have": have, "missing": missing, "own_missing": own_missing,
              "hostname": hostname, "paths": paths,
              "encoding": switch.get("encoding") or "proto",
-             "ports": len({labels.get("port") for name, labels, _value in values
+             "ports": len({labels.get("port") for name, labels, _value in everything
                            if name.startswith("switch_port_")})}
     found["text"] = _test_text(found)
     if found["ok"]:
@@ -813,19 +884,22 @@ def _test_reached(switch: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in found.items() if k not in ("paths", "encoding")}
 
 
-def _paths_that_work(switch: Dict[str, Any], paths: List[Tuple[str, str]]
+def _paths_that_work(switch: Dict[str, Any], paths: List[Tuple[str, str]], so_far: Try
                      ) -> Tuple[List[Tuple[str, str]], List[tuple]]:
     """(the paths that the switch accepts, the values that came). Each path on
     a connection of its own, three at a time: a switch allows only a few."""
     good, values = [], []
     for at in range(0, len(paths), 3):
         some = paths[at:at + 3]
+        so_far.text = f"It refuses a part. Asks for each path by itself, {at} of {len(paths)}…"
         out = _telegraf_try(_TEST_AGENT + "".join(
             gnmi.input_for(switch, [path], every=2, alias=f"p{n}")
             for n, path in enumerate(some)) + gnmi.normalizer(), 4)
         refused = gnmi.errors_of(out)
         good += [path for n, path in enumerate(some) if f"p{n}" not in refused]
         values += gnmi.values_of(out)
+        came = gnmi.kinds_in(name for name, _labels, _value in values)
+        so_far.came = [k for k in switch["data"] if k in came]
     return good, values
 
 
