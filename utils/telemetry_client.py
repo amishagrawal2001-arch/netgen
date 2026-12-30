@@ -24,7 +24,7 @@ FOUND_TEXT = "Select it and press Add Switch…"
 OLDER = "runs an older netgen without telemetry"
 # A computer sends LLDP as well. SONiC and others name their Linux too.
 _COMPUTER = re.compile(r"\b(ubuntu|debian|red ?hat|rhel|rocky|alma|centos|fedora|suse|esxi|vmware|"
-                       r"windows|proxmox|raspbian)\b", re.I)
+                       r"windows|proxmox|raspbian|netgen)\b", re.I)
 _SWITCH = re.compile(r"sonic|cumulus|dent\b|switch|arista|onos|openswitch", re.I)
 
 

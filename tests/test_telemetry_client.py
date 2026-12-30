@@ -62,6 +62,7 @@ def test_computers_and_own_servers_are_no_switches():
     looks = {A: seen("tgen-a", {"e1": [
         lldp("tgen-b", "198.51.100.2", "Ubuntu 24.04.1 LTS Linux 6.8.0"),
         lldp("some-host", about="Ubuntu 24.04.1 LTS Linux 6.8.0"),
+        lldp("tgen-z", about="netgen traffic generator"),
         lldp("sonic-1", about="SONiC Software Version: 4 - Debian GNU/Linux 12"),
         lldp("", "198.51.100.77")]}, installed=True),
         B: seen("tgen-b", {"e1": [lldp("tgen-a", about="")]})}

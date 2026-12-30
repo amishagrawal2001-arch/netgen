@@ -17,6 +17,7 @@ from tests.test_telemetry_client import A, B, lldp, switch
 from utils import telemetry_bring, telemetry_client as tc
 from utils import telemetry_series as ts
 from widgets.dpdk_cards import color
+from widgets.telemetry_chart import Charts
 from widgets.telemetry_connect_dialog import ConnectDialog
 from widgets.telemetry_install_dialog import TelemetryInstallDialog
 from widgets.telemetry_report_window import ReportWindow
@@ -1205,6 +1206,19 @@ def test_the_values_over_time_as_a_table(values, servers):
     values.what.activated.emit(0)
     until(lambda: "Where" in header())
     assert header() == ["Time", "Where", "Port out, discards"] and table.item(0, 1).text() == "e9"
+
+
+def test_new_charts_are_below_each_other_at_once(qapp):
+    """Not only after the next round of events: they were painted over each other."""
+    charts = Charts()
+    charts.resize(700, 300)
+    charts.show()
+    QApplication.processEvents()
+    made = ts.Chart("Load in", "bit/s", [ts.Line("e1", [(1.0, 1.0), (2.0, 2.0)])])
+    charts.show_all([made] * 4, ts.History(1.0, 3.0, 1.0, []))
+    places = [d.geometry() for d in charts.drawn]
+    assert all(a.bottom() < b.top() for a, b in zip(places, places[1:]))
+    charts.close()
 
 
 def test_all_values_are_chosen_in_two_short_lists(values):

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any, List, Optional, Tuple
 
-from PyQt5.QtCore import QPointF, QRectF, Qt
+from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
-from PyQt5.QtWidgets import QFrame, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import (
+    QApplication, QFrame, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 from utils import telemetry_client as tc
 from utils import telemetry_series as ts
@@ -202,3 +203,6 @@ class Charts(QScrollArea):
                 new = Drawn(one, history)
                 self.drawn.append(new)
                 self._layout.insertWidget(number, new)
+                new.show()
+        # Now, not in the next round: until then they are painted over each other.
+        QApplication.sendPostedEvents(self.widget(), QEvent.LayoutRequest)
