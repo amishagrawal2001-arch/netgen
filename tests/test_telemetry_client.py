@@ -97,6 +97,14 @@ def test_which_server_collects():
     assert tc.query_address("http://[2001:db8::1]:5050", {}) == "http://[2001:db8::1]:9090"
 
 
+@pytest.mark.parametrize("data, older", [
+    (None, True), ({"ok": False, "error": "The requested URL was not found on the server. If you "
+                    "entered the URL manually please check your spelling and try again."}, True),
+    ({"error": "This switch is not in the list any more."}, False)])
+def test_an_older_server_is_known_by_its_answer(data, older):
+    assert tc.Answer(data, "x", 404).older is older
+
+
 def test_reading_another_server(monkeypatch):
     asked = []
 

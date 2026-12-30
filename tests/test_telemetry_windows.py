@@ -211,7 +211,8 @@ def test_not_installed_and_older_servers(tab, servers):
     assert not tab.query_box.isVisible() and "Install Telemetry" in tab.why.text()
     assert set(texts(tab)) == {"switch-a", "switch-d"}
     for server in (A, B):
-        servers.set(server, "/api/telemetry/status", None, "not found", 404)
+        servers.set(server, "/api/telemetry/status", {"error": "The requested URL was not found"},
+                    "The requested URL was not found", 404)
     tab._looks.clear()
     tab.refresh()
     until(lambda: not tab._asking)

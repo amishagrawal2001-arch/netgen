@@ -33,8 +33,10 @@ class Answer(NamedTuple):
 
     @property
     def older(self) -> bool:
-        """This server has no telemetry: its netgen is too old."""
-        return self.code == 404 and not isinstance(self.data, dict)
+        """This server has no telemetry: its netgen is too old. From 0.5.435
+        on it says so with Flask's own words in JSON."""
+        return self.code == 404 and (not isinstance(self.data, dict) or
+                                     "URL was not found" in str(self.data.get("error")))
 
 
 def ask(server: str, path: str, body: Any = None, method: str = "",
