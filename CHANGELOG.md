@@ -2,6 +2,22 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [Unreleased]
+
+The API guides are up to date, and a Python program shows how the API is used.
+Upgrade the client for these. The two fixes need the servers upgraded.
+
+### New
+
+- **A Python program that starts at once.** Help → API Guide… → Save Python Example… saves `netgen_example.py` and shows the command that starts it. It needs Python 3.8 or newer and nothing else. It shows what a server has, sends a stream from one port to another, also to a port of another netgen server, and tells how many packets arrived. It is also on the page of the release.
+- **Both API guides are up to date.** `API_GUIDE.md` has every call of the server: more than 100 were missing, among them telemetry, RDMA, RFC 2544 and the server administration. It named port 5051, a call that is gone, and a stop request that the server refuses. The guide in the client has new chapters for Python, telemetry, capture and receiving on another server, and its answers are the real ones.
+
+### Fixed
+
+- **A stream whose rate or VLAN can't be used says so at the start.** Over the API, a stream without a rate started with Scapy and sent nothing, and VLAN 5000 was sent without a tag. Only the log of the server told. Both are refused now with the reason, as with DPDK.
+- A rate below 1 Mbit/s or 1 % sends. It was taken as 0.
+- Enter in the search field of a help window searches. It closed the window as well.
+
 ## [0.5.437] - 2026-12-30
 
 A server is upgraded with the newest release from GitHub, without a wheel file.

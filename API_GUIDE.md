@@ -1,11 +1,43 @@
 # OSTG / Netgen Traffic Generator — API Guide
 
-This document describes the REST API provided by the OSTG / Netgen Traffic Generator server. The server runs by default on **port 5051**.
+This document describes the REST API of the netgen server. The server listens on **port 5050**. Another one can be set with `PORT=…` or `--port …`.
 
-**Base URL:** `http://<server-host>:5051`  
-*(If the server was started with `PORT=5050` or `--port 5050`, use port 5050 instead. See [SERVER_STARTUP_MESSAGES.md](SERVER_STARTUP_MESSAGES.md) for startup logs and port details.)*
+**Base URL:** `http://<server-host>:5050`
 
 All API responses are JSON unless noted. Use `Content-Type: application/json` for POST/PUT requests.
+
+## Start with Python
+
+[`netgen_example.py`](resources/examples/netgen_example.py) works as it is. It needs Python 3.8 or newer and nothing else. It is also on the page of [the newest release](https://github.com/amishagrawal2001-arch/netgen/releases/latest), and in the client under Help → API Guide… → Save Python Example….
+
+```bash
+# What a server has: version, ports, streams. This changes nothing.
+python3 netgen_example.py http://tgen-1:5050
+
+# 1000 packets per second for 10 seconds. Tells how many arrived.
+python3 netgen_example.py http://tgen-1:5050 --send ens1f0 --receive ens1f1
+
+# The same to a port of another netgen server, with a VLAN, and the result as JSON
+python3 netgen_example.py http://tgen-1:5050 --send ens1f0 \
+    --receive-on http://tgen-2:5050 --receive ens1f0 --vlan 100 --json
+```
+
+The exit code is 0 when all packets arrived, 1 when some were lost, and 2 when the test could not run, so it can be a step of a CI job.
+
+In a program of your own, put the file beside it:
+
+```python
+from netgen_example import Netgen, NetgenError
+
+netgen = Netgen("http://tgen-1:5050")           # NETGEN_AUTH_TOKEN is used when it is set
+for name, port in netgen.ports().items():
+    print(name, port["status"])
+
+stream = netgen.start("ens1f0", "ens1f1", pps=5000, seconds=10, size=1500)
+result = netgen.wait(stream)                    # {"sent": 50000, "received": 50000, "lost": 0, ...}
+
+devices = netgen.call("GET", "/api/device/database/devices")    # any other call of this guide
+```
 
 ## Live event stream (Server-Sent Events)
 
@@ -133,6 +165,11 @@ Without a login, a **browser** that opens the server under a full name the serve
 20. [AI & Assistant](#20-ai--assistant)
 21. [L2 frame generators & multicast](#21-l2-frame-generators--multicast)
 22. [Debug & Utilities](#22-debug--utilities)
+23. [Telemetry](#23-telemetry)
+24. [RFC 2544 & latency](#24-rfc-2544--latency)
+25. [RDMA](#25-rdma)
+26. [EVPN routes in bulk](#26-evpn-routes-in-bulk)
+27. [Server administration](#27-server-administration)
 
 ---
 
@@ -147,10 +184,10 @@ Without a login, a **browser** that opens the server under a full name the serve
 
 **Example:**
 ```bash
-curl http://localhost:5051/api/ping
+curl http://localhost:5050/api/ping
 # {"status": "ok"}
 
-curl http://localhost:5051/api/health
+curl http://localhost:5050/api/health
 # {"status":"ok","version":"0.2.0","uptime_s":143}
 ```
 
@@ -194,22 +231,107 @@ Aggregated status of every background monitor (ARP / BGP / OSPF / ISIS / DHCP). 
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/api/traffic/start` | Start traffic streams. |
-| POST | `/api/traffic/stop` | Stop traffic streams. |
-| POST | `/api/traffic/restart` | Restart traffic. |
-| POST | `/api/traffic/rx_monitor` | Start/control RX monitoring. |
+| POST | `/api/traffic/start` | Start streams. |
+| POST | `/api/traffic/stop` | Stop streams. |
+| POST | `/api/traffic/restart` | Restart streams. |
+| POST | `/api/traffic/go` | Let streams begin that wait for it: `start` with the same `"hold"` on several servers gets all of them ready first. |
+| GET | `/api/streams/stats` | Counts and rates of the streams that run, and of those that ended in the last 5 minutes. Query: `status` (`all` for every stream), `tg_id`. |
+| GET | `/api/streams/<stream_id>/rx_debug` | What the receiver of a running stream has seen. |
+| GET | `/api/streams/orphans` | Programs that send or receive and belong to no stream. |
+| POST | `/api/streams/orphans/reap` | End such programs: `pids`. Needs admin. |
 | POST | `/api/streams/save` | Save stream session to file. |
 | POST | `/api/streams/load` | Load stream session from file. |
-| GET | `/api/streams/stats` | Get stream statistics. Query: `tg_id`, `status`. |
 | POST | `/api/streams/register` | Register streams. |
 | POST | `/api/streams/update` | Update stream configuration. |
+| POST | `/api/receive/ticket` | On the server that receives: a ticket, with which another server can have its stream counted here. See below. |
 
-**Start traffic (POST `/api/traffic/start`):**
-- **Body:** `{ "streams": { "<interface_label>": [ { "name": "...", "enabled": true, ... } ] } }`
-- Stream list can include protocol options, RX port, flow tracking, etc.
+**Start (POST `/api/traffic/start`).** `streams` has a list of streams for each port that sends:
 
-**Stop traffic (POST `/api/traffic/stop`):**
-- **Body:** `{ "streams": { "<interface_label>": [ { "name": "..." } ] } }` or similar structure used by the client.
+```json
+{"streams": {"ens1f0": [{
+  "name": "udp-1", "enabled": true, "stream_id": "7c0e6f0e-8f0c-4a39-9d53-1d4d2f8f7a11",
+  "L3": "IPv4", "L4": "UDP", "VLAN": "Tagged",
+  "frame_type": "Fixed", "frame_size": 512,
+  "stream_rate_type": "Packets Per Second (PPS)", "stream_pps_rate": 1000,
+  "stream_duration_mode": "Seconds", "stream_duration_seconds": 10,
+  "flow_tracking_enabled": true, "rx_port": "ens1f1",
+  "protocol_data": {
+    "mac": {"mac_source_address": "02:00:00:00:00:01", "mac_destination_address": "02:00:00:00:00:02"},
+    "vlan": {"vlan_id": 100},
+    "ipv4": {"ipv4_source": "198.18.0.1", "ipv4_destination": "198.18.0.2"},
+    "udp": {"udp_source_port": 5000, "udp_destination_port": 5001}
+  }
+}]}}
+```
+
+| Field | Meaning |
+|---|---|
+| `enabled` | Has to be `true`, or the stream is left out. |
+| `stream_id` | A UUID of your own. Without it the server makes one and names it in the answer. Stop and the statistics need it. |
+| `L3`, `L4` | `IPv4`, `IPv6` or `ARP`; `UDP`, `TCP`, `ICMP`, `IGMP`, `RoCEv2` or `UEC`. |
+| `VLAN` | `Untagged` or `Tagged`, with `protocol_data.vlan.vlan_id` from 1 to 4094. |
+| `frame_size` | Bytes of a packet, 64 when it is left out. |
+| `stream_rate_type` | `Packets Per Second (PPS)` with `stream_pps_rate`, `Bit Rate (Mbps)` with `stream_bit_rate`, `Load (%)` with `stream_load_percentage`, or `Line Rate`. A stream without a rate is refused. |
+| `stream_duration_mode` | `Continuous` (the default) or `Seconds`, with `stream_duration_seconds`. |
+| `max_packets` | Ends the stream after this many packets. |
+| `flow_tracking_enabled`, `rx_port` | Count what arrives on this port. It has to be another port than the one that sends. |
+| `dpdk_enable` | Send with DPDK (UDP over IPv4 only). `dpdk_tx_cores` is optional. |
+| `rx_engine` | `dpdk`: count with DPDK too, for rates at which Linux loses packets. |
+
+The answer names the streams that started. Those that could not start are in `refused_streams` with the reason, and the status is 409:
+
+```json
+{"message": "Traffic streams started successfully.",
+ "started_streams": [{"stream_id": "7c0e…", "stream_name": "udp-1", "interface": "ens1f0",
+                      "status": "started", "actual_engine": "scapy"}]}
+```
+
+```json
+{"started_streams": [],
+ "refused_streams": [{"stream_id": "7c0e…", "stream_name": "udp-1", "interface": "ens1f0",
+                      "error": "The stream has no PPS. Enter a number above 0."}],
+ "error": "udp-1: The stream has no PPS. Enter a number above 0."}
+```
+
+**Stop (POST `/api/traffic/stop`).** Here `streams` is a list, not an object as in the start call:
+
+```json
+{"streams": [{"interface": "ens1f0", "stream_id": "7c0e6f0e-8f0c-4a39-9d53-1d4d2f8f7a11"}]}
+```
+
+```json
+{"stopped": [{"interface": "ens1f0", "stream_id": "7c0e…", "rx_interface": "ens1f1",
+              "tx_count": 4200, "rx_count": 4200, "frame_size": 512}],
+ "not_found": []}
+```
+
+**Statistics (GET `/api/streams/stats`).** One entry for each stream in `active_streams`. Look at `status`: a stream that has ended is there for 5 more minutes, with its last counts.
+
+| Field | Meaning |
+|---|---|
+| `status` | `Running` or `Stopped`. |
+| `tx_count`, `rx_count` | Packets sent and received since the start. They are read at slightly different moments while the stream runs, so take the loss from a stream that has ended, or from `seq_missing`. |
+| `tx_rate`, `rx_rate` | Packets per second. |
+| `seq_expected`, `seq_missing` | While it runs: the packets are numbered, and this many numbers did not arrive. |
+| `rx_too_slow`, `rx_left_out` | The server itself was too slow to count this many. They are not lost on the way. |
+| `last_error` | Why the stream can't send or be counted, in plain words. |
+| `loss_not_measured`, `loss_not_known` | Why nobody counts what arrives. `rx_count` says nothing then. |
+
+**Receive on another server.** Ask that server for a ticket, and give it to the one that sends:
+
+```bash
+curl -s -X POST http://tgen-2:5050/api/receive/ticket
+# {"ticket": "…", "at": "192.0.2.12:5050"}
+```
+
+Then the stream has, instead of `rx_port`:
+
+```json
+"flow_tracking_enabled": true,
+"rx_elsewhere": {"url": "http://tgen-2:5050", "interface": "ens1f0", "ticket": "…", "at": "192.0.2.12:5050"}
+```
+
+The servers talk to each other with `/api/receive/by-ticket/start`, `/api/receive/by-ticket/counts` and `/api/receive/by-ticket/stop`. A program of yours does not need these.
 
 ---
 
@@ -227,6 +349,8 @@ Aggregated status of every background monitor (ARP / BGP / OSPF / ISIS / DHCP). 
 | GET | `/api/device/external/status/<device_id>` | Get external device status. |
 | POST | `/api/device/external/execute` | Execute command on external device. |
 | GET | `/api/device/external/config/<device_id>` | Get external device config. |
+| POST | `/api/devices/clear_all` | Remove every device of this server. Needs admin. |
+| GET | `/api/preflight/check` | Check all devices for mistakes: `findings`, `by_device` and a `summary`. |
 
 **Start device (POST `/api/device/start`):**
 - **Body:** `device_id`, `device_name`, `interface`, `ipv4`, `ipv6`, `ipv4_mask`, `ipv6_mask`, `vlan`, etc.
@@ -901,8 +1025,12 @@ curl -X POST -H "Authorization: Bearer $NETGEN_AUTH_TOKEN" \
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/interfaces` | List server interfaces. |
+| GET | `/api/interfaces` | List server interfaces: `name`, `status`, `speed` (Mbit/s), `mtu`, `mac_address`, addresses and counters. |
 | POST | `/api/interface/reset` | Reset interface configuration. |
+| GET | `/api/interfaces/<iface_name>/mac` | The MAC address of a port. |
+| GET | `/api/interfaces/<iface_name>/rx_engine_advice` | Whether Scapy or DPDK should count on this port, and why. |
+| POST | `/api/interfaces/<iface>/admin` | Switch a port on or off: `{"state": "up"}`. Needs admin. |
+| POST | `/api/interfaces/<iface>/mtu` | Set the MTU: `{"mtu": 9000}`. Linux keeps it until the server restarts. Needs admin. |
 
 ---
 
@@ -923,9 +1051,9 @@ curl -X POST -H "Authorization: Bearer $NETGEN_AUTH_TOKEN" \
 
 ## 18. Pools (BGP / OSPF / DHCP)
 
-- BGP route pools: see [BGP](#5-bgp) section.
-- OSPF pools: see [OSPF](#6-ospf) section.
-- DHCP pools: see [DHCP](#9-dhcp) section.
+- BGP route pools: see [BGP](#9-bgp) section.
+- OSPF pools: see [OSPF](#10-ospf) section.
+- DHCP pools: see [DHCP](#13-dhcp) section.
 
 ---
 
@@ -942,6 +1070,18 @@ curl -X POST -H "Authorization: Bearer $NETGEN_AUTH_TOKEN" \
 | GET | `/api/dpdk/cpu-vendor` | CPU vendor info. |
 | POST | `/api/dpdk/load_modules` | Load DPDK kernel modules. |
 | POST | `/api/dpdk/iommu` | Configure IOMMU. |
+| GET | `/api/dpdk/recommend` | How many cores a rate needs. Query: `iface`, `frame_size`, `pps` (line rate without it). |
+| GET | `/api/dpdk/accelerators` | Devices for DPDK that are no network cards. |
+
+A stream with `"rx_engine": "dpdk"` starts its receiver by itself. These are for a receiver of your own:
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/admin/dpdk/rx/start` | Start one: `stream_id`, `pci_bdf`, and optionally `src_ip`, `dst_ip`, `dst_port`, `vlan`, `duration_s`, `rx_queues`, `lcores`. |
+| POST | `/api/admin/dpdk/rx/stop` | Stop it: `stream_id`. |
+| GET | `/api/admin/dpdk/rx/list` | All that run, with their counts. |
+| GET | `/api/admin/dpdk/rx/latest/<stream_id>` | The last counts of one. 404 when there is none. |
+| POST | `/api/admin/dpdk/rx/probe` | Whether packets arrive at a port: `rx_iface` or `rx_pci_bdf`, `src_ip`, `dst_ip`. |
 
 ---
 
@@ -1116,10 +1256,148 @@ Stats snapshot:
 
 ---
 
+## 23. Telemetry
+
+netgen reads the switches under test over gNMI and stores the values on one server. Telegraf and Prometheus have to be installed there first: Install → Install Telemetry… in the client, or `POST /api/admin/install_tool/telemetry`.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/telemetry/status` | What is installed and runs, with the switches, servers and destinations. |
+| POST | `/api/telemetry/run` | `{"do": "start"}` or `{"do": "stop"}`. Nothing starts by itself. |
+| GET | `/api/telemetry/choices` | Which data a switch can be asked for, and how often. |
+| GET | `/api/telemetry/neighbors` | What is beside the ports of this server (LLDP), with the usual gNMI port. |
+| POST | `/api/telemetry/switches/test` | Ask a switch, and save nothing. Fields as below. With `"progress": "<name>"` the next call tells how far it is. |
+| GET | `/api/telemetry/switches/test/<called>` | How far that test is. |
+| POST | `/api/telemetry/switches` | Add a switch: `name`, `address`, `port`, `encryption` (`none` or `tls`), `user`, `password`, `data` (list of keys from `choices`), `every` (seconds), `own_paths`, `started`. |
+| PUT | `/api/telemetry/switches/<switch_id>` | Change it. Only what is in the request changes: `{"started": true}` starts it. |
+| DELETE | `/api/telemetry/switches/<switch_id>` | Remove it. |
+| GET | `/api/telemetry/switches/<switch_id>/values` | All values now. A counter has its `rate` per second, too. |
+| GET | `/api/telemetry/switches/<switch_id>/history` | Values over time. Query: `minutes`, `names` (with commas), `where` (JSON, for example `{"port": "et-0/0/1"}`), `points`. |
+| PUT | `/api/telemetry/found` | Hide or correct devices that LLDP found: `found`. |
+| PUT | `/api/telemetry/servers` | The other netgen servers whose numbers are stored here: `servers`, each with `name`, `address`, `token` and `started`. |
+| GET | `/api/telemetry/metrics_token` | On such a server: the token that reads its `/metrics` and nothing else. |
+| POST | `/api/telemetry/destinations` | Send everything to a telemetry server of yours too (Prometheus remote write): `name`, `address`, `login` (`none`, `password` or `token`), `user`, `secret`, `started`. |
+| POST | `/api/telemetry/destinations/test` | Try one, and save nothing. |
+| PUT | `/api/telemetry/destinations/<one_id>` | Change it. |
+| DELETE | `/api/telemetry/destinations/<one_id>` | Remove it. |
+| GET | `/api/telemetry/tests` | The streams of this server in the last 24 hours, and what is beside its ports. |
+| POST | `/api/telemetry/report` | Where packets of a test were lost: `streams`, `from` and `to`. The client makes it from `/api/telemetry/tests` of both servers. |
+| GET | `/api/telemetry/login` | User, password and port for Grafana and other clients of the database. Needs operator. |
+| POST | `/api/telemetry/login/new` | Make a new password. Needs admin. |
+| POST | `/api/telemetry/storage` | How long and how much is kept: `days`, `gb`. Needs admin. |
+| POST | `/api/telemetry/delete_data` | Delete all stored values. Needs admin. |
+| GET | `/api/telemetry/files` | The programs that the client has brought to a server without internet. |
+| PUT | `/api/telemetry/files/<name>` | Bring one, as the body. Needs admin. |
+| GET | `/metrics` | netgen's own numbers in the format of Prometheus. |
+
+```python
+from netgen_example import Netgen
+netgen = Netgen("http://tgen-1:5050")
+for switch in netgen.call("GET", "/api/telemetry/status")["switches"]:
+    values = netgen.call("GET", "/api/telemetry/switches/%s/values" % switch["id"])["values"]
+    for row in values:
+        if row["name"] == "switch_port_up":
+            print(switch["name"], row["labels"].get("port"), "up" if row["value"] else "down")
+```
+
+---
+
+## 24. RFC 2544 & latency
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/rfc2544/start` | Search the highest rate without loss for each packet size. One test at a time. |
+| GET | `/api/rfc2544/progress` | How far it is, and the results so far. `/api/rfc2544/status` is the same. |
+| POST | `/api/rfc2544/stop` | End it. |
+| GET | `/api/latency/stats` | One-way latency on a port: `min_us`, `avg_us`, `p50_us`, `p95_us`, `p99_us`, `max_us`. Query: `iface`, `udp_port`. The stream needs DPDK and `"enable_timestamps": true`. The first call starts the measuring. |
+| POST | `/api/latency/stop` | End the measuring: `iface`, or all without it. |
+
+**Start:** `tx_iface`, `rx_iface`, `mac_src`, `mac_dst`, `ip_src` and `ip_dst` are needed. Optional: `frame_sizes` (list), `duration_per_step` (10 seconds), `target_loss_pct` (0), `resolution_pps` (100,000), `dpdk_enable` (true), `dpdk_tx_cores`, `capture_latency`, and `rx_elsewhere` for a port of another server, as with a stream. When nothing answers at `ip_dst`, the answer is 409 with `"warning": "destination_unreachable"`; `"confirm_unreachable": true` starts it anyway.
+
+---
+
+## 25. RDMA
+
+The tests are those of perftest (`ib_write_bw` and others). Start the server side first, then the client side with its address and port.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/rdma/devices` | The RDMA cards with the state of their ports. |
+| GET | `/api/rdma/host_info` | Processors, memory and where each card is attached. |
+| GET | `/api/rdma/probe` | Whether a card is ready for a test. Query: `device`, `port`. |
+| GET | `/api/rdma/perftest/installed` | Which test programs are there. |
+| POST | `/api/rdma/perftest/start` | Start one side: `role` (`server` or `client`), `test` (`write_bw`, `read_bw`, `send_bw`, `write_lat`, `read_lat`, `send_lat`, `atomic_bw`, `atomic_lat`), `device`, `ib_port`, `gid_index`; the client side also `peer_addr`, `listen_port` and `handshake_id` from the answer of the server side. |
+| POST | `/api/rdma/perftest/stop` | Stop one: `job_id`. |
+| GET | `/api/rdma/perftest/jobs` | All tests, also those that ended a short time ago. |
+| GET | `/api/rdma/perftest/job/<job_id>` | One test with its result. |
+| GET | `/api/rdma/handshakes` | Which two sides belong together. |
+| GET, DELETE | `/api/rdma/handshakes/<handshake_id>` | One pair. DELETE forgets it and does not stop the tests. |
+| POST | `/api/rdma/test_ifaces/validate` | Check addresses for a test, and change nothing: `ifaces`, a list of `iface` and `cidr`. |
+| POST | `/api/rdma/test_ifaces/configure` | Set them until they are cleaned up. The answer has a `state_id`. |
+| POST | `/api/rdma/test_ifaces/cleanup` | Take them away: `state_id`, or all without it. |
+| GET | `/api/rdma/test_ifaces/orphans` | Test addresses that are still there. |
+
+---
+
+## 26. EVPN routes in bulk
+
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/evpn/type2/inject` | Many MAC addresses on a VXLAN port, which FRR advertises as Type-2: `iface`, `base_mac`, `count`, and optionally `base_ip`, `remote_vtep_ip`, `l3_iface`. |
+| GET | `/api/evpn/type2/list` | What is there now. |
+| POST | `/api/evpn/type2/clear` | Take them away: `inject_id`. |
+| POST | `/api/evpn/type5/inject` | Many prefixes as routes, which FRR advertises as Type-5: `dev`, `base_prefix`, `prefix_len`, `count`, and optionally `gateway`, `vrf_table`. |
+| POST | `/api/evpn/type5/clear` | Take them away: `inject_id`. |
+
+---
+
+## 27. Server administration
+
+This is what the admin console (`/admin`) uses. The calls that change something need the **admin** role.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/admin` | The admin console. |
+| GET | `/api/admin/health` | The state of the server and its parts. |
+| GET | `/api/admin/actions` | The last changes to this server. Query: `limit`. |
+| GET | `/api/admin/journal` | The end of the server's log. Query: `lines`, `level`, `since_hours`. |
+| GET | `/api/admin/report.html` | A report of the state as a page. |
+| GET | `/api/admin/diag_bundle` | Logs and state as a `.tar.gz`, for support. |
+| GET | `/api/admin/deps` | The programs that netgen needs, and which are there. |
+| POST | `/api/admin/deps/install` | Install one: `name`. |
+| GET | `/api/admin/install_checks/<kind>` | Whether something can be installed here (`dpdk`, `rdma`, `docker`, `ollama`, `telemetry`). Changes nothing. |
+| POST | `/api/admin/install_dpdk` | Install DPDK. Answers at once. |
+| GET | `/api/admin/install_dpdk/log` | How far that is. Query: `offset`. |
+| POST | `/api/admin/install_rdma` | Install the RDMA tools. Answers at once. |
+| GET | `/api/admin/install_rdma/log` | How far that is. |
+| POST | `/api/admin/install_tool/<kind>` | Install `docker`, `ollama` or `telemetry`. Answers at once. |
+| GET | `/api/admin/install_tool/<kind>/log` | How far that is, and how it ended. |
+| POST | `/api/admin/upgrade_wheel` | Upgrade netgen: the wheel as the form field `wheel`. The server restarts. |
+| GET | `/api/admin/upgrade_wheel/log` | How far the upgrade is. |
+| POST | `/api/system/restart_service` | Restart netgen. A script is not asked first: running streams end and do not start again. |
+| POST | `/api/system/reboot` | Restart the whole server. With `"ask": true` the answer is 409 instead while streams, devices or an install run, and `"force": true` goes on. |
+| GET | `/api/admin/containers` | The FRR containers. |
+| POST | `/api/admin/containers/remove` | Remove some: `names`. |
+| GET | `/api/admin/lldp_raw` | The LLDP neighbors of the server. |
+| GET | `/api/admin/interface_ips` | The addresses of every port. |
+| POST | `/api/admin/interface_ip` | Add or remove one until the next restart: `action` (`add` or `remove`), `iface`, `address`, `prefix_len`. |
+| GET | `/api/admin/iface/<iface>/details` | What `ethtool` says about a port. |
+| GET | `/api/admin/iface/<iface>/counters` | Its counters now. |
+| GET | `/api/admin/iface/<iface>/sysfs` | What Linux knows about it. |
+| POST | `/api/admin/iface/<iface>/up` | Switch a port on. |
+| POST | `/api/admin/iface/<iface>/down` | Switch it off. The answer is 409 while streams use it, and for the management card. `"force": true` goes on; the management card also needs its name in `"confirm"`. |
+| POST | `/api/admin/iface/<iface>/reset` | Off and on again. |
+| POST | `/api/admin/iface/<iface>/flash` | Blink its light: `seconds`. |
+| GET, POST | `/api/admin/bind_history` | The names that cards had before DPDK got them. |
+| GET | `/api/admin/caches` | What the server keeps in memory about its ports. |
+| POST | `/api/admin/caches/flush` | Forget it, and read everything again. |
+
+---
+
 ## General Notes
 
 - **Authentication:** When `NETGEN_AUTH_TOKEN` is set in the server's environment, every endpoint except `/api/health` requires `Authorization: Bearer <token>`. The GUI client and `netgen-cli` auto-inject the header when the same env var is set client-side. See the [Authentication](#authentication) section near the top of this doc for details. For deployments behind a reverse proxy or VPN, use that in addition.
 - **Errors:** On failure, endpoints typically return JSON like `{"error": "message"}` with HTTP 4xx/5xx.
 - **Logs:** Server logs are written by the server process; use `journalctl -u ostg-server` / `journalctl -u netgen-server` (or equivalent) for debugging.
 
-For request/response examples for a specific endpoint, refer to `run_tgen_server.py` or the GUI client code that calls that endpoint.
+For more examples, see Help → API Guide… in the client.
