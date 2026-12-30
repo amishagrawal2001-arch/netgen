@@ -178,13 +178,37 @@ def test_how_late_the_values_come(named):
     assert came(1000, 980) == {"time": 1000, "late": 0}
     assert came(1010.5, 988.5) == {"time": 1010.5, "late": 0}, "the best of some seconds counts"
     late = [came(1000 + n, 980 + n * 2 / 3)["late"] for n in range(12, 301, 12)]
-    assert late == sorted(late) and 85 < late[-1] <= 100, "every message is later than the last"
+    assert all(b > a - 0.5 for a, b in zip(late, late[1:])) and 85 < late[-1] <= 100, \
+        "every message is later than the last"
     assert came(1301, 1281) == {"time": 1301, "late": 0}, "it has caught up"
     # One value with the time of its last change says nothing of the others.
     came(1302, 500)
     assert came(1303, 1283)["late"] == 0
     assert came(1400, 1370, "rest")["late"] == 0, "each connection by itself"
     assert came(1500, 0)["late"] == 0, "no time in it"
+
+
+@pytest.mark.parametrize("ahead, set_to, still", [
+    (lambda gone: gone * 0.0001, 0, 3 * 86400),     # 100 millionths, for three days
+    (lambda _gone: 0, 3600, 60),                    # the clock was set to another hour
+    (lambda _gone: 0, -3600, 60),
+    (lambda _gone: 0, 20, 6 * 3600)])               # or by some seconds
+def test_clocks_that_differ_are_not_late(named, ahead, set_to, still):
+    """Servers without a time server: the switch was said to be late for ever."""
+    def came(gone, more=0):
+        named.clock[0] = 10000 + gone + ahead(gone) + more
+        return named("port", {"name": "p1", "netgen_part": "counts"}, {"in_pkts": 1}, 9000 + gone,
+                     seen=True)["switch_seen_late_seconds{part=counts}"]
+    assert max(came(n * 10) for n in range(30)) < 1
+    step = max(10, still // 2000)
+    late = [came(300 + gone, set_to) for gone in range(0, still + step, step)]
+    assert late[-1] < 10 and (set_to or max(late) < 1)
+    # And it still sees a real delay.
+    end = 300 + still
+    slow = [named.clock.__setitem__(0, 10000 + end + n + ahead(end) + set_to) or named(
+        "port", {"name": "p1", "netgen_part": "counts"}, {"in_pkts": 1}, 9000 + end + n * .6,
+        seen=True)["switch_seen_late_seconds{part=counts}"] for n in range(10, 200, 10)]
+    assert slow[-1] > 40
 
 
 def test_a_counter_that_is_not_sent_again_has_not_changed(named):

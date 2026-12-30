@@ -435,12 +435,21 @@ def late(metric, key, now):
         return 0
     took = (now - metric.time) / 1000000000.0
     one = state.setdefault(key + "|late", {"best": took, "since": now, "least": took,
-                                           "before": took})
-    if now - one["since"] > 15000000000:
+                                           "before": took, "lasted": 0, "at": now})
+    # Two clocks drift apart, by less than this second in half an hour.
+    one["best"] += max(0, now - one["at"]) / 1800000000000.0
+    one["at"] = now
+    lasted = (now - one["since"]) / 1000000000.0
+    if lasted > 15 or lasted < 0:
+        # Nothing gets later than time goes by: one of the clocks was set.
+        lasted = max(0, min(lasted, 60))
+        if one["least"] - one["before"] > lasted + one["lasted"] + 5:
+            one["best"] += one["least"] - one["before"]
         one["before"], one["least"], one["since"] = one["least"], took, now
+        one["lasted"] = lasted
     one["least"] = min(one["least"], took)
     one["best"] = min(one["best"], took)
-    return min(one["least"], one["before"]) - one["best"]
+    return max(0, min(one["least"], one["before"]) - one["best"])
 
 
 def apply(metric):
