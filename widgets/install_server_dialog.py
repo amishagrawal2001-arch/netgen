@@ -548,9 +548,10 @@ class SshUpgradeWorker(_Upgrades, QThread):
         self.wheel_path = wheel_path
         self.server_url = (server_url or f"http://{host}:5050").rstrip("/")
         self._stop = False
-        self.agreed = tuple(agreed)     # these three: see WheelUploadWorker
+        self.agreed = tuple(agreed)     # these four: see WheelUploadWorker
         self.question = ("", "")
         self.reason = ""
+        self.runs = ""
 
     def stop(self) -> None:
         self._stop = True
@@ -696,6 +697,7 @@ class SshUpgradeWorker(_Upgrades, QThread):
                 rc = stdout.channel.recv_exit_status()
                 self.log_chunk.emit(f"[ssh-upgrade] {'' if rc == 0 else '[ERROR] '}exit rc={rc}\n")
                 if rc == 0:
+                    self.runs = self._running_version()
                     self.status.emit("Upgrade complete — server back online")
                     self.finished_ok.emit(True)
                 else:

@@ -353,7 +353,9 @@ class Client:
     def set_missing_host_key_policy(self, p): pass
     def connect(self, **kw): pass
     def open_sftp(self): return Sftp()
-    def exec_command(self, cmd, **kw): ran.append(cmd); return None, Out(), None
+    def exec_command(self, cmd, **kw):
+        ran.append(cmd); state['running'] = '1.1.0'
+        return None, Out(), None
     def close(self): pass
 paramiko.SSHClient = Client
 dlg = window()
@@ -361,9 +363,9 @@ dlg.up_ssh_enable_cb.setChecked(True)
 dlg.up_ssh_password.setText('pw')
 dlg.up_ssh_manual_btn.click()
 assert spin(lambda: boxes, 20) and boxes[0][1] == 'Upgrade complete', (boxes, dlg.log_view.toPlainText())
+assert boxes[0][2] == 'The server runs netgen 1.1.0 now.', boxes
 assert puts == [(True, '/tmp/' + WHEEL.name)] and len(ran) == 1 and len(fetched) == 1
 # It has that version already
-state['running'] = '1.1.0'
 boxes.clear()
 dlg.up_ssh_manual_btn.click()
 box = question(dlg)
