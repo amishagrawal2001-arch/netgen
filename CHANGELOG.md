@@ -2,10 +2,10 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
-## [Unreleased]
+## [0.5.438] - 2026-12-30
 
 The API guides are up to date, and a Python program shows how the API is used.
-Upgrade the client for these. The two fixes need the servers upgraded.
+Upgrade the client for these. The first three fixes need the servers upgraded.
 
 ### New
 
