@@ -10,6 +10,7 @@ import pytest
 
 pytest.importorskip("PyQt5")
 from tests.client_window import run_client  # noqa: E402
+from utils.local_time import local_time
 
 BEFORE = '''
 S = SERVERS[0]
@@ -351,7 +352,8 @@ def test_the_server_can_be_changed_in_the_window():
 def test_the_diagnosis_comes_first_then_the_words_of_the_ai():
     out = run('''
     base = {"device_id": "id-1", "device_name": "leaf-1", "diagnosis": "Problem found", "state": "BGP Active",
-            "root_cause": "The gateway <does> not answer.", "solutions": ["Check the VLAN"], "confidence": .95}
+            "root_cause": "The gateway <does> not answer.", "solutions": ["Check the VLAN"], "confidence": .95,
+            "solved_before": [{"solution": "New cable", "when": "2026-12-01 20:30:59"}, {"solution": "No time"}]}
     def said(h):
         if h.body.get("explain") is False: return base
         time.sleep(.5); return {**base, "explanation": "Look at **VLAN 7**.", "model": "m:latest"}
@@ -367,6 +369,8 @@ def test_the_diagnosis_comes_first_then_the_words_of_the_ai():
     ''')
     assert "The gateway <does> not answer. (certain)" in out["first"] and "writes more" in out["first"]
     assert "Look at VLAN 7." in out["both"] and "writes more" not in out["both"]
+    # The server writes UTC, and the user reads the time of their computer.
+    assert f"New cable {local_time('2026-12-01 20:30:59')[:-3]}\n" in out["first"]
     assert out["kept"] == "✅ Saved." and out["saved"][0]["solution"] == "the cable"
 
 

@@ -10,6 +10,7 @@ from PyQt5.QtWidgets import (
 )
 
 from utils import ai_client
+from utils.local_time import local_time
 from widgets.ai_chat import DeviceChoice
 from widgets.ai_text import AnswerView, rendered
 from widgets.ai_worker import NO_SERVER, AIRequest, drop
@@ -49,7 +50,7 @@ def shown(said: Dict[str, Any], explains: bool = False) -> str:
     if before:
         parts.append("<h4>What helped this device before</h4><ul>" + "".join(
             f"<li>{html.escape(str(b.get('solution')))}"
-            f" <span style='{GREY}'>{html.escape(str(b.get('when') or ''))}</span></li>" for b in before) + "</ul>")
+            f" <span style='{GREY}'>{html.escape(local_time(b.get('when'))[:16])}</span></li>" for b in before) + "</ul>")
     if said.get("explanation"):
         parts.append(f"<h4>Netgen AI</h4>{rendered(str(said['explanation']), [], buttons=False)}")
         if said.get("model"):
