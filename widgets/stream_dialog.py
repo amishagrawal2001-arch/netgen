@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import QTimer, Qt, QRegExp, QSize, QItemSelectionModel, QDateTime, QLocale
 from PyQt5.QtGui import QIntValidator, QBrush, QRegExpValidator, QIcon, QValidator, QPixmap, QColor, QKeySequence
-from PyQt5.QtWidgets import QShortcut
+from PyQt5.QtWidgets import QApplication, QShortcut
 
 # v0.2.96: pure-function validators + live red-border stylesheet
 # constants. The dialog wires both live (textChanged → border colour)
@@ -872,6 +872,43 @@ from any host that can reach <code>http://&lt;server&gt;:5050</code>.</p>
 this guide is also available via the <code>netgen-cli</code> headless
 companion — see §20.</p>
 
+<h2>Start with Python</h2>
+
+<p><b>Save Python Example…</b> at the bottom of this window saves
+<code>netgen_example.py</code>. It works as it is, and needs Python 3.8 or
+newer and nothing else.</p>
+
+<pre># What a server has: version, ports, streams. This changes nothing.
+python3 netgen_example.py http://tgen-1:5050
+
+# 1000 packets per second for 10 seconds. Tells how many arrived.
+python3 netgen_example.py http://tgen-1:5050 --send ens1f0 --receive ens1f1
+
+# To a port of another netgen server, with a VLAN, and the result as JSON
+python3 netgen_example.py http://tgen-1:5050 --send ens1f0 \
+    --receive-on http://tgen-2:5050 --receive ens1f0 --vlan 100 --json</pre>
+
+<p>The exit code is 0 when all packets arrived, 1 when some were lost, and
+2 when the test could not run, so it can be a step of a CI job. In a
+program of your own, put the file beside it:</p>
+
+<pre>from netgen_example import Netgen
+
+netgen = Netgen("http://tgen-1:5050")     # NETGEN_AUTH_TOKEN is used when it is set
+for name, port in netgen.ports().items():
+    print(name, port["status"])
+
+stream = netgen.start("ens1f0", "ens1f1", pps=5000, seconds=10, size=1500)
+print(netgen.wait(stream))                # {"sent": 50000, "received": 50000, "lost": 0, ...}
+
+# any other call of this guide
+devices = netgen.call("GET", "/api/device/database/devices")</pre>
+
+<p class="muted">This guide explains the calls that most programs need. The
+list of <b>all</b> calls of the server is
+<a href="https://github.com/amishagrawal2001-arch/netgen/blob/license/online-signin/API_GUIDE.md">API_GUIDE.md
+on GitHub</a>.</p>
+
 <h2>1. Endpoint summary</h2>
 
 <table>
@@ -1424,24 +1461,19 @@ on the same interface run concurrently in separate threads.</p>
     ]
   }'
 
-# Response — verify the stop was honoured:
-# { "ok": true,
-#   "stopped": [
+# Response, with the last counts:
+# { "stopped": [
 #     { "interface": "enp181s0f0np0",
 #       "stream_id": "&lt;uuid&gt;",
-#       "status": "Stopped" }
+#       "rx_interface": "enp181s0f1np1",
+#       "tx_count": 4200, "rx_count": 4200, "frame_size": 512 }
 #   ],
 #   "not_found": [] }</pre>
 
-<div class="warn"><b>Schema note (v0.3.11):</b> <code>streams</code> is
-a <b>LIST</b> of <code>{interface, stream_id}</code> entries —
-asymmetric with <code>/api/traffic/start</code>, which keys streams by
-interface in a DICT. Sending the start-style dict here causes the
-server to iterate keys silently and the request returns
-<code>ok=true</code> with an empty <code>stopped</code> list. Always
-verify the response's <code>stopped</code> array has an entry for each
-requested stream — a no-op stop indicates schema confusion or a
-stale stream_id.</div>
+<div class="warn"><code>streams</code> is a <b>list</b> here, and an
+object with the ports as its keys in <code>/api/traffic/start</code>. A
+stop with an object is answered with HTTP 400. A stream that the server
+does not know is in <code>not_found</code>.</div>
 
 <p>Behavior:</p>
 <ul>
@@ -1470,28 +1502,33 @@ stale stream_id.</div>
     "tx_rate":        32794646.5,     // pps (delta-based)
     "rx_rate":        0.0,
     "frame_size":     1500,
-    "dpdk_enable":    true,            // what the OPERATOR asked for
-    "actual_engine":  "DPDK",          // what's REALLY running — see below
-    "fallback_reason": null,           // populated if engine differs from request
+    "dpdk_enable":    true,            // what was asked for
     "dpdk_tx_cores":  12,
-    "per_core_tx_count": [3086419725, 3086419725, 3086419725, 3086419726],
-    "engine_version":  "tx_worker-1.4.2 / DPDK 23.11.1",
+    "seq_expected":   12345600000,     // while it runs: the packets are numbered,
+    "seq_missing":    0,               //   and this many numbers did not arrive
+    "rx_too_slow":    false,           // the server was too slow to count
+    "rx_left_out":    0,               //   this many; they are not lost on the way
     "started_at":     "2026-05-10T07:05:10+00:00",
     "updated_at":     "2026-05-10T07:05:38+00:00"
   }]
 }</pre>
 
-<p class="muted"><b>v0.3.11:</b> <code>actual_engine</code> +
-<code>fallback_reason</code> let the client surface silent engine
-downgrades. Example: operator asked for DPDK on a TCP stream (DPDK
-tx_worker is UDP-only) → server falls back to Scapy and reports
-<code>actual_engine=Scapy, fallback_reason="DPDK supports UDP only,
-got TCP"</code>. The client renders this as an amber chip on the
-stream so the operator notices.</p>
+<p>Look at <code>status</code>: a stream that has ended is there for 5 more
+minutes, with its last counts. While a stream runs, <code>tx_count</code>
+and <code>rx_count</code> are read at slightly different moments, so take
+the loss from a stream that has ended, or from <code>seq_missing</code>.</p>
 
-<p class="muted"><code>per_core_tx_count</code> is a per-lcore array
-(one entry per <code>dpdk_tx_cores</code>) for diagnosing imbalanced
-RSS / steering — added in v0.2.77.</p>
+<p>These are there only when there is something to say:</p>
+<ul>
+  <li><code>last_error</code>: why the stream can't send or be counted, in
+      plain words.</li>
+  <li><code>runtime_engine</code> and <code>runtime_fallback_reason</code>:
+      Scapy sends although DPDK was asked for, and why. The answer to the
+      start says the same with <code>actual_engine</code> and
+      <code>fallback_reason</code>.</li>
+  <li><code>loss_not_measured</code>, <code>loss_not_known</code>: why nobody
+      counts what arrives. <code>rx_count</code> says nothing then.</li>
+</ul>
 
 <p class="muted">Bit rate (bps) isn't returned directly — derive it as
 <code>tx_rate * frame_size * 8</code>. The client does this in the
@@ -3155,12 +3192,93 @@ needs its own listening perftest process).</p>
 <p>The Python reference implementation lives in
 <code>utils.rdma_topology.aggregate_stats()</code> — bit-identical
 math to the dialog's TOTAL row.</p>
+
+<h2>28. Receive on another netgen server</h2>
+
+<p>A stream of one server can be counted on a port of another one. Ask that
+server for a ticket:</p>
+
+<pre>curl -s -X POST http://tgen-2:5050/api/receive/ticket
+# {"ticket": "…", "at": "192.0.2.12:5050"}</pre>
+
+<p>Then start the stream on the first server. It has these fields instead
+of <code>rx_port</code>:</p>
+
+<pre>"flow_tracking_enabled": true,
+"rx_elsewhere": {"url": "http://tgen-2:5050", "interface": "ens1f0",
+                 "ticket": "…", "at": "192.0.2.12:5050"}</pre>
+
+<p>The counts are in <code>/api/streams/stats</code> of the first server. The
+two servers have to reach each other on port 5050.</p>
+
+<h2>29. Telemetry</h2>
+
+<p>netgen reads the switches under test over gNMI and stores the values on
+one server. Install → Install Telemetry… puts Telegraf and Prometheus there.</p>
+
+<table>
+  <tr><th>Method</th><th>Endpoint</th><th>Purpose</th></tr>
+  <tr><td class="method">GET</td> <td><code>/api/telemetry/status</code></td>
+      <td>What is installed and runs, and the switches.</td></tr>
+  <tr><td class="method">POST</td><td><code>/api/telemetry/run</code></td>
+      <td><code>{"do": "start"}</code> or <code>{"do": "stop"}</code>.</td></tr>
+  <tr><td class="method">GET</td> <td><code>/api/telemetry/neighbors</code></td>
+      <td>The switches beside this server (LLDP).</td></tr>
+  <tr><td class="method">POST</td><td><code>/api/telemetry/switches/test</code></td>
+      <td>Ask a switch, and save nothing.</td></tr>
+  <tr><td class="method">POST</td><td><code>/api/telemetry/switches</code></td>
+      <td>Add one: <code>name</code>, <code>address</code>, <code>port</code>,
+          <code>encryption</code> (<code>none</code> or <code>tls</code>),
+          <code>user</code>, <code>password</code>, <code>data</code>,
+          <code>every</code>, <code>started</code>.</td></tr>
+  <tr><td class="method">PUT</td> <td><code>/api/telemetry/switches/&lt;id&gt;</code></td>
+      <td>Change it. <code>{"started": true}</code> starts it.</td></tr>
+  <tr><td class="method">GET</td> <td><code>/api/telemetry/switches/&lt;id&gt;/values</code></td>
+      <td>All values now. A counter has its <code>rate</code> per second, too.</td></tr>
+  <tr><td class="method">GET</td> <td><code>/api/telemetry/switches/&lt;id&gt;/history</code></td>
+      <td>Values over time: <code>minutes</code>, <code>names</code>,
+          <code>where</code>, <code>points</code>.</td></tr>
+  <tr><td class="method">GET</td> <td><code>/api/telemetry/login</code></td>
+      <td>User, password and port of the database, for Grafana and others.</td></tr>
+  <tr><td class="method">GET</td> <td><code>/metrics</code></td>
+      <td>netgen's own numbers in the format of Prometheus.</td></tr>
+</table>
+
+<pre>from netgen_example import Netgen
+netgen = Netgen("http://tgen-1:5050")
+for switch in netgen.call("GET", "/api/telemetry/status")["switches"]:
+    values = netgen.call("GET", "/api/telemetry/switches/%s/values" % switch["id"])["values"]
+    for row in values:
+        if row["name"] == "switch_port_up":
+            print(switch["name"], row["labels"].get("port"), "up" if row["value"] else "down")</pre>
+
+<h2>30. Packet capture and replay</h2>
+
+<table>
+  <tr><th>Method</th><th>Endpoint</th><th>Purpose</th></tr>
+  <tr><td class="method">POST</td><td><code>/api/capture/start</code></td>
+      <td><code>interface</code>, and optionally <code>filename</code>,
+          <code>filter</code> (as tcpdump has it), <code>max_packets</code>,
+          <code>max_seconds</code>, <code>max_bytes_of_each</code>.</td></tr>
+  <tr><td class="method">POST</td><td><code>/api/capture/stop</code></td>
+      <td>Names the file, its packets and how many were dropped.</td></tr>
+  <tr><td class="method">GET</td> <td><code>/api/capture/list</code></td>
+      <td>All captures of the server, and its free space.</td></tr>
+  <tr><td class="method">GET</td> <td><code>/api/capture/download</code></td>
+      <td>The file.</td></tr>
+  <tr><td class="method">POST</td><td><code>/api/capture/delete</code></td>
+      <td>Delete captures: <code>filepaths</code>.</td></tr>
+  <tr><td class="method">POST</td><td><code>/api/pcap/upload</code></td>
+      <td>Bring a PCAP file that a stream shall send.</td></tr>
+</table>
 """
 
 
 def show_api_guide(parent=None):
     """Open the REST API Guide dialog. Reachable from Help → API Guide."""
-    _open_help_dialog(parent, "Netgen Server — REST API Guide", _API_GUIDE_HTML)
+    from widgets.python_example import save_example
+    _open_help_dialog(parent, "Netgen Server — REST API Guide", _API_GUIDE_HTML, [
+        ("Save Python Example…", lambda dialog: save_example(dialog, parent))])
 
 
 _FEATURE_GUIDE_HTML = r"""
@@ -5437,7 +5555,7 @@ def _extract_toc(html):
     return items
 
 
-def _open_help_dialog(parent, title, html):
+def _open_help_dialog(parent, title, html, more=()):
     """Shared QSplitter-based help dialog: left = topic TOC sidebar,
     right = QTextBrowser. Top bar has a search box (find next/prev +
     match count). Used by every Help → * entry so the navigation
@@ -5447,6 +5565,8 @@ def _open_help_dialog(parent, title, html):
     fine for small guides but cumbersome once the API guide grew
     past 50 sections and the new RDMA guide added 10 more. This
     version makes the help dialogs genuinely navigable.
+
+    more: further buttons at the bottom, as (text, what it does with the window).
     """
     from PyQt5.QtGui import QTextCursor, QTextDocument
 
@@ -5606,7 +5726,8 @@ def _open_help_dialog(parent, title, html):
     search_next_btn.clicked.connect(lambda: _do_find(False))
     search_prev_btn.clicked.connect(lambda: _do_find(True))
     # Enter in the search box → find next; Shift+Enter → find prev.
-    search_box.returnPressed.connect(lambda: _do_find(False))
+    search_box.returnPressed.connect(
+        lambda: _do_find(bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)))
     # Live-update the match count as the operator types — gives
     # instant feedback whether the term exists in this guide.
     def _on_text_changed(_text):
@@ -5634,11 +5755,17 @@ def _open_help_dialog(parent, title, html):
     )
     button_row.addWidget(toc_count_lbl)
     button_row.addStretch(1)
+    for text, work in more:
+        button = QPushButton(text)
+        button.clicked.connect(lambda _on, work=work: work(dialog))
+        button_row.addWidget(button)
     close_btn = QPushButton("Close")
-    close_btn.setDefault(True)
     close_btn.clicked.connect(dialog.accept)
     button_row.addWidget(close_btn)
     root.addLayout(button_row)
+    # Enter searches. With a default button it closed the window, too.
+    for button in dialog.findChildren(QPushButton):
+        button.setAutoDefault(False)
 
     # Focus the search box so the operator can type immediately.
     search_box.setFocus()

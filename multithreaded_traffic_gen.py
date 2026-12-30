@@ -1601,6 +1601,22 @@ def on_stream_stopped(interface, stream_id, reason="manual"):
 # ---------------------------
 # Rate calc
 # ---------------------------
+_RATE_TYPES = {     # the short names are those of utils.dpdk_tx_worker, too
+    "packets per second (pps)": "Packets Per Second (PPS)", "pps": "Packets Per Second (PPS)",
+    "bit rate (mbps)": "Bit Rate (Mbps)", "bit rate": "Bit Rate (Mbps)",
+    "bitrate": "Bit Rate (Mbps)", "mbps": "Bit Rate (Mbps)",
+    "bit rate (bps)": "Bit Rate (bps)", "bps": "Bit Rate (bps)",
+    "load (%)": "Load (%)", "load": "Load (%)", "percent": "Load (%)",
+    "line rate": "Line Rate", "line-rate": "Line Rate", "linerate": "Line Rate", "line": "Line Rate",
+}
+
+
+def rate_type_name(given):
+    """The usual name of a rate type. One that is not known stays as it is."""
+    given = str(given or "").strip()
+    return _RATE_TYPES.get(given.lower(), given)
+
+
 def calculate_interval(rate_type, stream_data, default_size=64):
     """
     Returns (interval_seconds_between_batches, batch_size).
@@ -1614,7 +1630,7 @@ def calculate_interval(rate_type, stream_data, default_size=64):
         ps = stream_data.get("protocol_selection", {}) or {}
         tx_rate = stream_data.get("tx_rate", {}) or {}
 
-        def pick_int(*vals, default=0):
+        def pick(*vals, default=0):
             for v in vals:
                 if v is None:
                     continue
@@ -1622,35 +1638,38 @@ def calculate_interval(rate_type, stream_data, default_size=64):
                 if s == "":
                     continue
                 try:
-                    return int(float(s))
+                    return float(s)
                 except Exception:
                     continue
             return default
+
+        def pick_int(*vals, default=0):
+            return int(pick(*vals, default=default))
+
+        def at_least_one(exact):    # 0.5 Mbit/s was 0, and nothing was sent
+            return max(1, int(exact)) if exact > 0 else 0
 
         def _rated_size():
             if (ps.get("frame_type") or stream_data.get("frame_type")) in ("Random", "IMIX"):
                 return mean_frame_size(stream_data)
             return pick_int(stream_data.get("frame_size"), ps.get("frame_size"), default=default_size)
 
-        rt = (rate_type or "").strip()
-        if rt == "Bit Rate":
-            rt = "Bit Rate (Mbps)"
-
-        pps = None
+        rt = rate_type_name(rate_type)
+        pps = 0         # also of a type that is not known: that was line rate
 
         if rt == "Packets Per Second (PPS)":
             # Check normalized values first (from stream_rate_control), then fall back to tx_rate
-            pps = pick_int(
+            pps = at_least_one(pick(
                 rate_control.get("stream_pps_rate"),
                 stream_data.get("stream_pps_rate"),
                 ps.get("stream_pps_rate"),
                 tx_rate.get("pps") if isinstance(tx_rate, dict) else None,
                 default=0
-            )
+            ))
             logging.info(f"[Rate Calc] PPS mode - rate_control={rate_control.get('stream_pps_rate')}, stream_data={stream_data.get('stream_pps_rate')}, ps={ps.get('stream_pps_rate')}, tx_rate={tx_rate.get('pps') if isinstance(tx_rate, dict) else None}, resolved={pps}")
 
         elif rt in ("Bit Rate (bps)", "Bit Rate (Mbps)"):
-            br = pick_int(
+            br = pick(
                 rate_control.get("stream_bit_rate"),
                 stream_data.get("stream_bit_rate"),
                 ps.get("stream_bit_rate"),
@@ -1660,10 +1679,10 @@ def calculate_interval(rate_type, stream_data, default_size=64):
             frame_size = _rated_size()
             bytes_per_packet = max(frame_size + 20, 1)
             bit_rate_bps = br * 1_000_000 if rt == "Bit Rate (Mbps)" else br
-            pps = int(bit_rate_bps / (bytes_per_packet * 8))
+            pps = at_least_one(bit_rate_bps / (bytes_per_packet * 8))
 
         elif rt == "Load (%)":
-            load = pick_int(
+            load = pick(
                 rate_control.get("stream_load_percentage"),
                 stream_data.get("stream_load_percentage"),
                 ps.get("stream_load_percentage"),
@@ -1702,7 +1721,7 @@ def calculate_interval(rate_type, stream_data, default_size=64):
                 )
             _l1_bytes = max(60, int(_frame_size)) + 20  # preamble + IFG
             _line_pps = max(1, (_speed_mbps * 1_000_000) // (_l1_bytes * 8))
-            pps = int((_line_pps * load) / 100)
+            pps = at_least_one((_line_pps * load) / 100)
             logging.info(
                 f"[Rate] Load % mode: iface={_iface_for_speed} "
                 f"speed={_speed_mbps}Mbps frame_size={_frame_size} "
@@ -1746,7 +1765,7 @@ def calculate_interval(rate_type, stream_data, default_size=64):
 
     except Exception as e:
         logging.warning(f"[Rate] interval calc error: {e}")
-        return 0.0, 1
+        return 1.0, 0       # nothing, and not as fast as it can
 
 
 # ---------------------------
@@ -2588,7 +2607,7 @@ def generate_packets(stream_data, interface, stop_event):
             stream_data["stream_rate_control"]["stream_rate_type"] = "Line Rate"
     
     src_rc = stream_data.get("stream_rate_control", {}) or {}
-    stream_rate_type = (
+    stream_rate_type = rate_type_name(
             src_rc.get("stream_rate_type")
             or stream_data.get("stream_rate_type")
             or stream_data.get("protocol_selection", {}).get("stream_rate_type")

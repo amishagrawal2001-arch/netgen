@@ -95,6 +95,25 @@ def resolve_tx_vlan_id(stream_data: Dict[str, Any]) -> Optional[int]:
     return None
 
 
+def out_of_range(value, most: int) -> bool:
+    """Whether there is a value, and it is no whole number up to ``most``"""
+    text = str("" if value is None else value).strip()
+    return bool(text) and not (text.isascii() and text.isdigit() and int(text) <= most)
+
+
+def wrong_vlan(stream_data: Dict[str, Any]) -> Optional[str]:
+    """Why the VLAN ID of a tagged stream can't be used, for the user, or None.
+    resolve_tx_vlan_id() takes such a stream for one without a tag."""
+    chosen = stream_data.get("protocol_selection") or {}
+    mode = str(chosen.get("VLAN") or stream_data.get("VLAN") or "").strip().lower()
+    vlan = (stream_data.get("protocol_data") or {}).get("vlan") or {}
+    vid = next((v for v in (vlan.get("vlan_id"), stream_data.get("vlan_id"))
+                if v not in (None, "")), None)
+    if mode in ("", *_TAGGABLE_MODES) and out_of_range(vid, 4094):
+        return f"The VLAN ID '{vid}' can't be used. Enter a number from 1 to 4094"
+    return None
+
+
 def with_vlan(ether, stream_data: Dict[str, Any], vlan_id):
     """``ether`` with the VLAN tag of the stream, or as it is without an ID.
     What comes after the tag is not said here: Scapy knows it by the next

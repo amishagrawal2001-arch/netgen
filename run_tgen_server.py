@@ -1748,6 +1748,16 @@ def _why_not_built(stream_data, interface):
             if place:       # the statistics make bytes of packets with it
                 place["frame_size"] = str(size)
         return None
+    from utils.dpdk_tx_worker import wrong_rate
+    from utils.vlan_helpers import wrong_vlan
+    # As with DPDK. It was sent without a tag, or nothing was sent at all.
+    wrong = wrong_vlan(stream_data)
+    if wrong:
+        return f"{wrong}."
+    if not stream_data.get("use_ibperf"):
+        wrong = wrong_rate(stream_data)
+        if wrong:
+            return wrong
     try:
         check_packets(stream_data)
     except Exception as exc:

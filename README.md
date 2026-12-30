@@ -363,7 +363,7 @@ python3 install_ostg_complete.py
 #### **Network Requirements:**
 - Internet connectivity for package downloads
 - Network interfaces for traffic generation
-- Port 5051 available for OSTG server
+- Port 5050 available for the netgen server
 - Docker networking support
 
 ### Manual Installation
@@ -971,7 +971,7 @@ which ostg-client
 systemctl is-active ostg-server
 
 # Check if server is listening
-netstat -tlnp | grep :5051
+netstat -tlnp | grep :5050
 ```
 
 ### 1. System Dependencies

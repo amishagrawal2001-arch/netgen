@@ -233,7 +233,7 @@ def test_a_stream_with_dpdk_starts_there(traffic, engine):
 
 
 def test_the_other_streams_start_all_the_same(traffic):
-    code, answer = traffic.start(ens2f0=[stream("a")], eno1=[stream("b")])
+    code, answer = traffic.start(ens2f0=[stream("a")], eno1=[stream("b", **UDP)])
     assert code == 409 and traffic.launched == ["b"]
     assert [r["stream_id"] for r in answer["started_streams"]] == ["b"]
     assert [r["stream_id"] for r in answer["refused_streams"]] == ["a"]
