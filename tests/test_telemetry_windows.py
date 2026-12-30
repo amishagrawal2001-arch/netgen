@@ -24,7 +24,7 @@ from widgets.telemetry_report_window import ReportWindow
 from widgets.telemetry_server_dialog import TelemetryServerDialog
 from widgets.telemetry_switch_dialog import SwitchDialog
 from widgets.telemetry_tab import TelemetryTab
-from widgets.telemetry_values_window import GRAPH, NOW, OVER_TIME, Choice, ValuesWindow
+from widgets.telemetry_values_window import GRAPH, NOW, OVER_TIME, Choice, Page, ValuesWindow
 
 PASSWORD = "switch-Secret-1"
 CHECKS = {"can_start": True, "summary": "The install can start.",
@@ -1206,6 +1206,23 @@ def test_the_values_over_time_as_a_table(values, servers):
     values.what.activated.emit(0)
     until(lambda: "Where" in header())
     assert header() == ["Time", "Where", "Port out, discards"] and table.item(0, 1).text() == "e9"
+
+
+def test_a_column_takes_the_room_that_is_left_but_keeps_its_own(qapp):
+    page = Page([("Port", 100), ("Connected to", 180), ("Drops", 120)], 1, "")
+    page.show()
+    width = {}
+    for size in (900, 330):
+        page.resize(size, 200)
+        QApplication.processEvents()
+        width[size] = page.table.columnWidth(1)
+    assert width[900] > 600
+    assert width[330] == 180, "its text stays, the table scrolls sideways"
+    page.resize(900, 200)
+    QApplication.processEvents()
+    page.table.setColumnWidth(0, 300)
+    assert page.table.columnWidth(1) == page.table.viewport().width() - 420
+    page.close()
 
 
 def test_new_charts_are_below_each_other_at_once(qapp):

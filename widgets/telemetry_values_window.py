@@ -7,7 +7,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout,
@@ -123,7 +123,12 @@ class Page(QWidget):
         header = self.table.horizontalHeader()
         for column, (_name, width) in enumerate(columns):
             self.table.setColumnWidth(column, width)
-        header.setSectionResizeMode(stretch, QHeaderView.Stretch)
+        # This column takes the room that is left, but never less than its own
+        # width: in the stretch mode of Qt nothing of its text would be left.
+        self._stretch, self._least = stretch, columns[stretch][1]
+        self.table.viewport().installEventFilter(self)
+        header.sectionResized.connect(
+            lambda column, _old, _new: column != self._stretch and self._fit())
         header.setSortIndicator(-1, Qt.AscendingOrder)
         self.table.setSortingEnabled(True)
         self.empty = FilterOverlay(self.table, empty)
@@ -132,6 +137,19 @@ class Page(QWidget):
         self.layout_ = QVBoxLayout(self)
         self.layout_.setContentsMargins(6, 6, 6, 6)
         self.layout_.addWidget(self.table, 1)
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Resize:
+            self._fit()
+        return super().eventFilter(watched, event)
+
+    def _fit(self) -> None:
+        if self._stretch < 0:
+            return
+        others = sum(self.table.columnWidth(c) for c in range(self.table.columnCount())
+                     if c != self._stretch)
+        self.table.setColumnWidth(self._stretch, max(
+            self._least, self.table.viewport().width() - others))
 
     def fill(self, lines: List[Tuple[str, bool, List[Cell]]]) -> None:
         """`lines`: (its key, whether to show it, its cells)"""
@@ -163,7 +181,7 @@ class Page(QWidget):
         if names == [self.table.horizontalHeaderItem(c).text()
                      for c in range(self.table.columnCount())]:
             return
-        header = self.table.horizontalHeader()
+        header, self._stretch = self.table.horizontalHeader(), -1
         self.table.setRowCount(0)
         self.table.setColumnCount(len(names))
         self.table.setHorizontalHeaderLabels(names)
