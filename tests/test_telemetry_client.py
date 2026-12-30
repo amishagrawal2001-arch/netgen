@@ -193,12 +193,25 @@ def test_values_in_words():
         {"name": "switch_port_up", "labels": {"port": "e1"}, "value": 0, "rate": None},
         {"name": "switch_optic_in_power_dbm", "labels": {"component": "e1", "channel": "0"},
          "value": -1.234, "rate": None},
-        {"name": "switch_neighbor_info", "labels": {"neighbor": "switch-b"}, "value": 1, "rate": None}]}
+        {"name": "switch_neighbor_info", "labels": {"neighbor": "switch-b"}, "value": 1, "rate": None},
+        {"name": "switch_port_speed_bits_per_second", "labels": {"port": "e1"}, "value": 4e11,
+         "rate": None, "time": 1_800_000_000}]}
     assert [r[:4] for r in tc.value_rows(said)] == [
         ("Port in, packets", "port e1", "1,234,567 packets", "10.5"),
         ("Port up", "port e1", "down", ""),
-        ("Optic in, power", "component e1, channel 0", "-1.23 dBm", ""),
-        ("Neighbor", "neighbor switch-b", "", "")]
+        ("Optic in power", "component e1, channel 0", "-1.23 dBm", ""),
+        ("Neighbor", "neighbor switch-b", "connected", ""),
+        ("Port speed", "port e1", "400 Gbit/s", "")]
+    # Its time is shown on the clock of this computer, 60 seconds ahead of the server's.
+    assert [r[4] for r in tc.value_rows(said, 60)] == ["—"] * 4 + [tc.clock(1_800_000_060)]
+
+
+def test_a_time_with_its_day_when_that_is_not_clear():
+    now = time.time()
+    assert tc.clock(now) == time.strftime("%H:%M:%S", time.localtime(now))
+    assert tc.clock(now, 86400).endswith(tc.clock(now)) and tc.clock(now, 86400) != tc.clock(now)
+    assert tc.clock(now - 3 * 86400).split(" ")[0].isdigit()
+    assert tc.clock(None) == tc.clock(0) == "—"
 
 
 # ─── tests and their report ──────────────────────────────────────────────────

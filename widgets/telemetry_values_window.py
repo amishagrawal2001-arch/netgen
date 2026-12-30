@@ -1,23 +1,41 @@
-"""What a switch sent last: its ports, its neighbours and its queues, and all
-of it by the names in the database."""
+"""What a switch sends: its ports, its neighbours and its queues, and all of it
+by the names in the database. Now, over time as a table, and as charts."""
 from __future__ import annotations
 
 import html
+import os
 import time
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton,
+    QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QSizePolicy, QStackedWidget,
     QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from utils import telemetry_client as tc
+from utils import telemetry_series as ts
 from utils.devices_tab_background import in_background
 from widgets.dpdk_cards import color
 from widgets.l2_emulation_tab import FilterOverlay, StatusLine
+from widgets.telemetry_chart import Charts
 
 RIGHT = Qt.AlignRight | Qt.AlignVCenter
+NOW, OVER_TIME, GRAPH = 0, 1, 2
+MOST_ROWS = 3000
+WEB_PAGE, SPREADSHEET = "Web page with charts (*.html)", "Table for Excel (*.csv)"
+VIEW = ("QPushButton { border: 1px solid #94a3b8; border-radius: 6px; padding: 4px 14px; }"
+        "QPushButton:checked { background: #2563eb; border-color: #2563eb; color: white; }"
+        "QPushButton:focus { border-color: #2563eb; }")
+
+
+def why_not(answer: tc.Answer) -> str:
+    """Why there are no values over time, or \"\""""
+    if answer.older:
+        return ("This netgen server can't give values over time yet. Upgrade it: Install → "
+                "Install / Upgrade Server…")
+    return tc.sentence(answer.error) if answer.error else ""
 
 
 class Cell(QTableWidgetItem):
@@ -113,6 +131,22 @@ class Page(QWidget):
         self.table.verticalScrollBar().setValue(place)
         self.table.setUpdatesEnabled(True)
 
+    def set_columns(self, columns: Sequence[Tuple[str, int]]) -> None:
+        """Other ones, when they are others: the user may have moved them."""
+        names = [name for name, _width in columns]
+        if names == [self.table.horizontalHeaderItem(c).text()
+                     for c in range(self.table.columnCount())]:
+            return
+        header = self.table.horizontalHeader()
+        self.table.setRowCount(0)
+        self.table.setColumnCount(len(names))
+        self.table.setHorizontalHeaderLabels(names)
+        for column, (_name, width) in enumerate(columns):
+            header.setSectionResizeMode(column, QHeaderView.Interactive)
+            self.table.setColumnWidth(column, width)
+        header.setSortIndicator(-1, Qt.AscendingOrder)
+        header.setStretchLastSection(False)
+
     def key_at(self, row: int) -> str:
         return self.table.item(row, 0).data(Qt.UserRole)[0]
 
@@ -132,27 +166,72 @@ class Page(QWidget):
         self.empty.refresh()
 
 
+class Kind(QStackedWidget):
+    """One tab: its values now, the same over time, and as charts"""
+
+    def __init__(self, page: Page, kind: str, name: str):
+        super().__init__()
+        self.page, self.kind, self.name = page, kind, name
+        self.times = Page([("Time", 150)], 0, "")
+        self.times.layout_.setContentsMargins(6, 6, 6, 6)
+        self.charts = Charts()
+        for part in (page, self.times, self.charts):
+            self.addWidget(part)
+
+    def say(self, text: str) -> None:
+        """Instead of a table and charts"""
+        self.times.fill([])
+        self.times.empty.set_message(text)
+        self.charts.show_all([], None, text)
+
+
 class ValuesWindow(QDialog):
     def __init__(self, window, server: str, switch_id: str, name: str, note: str = ""):
         """`note`: what the switch does not send"""
         super().__init__(window)
         self.setAttribute(Qt.WA_DeleteOnClose)
-        self.setWindowTitle(f"Latest Values: {name}")
-        self.server, self.switch_id, self.note = server, switch_id, note
+        self.setWindowTitle(f"Values: {name}")
+        self.server, self.switch_id, self.name, self.note = server, switch_id, name, note
         self._asking, self._said, self._now = False, None, None
+        self._ahead = 0.0           # how much this computer's clock is ahead of the server's
+        self._looking, self._looked, self._shown = None, 0.0, None
+        self._rows: Dict[str, Tuple[str, Dict[str, str]]] = {}     # of All Values
 
         self.summary = QLabel("Asking the server…")
         self.summary.setWordWrap(True)
+        self.views = QButtonGroup(self)
+        for number_, (text, tip) in enumerate((
+                ("Now", "The last values"), ("Over Time", "The values of a time as a table"),
+                ("Graph", "The values of a time as charts"))):
+            button = QPushButton(text, self)
+            button.setCheckable(True)
+            button.setAutoDefault(False)
+            button.setToolTip(tip)
+            button.setStyleSheet(VIEW)
+            self.views.addButton(button, number_)
+        self.views.button(NOW).setChecked(True)
+        self.views.buttonClicked.connect(lambda _button: self._changed())
+        self.range = QComboBox()
+        for minutes, text in ts.RANGES:
+            self.range.addItem(f"Last {text}", minutes)
+        self.range.setCurrentIndex(self.range.findData(15))
+        self.range.setToolTip("For Over Time, Graph and the report")
+        self.range.currentIndexChanged.connect(lambda _n: self._changed())
         self.filter = QLineEdit()
         self.filter.setPlaceholderText("Filter: a port, a neighbour…")
         self.filter.setClearButtonEnabled(True)
         self.filter.textChanged.connect(self._apply_filter)
         self.all_ports = QCheckBox("Also ports that are down")
         self.all_ports.toggled.connect(self._fill)
+        self.picker = QComboBox()
+        self.picker.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.picker.setMinimumContentsLength(16)
+        self.picker.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.picker.activated.connect(self._picked)
 
         self.ports = Page([("Port", 104), ("State", 76), ("Speed", 62), ("Connected to", 200),
                            ("In", 152), ("Out", 152), ("Packets/s in", 108), ("Packets/s out", 114),
-                           ("Drops", 214), ("Errors", 84)], 3, "Asking the server…")
+                           ("Drops", 214), ("Errors", 84), ("Time", 84)], 3, "Asking the server…")
         self.details = QLabel()
         self.details.setTextFormat(Qt.RichText)
         self.details.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -161,29 +240,47 @@ class ValuesWindow(QDialog):
         self.details.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.ports.layout_.addWidget(self.details)
         self.ports.table.itemSelectionChanged.connect(self._show_details)
-        self.neighbors = Page([("Protocol", 110), ("Neighbour", 320), ("State", 120)], 1, "")
+        self.neighbors = Page([("Protocol", 110), ("Neighbour", 320), ("State", 120),
+                               ("Time", 100)], 1, "")
         self.queues = Page([("Port", 120), ("Queue", 70), ("Out", 130), ("Packets/s out", 110),
-                            ("Drops", 214), ("ECN marked", 130), ("Waiting", 110)], 0, "")
-        self.everything = Page([("What", 210), ("Where", 260), ("Value", 200), ("Per second", 90),
-                                ("Name in the database", 260)], 4, "The switch has sent nothing yet.")
+                            ("Drops", 214), ("ECN marked", 130), ("Waiting", 110), ("Time", 84)],
+                           0, "")
+        self.everything = Page([("What", 210), ("Where", 320), ("Value", 190), ("Per second", 110),
+                                ("Time", 84), ("Name in the database", 290)], 1,
+                               "The switch has sent nothing yet.")
         self.not_zero = QCheckBox("Hide zeros")
         self.not_zero.toggled.connect(self._fill)
         self.everything.layout_.insertWidget(0, self.not_zero)
         self.tabs = QTabWidget()
-        for page, title in ((self.ports, "Ports"), (self.neighbors, "Neighbours"),
-                            (self.queues, "Queues"), (self.everything, "All Values")):
-            self.tabs.addTab(page, title)
-        self.tabs.currentChanged.connect(lambda _n: self.all_ports.setVisible(
-            self.tabs.currentWidget() is self.ports))
+        self.kinds = [Kind(page, kind, title) for page, kind, title in (
+            (self.ports, "ports", "Ports"), (self.neighbors, "neighbors", "Neighbours"),
+            (self.queues, "queues", "Queues"), (self.everything, "values", "All Values"))]
+        for kind in self.kinds:
+            self.tabs.addTab(kind, kind.name)
+            kind.page.table.cellDoubleClicked.connect(lambda _row, _column: self.show_view(GRAPH))
+        self.tabs.currentChanged.connect(lambda _n: self._changed())
 
         self.status = StatusLine()
+        self.save_button = QPushButton("Download Report…")
+        self.save_button.setAutoDefault(False)
+        self.save_button.setToolTip("The values now and over the chosen time: as a web page with "
+                                    "charts, or as a table for Excel")
+        self.save_button.clicked.connect(lambda _c=False: self.save())
+        self.save_button.setEnabled(False)
         close = QPushButton("Close")
         close.setAutoDefault(False)
         close.clicked.connect(self.reject)
         top, bottom = QHBoxLayout(), QHBoxLayout()
+        top.setSpacing(8)
+        for button in self.views.buttons():
+            top.addWidget(button)
+        top.addWidget(self.range)
         top.addWidget(self.filter, 1)
+        top.addWidget(self.picker, 1)
         top.addWidget(self.all_ports)
+        top.addStretch(0)
         bottom.addWidget(self.status, 1)
+        bottom.addWidget(self.save_button)
         bottom.addWidget(close)
         layout = QVBoxLayout(self)
         layout.addWidget(self.summary)
@@ -191,16 +288,93 @@ class ValuesWindow(QDialog):
         layout.addWidget(self.tabs, 1)
         layout.addLayout(bottom)
         screen = window.screen().availableGeometry()
-        self.resize(min(1320, screen.width() - 40), min(640, screen.height() - 80))
+        self.resize(min(1400, screen.width() - 40), min(700, screen.height() - 80))
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self._timer.start(5000)
         self._show_details()
+        self._changed()
         self.refresh()
+
+    # ------------------------------------------------------------- the view
+
+    @property
+    def view(self) -> int:
+        return self.views.checkedId()
+
+    @property
+    def kind(self) -> Kind:
+        return self.tabs.currentWidget()
+
+    @property
+    def minutes(self) -> int:
+        return self.range.currentData()
+
+    def show_view(self, view: int) -> None:
+        self.views.button(view).setChecked(True)
+        self._changed()
+
+    def _changed(self) -> None:
+        """Another view, tab or time"""
+        now, kind = self.view == NOW, self.kind
+        kind.setCurrentIndex(self.view)
+        self.filter.setVisible(now)
+        self.all_ports.setVisible(kind.kind == "ports")
+        self.picker.setVisible(not now and kind.kind != "neighbors")
+        if self._now is None:
+            return
+        if now:
+            self.status.setText("Read again every 5 seconds")
+        else:
+            self._fill_picker(kind.page.chosen() or None)
+            self._look()
+
+    def _picked(self, _number: int) -> None:
+        """What is chosen here is chosen in the table too."""
+        key, table = self.picker.currentData(), self.kind.page.table
+        quiet = table.blockSignals(True)
+        table.clearSelection()
+        for row in range(table.rowCount()):
+            if key and self.kind.page.key_at(row) == key:
+                table.selectRow(row)
+        table.blockSignals(quiet)
+        self._show_details()
+        self._look()
+
+    def _fill_picker(self, choose: Optional[str] = None) -> None:
+        """`choose`: the line that is selected in the table"""
+        if self._now is None:
+            return
+        kind, now, down = self.kind.kind, self._now, self.all_ports.isChecked()
+        if kind == "ports":
+            entries = [("All ports", "")] + [
+                (p.port + (f"   to {p.beside}" if p.beside else ""), p.port) for p in now.ports
+                if p.busy or down or p.port == choose]
+        elif kind == "queues":
+            entries = [("All queues", "")] + [
+                (f"{q.port}, queue {q.queue}", f"{q.port} queue {q.queue}") for q in now.queues]
+        elif kind == "neighbors":
+            entries, choose = [("", "")], ""
+        else:
+            entries = [(", ".join(filter(None, (tc.value_name(name), where))), key)
+                       for key, (name, where, _labels) in self._rows.items()]
+        old = [(self.picker.itemText(n), self.picker.itemData(n))
+               for n in range(self.picker.count())]
+        chosen = self.picker.currentData() if choose is None else choose
+        if entries != old:
+            quiet = self.picker.blockSignals(True)
+            self.picker.clear()
+            for text, key in entries:
+                self.picker.addItem(text, key)
+            self.picker.blockSignals(quiet)
+        self.picker.setCurrentIndex(max(0, self.picker.findData(chosen)))
 
     # ------------------------------------------------------------- to ask
 
     def refresh(self) -> None:
+        if self.view != NOW and self._now is not None and \
+                time.monotonic() - self._looked >= max(10, self.minutes / 8):
+            self._look()
         if self._asking:
             return
         self._asking = True
@@ -218,12 +392,200 @@ class ValuesWindow(QDialog):
                 for page in (self.ports, self.everything):
                     page.empty.set_message(why)
             return
+        first = self._now is None
         self._said, self._now = answer.data, tc.overview(answer.data)
+        self._ahead = time.time() - answer.data["now"] if answer.data.get("now") else 0.0
+        self.save_button.setEnabled(True)
         self.ports.empty.set_message("The switch has sent nothing about its ports yet.")
         self._fill()
-        self.status.setText(f"Read at {time.strftime('%H:%M:%S')}, and again every 5 seconds")
+        if self.view == NOW:
+            self.status.setText(f"Read at {time.strftime('%H:%M:%S')}, and again every 5 seconds")
+        elif first:
+            self._changed()
+
+    def _wanted(self) -> Tuple[Kind, str, int, int]:
+        """(tab, what is chosen there, minutes, in how many steps). A table of
+        all ports has a line for each at each moment, so it has fewer moments."""
+        key = self.picker.currentData() or ""
+        many = self.view == OVER_TIME and not key and self.kind.kind in ("ports", "queues")
+        return self.kind, key, self.minutes, 60 if many else 240
+
+    def _look(self) -> None:
+        """Ask for the values over time that the window is to show."""
+        if self._now is None:
+            return
+        wanted = self._wanted()
+        if self._looking:
+            return              # what is wanted then is asked for after this answer
+        kind, key, minutes, points = wanted
+        where: Dict[str, str] = {}
+        if kind.kind == "values":
+            if key not in self._rows:
+                kind.say("The switch has sent nothing yet.")
+                return
+            name, _where, where = self._rows[key]
+            names = [name]
+        else:
+            names = ts.names_for(kind.kind)
+            if key:
+                port, _word, queue = key.partition(" queue ")
+                where = {"port": port, **({"queue": queue} if queue else {})}
+        if self._shown != wanted:
+            kind.say("Asking the server…")
+        self._looking, self._looked = wanted, time.monotonic()
+        path = ts.path(self.switch_id, minutes, names, where, points)
+
+        def answered(answer, error):
+            asked, self._looking = self._looking, None
+            if self.view == NOW:
+                return
+            if asked != self._wanted():
+                self._look()
+                return
+            why = str(error) if error else why_not(answer)
+            if why:
+                self.status.setText(why)
+                if self._shown != asked:
+                    kind.say(why)
+                return
+            self._show(asked, ts.read(answer.data))
+        in_background(self, lambda: tc.ask(self.server, path, seconds=40), answered)
+
+    # ------------------------------------------------------------ over time
+
+    def _show(self, wanted, history: ts.History) -> None:
+        kind, key = wanted[:2]
+        span, more = history.end - history.start, 0
+        heads: List[Tuple[str, int]] = []
+        rows: List[Tuple[str, bool, List[Cell]]] = []
+        if kind.kind == "neighbors":
+            found = ts.strips(history)
+            what: List[Any] = [found] if found else []
+            heads = [("Since", 150), ("Neighbour", 320), ("State", 120), ("For", 140)]
+            rows = [(f"{at} {name}", True, [
+                Cell(tc.clock(at, span), at), Cell(name, tc.natural(name)),
+                Cell("● Up", 1, "ok") if up else Cell("■ Down", 0, "bad"),
+                Cell(tc.span_text(lasts), lasts, right=True)])
+                for at, name, up, lasts in ts.changes(found)]
+        elif kind.kind == "values":
+            what = ts.value_chart(history, self._rows[key][0]) if key in self._rows else []
+            for chart in what:
+                heads = [("Time", 150), (chart.title, 240)]
+                rows = [(str(at), True, [Cell(tc.clock(at, span), at), number(
+                    value, " ".join(filter(None, (tc.number_text(value), chart.unit))))])
+                    for at, value in reversed(chart.lines[0].points)]
+        else:
+            only: Optional[List[str]] = [key] if key else None
+            if not key and kind.kind == "ports":
+                only = [p.port for p in self._now.ports if p.busy or self.all_ports.isChecked()]
+            if key and kind.kind == "ports":
+                what = ts.port_charts(history, key)
+            elif key:
+                what = ts.queue_charts(history, *key.split(" queue "))
+            else:
+                what = ts.all_charts(history, kind.kind, only)
+            names, units, lines = ts.table(history, kind.kind, only)
+            more = max(0, len(lines) - MOST_ROWS)
+            heads = [("Time", 150), *([] if key else [(kind.name[:-1], 170)]),
+                     *((name, 118) for name in names)]
+            rows = [(f"{at} {name}", True, [
+                Cell(tc.clock(at, span), at), *([] if key else [Cell(name, tc.natural(name))]),
+                *(number(v, ts.rate_text(v, u)) for v, u in zip(values, units))])
+                for at, name, values in lines[:MOST_ROWS]]
+        if not what:
+            kind.say(f"Nothing was received in the last {self.range.currentText()[5:]}.")
+        else:
+            kind.times.set_columns(heads)
+            kind.times.fill(rows)
+            kind.charts.show_all(what, history)
+        self._shown = wanted
+        times = [at for one in history.series for at, _v in one["points"]]
+        self.status.setText(" ".join(filter(None, (
+            f"A value every {tc.span_text(history.step)}."
+            if kind.kind != "neighbors" else f"Looked at every {tc.span_text(history.step)}.",
+            f"Rates are the mean of the last {tc.span_text(history.mean)}."
+            if history.mean and any(s["name"].endswith("_total") for s in history.series) else "",
+            f"The first one is from {tc.clock(min(times), span)}." if times
+            and min(times) - history.start > 2 * history.step else "",
+            f"{more:,} older lines are only in the report." if more and self.view == OVER_TIME
+            else ""))))
+
+    # ------------------------------------------------------------- the report
+
+    def save(self) -> None:
+        """The report as a file"""
+        if self._now is None:
+            return
+        folder = os.path.expanduser("~/Downloads")
+        path, kind = QFileDialog.getSaveFileName(
+            self, f"Report of the {self.range.currentText().lower()}",
+            os.path.join(folder, ts.file_name(self.name)), f"{WEB_PAGE};;{SPREADSHEET}")
+        if not path:
+            return
+        as_csv = path.lower().endswith(".csv") or (
+            kind == SPREADSHEET and not path.lower().endswith((".html", ".htm")))
+        if kind == SPREADSHEET and path == os.path.join(folder, ts.file_name(self.name)):
+            path = path[:-len("html")] + "csv"      # the kind was changed, not the name
+            as_csv = True
+        elif not os.path.splitext(path)[1]:
+            path += ".csv" if as_csv else ".html"
+        minutes = self.minutes
+        self.save_button.setEnabled(False)
+        self.status.setText(f"Makes the report of the {self.range.currentText().lower()}…")
+
+        def saved(why, error):
+            self.save_button.setEnabled(True)
+            why = str(error) if error else why
+            self.status.setText("The report was not saved." if why else f"Saved: {path}")
+            if why:
+                QMessageBox.warning(self, "Download Report",
+                                    f"The report could not be saved. {why}")
+        in_background(self, lambda: self._write(path, as_csv, minutes), saved)
+
+    def _write(self, path: str, as_csv: bool, minutes: int) -> str:
+        """Why it did not work, or "". Not in the window's thread."""
+        latest = tc.ask(self.server, tc.values_path(self.switch_id), seconds=15)
+        if latest.error:
+            return tc.sentence(latest.error)
+        now = tc.overview(latest.data)
+        ahead = time.time() - latest.data["now"] if latest.data.get("now") else 0.0
+        names = [name for kind in ("ports", "queues", "neighbors") for name in ts.names_for(kind)]
+        if as_csv:
+            others = sorted({row["name"] for row in latest.data["values"]} - set(names))
+            names += [n for n in others if n.startswith("switch_") and not n.endswith(
+                ("_info", "_ifindex", "_speed_bits_per_second"))]
+        history = None
+        for at in range(0, len(names), 16):
+            answer = tc.ask(self.server, ts.path(self.switch_id, minutes, names[at:at + 16], {}),
+                            seconds=60)
+            if why_not(answer):
+                return why_not(answer)
+            part = ts.read(answer.data)
+            history = part if history is None else history._replace(
+                series=history.series + part.series)
+        if as_csv:
+            busy = {p.port for p in now.ports if p.busy}
+            text = ts.csv_file(history._replace(series=[
+                s for s in history.series if s["labels"].get("port") in busy | {None}]))
+        else:
+            text = ts.report_html(self.name, tc.host_of(self.server), latest.data, history,
+                                  self.note, f"Made by netgen, {time.strftime('%Y-%m-%d %H:%M')}",
+                                  ahead)
+        try:
+            # Excel reads a CSV as UTF-8 only with this mark in front.
+            with open(path, "w", encoding="utf-8-sig" if as_csv else "utf-8", newline="") as f:
+                f.write(text)
+        except OSError as exc:
+            return tc.sentence(str(exc.strerror or exc))
+        return ""
 
     # ------------------------------------------------------------ to show
+
+    def _time(self, at: Optional[float]) -> Cell:
+        """When it was stored. One that did not come any more stands out."""
+        old = at and self._said.get("now") and self._said["now"] - at > 60
+        return Cell(tc.clock(at + self._ahead) if at else "—", at or 0.0,
+                    "warn" if old else "", True)
 
     def _fill(self, *_args) -> None:
         if self._now is None:
@@ -242,26 +604,35 @@ class ValuesWindow(QDialog):
             rate(p.in_bits, p.speed), rate(p.out_bits, p.speed),
             number(p.in_packets, tc.scaled(p.in_packets, "")),
             number(p.out_packets, tc.scaled(p.out_packets, "")),
-            counted(p.drops, p.more_drops), counted(p.errors, p.more_errors)]) for p in now.ports])
+            counted(p.drops, p.more_drops), counted(p.errors, p.more_errors), self._time(p.at)])
+            for p in now.ports])
         self.neighbors.fill([(f"{n.protocol} {n.neighbor}", True, [
             Cell(n.protocol), Cell(n.neighbor, tc.natural(n.neighbor)),
-            Cell("● Up", 1, "ok") if n.up else Cell("■ Down", 0, "bad")]) for n in now.neighbors])
-        self.queues.fill([(f"{q.port} {q.queue}", True, [
+            Cell("● Up", 1, "ok") if n.up else Cell("■ Down", 0, "bad"), self._time(n.at)])
+            for n in now.neighbors])
+        self.queues.fill([(f"{q.port} queue {q.queue}", True, [
             Cell(q.port, tc.natural(f"{q.port} {q.queue}")), number(_int(q.queue), q.queue),
             rate(q.out_bits, None), number(q.out_packets, tc.scaled(q.out_packets, "")),
             counted(q.drops, q.more_drops), number(q.marked, tc.number_text(q.marked)),
-            number(q.used, tc.scaled(q.used, "B"))]) for q in now.queues])
-        rows = tc.value_rows(self._said)
-        self.everything.fill([(
-            f"{row[4]} {row[1]}", not (self.not_zero.isChecked() and row[2].split(" ")[0] == "0"), [
-                Cell(row[0]), Cell(row[1], tc.natural(row[1])), Cell(row[2], right=True),
-                Cell(row[3], right=True), Cell(row[4])]) for row in rows])
+            number(q.used, tc.scaled(q.used, "B")), self._time(q.at)]) for q in now.queues])
+        self._rows, lines = {}, []
+        for row, had in zip(tc.value_rows(self._said, self._ahead), self._said["values"]):
+            what, where, value, per_second, _when, name = row
+            labels = had.get("labels") or {}
+            key = " ".join([name, *(f"{k}={v}" for k, v in sorted(labels.items()))])
+            self._rows[key] = (name, where, labels)
+            lines.append((key, not (self.not_zero.isChecked() and value.split(" ")[0] == "0"), [
+                Cell(what), Cell(where, tc.natural(where)), number(had.get("value"), value),
+                number(had.get("rate"), per_second), self._time(had.get("time")), Cell(name)]))
+        self.everything.fill(lines)
         for page, title, count in ((self.neighbors, "Neighbours", len(now.neighbors)),
                                    (self.queues, "Queues", len(now.queues))):
-            at = self.tabs.indexOf(page)
+            at = next(n for n, kind in enumerate(self.kinds) if kind.page is page)
             self.tabs.setTabText(at, f"{title} ({count})")
             self.tabs.setTabVisible(at, bool(count))
         self._show_details()
+        if self.view != NOW:
+            self._fill_picker()
 
     def _apply_filter(self, *_args) -> None:
         words = self.filter.text().lower().split()
@@ -275,7 +646,7 @@ class ValuesWindow(QDialog):
         quiet = color("note", self)
         if port is None:
             self.details.setText(f"<span style='color:{quiet};'>Select a port for all of its "
-                                 "counters.</span>")
+                                 "counters. A double-click shows its graph.</span>")
             return
         columns = [("Packets", "packets_total"), ("Bytes", "bytes_total"),
                    ("Drops", "discards_total"), ("Errors", "errors_total"),

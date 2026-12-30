@@ -5,20 +5,24 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
+from urllib.parse import parse_qs
 
 import pytest
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QPoint, Qt
+from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox
 
 from tests.test_telemetry_client import A, B, lldp, switch
 from utils import telemetry_bring, telemetry_client as tc
+from utils import telemetry_series as ts
+from widgets.dpdk_cards import color
 from widgets.telemetry_connect_dialog import ConnectDialog
 from widgets.telemetry_install_dialog import TelemetryInstallDialog
 from widgets.telemetry_report_window import ReportWindow
 from widgets.telemetry_server_dialog import TelemetryServerDialog
 from widgets.telemetry_switch_dialog import SwitchDialog
 from widgets.telemetry_tab import TelemetryTab
-from widgets.telemetry_values_window import ValuesWindow
+from widgets.telemetry_values_window import GRAPH, NOW, OVER_TIME, ValuesWindow
 
 PASSWORD = "switch-Secret-1"
 CHECKS = {"can_start": True, "summary": "The install can start.",
@@ -52,6 +56,9 @@ class Servers:
     def ask(self, server, path, body=None, method="", seconds=8):
         with self.lock:
             self.calls.append((server, method or ("GET" if body is None else "POST"), path, body))
+        if "/history?" in path:
+            path, _mark, query = path.partition("?")
+            body = {k: v[0] for k, v in parse_qs(query).items()}
         answer = self.answers.get((server, method, path)) or self.answers.get((server, "", path))
         if callable(answer):
             return answer(body)
@@ -1012,7 +1019,8 @@ def lines(page):
 
 
 def test_the_values_by_port_and_neighbour(window, servers):
-    servers.set(A, "/api/telemetry/switches/s11/values", VALUES)
+    servers.set(A, "/api/telemetry/switches/s11/values", {"now": time.time(), "values": [
+        {**row, "time": time.time() - 3} for row in VALUES["values"]]})
     made = ValuesWindow(window, A, "s11", "switch-a", "The switch doesn't have: Queues.")
     made.show()
     until(lambda: made._now)
@@ -1021,7 +1029,8 @@ def test_the_values_by_port_and_neighbour(window, servers):
     # What is up, in the order of the ports, without those inside of the switch.
     assert list(lines(made.ports)) == ["e9", "e10"]
     assert lines(made.ports)["e10"] == [
-        "● Up", "400G", "tgen-a, ens5", "40 Gbit/s · 10 %", "—", "1 M", "—", "7", "2"]
+        "● Up", "400G", "tgen-a, ens5", "40 Gbit/s · 10 %", "—", "1 M", "—", "7", "2",
+        tc.clock(time.time() - 3)]
     assert lines(made.ports)["e9"][7] == "1,200  +300/s"
     made.all_ports.setChecked(True)
     assert list(lines(made.ports)) == ["e9", "e10", "e11", "lo0"]
@@ -1055,7 +1064,7 @@ def test_all_values_by_their_name_in_the_database(window, servers):
     made.show()
     until(lambda: made._now)
     page = made.everything
-    assert len(lines(page)) == 2 and lines(made.queues) == {"e2": ["3", "—", "—", "0", "—", "—"]}
+    assert len(lines(page)) == 2 and lines(made.queues) == {"e2": ["3", "—", "—", "0", "—", "—", "—"]}
     made.filter.setText("queue 3")
     assert list(lines(page)) == ["Queue dropped packets"]
     made.filter.clear()
@@ -1069,6 +1078,191 @@ def test_no_values_at_all(window, servers):
     made.show()
     until(lambda: made.status.text())
     assert made.status.text() == "The switch is not in the list." and not made._timer.signalsBlocked()
+    made.show_view(GRAPH)
+    assert not made.save_button.isEnabled() and not [p for p, *_ in servers.sent("GET") if "history" in p]
+
+
+# ----------------------------------------------------- the values over time
+
+HISTORY = "/api/telemetry/switches/s11/history"
+
+
+def past(asked):
+    """What the server says about the last minutes, whatever is asked for"""
+    names, where, now = asked["names"].split(","), json.loads(asked["where"]), time.time() - 60
+    step = 5 if int(asked["points"]) > 60 else 15
+    end = now // step * step
+    return tc.Answer({"step": step, "start": end - 20 * step, "end": end, "now": now, "mean": 30, "series": [
+        {"name": row["name"], "labels": row["labels"], "points": [
+            [end - n * step, (row["value"] if n > 3 else 1) if row["name"].endswith("_up")
+             else row["rate"] if row["name"].endswith("_total") else row["value"]]
+            for n in range(12, -1, -1)]}
+        for row in VALUES["values"] if row["name"] in names and all(
+            row["labels"].get(k) == v for k, v in where.items())]}, "", 200)
+
+
+@pytest.fixture
+def values(window, servers):
+    now = time.time() - 60          # the clock of the server is behind
+    servers.set(A, "/api/telemetry/switches/s11/values", {"now": now, "values": [
+        {**row, "time": now - (300 if row["labels"].get("port") == "e9" else 3)}
+        for row in VALUES["values"]]})
+    servers.answers[A, "", HISTORY] = past
+    made = ValuesWindow(window, A, "s11", "switch-a")
+    made.show()
+    until(lambda: made._now)
+    yield made
+    made.close()
+
+
+def titles(made):
+    return [one.what.title if isinstance(one.what, ts.Chart) else [s.name for s in one.what]
+            for one in made.kind.charts.drawn]
+
+
+def test_each_table_says_when_its_values_came(values):
+    for page, key in ((values.ports, "e10"), (values.neighbors, "BGP"), (values.everything, "Port up")):
+        header = [page.table.horizontalHeaderItem(c).text() for c in range(page.table.columnCount())]
+        at = header.index("Time")
+        assert abs(time.mktime(time.strptime(
+            time.strftime("%Y-%m-%d ") + lines(page)[key][at - 1], "%Y-%m-%d %H:%M:%S"))
+            - time.time() + 3) < 3 or key == "Port up"
+    old = next(r for r in range(values.ports.table.rowCount()) if values.ports.key_at(r) == "e9")
+    assert values.ports.table.item(old, 10).foreground().color().name() == color("warn", values)
+
+
+def test_the_graph_of_all_ports_and_of_one(values, servers):
+    values.show_view(GRAPH)
+    until(lambda: values.kind.charts.drawn)
+    assert titles(values) == ["Load in", "Drops", "Errors"]
+    assert values.picker.isVisible() and not values.filter.isVisible()
+    assert [values.picker.itemText(n) for n in range(values.picker.count())] == [
+        "All ports", "e9", "e10   to tgen-a, ens5"]
+    values.picker.setCurrentIndex(2)
+    values.picker.activated.emit(2)
+    until(lambda: titles(values) == ["Load in", "Packets in", "Drops and errors"])
+    assert values.ports.chosen() == "e10", "the same one is selected in the table"
+    assert "Rates are the mean of the last 30 seconds." in values.status.text()
+    assert "The first one is from" in values.status.text()
+    asked = [p for _s, p, _b in servers.sent("GET") if "history" in p]
+    assert "e10" in asked[-1] and "minutes=15" in asked[-1]
+    values.range.setCurrentIndex(values.range.findData(360))
+    until(lambda: values._shown and values._shown[2] == 360)
+    # A line that is selected in the table is the one of the graph.
+    values.show_view(NOW)
+    assert values.filter.isVisible() and not values.picker.isVisible()
+    values.ports.table.selectRow(next(r for r in range(4) if values.ports.key_at(r) == "e9"))
+    values.ports.table.cellDoubleClicked.emit(0, 0)
+    assert values.view == GRAPH and values.picker.currentData() == "e9"
+    until(lambda: "Packets out" in titles(values))
+
+
+def test_the_pointer_shows_the_values_of_its_moment(values):
+    values.show_view(GRAPH)
+    until(lambda: values.kind.charts.drawn)
+    drawn = values.kind.charts.drawn[0]
+    at, said = drawn.said_at(drawn.drawing.plot[2])
+    assert abs(at - time.time()) < 20, "on the clock of this computer"
+    assert said == [(1, "40 Gbit/s", "e10")]
+    assert drawn.said_at(2) == (None, [])
+    QTest.mouseMove(drawn, QPoint(int(drawn.drawing.plot[2]) - 5, 60))
+    drawn.pointer = drawn.drawing.plot[2]
+    assert not drawn.grab().isNull()
+    values.tabs.setCurrentWidget(values.kinds[1])
+    until(lambda: titles(values) == [["BGP 10.0.0.2", "BGP 10.0.0.10"]])
+    drawn = values.kind.charts.drawn[0]
+    assert [s[1:] for s in drawn.said_at(drawn.drawing.plot[2])[1]] == [
+        ("Up", "BGP 10.0.0.2"), ("Up", "BGP 10.0.0.10")]
+    drawn.pointer = drawn.drawing.plot[2]
+    assert not drawn.grab().isNull() and not values.picker.isVisible()
+
+
+def test_the_values_over_time_as_a_table(values, servers):
+    values.show_view(OVER_TIME)
+    table = values.kind.times.table
+    until(table.rowCount)
+
+    def header():
+        return [table.horizontalHeaderItem(c).text() for c in range(table.columnCount())]
+    assert header()[:4] == ["Time", "Port", "In", "Packets/s in"]
+    assert table.rowCount() == 13 * 2 and table.item(0, 1).text() == "e9"
+    assert "points=60" in [p for _s, p, _b in servers.sent("GET") if "history" in p][-1]
+    values.picker.setCurrentIndex(values.picker.findData("e10"))
+    values.picker.activated.emit(2)
+    until(lambda: "Port" not in header())
+    assert table.item(0, 1).text() == "40 Gbit/s" and table.rowCount() == 13
+    values.tabs.setCurrentWidget(values.kinds[1])
+    table = values.kind.times.table
+    until(table.rowCount)
+    assert header() == ["Since", "Neighbour", "State", "For"]
+    assert [table.item(r, 2).text() for r in range(3)] == ["● Up", "● Up", "■ Down"]
+    values.tabs.setCurrentWidget(values.kinds[3])
+    table = values.kind.times.table
+    until(table.rowCount)
+    assert header() == ["Time", "Port up"]
+
+
+@pytest.mark.parametrize("answer, word", [
+    (tc.Answer({"error": "The requested URL was not found on the server."}, "x", 404), "Upgrade it: Install"),
+    (tc.Answer(None, "the server does not answer", 0), "The server does not answer."),
+    (tc.Answer({"step": 5, "start": 0, "end": 900, "now": 900, "series": []}, "", 200),
+     "Nothing was received in the last 15 minutes.")])
+def test_no_values_over_time(values, servers, tmp_path, monkeypatch, answer, word):
+    servers.answers[A, "", HISTORY] = answer
+    values.show_view(GRAPH)
+    until(lambda: word in values.kind.charts.message.text())
+    assert values.kind.charts.message.isVisible() and not values.kind.charts.drawn
+    values.show_view(OVER_TIME)
+    until(lambda: word in values.kind.times.empty._label.text())
+    if answer.error:
+        told = []
+        monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a, **_k: (
+            str(tmp_path / "x.html"), "Web page with charts (*.html)"))
+        monkeypatch.setattr(QMessageBox, "warning", lambda *a, **_k: told.append(a[2]))
+        values.save()
+        until(lambda: told)
+        assert word in told[0] and not list(tmp_path.iterdir()) and values.save_button.isEnabled()
+
+
+@pytest.mark.parametrize("name, kind, written", [
+    ("report.html", "Web page with charts (*.html)", "report.html"),
+    ("report", "Web page with charts (*.html)", "report.html"),
+    ("report", "Table for Excel (*.csv)", "report.csv"),
+    ("report.csv", "Web page with charts (*.html)", "report.csv")])
+def test_the_report_of_a_switch(values, tmp_path, monkeypatch, name, kind, written):
+    asked = []
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **_k: (
+        asked.append(a), (str(tmp_path / name), kind))[1])
+    values.range.setCurrentIndex(values.range.findData(60))
+    values.save_button.click()
+    until(lambda: values.status.text().startswith("Saved"))
+    assert asked[0][1] == "Report of the last 1 hour" and "netgen-telemetry-switch-a-" in asked[0][2]
+    assert values.status.text() == f"Saved: {tmp_path / written}"
+    text = (tmp_path / written).read_text(encoding="utf-8")
+    if written.endswith("html"):
+        assert "<svg" in text and "Telemetry of switch-a" in text and "tgen-a" in text
+    else:
+        assert text.startswith("\ufeffTime,Port,") and "Port in, load" in text and "lo0" not in text
+
+
+def test_the_report_when_only_its_kind_was_changed(values, tmp_path, monkeypatch):
+    """The window of some systems leaves the name as it was."""
+    (tmp_path / "Downloads").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **_k: (a[2], "Table for Excel (*.csv)"))
+    values.save()
+    until(lambda: values.status.text().startswith("Saved"))
+    assert [p.suffix for p in (tmp_path / "Downloads").iterdir()] == [".csv"]
+
+
+def test_a_report_that_can_not_be_written(values, tmp_path, monkeypatch):
+    told = []
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *_a, **_k: (
+        str(tmp_path / "nowhere" / "x.html"), ""))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **_k: told.append(a[2]))
+    values.save()
+    until(lambda: told)
+    assert told == ["The report could not be saved. No such file or directory."]
 
 
 def test_the_dashboard_file_has_no_login(window, tmp_path, monkeypatch):

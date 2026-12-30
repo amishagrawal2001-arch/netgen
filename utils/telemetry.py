@@ -1163,6 +1163,7 @@ def values(switch_id: str) -> Dict[str, Any]:
     label = json.dumps(switch["name"], ensure_ascii=False)
     rows = []
     names = {}
+    times = _stored_at(f"{{switch={label}}}")
     for labels, value in query(f"{{switch={label}}}"):
         name = labels.pop("__name__", "")
         if name in ("switch_seen_time_seconds", "switch_host_info") or name.startswith("scrape_"):
@@ -1178,8 +1179,61 @@ def values(switch_id: str) -> Dict[str, Any]:
                 rates[_key(labels)] = value
         for labels, value in names[name]:
             rows.append({"name": name, "labels": labels, "value": value,
-                         "rate": rates.get(_key(labels))})
+                         "rate": rates.get(_key(labels)), "time": times.get((name, _key(labels)))})
     return {"switch": switch["name"], "values": rows, "now": time.time()}
+
+
+def _stored_at(which: str) -> Dict[Tuple[str, str], float]:
+    """{(name, _key()): when its last value was stored}"""
+    rows = _ask("/api/v1/query", {"query": f"{which}[{4 * SCRAPE}s]"}, 15.0)["result"]
+    return {(row["metric"].get("__name__", ""), _key(row["metric"])): float(row["values"][-1][0])
+            for row in rows if row.get("values")}
+
+
+HISTORY_NAMES = 16
+HISTORY_DAYS = 400
+
+
+def history(switch_id: str, minutes: Any, names: Iterable[str], where: Dict[str, Any],
+            points: Any = 240) -> Dict[str, Any]:
+    """The values of a switch over time: {"step", "start", "end", "now", "mean",
+    "series": [{"name", "labels", "points": [[time, value]]}]}. Counters as how
+    much they rise a second, as the mean of the last "mean" seconds. `where`:
+    labels that it has to have."""
+    switch = _find(settings(), switch_id)
+    try:
+        minutes, points = float(minutes), int(points)
+    except (TypeError, ValueError):
+        raise Wrong("The time has to be a number of minutes.") from None
+    if not 1 <= minutes <= HISTORY_DAYS * 1440 or not 2 <= points <= 1000:
+        raise Wrong("There are values of the last minute up to the last "
+                    f"{HISTORY_DAYS} days, in 2 to 1000 steps.")
+    names = list(dict.fromkeys(str(n) for n in names))
+    if not names or len(names) > HISTORY_NAMES or not isinstance(where, dict) or not all(
+            re.fullmatch(r"switch_\w+", n, re.A) for n in names) or not all(
+            re.fullmatch(r"[A-Za-z_]\w*", str(k), re.A) for k in where):
+        raise Wrong("Give the names of 1 to 16 values of the switch.")
+    labels = ",".join(f"{k}={json.dumps(str(v), ensure_ascii=False)}"
+                      for k, v in {**where, "switch": switch["name"]}.items())
+    step = max(SCRAPE, minutes * 60 / points)
+    step = float(next((s for s in (5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400,
+                                   21600, 43200) if s >= step), 86400))
+    now = time.time()
+    # Whole steps: else each new look would be at other moments, and flicker.
+    end = now // step * step
+    start = end - round(minutes * 60 / step) * step
+    window = max(30, 4 * switch["every"], int(step))
+    series = []
+    for name in names:
+        what = f"{name}{{{labels}}}"
+        for has, values_ in query_range(
+                f"rate({what}[{window}s])" if name.endswith("_total") else what, start, end, step):
+            series.append({
+                "name": name, "labels": {k: v for k, v in has.items() if k not in (
+                    "__name__", "switch", "instance", "job")},
+                "points": [[at, v] for at, v in values_ if v == v and abs(v) != float("inf")]})
+    return {"switch": switch["name"], "step": step, "start": start, "end": end, "now": now,
+            "mean": window, "series": series}
 
 
 def _key(labels: Dict[str, str]) -> str:

@@ -3,6 +3,7 @@ of a test. The work is in utils/telemetry*.py. Installing it is a job like the
 others: /api/admin/install_tool/telemetry."""
 from __future__ import annotations
 
+import json
 import logging
 from functools import wraps
 from typing import Callable, Optional
@@ -216,6 +217,21 @@ def remove_switch(switch_id):
 def values(switch_id):
     _installed()
     return jsonify(telemetry.values(switch_id))
+
+
+@telemetry_bp.route("/api/telemetry/switches/<switch_id>/history", methods=["GET"])
+@require_role("viewer")
+def history(switch_id):
+    """?minutes=60&names=switch_port_up,switch_port_in_bytes_total&where={"port":"et-0/0/1"}"""
+    _installed()
+    asked = request.args
+    try:
+        where = json.loads(asked.get("where") or "{}")
+    except ValueError:
+        raise Wrong("where has to be JSON, for example {\"port\": \"et-0/0/1\"}.") from None
+    return jsonify(telemetry.history(
+        switch_id, asked.get("minutes") or 60, filter(None, (asked.get("names") or "").split(",")),
+        where, asked.get("points") or 240))
 
 
 @telemetry_bp.route("/api/telemetry/found", methods=["PUT"])

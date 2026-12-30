@@ -425,7 +425,7 @@ def read_directly(servers: Dict[str, str]) -> Tuple[List[Tuple[str, str, str]], 
 
 # ─── latest values ───────────────────────────────────────────────────────────
 
-_UNITS = (("_bytes_total", "bytes"), ("_packets_total", "packets"), ("_frames_total", "frames"),
+_UNITS = (("_bits_per_second", "bit/s"), ("_bytes_total", "bytes"), ("_packets_total", "packets"), ("_frames_total", "frames"),
           ("_errors_total", "errors"), ("_discards_total", "packets"), ("_dbm", "dBm"),
           ("_celsius", "°C"), ("_percent", "%"), ("_volts", "V"), ("_ma", "mA"), ("_bytes", "bytes"))
 _WORDS = {"in": "in,", "out": "out,", "pfc": "PFC", "ecn": "ECN", "cpu": "CPU", "fcs": "FCS",
@@ -458,10 +458,12 @@ def value_name(name: str) -> str:
     """"Port in, packets" of switch_port_in_packets_total"""
     if name.startswith("switch_own_"):
         return "Own path: " + name[len("switch_own_"):]
-    words = re.sub(r"_(total|dbm|celsius|percent|volts|ma)$", "", name)
+    words = re.sub(r"_(total|dbm|celsius|percent|volts|ma|bits_per_second)$", "", name)
     words = re.sub(r"^switch_", "", words).split("_")
     words = [w for n, w in enumerate(words) if not (w == "info" and n == len(words) - 1)]
-    text = " ".join(_WORDS.get(w, w) for w in words)
+    # "Port in, packets", but "Optic in power"
+    text = " ".join(w if w in ("in", "out") and words[0] == "optic" else _WORDS.get(w, w)
+                    for w in words)
     return text[:1].upper() + text[1:]
 
 
@@ -488,6 +490,7 @@ class PortLine(NamedTuple):
     errors: Optional[float]
     more_errors: float
     totals: Dict[str, float]        # {"in_packets_total": …}
+    at: Optional[float] = None      # when its last value was stored, on the server's clock
 
     @property
     def inside(self) -> bool:
@@ -509,12 +512,14 @@ class QueueLine(NamedTuple):
     more_drops: float
     marked: Optional[float]         # with ECN
     used: Optional[float]           # bytes that wait
+    at: Optional[float] = None
 
 
 class NeighborLine(NamedTuple):
     protocol: str
     neighbor: str
     up: bool
+    at: Optional[float] = None
 
 
 class Overview(NamedTuple):
@@ -541,12 +546,15 @@ def overview(said: Dict[str, Any]) -> Overview:
     ports: Dict[str, Dict[str, Any]] = {}
     queues: Dict[Tuple[str, str], Dict[str, Any]] = {}
     neighbors = []
+    times: Dict[Any, float] = {}        # {port, or (port, queue): when its last value came}
     for row in said.get("values") or ():
         name, labels, value = row.get("name") or "", row.get("labels") or {}, row.get("value")
         port = labels.get("port") or ""
+        whose = (port, labels.get("queue") or "") if name.startswith("switch_queue_") else port
+        times[whose] = max(times.get(whose) or 0, row.get("time") or 0)
         if name == "switch_session_up":
             neighbors.append(NeighborLine(labels.get("protocol") or "", labels.get("neighbor") or "",
-                                          bool(value)))
+                                          bool(value), row.get("time")))
         elif name == "switch_neighbor_info" and port:
             who, there = labels.get("neighbor") or "", labels.get("neighbor_port_name") \
                 or labels.get("neighbor_port") or ""
@@ -572,7 +580,8 @@ def overview(said: Dict[str, Any]) -> Overview:
         queue_lines.append(QueueLine(
             port, queue, bits(has, "out_bytes_total"), of(has, "out_packets_total", True),
             of(has, "dropped_packets_total"), of(has, "dropped_packets_total", True) or 0,
-            of(has, "ecn_marked_packets_total"), of(has, "used_bytes")))
+            of(has, "ecn_marked_packets_total"), of(has, "used_bytes"),
+            times.get((port, queue)) or None))
     port_lines = []
     for port, has in ports.items():
         # The drops of the port have those of its queues in them.
@@ -585,7 +594,7 @@ def overview(said: Dict[str, Any]) -> Overview:
             of(has, "in_packets_total", True), of(has, "out_packets_total", True),
             _sum(v for v, _r in drops), _sum(r for _v, r in drops) or 0,
             _sum(v for v, _r in errors), _sum(r for _v, r in errors) or 0,
-            {k: v[0] for k, v in has.items() if k.endswith("_total")}))
+            {k: v[0] for k, v in has.items() if k.endswith("_total")}, times.get(port) or None))
     port_lines.sort(key=lambda p: natural(p.port))
     queue_lines.sort(key=lambda q: (natural(q.port), natural(q.queue)))
     neighbors.sort(key=lambda n: (n.up, n.protocol, natural(n.neighbor)))
@@ -619,22 +628,38 @@ def _and_more(names: List[str]) -> str:
     return ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
 
 
-def value_rows(said: Dict[str, Any]) -> List[Tuple[str, str, str, str, str]]:
-    """[(what, where, value, per second, name in the database)]"""
+def clock(at: Optional[float], span: float = 0) -> str:
+    """16:12:08 on the clock of this computer, with its day when that is not
+    clear: in a time of more than 12 hours, or not today."""
+    if not at:
+        return "—"
+    then, now = time.localtime(at), time.localtime()
+    if span <= 43200 and then[:3] == now[:3]:
+        return time.strftime("%H:%M:%S", then)
+    return time.strftime("%d %b %H:%M:%S", then).lstrip("0")
+
+
+def value_rows(said: Dict[str, Any], ahead: float = 0) -> List[Tuple[str, str, str, str, str, str]]:
+    """[(what, where, value, per second, time, name in the database)]. `ahead`:
+    how much the clock of this computer is ahead of that of the server."""
     out = []
     for row in said.get("values") or ():
         name, labels = row.get("name") or "", dict(row.get("labels") or {})
         if name.endswith("_up"):
             value = "up" if row.get("value") else "down"
         elif name.endswith("_info"):
-            value = ""
+            value = "connected" if name == "switch_neighbor_info" else ""
         else:
             unit = next((u for end, u in _UNITS if name.endswith(end)), "")
-            value = " ".join(filter(None, (number_text(row.get("value")), unit)))
+            value = scaled(row.get("value"), unit) if unit == "bit/s" else " ".join(
+                filter(None, (number_text(row.get("value")), unit)))
+        first = ("port", "component", "queue", "priority", "protocol", "neighbor")
+        where = sorted((first.index(k) if k in first else len(first), k, v)
+                       for k, v in labels.items() if v and k not in ("path", "source"))
         out.append((value_name(name),
-                    ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in labels.items()
-                              if v and k not in ("path", "source")), value,
-                    number_text(row["rate"]) if row.get("rate") is not None else "", name))
+                    ", ".join(f"{k.replace('_', ' ')} {v}" for _n, k, v in where), value,
+                    number_text(row["rate"]) if row.get("rate") is not None else "",
+                    clock(row["time"] + ahead) if row.get("time") else "—", name))
     return out
 
 

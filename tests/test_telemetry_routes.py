@@ -80,6 +80,8 @@ def test_a_telemetry_server_elsewhere(collector, client, monkeypatch):  # noqa: 
     ("put", "/api/telemetry/servers", {"servers": "x"}, 400, "no list of servers"),
     ("put", "/api/telemetry/switches/nope", {"started": True}, 404, "not in the list"),
     ("get", "/api/telemetry/switches/nope/values", None, 404, "not in the list"),
+    ("get", "/api/telemetry/switches/nope/history?names=switch_port_up", None, 404, "not in the list"),
+    ("get", "/api/telemetry/switches/nope/history?where={", None, 400, "where has to be JSON"),
     ("post", "/api/telemetry/destinations", {"name": "x"}, 400, "address of the telemetry server"),
     ("put", "/api/telemetry/found", {"found": "x"}, 400, "no list of devices"),
     ("put", "/api/telemetry/found", {"found": [{"key": "collector", "hidden": True}]}, 400,

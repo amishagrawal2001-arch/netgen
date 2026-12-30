@@ -114,6 +114,8 @@ def test_the_rest(named):
     assert named("cpu", {"index": "0"}, {"total/instant": 12}) == {"switch_cpu_percent{cpu=0}": 12}
     assert named("memory", {}, {"used": 5, "free": 6}) == {
         "switch_memory_used_bytes{}": 5, "switch_memory_free_bytes{}": 6}
+    assert named("memory", {"component": "optic"}, {"used": 0, "free": 0}) == {}     # it has none
+    assert named("memory", {}, {"used": 0, "free": 6})["switch_memory_used_bytes{}"] == 0
     assert named("host", {}, {"hostname": "sw-1"}) == {"switch_host_info{hostname=sw-1}": 1}
     assert named("other", {}, {"x": 1}) == {"other_x{}": 1}       # not ours
 

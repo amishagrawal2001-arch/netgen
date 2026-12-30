@@ -310,6 +310,8 @@ def memory(metric, switch):
             fields["free_bytes"] = count
         elif short == "physical":
             fields["all_bytes"] = count
+    if not [value for value in fields.values() if value]:
+        return []       # optics and others that have no memory say 0
     return made("switch_memory", {
         "switch": switch, "component": first(metric.tags, ["name", "component_name"])},
         fields, metric.time)

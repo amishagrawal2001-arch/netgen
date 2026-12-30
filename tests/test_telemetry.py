@@ -26,6 +26,7 @@ SWITCH = {"name": "switch-a", "address": "192.0.2.1", "port": 32767, "user": "re
 
 class Prometheus(BaseHTTPRequestHandler):
     answers: dict = {}
+    asked: list = []
     login = ""
 
     def do_POST(self):
@@ -39,13 +40,16 @@ class Prometheus(BaseHTTPRequestHandler):
             return
         text = (given or {}).get("query", [""])[0]
         rows = self.answers.get(text, [])
+        if self.path.endswith("query_range"):
+            self.asked.append({k: v[0] for k, v in given.items()})
         if isinstance(rows, int):
             self.send_response(rows)
             self.end_headers()
             self.wfile.write(json.dumps({"status": "error", "error": "too much"}).encode())
             return
         data = {"resultType": "vector", "result": [
-            {"metric": labels, "value": [0, str(value)]} for labels, value in rows]}
+            {"metric": labels, **({"values": [[at, str(v)] for at, v in value]} if isinstance(
+                value, list) else {"value": [0, str(value)]})} for labels, value in rows]}
         if text == "vector(1)":
             data["result"] = [{"metric": {}, "value": [0, "1"]}]
         self.send_response(200)
@@ -568,9 +572,50 @@ def test_the_latest_values(server):
     server.answers['{switch="switch-a"}'] = [({"__name__": name, **one}, 900),
                                              ({"__name__": "switch_port_up", **one}, 1)]
     server.answers[f'rate({name}{{switch="switch-a"}}[40s])'] = [(one, 12.5)]
+    server.answers['{switch="switch-a"}[20s]'] = [({"__name__": name, **one}, [(95, 899), (100, 900)])]
     assert telemetry.values(made["id"])["values"] == [
-        {"name": name, "labels": {"port": "p1"}, "value": 900.0, "rate": 12.5},
-        {"name": "switch_port_up", "labels": {"port": "p1"}, "value": 1.0, "rate": None}]
+        {"name": name, "labels": {"port": "p1"}, "value": 900.0, "rate": 12.5, "time": 100.0},
+        {"name": "switch_port_up", "labels": {"port": "p1"}, "value": 1.0, "rate": None, "time": None}]
+
+
+def test_the_values_over_time(server, monkeypatch):
+    made = telemetry.save_switch(SWITCH)
+    monkeypatch.setattr(telemetry.time, "time", lambda: 1_000_007.0)
+    labels = {"switch": "switch-a", "instance": "x", "job": "switches", "port": 'p"1'}
+    which = '{port="p\\"1",switch="switch-a"}'
+    server.answers[f"rate(switch_port_in_bytes_total{which}[40s])"] = [
+        (labels, [(999995, 7), (1000000, "NaN"), (1000005, 8)])]
+    server.answers[f"switch_port_up{which}"] = [({"__name__": "switch_port_up", **labels}, [(1000005, 1)])]
+    asked = []
+    monkeypatch.setattr(Prometheus, "asked", asked)
+    said = telemetry.history(made["id"], "15", ["switch_port_in_bytes_total", "switch_port_up",
+                                                "switch_port_up", "switch_nothing"],
+                             {"port": 'p"1', "switch": "another"})
+    assert said == {"switch": "switch-a", "step": 5.0, "start": 999105.0, "end": 1000005.0,
+                    "now": 1000007.0, "mean": 40, "series": [
+                        {"name": "switch_port_in_bytes_total", "labels": {"port": 'p"1'},
+                         "points": [[999995.0, 7.0], [1000005.0, 8.0]]},
+                        {"name": "switch_port_up", "labels": {"port": 'p"1'},
+                         "points": [[1000005.0, 1.0]]}]}
+    assert len(asked) == 3 and asked[0]["step"] == "5"
+    # A longer time has bigger steps, and each value stands for all of its step.
+    week = telemetry.history(made["id"], 7 * 1440, ["switch_port_in_bytes_total"], {})
+    assert week["step"] == 3600 and week["mean"] == 3600 and asked[-1]["query"].endswith("[3600s])")
+    assert (week["end"] - week["start"]) / week["step"] == 168 and week["end"] % 3600 == 0
+
+
+@pytest.mark.parametrize("minutes, names, where, points, word", [
+    ("x", ["switch_port_up"], {}, 240, "number of minutes"), (0, ["switch_port_up"], {}, 240, "last minute"),
+    (float("nan"), ["switch_port_up"], {}, 240, "last minute"),
+    (60, ["switch_port_up"], {}, 100000, "2 to 1000 steps"), (60, [], {}, 240, "Give the names"),
+    (60, ["switch_port_up"] * 2 + [f"switch_{n}" for n in range(16)], {}, 240, "Give the names"),
+    (60, ["up"], {}, 240, "Give the names"), (60, ["switch_x} or up"], {}, 240, "Give the names"),
+    (60, ["switch_port_up"], {"a}": 1}, 240, "Give the names"),
+    (60, ["switch_port_up"], ["port"], 240, "Give the names")])
+def test_what_can_not_be_looked_up_over_time(server, minutes, names, where, points, word):
+    made = telemetry.save_switch(SWITCH)
+    with pytest.raises(Wrong, match=word):
+        telemetry.history(made["id"], minutes, names, where, points)
 
 
 # ─── the programs of a server without internet, other servers, /metrics ──────
