@@ -699,6 +699,13 @@ def shown(switch: Dict[str, Any]) -> Dict[str, Any]:
         "has_password": bool(switch.get("password"))}
 
 
+# netgen's service may start a program as another user, but not stop it. This
+# shell runs as the same user and does it as soon as its input is closed. Only
+# the program has the output: when that ends, the program has ended.
+_STOPPABLE = ('exec 3>&1 >/dev/null 2>&1; "$@" >&3 2>&1 3>&- & exec 3>&-; read -r _; '
+              'kill -9 $!; wait')
+
+
 def _telegraf_try(conf: str, seconds: int, until: str = "") -> str:
     """What Telegraf prints when it runs with these settings for a moment.
     `until`: it ends with a line that has this pattern."""
@@ -715,12 +722,12 @@ def _telegraf_try(conf: str, seconds: int, until: str = "") -> str:
             as_user = {"user": pwd.getpwnam(USER).pw_uid, "group": grp.getgrnam(USER).gr_gid,
                        "extra_groups": []}
         run = subprocess.Popen(
-            [_path(PROGRAMS, "bin", "telegraf"), "--config", path, "--test",
-             "--test-wait", str(seconds)],
+            ["/bin/sh", "-c", _STOPPABLE, "sh", _path(PROGRAMS, "bin", "telegraf"), "--config",
+             path, "--test", "--test-wait", str(seconds)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-            stdin=subprocess.DEVNULL, cwd="/",
+            stdin=subprocess.PIPE, cwd="/",
             env={"PATH": "/usr/bin:/bin", "HOME": "/", "GOMAXPROCS": "4"}, **as_user)
-        too_long = threading.Timer(seconds + 20, run.kill)
+        too_long = threading.Timer(seconds + 20, run.stdin.close)
         too_long.start()
         out = []
         try:
@@ -730,7 +737,7 @@ def _telegraf_try(conf: str, seconds: int, until: str = "") -> str:
                     break
         finally:
             too_long.cancel()
-            run.kill()
+            run.stdin.close()
             run.stdout.close()
             run.wait()
         return "".join(out)

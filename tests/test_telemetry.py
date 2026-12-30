@@ -305,7 +305,7 @@ else:
     assert "/interfaces/interface/state/counters" in asks and "/qos/" not in asks
 
 
-def test_a_switch_that_is_slow_when_it_is_asked_for_everything(server):
+def test_a_switch_that_is_slow_when_it_is_asked_for_everything(server, monkeypatch):
     """A real one gave only its port counters in time. Asked for each path by
     itself, it gave its BGP neighbours too, and they were said to be missing."""
     server.telegraf("""
@@ -323,11 +323,16 @@ for part in conf.split("[[inputs.gnmi]]")[1:]:
     if several and "/bgp/" in part:
         print("> switch_session,switch=test,protocol=BGP,neighbor=n1 up=1i 1")
 """)
+    def not_ours(*_):
+        raise PermissionError(1, "Operation not permitted")     # it runs as another user
+    monkeypatch.setattr(telemetry.subprocess.Popen, "send_signal", not_ours)
     began = time.monotonic()
     said = telemetry.test_switch(SWITCH)
     assert said["have"] == ["ports", "drops", "sessions"] and said["missing"] == ["queues"], said
     assert said["text"] == "The switch answers. It doesn't have: Queues, PFC and ECN."
     assert time.monotonic() - began < 20, "a refusal is not waited out"
+    left = telemetry.subprocess.run(["ps", "-axo", "args"], capture_output=True, text=True).stdout
+    assert str(server.root) not in left, "nothing of it runs on"
 
 
 def test_what_is_late_is_asked_for_once_more(server):
