@@ -2,9 +2,10 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
-## [Unreleased]
+## [0.5.437] - 2026-12-30
 
-Only the client changes.
+A server is upgraded with the newest release from GitHub, without a wheel file.
+The servers have nothing new in this version: they can stay on 0.5.436.
 
 ### New
 
@@ -14,6 +15,7 @@ Only the client changes.
 ### Fixed
 
 - Without GitHub, or without a wheel file, the message says what to do. Closing the window while only the download runs asks nothing, as the server knows of nothing yet.
+- After an upgrade over SSH the message says which version runs now.
 
 ## [0.5.436] - 2026-12-30
 
