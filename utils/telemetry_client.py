@@ -763,7 +763,8 @@ def span_text(seconds: float) -> str:
     minutes, rest = divmod(seconds, 60)
     if minutes < 60:
         return f"{minutes} minute{'s' * (minutes != 1)}" if not rest else f"{minutes} min {rest} s"
-    return f"{minutes // 60} h {minutes % 60} min"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if minutes else f"{hours} hour{'s' * (hours != 1)}"
 
 
 def test_title(test: Test, now: Optional[float] = None) -> str:
