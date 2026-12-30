@@ -767,6 +767,15 @@ jobs:
           print('all imports OK from /opt/netgen-server')
           "
 
+          # Through 0.5.438 the slimming above took a numpy file that
+          # scikit-learn loads, so the AI's classifier never worked on
+          # an installed server, and only its log said so.
+          "$EXTRACTED/netgen-venv/bin/python" -c "
+          from sklearn.ensemble import RandomForestClassifier
+          RandomForestClassifier(n_estimators=2).fit([[0], [1]], [0, 1])
+          print('scikit-learn works')
+          "
+
           # And — the actual operator-reported failure mode — try to
           # actually EXECUTE bin/netgen-install via its rewritten
           # shebang. It has no --help flag, so we just invoke it
