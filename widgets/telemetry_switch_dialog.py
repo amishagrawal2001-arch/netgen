@@ -190,6 +190,19 @@ class SwitchDialog(QDialog):
             return "Choose at least one kind of data, or give a path of your own."
         return ""
 
+    def begin_like(self, before: Dict[str, Any]) -> None:
+        """The next of several switches: with the login of the one before."""
+        self.port.setValue(before["port"])
+        self.user.setText(before["user"])
+        self.password.setText(before["password"])
+        self.encryption.setCurrentIndex(self.encryption.findData(before["encryption"]))
+        self.every.setValue(before["every"])
+        for key, box in self.kinds.items():
+            box.setChecked(key in before["data"])
+        self.own.setText(" ".join(before["own_paths"]))
+        self._say("note", "The login is that of the switch before. Change it if this one has "
+                          "another.")
+
     # ---------------------------------------------------------------- the test
 
     def _say(self, kind: str, text: str) -> None:

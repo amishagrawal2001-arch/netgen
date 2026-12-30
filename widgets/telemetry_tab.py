@@ -478,14 +478,19 @@ class TelemetryTab(QWidget):
             self._do(lambda: tc.read_servers(collector, servers),
                      f"{self.title_of(collector)} reads "
                      + ", ".join(self.title_of(s) for s in servers) + " as well.")
+        before = None
         for row in switches or ([None] if not servers else []):
-            if not self._switch_window(collector, row.about if row else None):
+            before = self._switch_window(collector, row.about if row else None, before)
+            if not before:
                 break
 
-    def _switch_window(self, collector: str, about) -> bool:
+    def _switch_window(self, collector: str, about, before=None):
+        """The settings that were saved, or None"""
         from widgets.telemetry_switch_dialog import SwitchDialog
         window = SwitchDialog(self.main_window, collector, self.title_of(collector), about)
-        good = bool(window.exec_()) and bool(window.saved)
+        if before:
+            window.begin_like(before)
+        good = window.settings() if window.exec_() and window.saved else None
         if good:
             self._say(f"{window.saved.get('name')} is saved. Its first values come in some seconds.")
             self.refresh()

@@ -4,6 +4,7 @@ import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 
 import pytest
 from PyQt5.QtCore import Qt
@@ -264,6 +265,34 @@ def test_add_asks_the_switch_before_it_saves(window, servers):
     body = servers.sent("POST")[1][2]
     assert (body["port"], body["password"], body["encryption"]) == (6030, PASSWORD, "none")
     assert body["data"] == ["ports", "drops", "queues", "sessions"]
+
+
+def test_several_switches_need_the_login_only_once(tab, monkeypatch):
+    rows = [SimpleNamespace(kind="found", about={"name": n, "address": ip, "port": 32767})
+            for n, ip in (("sw-1", "198.51.100.21"), ("sw-2", "198.51.100.22"),
+                          ("sw-3", "198.51.100.23"))]
+    monkeypatch.setattr(tab, "chosen", lambda *_kinds: rows)
+    seen = []
+
+    def use(dialog):
+        seen.append(dialog.settings())
+        if len(seen) == 3:              # Cancel ends it
+            return 0
+        if len(seen) == 1:
+            dialog.user.setText("reader")
+            dialog.password.setText(PASSWORD)
+            dialog.encryption.setCurrentIndex(1)
+            dialog.port.setValue(57400)
+        dialog.saved = {"name": dialog.name.text()}
+        return 1
+    monkeypatch.setattr(SwitchDialog, "exec_", use)
+    tab.add()
+    assert [s["name"] for s in seen] == ["sw-1", "sw-2", "sw-3"]
+    assert [s["address"][-2:] for s in seen] == ["21", "22", "23"]
+    assert (seen[0]["user"], seen[0]["password"]) == ("", "")
+    for later in seen[1:]:
+        assert (later["user"], later["password"], later["encryption"], later["port"]) == (
+            "reader", PASSWORD, "tls", 57400)
 
 
 def test_a_switch_that_refuses_is_only_saved_on_a_yes(window, servers, monkeypatch):
