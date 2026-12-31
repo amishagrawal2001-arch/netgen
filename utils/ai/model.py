@@ -32,6 +32,10 @@ SILENCE = 120           # seconds without a word; a big model is loaded first
 LONGEST = 300           # seconds for a whole answer
 
 
+# Which model of Ollama answers, chosen in the server console.
+CHOICE = os.environ.get("NETGEN_AI_MODEL_FILE") or "/var/lib/netgen-server/ai-model.json"
+
+
 class NoAnswer(Exception):
     """`nobody`: no model is set up that could be asked."""
 
@@ -55,6 +59,23 @@ class Settings(NamedTuple):
     cloud_model: str = ""       # "" is the first good one that it has
     ollama_url: str = ""
     ollama_model: str = ""
+
+
+def chosen_model() -> str:
+    """The one that was chosen in the server console, "" when none was"""
+    try:
+        with open(CHOICE, encoding="utf-8") as file:
+            return str(json.load(file).get("model") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def choose_model(name: str) -> None:
+    """name: "" lets netgen choose again."""
+    os.makedirs(os.path.dirname(CHOICE), exist_ok=True)
+    with open(f"{CHOICE}.new", "w", encoding="utf-8") as file:
+        json.dump({"model": name}, file)
+    os.replace(f"{CHOICE}.new", CHOICE)
 
 
 def settings(asked: Optional[Dict[str, Any]] = None, key: str = "", base: str = "") -> Settings:
@@ -84,7 +105,9 @@ def settings(asked: Optional[Dict[str, Any]] = None, key: str = "", base: str = 
         # Never from the request: it would make this server ask any address.
         ollama_url=(str(here.get("ollama_url") or "").strip()
                     or os.environ.get("OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/"),
-        ollama_model=pick("ollama_model") or os.environ.get("LOCAL_LLM_MODEL", ""))
+        # A client can choose another one for itself.
+        ollama_model=str(asked.get("ollama_model") or "").strip() or chosen_model()
+        or pick("ollama_model") or os.environ.get("LOCAL_LLM_MODEL", ""))
 
 
 # ---------------------------------------------------------------- which models

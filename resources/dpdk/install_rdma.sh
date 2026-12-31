@@ -82,6 +82,7 @@ SAY_RESULT=0
 WORK=""
 on_exit() {
     local rc=$?
+    trap '' TERM INT        # this is to be finished
     if [[ -n "$WORK" ]]; then rm -rf "$WORK"; fi
     if declare -F allow_cancel >/dev/null; then allow_cancel; fi    # install_dpdk.sh can go on
     if [[ $SAY_RESULT -eq 1 ]]; then
@@ -90,6 +91,9 @@ on_exit() {
     exit "$rc"
 }
 trap on_exit EXIT
+# Without these, on_exit has the code of the last command, which can be 0.
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 # CLI flag parsing
 for arg in "$@"; do

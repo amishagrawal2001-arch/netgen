@@ -82,6 +82,7 @@ RESULT_REASON="The install was stopped before its end."
 WORK=""
 on_exit() {
     local rc=$?
+    trap '' TERM INT        # this is to be finished
     if [[ "$WORK" == /var/tmp/netgen-ollama.* || "$WORK" == /var/tmp/netgen-telemetry.* ]]; then
         rm -rf "${WORK:?}"
     fi
@@ -89,6 +90,9 @@ on_exit() {
     exit "$rc"
 }
 trap on_exit EXIT
+# Without these, on_exit has the code of the last command, which can be 0.
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 fail() {
     RESULT_REASON="$1"
@@ -509,9 +513,25 @@ use_proxy() {
 }
 
 install_ollama() {
+    local _
     use_proxy
     log_step "Part 1 of 2: Program"
-    if command -v ollama >/dev/null 2>&1; then
+    if [[ "${NETGEN_OLLAMA_AGAIN:-}" == 1 ]] && command -v ollama >/dev/null 2>&1; then
+        # A newer one, or one that has its files for the GPU of this server.
+        if [[ "$(command -v ollama)" != /usr/local/bin/ollama ]]; then
+            fail "Ollama is in $(command -v ollama) here. Neither netgen nor the installer of Ollama puts it there, so it is left as it is. Update it in the way it was installed."
+        fi
+        log_info "Ollama $(ollama_version) is here. The newest one takes its place, the language models stay."
+        get_ollama
+        hold_cancel         # the old one runs without its files until then
+        log_info "Ollama starts again..."
+        systemctl restart ollama.service 2>&1 | tail -3 || true
+        for _ in $(seq 1 60); do
+            if [[ -n "$(ollama_version)" ]]; then break; fi
+            sleep 1
+        done
+        allow_cancel
+    elif command -v ollama >/dev/null 2>&1; then
         log_info "Ollama is on this server already."
     else
         get_ollama
@@ -529,14 +549,15 @@ install_ollama() {
 
 STANDS_STILL=90         # seconds without data
 install_model() {
-    local said try rc
+    local said try rc size=""
     use_proxy
     if [[ -z "$(ollama_version)" ]]; then
         fail "Ollama does not run on this server, so it can't get a language model. Install Ollama first."
     fi
     keep_ollama_on_ipv4
     WORK="$(mktemp -d /var/tmp/netgen-ollama.XXXXXX)"
-    log_info "Downloading $MODEL (2 GB)..."
+    if [[ "$MODEL" == llama3.2 ]]; then size=" (2 GB)"; fi
+    log_info "Downloading $MODEL$size..."
     for try in 1 2 3; do
         rc=0
         get_model || rc=$?

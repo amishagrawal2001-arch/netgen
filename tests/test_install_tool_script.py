@@ -183,6 +183,13 @@ def test_the_language_model(tool):
     assert left_over(tool) == []
 
 
+def test_another_language_model(tool):
+    tool.set("runs")
+    run = tool.run("model", env={"NETGEN_OLLAMA_MODEL": "llama3.1:8b"})
+    assert run.rc == 0 and "[INFO] Downloading llama3.1:8b...\n" in run.out and "(2 GB)" not in run.out, run
+    assert Model.asked[-1]["model"] == "llama3.1:8b" and "llama3.2" not in run.out
+
+
 @pytest.mark.parametrize("says", ["It runs on the CPU.", "It runs on the GPU (NVIDIA L40S).", ""])
 def test_the_log_says_what_the_model_runs_on(tool, says):
     """The same part of netgen says it as in the client and on the console"""
@@ -248,6 +255,19 @@ def test_a_server_with_an_nvidia_gpu_gets_its_files(tool):
     tool.card("0x10de", kind="0x030200")
     assert tool.run("ollama").rc == 0
     assert (tool.root / "usr/local/lib/ollama/cuda_v13").is_dir()
+
+
+def test_ollama_again_gets_the_files_for_a_gpu_that_came_later(tool):
+    assert tool.run("ollama").rc == 0
+    lib = tool.root / "usr/local/lib/ollama"
+    assert not (lib / "cuda_v13").exists()
+    tool.card("0x10de", kind="0x030200")
+    assert "on this server already" in tool.run("ollama").out and not (lib / "cuda_v13").exists()
+    run = tool.run("ollama", env={"NETGEN_OLLAMA_AGAIN": "1", "NETGEN_INSTALL_TURN": str(tool.root / "turn")})
+    assert run.rc == 0 and run.last == "OLLAMA-RESULT ok reason=", run
+    assert "The newest one takes its place, the language models stay." in run.out and (lib / "cuda_v13").is_dir()
+    assert "systemctl restart ollama.service" in run.called("systemctl")
+    assert not (tool.root / "turn").exists() and left_over(tool) == []
 
 
 def test_the_proxy_of_the_server_is_used(tool):

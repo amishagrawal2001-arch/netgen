@@ -5,9 +5,11 @@ put in their place. The buttons are in test_ui_install_cancel.py."""
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -242,10 +244,64 @@ def test_one_that_was_finished_first_is_not_called_cancelled(running):
     state = running.start("telemetry")
     cancel(running, "telemetry")
     until(lambda: state["cancel_waits"])
+    Path(state["exit_code_path"]).write_text("0\n")
     state["process"].code = 0
     end = log_of(running, "telemetry")
     assert (end["running"], end["return_code"], end["cancelled"]) == (False, 0, False)
     assert running.srv._ended_installs()["telemetry"]["ok"] is True and running.stops == []
+
+
+@pytest.mark.parametrize("left", [None, "143"])
+def test_a_stopped_unit_is_no_success(running, monkeypatch, left):
+    """Seen on new machines: systemd-run says 0 for a unit that was stopped, and
+    the client said that everything is installed."""
+    state = running.start("ollama")
+
+    def stop(kind, seconds=0):
+        if left:
+            Path(state["exit_code_path"]).write_text(left)
+        state["process"].code = 0
+    monkeypatch.setattr(running.srv, "_stop_install", stop)
+    assert cancel(running, "ollama").status_code == 200
+    assert until(lambda: not log_of(running, "ollama")["running"])
+    end = log_of(running, "ollama")
+    assert end["cancelled"] is True and end["return_code"] == 130 and end["then"] == ""
+    assert running.srv._ended_installs()["ollama"]["ok"] is None
+
+
+@pytest.mark.parametrize("script", ["install_tool.sh", "install_rdma.sh"])
+@pytest.mark.parametrize("times", [1, 2])
+def test_a_script_that_is_stopped_cleans_up_and_says_so(tmp_path, script, times):
+    """All of its processes are told to end, as systemd does it, also twice"""
+    import run_tgen_server as srv
+    text = (SCRIPTS / script).read_text()
+    begin = text.index("# Whatever happens, the last line says how it ended.")
+    end = text.index("trap 'exit 130' INT\n") + len("trap 'exit 130' INT\n")
+    work = Path(tempfile.mkdtemp(prefix="netgen-ollama.", dir="/var/tmp"))
+    code, inner = tmp_path / "code", tmp_path / "inner.sh"
+    # "rm" takes a moment here, and the last command before the end was fine.
+    inner.write_text("set -euo pipefail\nTOOL=ollama\n" + text[begin:end] + f"""
+SAY_RESULT=1
+WORK={work}
+rm() {{ sleep .6; command rm "$@"; }}
+true; echo begins; sleep 20 || true; echo goes on
+""")
+    p = subprocess.Popen(srv._keep_exit_code(["bash", str(inner)], str(code)),
+                         start_new_session=True, stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline() == "begins\n"
+        time.sleep(.2)
+        for _ in range(times):
+            os.killpg(p.pid, signal.SIGTERM)
+            time.sleep(.2)
+        said = p.communicate(timeout=15)[0]
+        assert p.returncode == 143 and code.read_text().strip() == "143", said
+        assert "goes on" not in said and "-RESULT failed reason=" in said and "stopped before its end" in said
+        assert not work.exists()
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def test_without_ollama_no_language_model(running, monkeypatch):

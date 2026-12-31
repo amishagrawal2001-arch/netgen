@@ -2004,9 +2004,12 @@ def _install_result(kind):
     """Like _job_result for an install with a log; notes its end once."""
     state = _job_states()[kind]
     running, code = _job_result(kind)
-    if not running and state.get("cancel_asked") and \
-            code not in _JOB_OK_CODES[kind]:
-        code = _CANCELLED
+    if not running and state.get("cancel_asked"):
+        # systemd-run says 0 for an install that was stopped, so only the code
+        # that the install left itself tells that it was over before.
+        left = state.get("exit_code_path")
+        if (_read_exit_code(left) if left else code) not in _JOB_OK_CODES[kind]:
+            code = _CANCELLED
     if state.get("started_at") and not running and \
             not state.get("finished_at"):
         state["finished_at"] = (_log_end_time(state.get("log_path"))
@@ -2028,9 +2031,12 @@ def _keep_exit_code(cmd, path):
     """`cmd`, with its exit code written to `path`.
 
     systemd forgets a finished install, and a server that was restarted
-    meanwhile has no process to ask.
+    meanwhile has no process to ask. When the install is stopped, this shell
+    waits for it: the script has the time to clean up, and the code is not 0.
+    systemd calls a stopped unit a success.
     """
-    return ["sh", "-c", '"$@"; code=$?; echo "$code" > "$0"; exit "$code"',
+    return ["sh", "-c",
+            'trap : TERM INT; "$@"; code=$?; echo "$code" > "$0"; exit "$code"',
             path, *cmd]
 
 
@@ -2071,6 +2077,8 @@ def _install_state_load():
 
 def _install_state_go_on():
     """What this server had in mind when it was restarted during an install"""
+    if _job_states()["model"].get("use_model"):
+        _use_model_when_there()     # it can be here by now
     for kind in _INSTALL_KINDS:
         state = _job_states()[kind]
         if not state["started_at"] or state["finished_at"] or \
@@ -2090,6 +2098,7 @@ def _install_started(kind, proc, log_path, unit, exit_code_path, force=False,
         "process": proc, "log_path": log_path, "systemd_unit": unit,
         "exit_code_path": exit_code_path, "turn_path": turn,
         "cancel_asked": None, "cancel_waits": None, "no_model": None,
+        "model": None, "use_model": None,
         "started_at": datetime.now().isoformat(),
         "finished_at": None, "return_code": None,
     })
@@ -18909,6 +18918,20 @@ except Exception as _bp_err:
     logging.error(f"[TELEMETRY] Blueprint registration failed: {_bp_err}")
 
 
+# Ollama and its language models: server/ollama_routes.py, utils/ollama_models.py.
+try:
+    from server.ollama_routes import (
+        ollama_bp,
+        configure as _configure_ollama_bp,
+    )
+    _configure_ollama_bp(
+        check_role=require_role,
+        audit=lambda *args, **fields: _admin_audit(*args, **fields))
+    app.register_blueprint(ollama_bp)
+except Exception as _bp_err:
+    logging.error(f"[OLLAMA] Blueprint registration failed: {_bp_err}")
+
+
 def _streams_of_a_day():
     """[(row of /api/streams/stats, its settings)] of the streams that run or
     have ended in the last 24 hours, with their last counts."""
@@ -24600,6 +24623,8 @@ _ADMIN_INSTALL_STATE = {
     "cancel_asked": None,    # when the user cancelled it
     "cancel_waits": None,    # why it still runs after that
     "no_model": None,        # Ollama: the language model shall not follow
+    "model": None,           # which language model
+    "use_model": None,       # it shall answer in Netgen AI when it is here
     "log_path": None,    # path to the captured install log
     "started_at": None,  # ISO timestamp
     "finished_at": None,
@@ -27995,7 +28020,8 @@ def api_admin_install_rdma_log():
 
 # How the script finds the Python and the modules of this server.
 _FOR_THE_TOOL_SCRIPT = ("NETGEN_PYTHON", "NETGEN_HOME", "NETGEN_SERVER_PORT",
-                        "NETGEN_INSTALL_TURN")
+                        "NETGEN_INSTALL_TURN", "NETGEN_OLLAMA_MODEL",
+                        "NETGEN_OLLAMA_AGAIN")
 
 
 @app.route("/api/admin/install_tool/<kind>", methods=["POST"])
@@ -28005,14 +28031,32 @@ def api_admin_install_tool(kind):
     telemetry. Answers at once; the log is at
     /api/admin/install_tool/<kind>/log. {"force": true} stops a running
     install of the same kind first. After Ollama the server gets the language
-    model by itself, as an install of its own that nothing has to wait for."""
+    model by itself, as an install of its own that nothing has to wait for.
+    For kind "model", {"model": "llama3.1:8b", "use": true} gets another one, and
+    with "use" it answers in Netgen AI when it is there. For kind "ollama",
+    {"again": true} replaces an Ollama that is here by the newest one."""
     if kind not in _ADMIN_INSTALL_TOOL_STATES:
         return jsonify({"error": f"There is no install for {kind!r}."}), 404
+    said = request.get_json(silent=True)
+    said = said if isinstance(said, dict) else {}
+    name = ""
+    if kind == "model" and said.get("model"):
+        from utils import ollama_models
+        try:
+            found = ollama_models.look_up(said["model"])
+        except ollama_models.Wrong as exc:
+            return jsonify({"error": str(exc)}), 400
+        if not found["can_start"]:
+            return jsonify({"error": " ".join(
+                p["text"] for p in found["problems"] if p["level"] == "stop"),
+                "code": "NOT_READY"}), 409
+        name = found["name"]
     return _start_install_tool(
-        kind, (request.get_json(silent=True) or {}).get("force") is True)
+        kind, said.get("force") is True, name, said.get("use") is True,
+        kind == "ollama" and said.get("again") is True)
 
 
-def _start_install_tool(kind, force=False):
+def _start_install_tool(kind, force=False, model="", use=False, again=False):
     with _ADMIN_INSTALL_LOCK:
         refused = _install_refusal(kind, force)
         if refused:
@@ -28028,6 +28072,10 @@ def _start_install_tool(kind, force=False):
            "NETGEN_INSTALL_TURN": turn or "",
            "NETGEN_PYTHON": sys.executable, "NETGEN_SERVER_PORT": str(_SELF_PORT),
            "NETGEN_HOME": os.path.dirname(os.path.abspath(__file__))}
+    if model:
+        env["NETGEN_OLLAMA_MODEL"] = model.removesuffix(":latest")
+    if again:
+        env["NETGEN_OLLAMA_AGAIN"] = "1"
     try:
         exit_code_path = _exit_code_path(kind)
         cmd = ["bash", script, kind, "--auto"]
@@ -28056,6 +28104,12 @@ def _start_install_tool(kind, force=False):
                              force, turn)
             if kind == "ollama":
                 _let_model_follow()
+            if model:
+                _job_states()["model"].update(
+                    model=model, use_model=model if use else None)
+                _install_state_save()
+                if use:
+                    _use_model_when_there()
     except Exception as exc:
         _admin_audit(f"install_{kind}", rc="fail", force=force)
         return jsonify({"error": f"The {_JOB_NAMES[kind]} could not be "
@@ -28096,6 +28150,29 @@ def _model_after_ollama(poll=1.0):
         logging.exception("[INSTALL] the language model was not started")
     finally:
         _OLLAMA_THEN_MODEL.clear()
+
+
+def _use_model_when_there():
+    threading.Thread(target=_use_new_model, daemon=True,
+                     name="use-new-model").start()
+
+
+def _use_new_model(poll=1.0):
+    """Netgen AI asks the new language model once it is here."""
+    state = _job_states()["model"]
+    name, started = state.get("use_model"), state.get("started_at")
+    try:
+        while _install_result("model")[0]:
+            time.sleep(poll)
+        if not name or state.get("started_at") != started:
+            return
+        if _install_result("model")[1] == 0:
+            from utils.ai.model import choose_model
+            choose_model(name)
+        state["use_model"] = None
+        _install_state_save()
+    except Exception:
+        logging.exception(f"[INSTALL] {name} is here, but it is not used")
 
 
 def _model_progress():
@@ -28145,7 +28222,8 @@ def api_admin_install_tool_log(kind):
         "running": running, "return_code": code, "log": log, "then": then,
         "log_size": len(log), "log_path": state["log_path"],
         "started_at": state["started_at"],
-        "finished_at": state["finished_at"]})
+        "finished_at": state["finished_at"],
+        **({"model": state.get("model") or ""} if kind == "model" else {})})
 
 
 @app.route("/api/admin/upgrade_wheel", methods=["POST"])
@@ -28849,6 +28927,34 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     </section>
 
     </div>
+
+    <section class="card wide" id="card-ollama" tabindex="-1" hidden>
+      <div class="card-head"><h2>Netgen AI (Ollama)</h2><span class="pill" id="p-oll">…</span></div>
+      <p class="note" id="oll-text">…</p>
+      <p class="t-bad" id="oll-bad" role="status" hidden></p>
+      <p id="oll-comes" role="status" hidden></p>
+      <div id="oll-facts" hidden>
+        <div class="row"><span class="label">Ollama</span><span class="value"><span id="oll-service"></span> <button type="button" class="link" id="btn-oll-restart">Restart</button></span></div>
+        <div class="row"><span class="label">Active model</span><span class="value" id="oll-active"></span></div>
+        <div class="row"><span class="label">Running now</span><span class="value" id="oll-loaded"></span></div>
+        <div class="row"><span class="label">GPU or CPU</span><span class="value" id="oll-works"></span></div>
+        <div class="row"><span class="label">GPU</span><span class="value" id="oll-gpus"></span></div>
+        <div class="row"><span class="label">CPU</span><span class="value" id="oll-cpu"></span></div>
+        <div class="row"><span class="label">Disk</span><span class="value" id="oll-disk"></span></div>
+        <h3>Language models</h3>
+        <div id="oll-models"></div>
+        <form class="actions" id="oll-new">
+          <select id="oll-offer" aria-label="Model to install"></select>
+          <input type="text" id="oll-name" hidden autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Name at ollama.com/library" aria-label="Name of the model">
+          <label><input type="checkbox" id="oll-use" checked>Use it in Netgen AI when it is there</label>
+          <button type="submit" id="btn-oll-install" data-change>Install model…</button>
+        </form>
+        <p class="note">A client can choose another one of these models for itself: Tools → Netgen AI → Settings.</p>
+      </div>
+      <div class="actions">
+        <button type="button" id="btn-install-ollama" data-change hidden>Install Netgen AI</button>
+      </div>
+    </section>
 
     <section class="card wide" id="card-telemetry" tabindex="-1">
       <div class="card-head"><h2>Telemetry</h2><span class="pill" id="p-tele">…</span></div>
@@ -30532,6 +30638,131 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     });
     $('btn-refresh-deps').addEventListener('click', () => busyWhile($('btn-refresh-deps'), refreshDeps));
 
+    // ---------- Ollama ----------
+    let oll = null, ollAsked = null, ollSoon = 0;
+    const gb = (bytes) => bytes == null ? 'unknown' : `${bytes < 1e10 ? Number((bytes / 1e9).toFixed(1)) : Math.round(bytes / 1e9)} GB`;
+    const modelName = (name) => String(name || '').replace(/:latest$/, '');
+    const WHERE = { gpu: 'on the GPU', cpu: 'on the CPU', both: 'on the GPU and the CPU' };
+    const refreshOllama = () => (ollAsked = ollAsked || readOllama().finally(() => { ollAsked = null; }));
+    async function readOllama() {
+      let d;
+      try {
+        const r = await api('/api/ai/ollama');
+        if (r.status === 404) return;       // an older server
+        d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+      } catch (e) {
+        if (!oll) { $('p-oll').className = 'pill'; setText($('p-oll'), 'Not known'); setText($('oll-text'), `Could not be read. ${problem(e)}`); }
+        return;
+      }
+      oll = d;
+      renderOllama(d);
+      clearTimeout(ollSoon);
+      // A model that is being loaded is soon there.
+      if (d.loading || d.state === 'starts') ollSoon = setTimeout(refreshOllama, 2000);
+    }
+    function renderOllama(d) {
+      const service = d.service || {}, h = d.hardware || {}, gpus = h.gpus || [], models = d.models || [], loaded = d.loaded || [], disk = d.disk || {};
+      const [level, word] = { ready: ['ok', 'Ready'], no_model: ['warn', 'No model'], stopped: ['bad', 'Does not run'], starts: ['', 'Starts'], not_installed: ['', 'Not installed'] }[d.state] || ['', 'Not known'];
+      $('card-ollama').hidden = false;
+      $('p-oll').className = `pill ${level}`;
+      setText($('p-oll'), word);
+      setText($('oll-text'), d.text);
+      $('oll-bad').hidden = !d.load_error;
+      setText($('oll-bad'), d.load_error);
+      $('oll-facts').hidden = !d.installed;
+      const again = h.gpu_files === false && gpus.length > 0;     // it has no files for the GPU
+      $('btn-install-ollama').hidden = d.installed && !again || !d.here;
+      setText($('btn-install-ollama'), d.installed ? 'Install Ollama again' : 'Install Netgen AI');
+      if (!d.installed) return;
+      setHtml($('oll-service'), (d.running ? `${tone('ok', 'Running')}, version ${escapeHtml(d.version)}` : tone('bad', 'Does not run'))
+        + (d.running && service.since != null ? ` <span class="small">for ${escapeHtml(duration(service.since))}</span>` : '')
+        + (d.here ? '' : ` <span class="small">on ${escapeHtml(d.address)}</span>`));
+      $('btn-oll-restart').hidden = !service.state;
+      setText($('btn-oll-restart'), d.running ? 'Restart' : 'Start');
+      setHtml($('oll-active'), d.active ? `<b>${escapeHtml(modelName(d.active))}</b>${d.chosen ? '' : ' <span class="small">chosen by netgen</span>'}`
+        : tone('warn', d.running ? 'No model of this server' : 'Not known'));
+      setHtml($('oll-loaded'), d.loading ? `${escapeHtml(modelName(d.loading))} is being loaded…` : !d.running ? 'None' : !loaded.length ? 'None. The first question starts the active model, which takes some seconds.'
+        : loaded.map(m => `<div>${escapeHtml(modelName(m.name))}: ${gb(m.size)} ${escapeHtml(WHERE[m.on] || 'in memory')}${m.on === 'both' && m.gpu_percent != null ? ` (${m.gpu_percent}% on the GPU)` : ''}${
+          m.until != null ? ` <span class="small">stays for ${escapeHtml(duration(m.until))} without a question</span>` : ''}</div>`).join(''));
+      setHtml($('oll-works'), tone(again || h.gpu_without_driver ? 'warn' : '', d.works_on || 'Not known'));
+      setHtml($('oll-gpus'), !gpus.length ? (h.gpu_without_driver ? tone('warn', 'An NVIDIA GPU without a driver') : 'No NVIDIA GPU')
+        : gpus.map(g => `<div>${escapeHtml(g.name)}${g.total ? `: ${gb(g.used)} of ${gb(g.total)} used` : ''}${g.busy != null ? `, ${g.busy}% busy` : ''}${g.driver ? ` <span class="small">driver ${escapeHtml(g.driver)}</span>` : ''}</div>`).join(''));
+      setText($('oll-cpu'), h.processors ? `A model gets at most ${plural(h.used_processors, 'processor')} of ${num(h.processors)}, the rest stays for traffic. ${gb(h.memory)} of memory are free.` : 'Not known');
+      setText($('oll-disk'), disk.free == null ? 'Not known' : `${d.running ? `${gb(models.reduce((n, m) => n + m.size, 0))} of models, ` : ''}${gb(disk.free)} free in ${disk.folder}`);
+      $('oll-new').hidden = !d.running;
+      setHtml($('oll-models'), !models.length ? `<div class="empty">${d.running ? 'None yet. Choose one below.' : 'Ollama does not run, so nobody can say which ones are here. Start it first.'}</div>`
+        : `<table class="stack"><thead><tr><th>Model</th><th>Size</th><th>State</th><th></th></tr></thead><tbody>${models.map(m => {
+          const name = escapeHtml(modelName(m.name)), b = (what, text, cls = 'secondary') => `<button type="button" class="${cls}" data-oll="${what}" data-model="${escapeHtml(m.name)}" aria-label="${text}: ${name}"${what === 'load' && d.loading ? ' disabled' : ''}>${text}</button>`;
+          return `<tr><td><b>${name}</b>${m.parameters ? ` <span class="small">${escapeHtml([`${m.parameters} parameters`, m.quantization].filter(Boolean).join(', '))}</span>` : ''}</td><td data-label="Size">${gb(m.size)}</td>
+          <td data-label="State">${[m.active ? pillHtml('ok', 'Active') : '', m.loaded ? pillHtml('', 'Loaded') : d.loading === m.name ? pillHtml('', 'Is being loaded') : '', m.chat ? '' : pillHtml('', 'Cannot answer questions')].filter(Boolean).join(' ') || '<span class="small">On the disk</span>'}</td>
+          <td><span class="row-actions">${m.chat && !m.active ? b('use', 'Use') : ''}${m.chat ? m.loaded ? b('unload', 'Unload') : b('load', 'Load') : ''}${b('delete', 'Remove', 'danger')}</span></td></tr>`;
+        }).join('')}</tbody></table>`);
+      const pick = $('oll-offer'), was = pick.value, fits = { gpu: 'works on the GPU', both: 'too big for the GPU alone, slow', no: 'too big for this server' };
+      setHtml(pick, (d.offers || []).map(o => `<option value="${escapeHtml(o.name)}"${o.fits === 'no' ? ' disabled' : ''}>${escapeHtml(o.name)}: ${gb(o.size)}, ${escapeHtml(o.about)}${fits[o.fits] ? ` (${fits[o.fits]})` : o.fits === 'cpu' && o.size > 3e9 ? ' (slow on the CPU)' : ''}</option>`).join('')
+        + '<option value="?">Another model…</option>');
+      if (was === '?' || (d.offers || []).some(o => o.name === was)) pick.value = was;
+      $('oll-name').hidden = pick.value !== '?';
+      refreshButtons();
+    }
+    $('oll-offer').addEventListener('change', () => { $('oll-name').hidden = $('oll-offer').value !== '?'; if (!$('oll-name').hidden) $('oll-name').focus(); });
+    // How far the download is, from the log that is followed anyway.
+    function showModelDownload(d) {
+      const line = $('oll-comes'), percent = (String(d.log || '').match(/^\[INFO\]\s+\d+% of \d+ MB/gm) || ['']).pop().match(/\d+%/);
+      line.hidden = !d.running;
+      if (d.running) setHtml(line, `${escapeHtml(modelName(d.model) || 'The language model')} ${d.cancelling ? 'is being cancelled' : /is here\./.test(d.log || '') ? 'is here and gets a first question' : `is being downloaded${percent ? `: ${percent[0]}` : ''}`}. <a href="#card-log">Show the log, or cancel it</a>`);
+    }
+    $('oll-new').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      busyWhile($('btn-oll-install'), async () => {
+        const offer = $('oll-offer').value, name = offer === '?' ? $('oll-name').value.trim() : offer, use = $('oll-use').checked;
+        if (!name) { toast('Write the name of a model first, for example qwen3:8b.', true); $('oll-name').focus(); return; }
+        const r = await api(`/api/ai/ollama/look_up?model=${encodeURIComponent(name)}`, { limit: 45 }), d = await readJson(r);
+        if (!r.ok) { toast(reason(d, r.status), true); return; }
+        const it = modelName(d.name), stop = (d.problems || []).filter(p => p.level === 'stop').map(p => p.text);
+        if (d.here) { toast(`${it} is on this server already.`); return; }
+        if (stop.length) { toast(stop.join(' '), true); return; }
+        if (!await ask({ title: `Install ${it}?`, ok: 'Install', lines: [
+          d.size ? `${gb(d.size)} are downloaded in the background. Nothing has to wait for it, and you can cancel it.${d.free ? ` ${gb(d.free - d.size)} of the disk stay free.` : ''}` : 'It is downloaded in the background. You can cancel it.',
+          d.fits === 'gpu' ? 'It fits into the memory of the GPU.' : '', ...(d.problems || []).map(p => p.text),
+          use ? `Netgen AI uses it as soon as it is there. Until then ${oll && oll.active ? `${modelName(oll.active)} answers` : 'nobody answers'}.` : 'Netgen AI goes on with the model that it uses now.'].filter(Boolean) })) return;
+        const res = await change('/api/admin/install_tool/model', { model: d.name, use }, { busyOk: 'Stop it and start again', limit: 60 });
+        if (!res.done) { report(res); return; }
+        toast(`${it} is being downloaded.`);
+        logText.model = '';
+        if (shownLog === 'model') shownLog = null;
+        follow('model');
+        refreshOllama();
+      });
+    });
+    $('oll-models').addEventListener('click', (ev) => {
+      const btn = ev.target.closest && ev.target.closest('button[data-oll]');
+      if (!btn) return;
+      const what = btn.dataset.oll, model = btn.dataset.model, name = modelName(model);
+      busyWhile(btn, async () => {
+        if (what === 'delete' && !await ask({ title: `Remove ${name}?`, ok: 'Remove', danger: true, lines: [
+          `Its ${gb(((oll.models || []).find(m => m.name === model) || {}).size)} are deleted from the disk, for every program on this server that uses it. It can be downloaded again.`,
+          model !== oll.active ? '' : oll.models.some(m => m.chat && m.name !== model) ? 'Netgen AI uses another model of this server then.' : 'It is the only one that can answer: Netgen AI does not answer without it.'].filter(Boolean) })) return;
+        const res = await change(`/api/ai/ollama/${what}`, { model }, { limit: 90 });
+        report(res, res.data.text);
+        // The first question to it does not have to wait then.
+        if (what === 'use' && res.done && !oll.loading && !(oll.loaded || []).some(m => m.name === model)) await change('/api/ai/ollama/load', { model });
+        await refreshOllama();
+      });
+    });
+    $('btn-oll-restart').addEventListener('click', () => busyWhile($('btn-oll-restart'), async () => {
+      const runs = (oll || {}).running;
+      if (runs && !await ask({ title: 'Restart Ollama?', ok: 'Restart', danger: true, lines: ['An answer that is being written ends, and so does a language model that is being downloaded. What is here of it stays.', 'Traffic and devices are not touched.'] })) return;
+      report(await change('/api/ai/ollama/restart', {}, { limit: 100 }), 'Ollama runs.');
+      await refreshOllama();
+    }));
+    $('btn-install-ollama').addEventListener('click', () => busyWhile($('btn-install-ollama'), () => {
+      const [title, lines] = TOOL_INSTALLS.ollama;
+      return (oll || {}).installed ? startInstall('ollama', '/api/admin/install_tool/ollama', 'Install Ollama again on this server?', [
+        'Gets the newest Ollama, with its files for the GPU of this server (1.8 GB to download), and starts it again. That takes some minutes.', 'The language models stay.'], 'Install', { again: true })
+        : startInstall('ollama', '/api/admin/install_tool/ollama', title, lines, 'Install');
+    }));
+
     // ---------- telemetry ----------
     let tele = null, telePassword = '', teleAsked = null;
     const teleHost = () => location.hostname.includes(':') && !location.hostname.startsWith('[') ? `[${location.hostname}]` : location.hostname;
@@ -30666,7 +30897,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       iface_flash: 'Blink light', iface_details: 'Read card details', caches_flush: 'Read cards again',
       bind: 'Bind to DPDK', unbind: 'Give back to Linux', address_add: 'Add address', address_remove: 'Remove address',
       hugepages: 'Set memory aside', iommu: 'Change IOMMU', install_dpdk: 'Install DPDK', install_rdma: 'Install RDMA tools',
-      install_docker: 'Install Docker', install_ollama: 'Install Ollama', install_model: 'Download the language model', install_telemetry: 'Install telemetry',
+      install_docker: 'Install Docker', install_ollama: 'Install Ollama', install_model: 'Download the language model',
+      ollama_use: 'Use language model', ollama_load: 'Load language model', ollama_unload: 'Unload language model', ollama_delete: 'Remove language model', ollama_restart: 'Restart Ollama',
+      install_telemetry: 'Install telemetry',
       telemetry_start: 'Start telemetry', telemetry_stop: 'Stop telemetry', telemetry_delete_data: 'Delete stored telemetry',
       telemetry_storage: 'Set how long telemetry is kept', telemetry_new_password: 'New password for telemetry',
       telemetry_add_switch: 'Add switch to telemetry', telemetry_edit_switch: 'Change switch of telemetry',
@@ -30910,7 +31143,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (health) { health[INSTALLS[kind].flag] = false; if ((health.busy || {}).kind === kind) health.busy = null; renderTop(health); }
       refreshButtons();
       refreshHealth();
-      if (kind !== 'upgrade') { refreshInterfaces(); refreshDeps(); refreshTelemetry(); }
+      if (kind !== 'upgrade') { refreshInterfaces(); refreshDeps(); refreshTelemetry(); refreshOllama(); }
     }
 
     async function pollInstall(kind) {
@@ -30928,6 +31161,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         showPhase(kind, d, f);
         f.canCancel = !!d.can_cancel; f.cancelling = !!d.cancelling;
         showCancel();
+        if (kind === 'model') showModelDownload(d);
         if (d.cancelling) { setNote(kind, `${INSTALLS[kind].title} is being cancelled. ${d.cancel_text || ''}`.trim()); return; }
         if (d.running) { f.endedAt = 0; setNote(kind, `${INSTALLS[kind].title} is running.${d.started_at ? ` Started ${when(d.started_at)}.` : ''}`); return; }
         if (kind === 'upgrade') await judgeUpgrade(d, f);
@@ -31202,7 +31436,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     for (const [id, load] of Object.entries(SECTION_LOAD)) $(id).addEventListener('toggle', () => { if ($(id).open) load(); });
 
     function refreshAll() {
-      const work = [refreshHealth(), refreshStreams(), refreshInterfaces(), refreshContainers(), refreshDeps(), refreshTelemetry()];
+      const work = [refreshHealth(), refreshStreams(), refreshInterfaces(), refreshContainers(), refreshDeps(), refreshTelemetry(), refreshOllama()];
       for (const [id, load] of Object.entries(SECTION_LOAD)) if ($(id).open) work.push(load());
       return Promise.all(work);
     }
@@ -31222,7 +31456,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       // Every 30 seconds, and sooner while the server does not answer.
       if (!force && Date.now() - lastTry < (lastHealthError ? 5000 : 30000)) return;
       lastTry = Date.now();
-      refreshHealth().then(() => { if (_lastHealthOkMs >= lastTry) refreshTelemetry(); });
+      refreshHealth().then(() => { if (_lastHealthOkMs >= lastTry) { refreshTelemetry(); refreshOllama(); } });
       refreshStreams();
     }
     setInterval(tick, 5000);
