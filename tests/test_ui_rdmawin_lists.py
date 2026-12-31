@@ -24,7 +24,10 @@ def job(server, **more):
 
 
 def test_the_cards_with_the_index_and_the_type_of_each_gid():
-    out = run_rdma(LISTS + "d = devices(); say(text=everything(d))")
+    out = run_rdma(LISTS + """
+d = devices(); end = time.monotonic() + 15      # the index comes with a second answer
+while "GID index" not in everything(d) and time.monotonic() < end: pump(.1)
+say(text=everything(d))""")
     for line in ("0 · RoCE v1 · fe80::1", "1 · RoCE v2 · fe80::1", "3 · RoCE v2 · 192.0.2.10"):
         assert line in out["text"]
     assert "mtu=0B" not in out["text"] and "perftest ?" not in out["text"]
