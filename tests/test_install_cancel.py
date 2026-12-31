@@ -63,6 +63,8 @@ def test_it_ends_during_a_download(pretend, tmp_path):
     assert ic.end_when_harmless(pretend.pids, str(turn), pretend.end) == ""
     # apt stood still, so it could not begin to set up packages in between.
     assert pretend.ended == [[(101, signal.SIGSTOP)]] and turn.read_text() == "cancel"
+    # Where its processes are not known, apt can be somebody else's.
+    assert pretend.sent[-1] == (101, signal.SIGCONT)
 
 
 def test_apt_goes_on_when_it_began_to_set_up_packages_right_then(pretend):

@@ -121,5 +121,8 @@ def end_when_harmless(pids: Callable[[], List[int]], turn: Optional[str], end: C
     if not take_turn(turn):
         _signal(found, signal.SIGCONT)
         return FILES
-    end()
+    try:
+        end()
+    finally:
+        _signal(found, signal.SIGCONT)      # one that is not of this install goes on
     return ""
