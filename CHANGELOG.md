@@ -2,7 +2,10 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
-## [Unreleased]
+## [0.5.443] - 2026-12-31
+
+The server console turns a model folder of Hugging Face into a model that
+answers in Netgen AI. Upgrade the servers.
 
 ### New
 
