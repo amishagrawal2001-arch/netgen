@@ -175,3 +175,112 @@ def test_other_installs_do_not_wait_for_a_model():
     out = card("return t.$('#btn-oll-install').disabled;", health_answer=health(
         install_running=True, busy={"kind": "dpdk", "text": "A DPDK install is running", "since": ""}))
     assert out is True
+
+
+# ─── a model of one's own: "also allow user to load custom model" ────────────
+
+FILE = """const parts = [], file = { name: 'My Model v2.Q4_K_M.gguf', size: 40, slice: (a, b) => ({
+              from: a, to: Math.min(b, 40), text: async () => %s, arrayBuffer: async () => { if (%s) throw new Error('gone'); } }) };
+          t.$('#oll-offer').value = '@file'; t.$('#oll-offer').dispatch('change');
+          t.$('#oll-file').files = [file]; t.$('#oll-file').dispatch('change');
+          const named = t.$('#oll-name').value, sent = () => t.calls.filter(c => c.path.includes('/upload/ab?at='))
+              .map(c => [c.path.split('=')[1], c.body.from, c.body.to]);
+          t.$('#oll-new').dispatch('submit'); await t.settle();"""
+BEGIN, PIECE, AT = ("POST /api/ai/ollama/upload", "POST /api/ai/ollama/upload/ab", "GET /api/ai/ollama/look_at")
+OWN = {"name": "my-model-v2.q4_k_m:latest", "file": "/data/x.gguf", "size": 40 * GB, "here": False, "fits": "gpu",
+       "free": 86 * GB, "parameters": "3.1B", "architecture": "qwen2", "quantization": "Q4_K_M", "problems": [],
+       "can_start": True}
+RUNS = {JOB: {"json": {"started": True}}, LOG: {"json": {
+    "running": True, "model": "my-model", "own": True, "can_cancel": True, "log": "[INFO]   35% of 4921 MB\n"}}}
+
+
+def own_file(test, begins=True, gone="false", first="'GGUF'", **answers):
+    return card(FILE % (first, gone) + test, **{
+        BEGIN: {"json": {"id": "ab", "at": 0, "piece": 16}}, AT: {"json": OWN},
+        PIECE: [{"json": {"at": n}} for n in (16, 32, 40)], **RUNS, **answers})
+
+
+def test_a_file_of_this_computer():
+    out = own_file("""const asked = t.question(), before = sent(); await t.click('#ask-ok'); await t.settle();
+                      return [named, asked, before, sent(), t.posts('/api/admin/install_tool/model').map(c => c.body),
+                              t.text('#oll-comes'), t.$('#oll-sends').hidden, t.$('#oll-name').value,
+                              t.posts('/api/ai/ollama/upload').map(c => c.body), t.toasts()];""")
+    assert out[0] == "my-model-v2.q4_k_m", "a name to begin with"
+    for word in ("Install your model as my-model-v2.q4_k_m?", "qwen2, 3.1B parameters, Q4_K_M", "Keep this page open",
+                 "fits into the memory of the GPU", "Until then llama3.2 answers"):
+        assert word in out[1], word
+    assert out[2] == [["0", 0, 16]], "what is in it is known from its first piece"
+    assert out[3] == [["0", 0, 16], ["16", 16, 32], ["32", 32, 40]]
+    assert out[4] == [{"upload": "ab", "model": "my-model-v2.q4_k_m:latest", "use": True}]
+    assert out[5].startswith("my-model is being given to Ollama: 35%.") and out[6] is True and out[7] == ""
+    assert out[8] == [{"model": "my-model-v2.q4_k_m", "size": 40}]
+
+
+DROPPED = "t.calls.filter(c => c.path.endsWith('/upload/ab') && c.body && c.body.cancel).length"
+
+
+def test_a_file_that_ollama_can_not_use_is_not_sent():
+    out = own_file("return [t.question(), t.toasts().join(' '), t.posts('/api/ai/ollama/upload').length];",
+                   first="'PK34'")
+    assert out[0] == "" and "My Model v2.Q4_K_M.gguf is no GGUF file. Ollama takes" in out[1] and out[2] == 0
+    out = own_file(f"return [t.question(), t.toasts().join(' '), sent().length, {DROPPED}];", **{
+        AT: {"json": {**OWN, "can_start": False, "problems": [{"level": "stop", "text": "It is only an adapter."}]}}})
+    assert out[0] == "" and "It is only an adapter." in out[1] and out[2:] == [1, 1]
+
+
+def test_no_and_cancel_delete_what_was_sent():
+    out = own_file(f"await t.click('#ask-cancel'); await t.settle(); return [sent().length, {DROPPED}, t.$('#oll-sends').hidden];")
+    assert out == [1, 1, True]
+    out = own_file(f"""await t.click('#ask-ok'); await t.settle(); const says = t.text('#oll-sent');
+                       await t.click('#btn-oll-stop'); await t.advance(5000);
+                       return [says, sent().length, {DROPPED}, t.$('#oll-sends').hidden, t.toasts().join(' '),
+                               t.posts('/api/admin/install_tool/model').length];""", **{
+        PIECE: [{"json": {"at": 16}}, {"json": {"at": 32}, "delay": 3000}, {"json": {}}]})
+    assert "Looking into" in out[0] or "is being sent" in out[0]
+    assert out[1:4] == [2, 1, True] and "Cancelled" in out[4] and out[5] == 0
+
+
+def test_a_piece_that_gets_lost_comes_again():
+    out = own_file("""await t.click('#ask-ok'); await t.settle(); const says = t.text('#oll-sent');
+                      await t.advance(9000); return [says, sent(), t.posts('/api/admin/install_tool/model').length];""", **{
+        PIECE: [{"json": {"at": 16}}, "down", {"json": {"at": 32}}, {"json": {"at": 40}}]})
+    assert out == ["The server does not answer. Trying again…",
+                   [["0", 0, 16], ["16", 16, 32], ["16", 16, 32], ["32", 32, 40]], 1]
+
+
+def test_a_file_that_is_gone_meanwhile():
+    out = own_file(f"return [t.toasts().join(' '), {DROPPED}, t.$('#oll-sends').hidden];", gone="true", **{PIECE: "down"})
+    assert "can't be read any more" in out[0] and out[1:] == [1, True]
+
+
+PATH = """t.$('#oll-offer').value = '@path'; t.$('#oll-offer').dispatch('change');
+          t.$('#oll-path').value = '/data/Trained X.gguf'; t.$('#oll-path').dispatch('change');
+          const named = t.$('#oll-name').value; t.$('#oll-new').dispatch('submit'); await t.settle();"""
+
+
+def test_a_file_on_the_server():
+    out = card(PATH + """const asked = t.question(); await t.click('#ask-ok'); await t.settle();
+                  return [named, asked, t.calls.filter(c => c.path.includes('look_at'))[0].path,
+                          t.posts('/api/admin/install_tool/model').map(c => c.body)];""", **{
+        AT: {"json": {**OWN, "name": "trained-x:latest", "here": True, "problems": [
+            {"level": "warn", "text": "The file has no chat template."}]}}, **RUNS})
+    assert out[0] == "trained-x"
+    for word in ("There is a model trained-x on this server already. This one takes its place.", "no chat template",
+                 "/data/x.gguf", "Replace it", "The file stays as it is"):
+        assert word in out[1], word
+    assert out[2].endswith("look_at?file=%2Fdata%2FTrained+X.gguf&model=trained-x")
+    assert out[3] == [{"file": "/data/Trained X.gguf", "model": "trained-x:latest", "use": True}]
+
+
+@pytest.mark.parametrize("pick, says", [("@file", "Choose the file of the model first."),
+                                        ("@path", "Write the path of the file on the server first")])
+def test_own_models_without_a_file_or_a_name(pick, says):
+    out = card(f"""t.$('#oll-offer').value = '{pick}'; t.$('#oll-offer').dispatch('change');
+                   const seen = ['file', 'path', 'name', 'how'].filter(x => !t.$('#oll-' + x).hidden);
+                   t.$('#oll-new').dispatch('submit'); await t.settle(); const one = t.toasts().join(' ');
+                   t.$('#oll-path').value = '/data/x.bin'; t.$('#oll-file').files = [{{ name: 'x' }}];
+                   t.$('#oll-new').dispatch('submit'); await t.settle();
+                   t.$('#oll-offer').value = 'llama3.1:8b'; t.$('#oll-offer').dispatch('change');
+                   return [seen, one, t.toasts().join(' '), t.$('#oll-how').hidden, t.$('#oll-name').hidden];""")
+    assert out[0] == [pick[1:], "name", "how"] and says in out[1] and "Give the model a name first" in out[2]
+    assert out[3:] == [True, True]

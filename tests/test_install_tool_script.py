@@ -35,6 +35,12 @@ class Model(BaseHTTPRequestHandler):
     turn = None         # the file with which the install and its cancel take turns
     turns: list = []    # what is in it: (what Ollama says next, text)
     here: list = []     # the models that it has
+    blobs: dict = {}    # {digest: the file}
+    blob_code = 201
+
+    def do_HEAD(self):
+        self.send_response(200 if self.path.removeprefix("/api/blobs/") in self.blobs else 404)
+        self.end_headers()
 
     def do_GET(self):
         self.send_response(200)
@@ -48,6 +54,14 @@ class Model(BaseHTTPRequestHandler):
             self.turns.append((what, self.turn.read_text() if self.turn.exists() else ""))
 
     def do_POST(self):
+        if self.path.startswith("/api/blobs/"):
+            said = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.blob_code == 201:
+                self.blobs[self.path.removeprefix("/api/blobs/")] = said
+            self.send_response(self.blob_code)
+            self.end_headers()
+            self.wfile.write(b'{"error": "no space left"}')
+            return
         self.asked.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         if self.path == "/api/generate":
             self.look_at_turn("answer")
@@ -90,6 +104,7 @@ def ollama():
         for n in range(21)), {"status": "success"}]
     Model.answer, Model.asked, Model.still, Model.silent = (200, {"response": "Ready"}), [], 0, 0
     Model.turn, Model.turns, Model.here = None, [], []
+    Model.blobs, Model.blob_code = {}, 201
     yield web.server_address[1]
     web.shutdown()
     web.server_close()
@@ -217,6 +232,78 @@ def test_a_model_that_is_here_already_is_not_downloaded(tool, here, model):
     assert f"{model} is on this server already. Nothing has to be downloaded." in run.out
     assert "Downloading" not in run.out and "It answers. Netgen AI can use it." in run.out
     assert len(Model.asked) == 1 and Model.asked[0]["prompt"], "only the question, no download"
+
+
+def own_model(tool, content=b"GGUF and so on", where="data/my model.gguf"):
+    """A file on the server, for a model of one's own"""
+    file = tool.root / where
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_bytes(content)
+    tool.set("runs")
+    return file, {"NETGEN_OLLAMA_MODEL": "my-model", "NETGEN_OLLAMA_FILE": str(file)}
+
+
+@pytest.mark.parametrize("where, stays", [("data/my model.gguf", True), ("models/netgen-uploads/ab.gguf", False)])
+def test_a_model_of_ones_own(tool, where, stays):
+    file, env = own_model(tool, where=where)
+    Model.here = ["my-model:latest"]        # it takes the place of this one
+    run = tool.run("model", env=env)
+    assert run.rc == 0 and run.last == "MODEL-RESULT ok reason=", run
+    assert "my-model is here." in run.out and "It answers. Netgen AI can use it." in run.out
+    assert "Downloading" not in run.out and "proxy" not in run.out
+    digest = "sha256:" + hashlib.sha256(b"GGUF and so on").hexdigest()
+    assert Model.blobs == {digest: b"GGUF and so on"}
+    assert Model.asked[0] == {"model": "my-model", "files": {"model.gguf": digest}}
+    assert file.exists() is stays, "what the console sent is not needed any more"
+    assert not list((tool.root / "var/tmp").iterdir())
+    Model.blobs[digest] = b"it has it already"
+    file.write_bytes(b"GGUF and so on")
+    run = tool.run("model", env=env)
+    assert run.rc == 0 and "Ollama has this file already." in run.out
+    assert Model.blobs == {digest: b"it has it already"}
+
+
+@pytest.mark.parametrize("where", ["data/x.gguf", "models/netgen-uploads/ab.gguf"])
+def test_a_file_that_ollama_does_not_take(tool, where):
+    """Its copy would stay until Ollama starts again, an hour later or more."""
+    file, env = own_model(tool, where=where)
+    copies = tool.root / "store/blobs"
+    copies.mkdir(parents=True)
+    (tool.state / "listens").write_text(f"OLLAMA_MODELS={copies.parent}")
+    copy = copies / f"sha256-{hashlib.sha256(b'GGUF and so on').hexdigest()}"
+    copy.write_text("x")
+    (copies / "sha256-other").write_text("x")
+    Model.lines = [{"status": "parsing GGUF"}, {"error": f'read "{copy}": unknown architecture'}]
+    run = tool.run("model", env=env)
+    assert run.rc != 0 and "unknown architecture" in run.last, run
+    assert run.last.startswith("MODEL-RESULT failed reason=Ollama does not take this file as a language model: ")
+    assert [p.name for p in copies.iterdir()] == ["sha256-other"]
+    assert file.exists() is (where == "data/x.gguf")
+    # One that it had before is of another model.
+    copy.write_text("x")
+    Model.blobs = {"sha256:" + copy.name[7:]: b""}
+    file.write_bytes(b"GGUF and so on")
+    assert tool.run("model", env=env).rc != 0 and copy.exists()
+
+
+def test_a_file_that_is_gone_or_an_ollama_that_ends(tool):
+    file, env = own_model(tool)
+    file.unlink()
+    run = tool.run("model", env=env)
+    assert run.rc != 0 and f"The file {file} is not on this server any more." in run.last, run
+    file.write_bytes(b"GGUF")
+    Model.blob_code = 507
+    run = tool.run("model", env=env)
+    assert run.rc != 0 and "my-model could not be given to Ollama: no space left." in run.last, run
+    assert not [a for a in Model.asked if "files" in a]
+
+
+def test_a_model_of_hugging_face_names_its_own_addresses(tool):
+    tool.set("runs")
+    Model.lines = [{"error": "dial tcp: lookup huggingface.co: no such host"}]
+    run = tool.run("model", env={"NETGEN_OLLAMA_MODEL": "hf.co/a/b-GGUF:Q4_K_M"})
+    assert run.rc != 0 and "reach huggingface.co and the addresses that end in hf.co" in run.last, run
+    assert "ollama.ai" not in run.last
 
 
 def test_another_size_of_a_model_is_another_model(tool):

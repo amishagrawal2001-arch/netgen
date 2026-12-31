@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import logging
 from functools import wraps
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Optional
 
 from flask import Blueprint, jsonify, request
 
 from utils import ollama_models as models
+from utils import own_models as own
 
 logger = logging.getLogger(__name__)
 ollama_bp = Blueprint("ollama", __name__)
@@ -18,9 +19,11 @@ _require_role: Optional[Callable] = None
 _audit: Callable[..., None] = lambda *a, **k: None
 
 
-def configure(*, check_role, audit=lambda *a, **k: None) -> None:
+def configure(*, check_role, audit=lambda *a, **k: None, busy: Callable[[], bool] = lambda: False) -> None:
+    """busy: whether a language model is being installed"""
     global _require_role, _audit
     _require_role, _audit = check_role, audit
+    own.configure(busy)
 
 
 def require_role(role: str):
@@ -61,6 +64,46 @@ def ollama_look_up():
     """What the model ?model= needs before it is installed: its size, and
     whether the disk and the memory of this server are enough"""
     return jsonify(models.look_up(request.args.get("model")))
+
+
+@ollama_bp.route("/api/ai/ollama/look_at", methods=["GET"])
+@require_role("admin")
+def ollama_look_at():
+    """The same for a model of one's own, which gets the name ?model=. It is the
+    GGUF file ?file= on this server, or the one that is being sent as ?upload="""
+    return jsonify(own_model(request.args))
+
+
+def own_model(said: Dict[str, Any]) -> Dict[str, Any]:
+    """What is known about it before Ollama gets it. Raises models.Wrong."""
+    if said.get("upload"):
+        it = own.sent(said["upload"])
+        return own.look_at(it["path"], said.get("model"), it)
+    return own.look_at(said.get("file"), said.get("model"))
+
+
+@ollama_bp.route("/api/ai/ollama/upload", methods=["POST"])
+@require_role("admin")
+def ollama_upload():
+    """Send a GGUF file to this server, in pieces: {"model": its name, "size":
+    bytes}. The answer has its id and the size of a piece."""
+    said = request.get_json(silent=True)
+    said = said if isinstance(said, dict) else {}
+    begun = own.begin(said.get("size"), said.get("model"))
+    _audit("ollama_upload", str(said.get("model")))
+    return jsonify(begun)
+
+
+@ollama_bp.route("/api/ai/ollama/upload/<key>", methods=["POST"])
+@require_role("admin")
+def ollama_upload_piece(key):
+    """The next piece, as it is, which starts at byte ?at=. The answer says how
+    much is here ("at"): the next piece starts there. {"cancel": true} deletes it."""
+    if request.is_json:
+        own.drop(key)
+        return jsonify({"dropped": True})
+    at = request.args.get("at", type=int)
+    return jsonify({"at": own.add(key, -1 if at is None else at, request.stream, request.content_length or 0)})
 
 
 # {what: (what does it, what it says)}

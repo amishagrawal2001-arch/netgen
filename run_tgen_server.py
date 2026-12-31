@@ -2098,7 +2098,7 @@ def _install_started(kind, proc, log_path, unit, exit_code_path, force=False,
         "process": proc, "log_path": log_path, "systemd_unit": unit,
         "exit_code_path": exit_code_path, "turn_path": turn,
         "cancel_asked": None, "cancel_waits": None, "no_model": None,
-        "model": None, "use_model": None,
+        "model": None, "use_model": None, "own_model": None,
         "started_at": datetime.now().isoformat(),
         "finished_at": None, "return_code": None,
     })
@@ -18926,7 +18926,8 @@ try:
     )
     _configure_ollama_bp(
         check_role=require_role,
-        audit=lambda *args, **fields: _admin_audit(*args, **fields))
+        audit=lambda *args, **fields: _admin_audit(*args, **fields),
+        busy=lambda: _install_result("model")[0])
     app.register_blueprint(ollama_bp)
 except Exception as _bp_err:
     logging.error(f"[OLLAMA] Blueprint registration failed: {_bp_err}")
@@ -24624,6 +24625,7 @@ _ADMIN_INSTALL_STATE = {
     "cancel_waits": None,    # why it still runs after that
     "no_model": None,        # Ollama: the language model shall not follow
     "model": None,           # which language model
+    "own_model": None,       # it is a file, nothing is downloaded
     "use_model": None,       # it shall answer in Netgen AI when it is here
     "log_path": None,    # path to the captured install log
     "started_at": None,  # ISO timestamp
@@ -28021,7 +28023,7 @@ def api_admin_install_rdma_log():
 # How the script finds the Python and the modules of this server.
 _FOR_THE_TOOL_SCRIPT = ("NETGEN_PYTHON", "NETGEN_HOME", "NETGEN_SERVER_PORT",
                         "NETGEN_INSTALL_TURN", "NETGEN_OLLAMA_MODEL",
-                        "NETGEN_OLLAMA_AGAIN")
+                        "NETGEN_OLLAMA_AGAIN", "NETGEN_OLLAMA_FILE")
 
 
 @app.route("/api/admin/install_tool/<kind>", methods=["POST"])
@@ -28033,17 +28035,25 @@ def api_admin_install_tool(kind):
     install of the same kind first. After Ollama the server gets the language
     model by itself, as an install of its own that nothing has to wait for.
     For kind "model", {"model": "llama3.1:8b", "use": true} gets another one, and
-    with "use" it answers in Netgen AI when it is there. For kind "ollama",
+    with "use" it answers in Netgen AI when it is there. With {"file": "/data/x.gguf"}
+    or {"upload": id} it is one's own, which gets that name. For kind "ollama",
     {"again": true} replaces an Ollama that is here by the newest one."""
     if kind not in _ADMIN_INSTALL_TOOL_STATES:
         return jsonify({"error": f"There is no install for {kind!r}."}), 404
     said = request.get_json(silent=True)
     said = said if isinstance(said, dict) else {}
-    name = ""
-    if kind == "model" and said.get("model"):
-        from utils import ollama_models
+    name = own = ""
+    if kind == "model" and (said.get("model") or said.get("file") or said.get("upload")):
+        from utils import ollama_models, own_models
         try:
-            found = ollama_models.look_up(said["model"])
+            if said.get("upload"):
+                own_models.whole(said["upload"])
+            if said.get("file") or said.get("upload"):
+                from server.ollama_routes import own_model
+                found = own_model(said)
+                own = found["file"]
+            else:
+                found = ollama_models.look_up(said["model"])
         except ollama_models.Wrong as exc:
             return jsonify({"error": str(exc)}), 400
         if not found["can_start"]:
@@ -28053,10 +28063,11 @@ def api_admin_install_tool(kind):
         name = found["name"]
     return _start_install_tool(
         kind, said.get("force") is True, name, said.get("use") is True,
-        kind == "ollama" and said.get("again") is True)
+        kind == "ollama" and said.get("again") is True, own)
 
 
-def _start_install_tool(kind, force=False, model="", use=False, again=False):
+def _start_install_tool(kind, force=False, model="", use=False, again=False,
+                        own=""):
     with _ADMIN_INSTALL_LOCK:
         refused = _install_refusal(kind, force)
         if refused:
@@ -28074,6 +28085,8 @@ def _start_install_tool(kind, force=False, model="", use=False, again=False):
            "NETGEN_HOME": os.path.dirname(os.path.abspath(__file__))}
     if model:
         env["NETGEN_OLLAMA_MODEL"] = model.removesuffix(":latest")
+    if own:
+        env["NETGEN_OLLAMA_FILE"] = own
     if again:
         env["NETGEN_OLLAMA_AGAIN"] = "1"
     try:
@@ -28106,7 +28119,8 @@ def _start_install_tool(kind, force=False, model="", use=False, again=False):
                 _let_model_follow()
             if model:
                 _job_states()["model"].update(
-                    model=model, use_model=model if use else None)
+                    model=model, use_model=model if use else None,
+                    own_model=bool(own))
                 _install_state_save()
                 if use:
                     _use_model_when_there()
@@ -28220,6 +28234,7 @@ def api_admin_install_tool_log(kind):
     about = {}
     if kind == "model":
         about["model"] = state.get("model") or ""
+        about["own"] = bool(state.get("own_model"))
         if cancel["cancelled"]:
             # The log does not know it: Ollama can have it all a moment
             # before the script says so.
@@ -28722,7 +28737,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     a { color: var(--accent); }
     input, select { font: inherit; font-size: 13px; max-width: 100%; min-height: 32px; padding: 3px 8px; border: 1px solid #9ca3af; border-radius: 6px; background: #fff; color: inherit; }
     input[type=checkbox] { min-height: 0; margin: 0 4px 0 0; vertical-align: middle; }
-    input[type=file] { border: 0; padding: 0; min-width: 0; }
+    input[type=file] { border: 0; padding: 0; min-width: 0; min-height: 0; }
     label { font-size: 13px; }
     pre.log {
       background: #111827; color: #e5e7eb; padding: 12px; margin: 8px 0 0; border-radius: 6px;
@@ -28952,10 +28967,14 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         <div id="oll-models"></div>
         <form class="actions" id="oll-new">
           <select id="oll-offer" aria-label="Model to install"></select>
-          <input type="text" id="oll-name" hidden autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Name at ollama.com/library" aria-label="Name of the model">
+          <input type="file" id="oll-file" hidden accept=".gguf" aria-label="File of the model">
+          <input type="text" id="oll-path" hidden autocomplete="off" autocapitalize="off" spellcheck="false" size="36" placeholder="/data/my-model.gguf" aria-label="Path of the model on this server">
+          <input type="text" id="oll-name" hidden autocomplete="off" autocapitalize="off" spellcheck="false" size="34" aria-label="Name of the model">
           <label><input type="checkbox" id="oll-use" checked>Use it in Netgen AI when it is there</label>
           <button type="submit" id="btn-oll-install" data-change>Install model…</button>
         </form>
+        <p class="note" id="oll-how" hidden></p>
+        <p id="oll-sends" role="status" hidden><span id="oll-sent"></span> <button type="button" class="link" id="btn-oll-stop">Cancel</button></p>
         <p class="note">A client can choose another one of these models for itself: Tools → Netgen AI → Settings.</p>
       </div>
       <div class="actions">
@@ -30707,22 +30726,80 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         }).join('')}</tbody></table>`);
       const pick = $('oll-offer'), was = pick.value, fits = { gpu: 'works on the GPU', both: 'too big for the GPU alone, slow', no: 'too big for this server' };
       setHtml(pick, (d.offers || []).map(o => `<option value="${escapeHtml(o.name)}"${o.fits === 'no' ? ' disabled' : ''}>${escapeHtml(o.name)}: ${gb(o.size)}, ${escapeHtml(o.about)}${fits[o.fits] ? ` (${fits[o.fits]})` : o.fits === 'cpu' && o.size > 3e9 ? ' (slow on the CPU)' : ''}</option>`).join('')
-        + '<option value="?">Another model…</option>');
-      if (was === '?' || (d.offers || []).some(o => o.name === was)) pick.value = was;
-      $('oll-name').hidden = pick.value !== '?';
+        + Object.entries(OWN).map(([value, o]) => `<option value="${value}">${o.text}</option>`).join(''));
+      if (was in OWN || (d.offers || []).some(o => o.name === was)) pick.value = was;
+      showOwn();
       refreshButtons();
     }
-    $('oll-offer').addEventListener('change', () => { $('oll-name').hidden = $('oll-offer').value !== '?'; if (!$('oll-name').hidden) $('oll-name').focus(); });
+    // Models that are not in the list: any name, or a file of one's own.
+    const OWN = {
+      '?': { text: 'Another model of ollama.com or Hugging Face…', field: 'oll-name', name: 'llama3.1:8b, or hf.co/user/model-GGUF', how: 'The name as the site shows it, or the address of its page. From Hugging Face it has to be a model with GGUF files that asks for no login.' },
+      '@file': { text: 'My own model: a file on this computer…', field: 'oll-file', name: 'A name for it, such as my-model', how: 'A GGUF file, for example one that llama.cpp made of a model that you trained. It is sent to the server; keep this page open until it is there.' },
+      '@path': { text: 'My own model: a file on the server…', field: 'oll-path', name: 'A name for it, such as my-model', how: 'A GGUF file that is on the server already. Ollama makes its own copy; the file stays as it is.' },
+    };
+    function showOwn() {
+      const own = OWN[$('oll-offer').value];
+      for (const id of ['oll-file', 'oll-path']) $(id).hidden = !own || own.field !== id;
+      $('oll-name').hidden = $('oll-how').hidden = !own;
+      if (own) { $('oll-name').placeholder = own.name; setText($('oll-how'), own.how); }
+    }
+    let ollNamed = '';      // what the page wrote there
+    function nameOwn(path) {
+      const field = $('oll-name');
+      if (field.value && field.value !== ollNamed) return;
+      field.value = ollNamed = String(path || '').split(/[\\/]/).pop().replace(/\.gguf$/i, '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+/, '').slice(0, 60);
+    }
+    $('oll-offer').addEventListener('change', () => {
+      if (ollNamed && $('oll-name').value === ollNamed) $('oll-name').value = ollNamed = '';
+      showOwn();
+      const own = OWN[$('oll-offer').value];
+      if (own) $(own.field).focus();
+    });
+    $('oll-file').addEventListener('change', () => nameOwn((($('oll-file').files || [])[0] || {}).name));
+    $('oll-path').addEventListener('change', () => { if (/\.gguf$/i.test($('oll-path').value.trim())) nameOwn($('oll-path').value.trim()); });
+
+    // A file of this computer goes to the server in pieces, so that one that gets lost is sent again.
+    let ollSending = null;  // { id, size, stopped }
+    window.addEventListener('beforeunload', (ev) => { if (ollSending) { ev.preventDefault(); ev.returnValue = ''; } });
+    $('btn-oll-stop').addEventListener('click', () => { if (ollSending) { ollSending.stopped = true; $('btn-oll-stop').hidden = true; setText($('oll-sent'), 'Is being cancelled…'); } });
+    const dropSent = (id) => api(`/api/ai/ollama/upload/${id}`, { method: 'POST', json: { cancel: true } }).catch(() => {});
+    // Sends it from byte `at` to byte `end`. Says where the next piece starts; that is before `end` when the user stopped it.
+    async function sendPieces(file, it, at, end) {
+      const began = Date.now(), first = at;
+      for (let lost = 0; at < end && !it.stopped;) {
+        let r;
+        try {
+          r = await api(`/api/ai/ollama/upload/${it.id}?at=${at}`, { method: 'POST', limit: 300, headers: { 'Content-Type': 'application/octet-stream' }, body: file.slice(at, Math.min(at + it.piece, end)) });
+        } catch (e) {
+          if (e instanceof SignInNeeded) throw e;
+          try { await file.slice(at, at + 1).arrayBuffer(); } catch (_) { throw new Error(`${file.name} can't be read any more. Was it changed or moved?`); }
+          if (++lost > 5) throw e;
+          setText($('oll-sent'), 'The server does not answer. Trying again…');
+          await new Promise(go => setTimeout(go, 2000 * lost));
+          continue;
+        }
+        const d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+        lost = 0;
+        at = d.at;
+        if (it.stopped) break;
+        const secs = (Date.now() - began) / 1000, left = (file.size - at) * secs / (at - first || 1);
+        setText($('oll-sent'), `${file.name} is being sent: ${Math.floor(100 * at / file.size)}% of ${gb(file.size)}${secs > 5 && left > 5 ? `, ${duration(left)} left` : ''}.`);
+      }
+      return at;
+    }
     // How far the download is, from the log that is followed anyway.
     function showModelDownload(d) {
       const line = $('oll-comes'), percent = (String(d.log || '').match(/^\[INFO\]\s+\d+% of \d+ MB/gm) || ['']).pop().match(/\d+%/);
       line.hidden = !d.running;
-      if (d.running) setHtml(line, `${escapeHtml(modelName(d.model) || 'The language model')} ${d.cancelling ? 'is being cancelled' : /is here\./.test(d.log || '') ? 'is here and gets a first question' : `is being downloaded${percent ? `: ${percent[0]}` : ''}`}. <a href="#card-log">Show the log, or cancel it</a>`);
+      if (d.running) setHtml(line, `${escapeHtml(modelName(d.model) || 'The language model')} ${d.cancelling ? 'is being cancelled' : /is here\./.test(d.log || '') ? 'is here and gets a first question' : `is being ${d.own ? 'given to Ollama' : 'downloaded'}${percent ? `: ${percent[0]}` : ''}`}. <a href="#card-log">Show the log, or cancel it</a>`);
     }
     $('oll-new').addEventListener('submit', (ev) => {
       ev.preventDefault();
       busyWhile($('btn-oll-install'), async () => {
-        const offer = $('oll-offer').value, name = offer === '?' ? $('oll-name').value.trim() : offer, use = $('oll-use').checked;
+        const offer = $('oll-offer').value, use = $('oll-use').checked;
+        if (offer === '@file' || offer === '@path') { await installOwn(offer === '@file', use); return; }
+        const name = offer === '?' ? $('oll-name').value.trim() : offer;
         if (!name) { toast('Write the name of a model first, for example qwen3:8b.', true); $('oll-name').focus(); return; }
         const r = await api(`/api/ai/ollama/look_up?model=${encodeURIComponent(name)}`, { limit: 45 }), d = await readJson(r);
         if (!r.ok) { toast(reason(d, r.status), true); return; }
@@ -30731,17 +30808,64 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         if (stop.length) { toast(stop.join(' '), true); return; }
         if (!await ask({ title: `Install ${it}?`, ok: 'Install', lines: [
           d.size ? `${gb(d.size)} are downloaded in the background. Nothing has to wait for it, and you can cancel it.${d.free ? ` ${gb(d.free - d.size)} of the disk stay free.` : ''}` : 'It is downloaded in the background. You can cancel it.',
-          d.fits === 'gpu' ? 'It fits into the memory of the GPU.' : '', ...(d.problems || []).map(p => p.text),
-          use ? `Netgen AI uses it as soon as it is there. Until then ${oll && oll.active ? `${modelName(oll.active)} answers` : 'nobody answers'}.` : 'Netgen AI goes on with the model that it uses now.'].filter(Boolean) })) return;
-        const res = await change('/api/admin/install_tool/model', { model: d.name, use }, { busyOk: 'Stop it and start again', limit: 60 });
-        if (!res.done) { report(res); return; }
-        toast(`${it} is being downloaded.`);
-        logText.model = '';
-        if (shownLog === 'model') shownLog = null;
-        follow('model');
-        refreshOllama();
+          ...ollLines(d, use)].filter(Boolean) })) return;
+        await startModel({ model: d.name, use }, `${it} is being downloaded.`);
       });
     });
+    const ollLines = (d, use) => [d.fits === 'gpu' ? 'It fits into the memory of the GPU.' : '', ...(d.problems || []).map(p => p.text),
+      !use ? 'Netgen AI goes on with the model that it uses now.' : `Netgen AI uses it as soon as it is there.${oll && oll.active === d.name ? '' : ` Until then ${oll && oll.active ? `${modelName(oll.active)} answers` : 'nobody answers'}.`}`];
+    async function startModel(body, says) {
+      const res = await change('/api/admin/install_tool/model', body, { busyOk: 'Stop it and start again', limit: 60 });
+      if (!res.done) { report(res); return false; }
+      toast(says);
+      logText.model = '';
+      if (shownLog === 'model') shownLog = null;
+      follow('model');
+      refreshOllama();
+      return true;
+    }
+    // A model of one's own: what is in the file is looked at first, of one that is sent already in its first piece.
+    async function installOwn(send, use) {
+      const file = ($('oll-file').files || [])[0], path = $('oll-path').value.trim(), name = $('oll-name').value.trim();
+      if (send ? !file : !path) { toast(send ? 'Choose the file of the model first.' : 'Write the path of the file on the server first, for example /data/my-model.gguf.', true); $(send ? 'oll-file' : 'oll-path').focus(); return; }
+      if (!name) { toast('Give the model a name first, for example my-model.', true); $('oll-name').focus(); return; }
+      let taken = !send;
+      try {
+        if (send) {
+          if (await file.slice(0, 4).text() !== 'GGUF') { toast(`${file.name} is no GGUF file. Ollama takes a language model as a GGUF file.`, true); return; }
+          const begun = await change('/api/ai/ollama/upload', { model: name, size: file.size });
+          if (!begun.done) { report(begun); return; }
+          ollSending = { id: begun.data.id, piece: begun.data.piece, stopped: false };
+          setText($('oll-sent'), `Looking into ${file.name}…`);
+          $('btn-oll-stop').hidden = $('oll-sends').hidden = false;
+        }
+        const it = ollSending, at = send ? await sendPieces(file, it, 0, Math.min(it.piece, file.size)) : 0;
+        if (send && it.stopped) return;
+        const from = send ? { upload: it.id } : { file: path };
+        const r = await api(`/api/ai/ollama/look_at?${new URLSearchParams({ ...from, model: name })}`, { limit: 45 }), d = await readJson(r);
+        if (!r.ok) { toast(reason(d, r.status), true); return; }
+        const its = modelName(d.name), stop = (d.problems || []).filter(p => p.level === 'stop').map(p => p.text);
+        if (stop.length) { toast(stop.join(' '), true); return; }
+        const kind = [d.architecture, d.parameters && `${d.parameters} parameters`, d.quantization].filter(Boolean).join(', ');
+        if (!await ask({ title: `Install your model as ${its}?`, ok: d.here ? 'Replace it' : 'Install', danger: d.here, lines: [
+          `${send ? file.name : d.file}: ${gb(d.size)}${kind ? ` (${kind})` : ''}.`,
+          d.here ? `There is a model ${its} on this server already. This one takes its place.` : '',
+          send ? 'It is sent to the server first. Keep this page open until it is there.' : 'Ollama makes its own copy in the background. The file stays as it is.',
+          ...ollLines(d, use)].filter(Boolean) })) return;
+        if (send && await sendPieces(file, it, at, file.size) < file.size) { toast('Cancelled. The server has deleted what was sent.'); return; }
+        $('btn-oll-stop').hidden = true;
+        taken = await startModel({ ...from, model: d.name, use }, `${its} is being installed.`) || taken;
+        if (taken) { $('oll-file').value = $('oll-path').value = $('oll-name').value = ollNamed = ''; }
+      } catch (e) {
+        if (e instanceof SignInNeeded) throw e;
+        toast(problem(e), true);
+      } finally {
+        const it = ollSending;
+        ollSending = null;
+        $('oll-sends').hidden = true;
+        if (it && !taken) await dropSent(it.id);
+      }
+    }
     $('oll-models').addEventListener('click', (ev) => {
       const btn = ev.target.closest && ev.target.closest('button[data-oll]');
       if (!btn) return;
@@ -30905,7 +31029,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       bind: 'Bind to DPDK', unbind: 'Give back to Linux', address_add: 'Add address', address_remove: 'Remove address',
       hugepages: 'Set memory aside', iommu: 'Change IOMMU', install_dpdk: 'Install DPDK', install_rdma: 'Install RDMA tools',
       install_docker: 'Install Docker', install_ollama: 'Install Ollama', install_model: 'Download the language model',
-      ollama_use: 'Use language model', ollama_load: 'Load language model', ollama_unload: 'Unload language model', ollama_delete: 'Remove language model', ollama_restart: 'Restart Ollama',
+      ollama_use: 'Use language model', ollama_load: 'Load language model', ollama_unload: 'Unload language model', ollama_delete: 'Remove language model', ollama_upload: 'Send language model', ollama_restart: 'Restart Ollama',
       install_telemetry: 'Install telemetry',
       telemetry_start: 'Start telemetry', telemetry_stop: 'Stop telemetry', telemetry_delete_data: 'Delete stored telemetry',
       telemetry_storage: 'Set how long telemetry is kept', telemetry_new_password: 'New password for telemetry',
@@ -36049,6 +36173,11 @@ def main(argv=None):
         _install_state_go_on()
     except Exception:
         logging.exception("[INSTALL] what ran before the restart")
+    try:
+        from utils.own_models import clean_now_and_then
+        clean_now_and_then()
+    except Exception:
+        logging.exception("[OLLAMA] files that were not sent completely")
     app.run(host=args.host, port=args.port)
 
 
