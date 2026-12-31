@@ -1,15 +1,17 @@
 """Install a program on a netgen server from the client: what it needs is
-checked first, then the log of the install is shown. The server does it, so it
-goes on when the window is closed, and the window finds it again."""
+checked first, then the log of the install is shown. The server does it, so
+the client can be used meanwhile. When the window is closed the status bar
+shows how far it is, and a message says how it ended (InstallWatch)."""
 from __future__ import annotations
 
 import html
+import re
 import threading
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
-from PyQt5.QtCore import QTimer, Qt, pyqtSignal
+from PyQt5.QtCore import QObject, QTimer, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
-    QComboBox, QDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout)
+    QApplication, QComboBox, QDialog, QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton, QVBoxLayout)
 
 from utils import telemetry_client as tc
 from utils.devices_tab_background import in_background
@@ -25,20 +27,47 @@ OLDER = ("This server runs an older netgen, which can't install this from here. 
          "Install → Install / Upgrade Server…, tab Upgrade running server.")
 
 
+class End(NamedTuple):
+    good: bool
+    text: str
+    tone: str       # "ok", "warn", "bad"
+
+
+def log_path(kind: str) -> str:
+    return f"/api/admin/install_tool/{kind}/log"
+
+
+def percent_of(log: str) -> Optional[int]:
+    """How far the download is that runs now, None when none does"""
+    lines = (log or "").rstrip().splitlines()
+    found = re.search(r"\b(\d{1,3})% of \d+ MB$", lines[-1]) if lines else None
+    return min(100, int(found[1])) if found else None
+
+
 class ToolInstallDialog(QDialog):
     """What is different for each program is in its own class."""
     KIND = ""           # as the server calls it: /api/admin/install_tool/KIND
+    THEN = ""           # what the server does by itself after it, also in KIND's words
+    THEN_WHAT = ""      # that in the words of the user
+    WHAT = ""           # "Netgen AI", for the status bar and the message at the end
     TITLE = ABOUT = ""
     READY = ""          # all is there, the install can start
     STARTS = ""         # while it runs
     DONE = "Done"       # the button at the end
     NO_INTERNET = ""    # the server has none, and this computer can bring the files
-    REASON = ""         # the last lines of its log begin with it: "TELEMETRY-RESULT: …"
 
     doing = pyqtSignal(str, int)        # from the thread: (what, percent)
 
-    def __init__(self, window, servers: List[str], titles: Dict[str, str], first: str):
-        super().__init__(window)
+    def __init__(self, window, servers: List[str], titles: Dict[str, str], first: str, above=None):
+        """window: the client. above: a window that waits for this one; without
+        it this is a window like any other, and the client can be used."""
+        super().__init__(above)
+        if above is None:
+            self.setWindowFlags(Qt.Window | Qt.WindowTitleHint | Qt.WindowSystemMenuHint |
+                                Qt.WindowMinimizeButtonHint | Qt.WindowCloseButtonHint)
+            self.setAttribute(Qt.WA_QuitOnClose, False)
+        self._client, self._titles = window, titles
+        self.kind = self.KIND       # what is installed now
         self.setWindowTitle(self.TITLE)
         self._stop = threading.Event()
         self._reader, self._shown = Reader(), 0
@@ -126,8 +155,32 @@ class ToolInstallDialog(QDialog):
         nothing to install, else "" """
         return ""
 
-    def done_text(self, log: str) -> str:
+    @classmethod
+    def open_for(cls, client, server: str) -> None:
+        """Its window, for this server"""
         raise NotImplementedError
+
+    @classmethod
+    def ended_behind(cls, client, server: str, good: bool) -> None:
+        """It ended while no window showed it."""
+
+    @classmethod
+    def after(cls, client, server: str) -> None:
+        """The button of the message at the end was pressed."""
+
+    @classmethod
+    def done_text(cls, log: str) -> str:
+        raise NotImplementedError
+
+    @classmethod
+    def end(cls, kind: str, said: Dict[str, Any]) -> End:
+        """How it ended, in the words for the user"""
+        log = str(said.get("log") or "")
+        reason = install_reason(log, kind.upper())
+        if said.get("return_code") != 0:
+            return End(False, tc.sentence(reason or "The install failed: its log says why"), "bad")
+        return End(True, f"{cls.done_text(log)} {tc.sentence(reason) if reason else ''}".strip(),
+                   "warn" if reason else "ok")
 
     # ----------------------------------------------------------------- to check
 
@@ -145,18 +198,18 @@ class ToolInstallDialog(QDialog):
         server = self.server
 
         def work():
-            running = tc.ask(server, f"/api/admin/install_tool/{self.KIND}/log")
-            if (running.data or {}).get("running"):
-                return True, "", None
+            for kind in filter(None, (self.THEN, self.KIND)):
+                if (tc.ask(server, log_path(kind)).data or {}).get("running"):
+                    return kind, "", None
             there = self.already_there(server)
-            return False, there, None if there else \
+            return "", there, None if there else \
                 tc.ask(server, f"/api/admin/install_checks/{self.KIND}?fresh=1", seconds=120)
         self._in_turn(work, self._checked)
 
     def _checked(self, answers, error) -> None:
-        running, there, checks = answers or (False, "", None)
+        running, there, checks = answers or ("", "", None)
         if running:
-            self._follow("An install runs on this server already. This is its log.")
+            self._follow("An install runs on this server already. This is its log.", running)
             return
         if there:
             self._say(there, "ok")
@@ -230,11 +283,13 @@ class ToolInstallDialog(QDialog):
                       else tc.sentence(why), "bad")
             self._show_step("install", "Try Again")
             return
-        self._follow(self.STARTS)
+        self._follow(self.STARTS, self.KIND)
 
     # --------------------------------------------------------------- to follow it
 
-    def _follow(self, what: str) -> None:
+    def _follow(self, what: str, kind: str) -> None:
+        self.kind = kind
+        what += " You can go on working, or close this window: netgen tells you when it is ready."
         self._working(True)
         self.progress.setRange(0, 0)
         self._say(what)
@@ -252,7 +307,8 @@ class ToolInstallDialog(QDialog):
             return
         self._asks_log = True
         server = self.server
-        self._in_turn(lambda: tc.ask(server, f"/api/admin/install_tool/{self.KIND}/log"), self._read_log)
+        path = log_path(self.kind)
+        self._in_turn(lambda: tc.ask(server, path), self._read_log)
 
     def _read_log(self, answer, error) -> None:
         self._asks_log = False
@@ -268,7 +324,15 @@ class ToolInstallDialog(QDialog):
             self._missed = 0
             self._say(self._following)
         self._add_log(answer.data)
+        percent = percent_of(answer.data.get("log")) if answer.data.get("running") else None
+        self.progress.setRange(0, 0 if percent is None else 100)
+        if percent is not None:
+            self.progress.setValue(percent)
         if not answer.data.get("running"):
+            if answer.data.get("return_code") == 0 and answer.data.get("then"):
+                self.kind, self._shown = answer.data["then"], 0
+                self._reader.reset()
+                return
             self._timer.stop()
             self._ended(answer.data)
 
@@ -282,21 +346,150 @@ class ToolInstallDialog(QDialog):
         self.log.add_lines([line for line in self._reader.feed(new) if line[0].strip()])
 
     def _ended(self, said: Dict[str, Any]) -> None:
-        reason = install_reason(said.get("log"), self.REASON)
-        if said.get("return_code") != 0:
-            self._working(False)
-            self._say(tc.sentence(reason or "The install failed: the log above says why"), "bad")
+        end = self.end(self.kind, said)
+        self._working(False)
+        self._say(end.text, end.tone)
+        if not end.good:
             self._show_step("check", "Check Again")
             return
         self.installed = True
-        self._working(False)
-        self._say(f"{self.done_text(str(said.get('log')))} {tc.sentence(reason) if reason else ''}".strip(),
-                  "warn" if reason else "ok")
         self.close_button.hide()
         self._show_step("close", self.DONE)
 
     def done(self, result: int) -> None:
-        """An install that runs goes on on the server. A download ends."""
+        """An install that runs goes on on the server, and the status bar shows
+        it. A download through this computer ends."""
         self._stop.set()
-        self._timer.stop()
+        if self._timer.isActive():
+            self._timer.stop()
+            watch_of(self._client).follow(type(self), self.server, self.kind, self._titles.get(self.server, ""))
         super().done(result)
+
+
+def open_install(client, kind, servers: List[str], titles: Dict[str, str], first: str,
+                 closed: Callable[[ToolInstallDialog, bool], None], above=None) -> None:
+    """The window of an install, one for each program. closed(window, True when
+    its last button was pressed) comes afterwards."""
+    windows = client.__dict__.setdefault("_tool_installs", {})
+    window = windows.get(kind.KIND)
+    if window is None:
+        watch_of(client).leave(kind, first)     # the window shows it itself
+        window = windows[kind.KIND] = kind(client, servers, titles, first, above)
+
+        def over(result: int) -> None:
+            windows.pop(kind.KIND, None)
+            closed(window, result == QDialog.Accepted)
+            window.deleteLater()
+        window.finished.connect(over)
+        if above is not None:
+            window.exec_()
+            return
+    window.setWindowState(window.windowState() & ~Qt.WindowMinimized)
+    window.show()
+    window.raise_()
+    window.activateWindow()
+
+
+class _Watched:
+    def __init__(self, dialog, server: str, kind: str, name: str):
+        self.dialog, self.server, self.kind, self.name = dialog, server, kind, name
+        self.asks, self.missed, self.chip = False, 0, None
+
+
+class InstallWatch(QObject):
+    """The installs that run on servers while no window shows them"""
+    EVERY, GIVE_UP = 3000, 200          # ms; so many times without an answer
+
+    def __init__(self, client):
+        super().__init__(client)
+        self.client = client
+        self.watched: Dict[tuple, _Watched] = {}
+        self._timer = QTimer(self)
+        self._timer.setInterval(self.EVERY)
+        self._timer.timeout.connect(self._ask)
+
+    def follow(self, dialog, server: str, kind: str = "", name: str = "") -> None:
+        """dialog: the class of its window"""
+        if (dialog.KIND, server) in self.watched:
+            return
+        one = _Watched(dialog, server, kind or dialog.KIND, name or server)
+        self.watched[dialog.KIND, server] = one
+        one.chip = QPushButton(self.client)
+        one.chip.setFlat(True)
+        one.chip.setCursor(Qt.PointingHandCursor)
+        one.chip.setToolTip("Show the install")
+        one.chip.clicked.connect(lambda _on=False: dialog.open_for(self.client, server))
+        self._show(one, None)
+        self.client.statusBar().addPermanentWidget(one.chip)
+        self._timer.start()
+        self._ask()
+
+    def leave(self, dialog, server: str) -> None:
+        one = self.watched.pop((dialog.KIND, server), None)
+        if one is not None:
+            self.client.statusBar().removeWidget(one.chip)
+            one.chip.deleteLater()
+        if not self.watched:
+            self._timer.stop()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self.watched.clear()
+
+    @staticmethod
+    def _show(one: _Watched, percent: Optional[int]) -> None:
+        what = f"{one.dialog.THEN_WHAT} " if one.kind == one.dialog.THEN else ""
+        one.chip.setText(f"Installing {one.dialog.WHAT} on {one.name}" +
+                         ("…" if percent is None else f": {what}{percent} %"))
+
+    def _ask(self) -> None:
+        for key, one in list(self.watched.items()):
+            if one.asks:
+                continue
+            one.asks = True
+            in_background(self.client, lambda s=one.server, k=one.kind: tc.ask(s, log_path(k)),
+                          lambda answer, error, key=key, one=one: self._read(key, one, answer, error))
+
+    def _read(self, key, one: _Watched, answer, error) -> None:
+        one.asks = False
+        if self.watched.get(key) is not one:
+            return
+        if error or answer.error:
+            one.missed += 1
+            if one.missed >= self.GIVE_UP:
+                self._over(one, End(False, f"The server has not answered for 10 minutes: {error or answer.error}. "
+                                           "The install may go on there.", "bad"))
+            return
+        one.missed, said = 0, answer.data
+        if said.get("running"):
+            self._show(one, percent_of(said.get("log")))
+        elif said.get("return_code") == 0 and said.get("then"):
+            one.kind = said["then"]
+        else:
+            self._over(one, one.dialog.end(one.kind, said))
+
+    def _over(self, one: _Watched, end: End) -> None:
+        self.leave(one.dialog, one.server)
+        one.dialog.ended_behind(self.client, one.server, end.good)
+        # Not modal: the user is in the middle of something else.
+        box = QMessageBox(QMessageBox.Information if end.good else QMessageBox.Warning, one.dialog.WHAT,
+                          f"{one.name}: {end.text}", QMessageBox.NoButton, self.client)
+        box.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.setWindowModality(Qt.NonModal)
+        more = box.addButton(one.dialog.DONE if end.good else "Try Again…", QMessageBox.AcceptRole)
+        if end.good and one.dialog.DONE == "Done":
+            box.setEscapeButton(more)
+        else:
+            box.addButton(QMessageBox.Close)
+        more.clicked.connect(lambda _on=False: one.dialog.after(self.client, one.server) if end.good
+                             else one.dialog.open_for(self.client, one.server))
+        box.show()
+        QApplication.alert(self.client)
+
+
+def watch_of(client) -> InstallWatch:
+    watch = client.__dict__.get("_install_watch")
+    if watch is None:
+        watch = client._install_watch = InstallWatch(client)
+    return watch

@@ -12,6 +12,7 @@ class Model:
     def __init__(self, says="Fine.", models=("llama3.2:latest",)):
         self.says, self.models, self.asked = says, list(models), []
         self.refuses = None         # (code, words)
+        self.loaded = []            # [{"name", "size", "size_vram"}]: what is in memory
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -28,6 +29,7 @@ class Model:
             def do_GET(self):
                 self._send({"/api/version": {"version": "0.1"},
                             "/api/tags": {"models": [{"name": m, "size": n} for n, m in enumerate(outer.models)]},
+                            "/api/ps": {"models": outer.loaded},
                             "/v1/models": {"data": [{"id": "gpt-4o"}]}}[self.path])
 
             def do_POST(self):

@@ -261,7 +261,8 @@ class ChatTab(QWidget):
 
     def _answered(self, said: Dict[str, Any]) -> None:
         seen = said.get("looked_at") if isinstance(said.get("looked_at"), list) else []
-        who = (f"{said.get('model')} on {self._server_name()}" if said.get("source") == "local_llm" else
+        runs = {"gpu": " (GPU)", "cpu": " (CPU)", "both": " (GPU and CPU)"}.get((said.get("runs_on") or {}).get("on"), "")
+        who = (f"{said.get('model')} on {self._server_name()}{runs}" if said.get("source") == "local_llm" else
                f"{said.get('model')}, a cloud AI" if said["answered"] else "netgen itself, without an AI")
         below = " · ".join([f"{who}, {time.monotonic() - self._began:.0f} s",
                             *(["looked at " + ", ".join(map(str, seen))] if seen else [])])

@@ -91,8 +91,11 @@ def without_names(turns: List[Dict[str, str]], state: Optional[facts.Facts]) -> 
 
 def _who_answers(chosen: model.Settings, share: bool) -> str:
     if chosen.mode == "local" or not chosen.key:
-        return "**Now:** " + ("a cloud AI is chosen, but it has no API key, so nobody is asked."
-                              if chosen.mode == "cloud" else "only the AI of this server is asked.")
+        if chosen.mode == "cloud":
+            return "**Now:** a cloud AI is chosen, but it has no API key, so nobody is asked."
+        here = model.state(chosen)["local"]
+        return " ".join(["**Now:** only the AI of this server is asked.",
+                         *([f"Its model is {here['model']}.", here["runs_on"]["text"]] if here["model"] else [])]).strip()
     host = re.sub(r"^https?://|/.*$", "", chosen.base or model.OPENAI)
     return (f"**Now:** the cloud AI at {host} is asked"
             + (" first, and the AI of this server when it does not answer" if chosen.mode == "hybrid" else "")

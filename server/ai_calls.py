@@ -132,7 +132,7 @@ def status():
         host = re.sub(r"^https?://|/.*$", "", cloud["address"])
         text = f"The cloud AI ({host}) answers, model {cloud['model'] or 'of its choice'}."
     else:
-        text = f"The AI of this server answers, model {here['model']}."
+        text = f"The AI of this server answers, model {here['model']}. {here['runs_on']['text']}".strip()
     return jsonify({**now, "text": text, "version": _version}), 200
 
 
@@ -158,7 +158,8 @@ def chat():
                     time.monotonic() - started)
         return {"response": reply.text, "model": reply.model or "none", "source": reply.source,
                 "note": reply.note, "looked_at": reply.looked_at, "code": reply.code,
-                "answered": reply.source != "netgen"}
+                "answered": reply.source != "netgen",
+                "runs_on": model.runs_on(mine.ollama_url, reply.model) if reply.source == "local_llm" else None}
     if said.get("stream") is True:
         return Response(_as_it_comes(ask), mimetype="application/x-ndjson",
                         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

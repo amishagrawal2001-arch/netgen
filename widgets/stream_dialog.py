@@ -694,7 +694,8 @@ the server name = healthy. Add stream → Apply → Start.</p>
 
 <p>In the client: <b>Install → Install Netgen AI…</b>, choose a server. It puts
 Ollama and the language model llama3.2 on <b>that netgen server</b>, not on your
-computer. What it needs is checked first; about 4 GB are downloaded. Then the
+computer. What it needs is checked first; about 4 GB are downloaded. The model
+comes in the background: go on working, the client tells you when it is ready. The
 button <b>Netgen AI</b> at the top right of the client opens its window: chat,
 troubleshooting, test plans, pytest and scripts. netgen's own part, such as what
 is wrong with a device, works without it. A cloud AI can answer instead:

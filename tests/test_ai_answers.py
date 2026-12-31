@@ -3,6 +3,8 @@ nobody can answer, never calls something done that was not done, and gives a
 cloud AI no name and no address unless the user allows it."""
 import ast
 import json
+import os
+import subprocess
 import sys
 
 import flask
@@ -65,6 +67,80 @@ def test_the_status_says_who_answers_and_what_is_missing(ai):
     assert not said["answers"] and "no language model yet" in said["text"]
     said = ai.get("status?ai_mode_preference=cloud").get_json()
     assert not said["answers"] and said["text"] == "A cloud AI is chosen, but there is no API key yet."
+
+
+@pytest.mark.parametrize("cards, idle, loaded, on, words", [
+    (["NVIDIA L40S"], False, 100, "gpu", "It runs on the GPU (NVIDIA L40S)."),
+    (["NVIDIA L40S"], False, 40, "both", "A part of it runs on the GPU (NVIDIA L40S), the rest on the CPU."),
+    (["NVIDIA L40S"], False, 0, "cpu", "It runs on the CPU, although this server has a GPU (NVIDIA L40S)."),
+    (["NVIDIA L40S"], False, None, "", "This server has a GPU (NVIDIA L40S). Whether it is used shows after a question."),
+    ([], False, 0, "cpu", "It runs on the CPU."),
+    ([], True, 0, "cpu", "It runs on the CPU: the NVIDIA GPU of this server has no driver."),
+    ([], False, None, "", "This server has no NVIDIA GPU, so the CPU does the work."),
+])
+def test_it_says_whether_the_gpu_or_the_cpu_does_it(ai, monkeypatch, cards, idle, loaded, on, words):
+    real = os.path.isdir
+    monkeypatch.setattr(os.path, "isdir", lambda p: p == "/sys/bus/pci" or real(p))
+    monkeypatch.setattr(model, "gpus", lambda: cards)
+    monkeypatch.setattr(model, "gpu_without_driver", lambda: idle)
+    monkeypatch.setattr(model, "_ollama_on_nvidia", lambda: True)
+    if loaded is not None:
+        ai.llm.loaded = [{"name": "other:7b", "size": 9, "size_vram": 9},
+                         {"name": "llama3.2:latest", "size": 100, "size_vram": loaded}]
+    said = ai.get("status").get_json()
+    assert (said["local"]["runs_on"]["on"], said["local"]["runs_on"]["text"]) == (on, words)
+    assert said["text"] == f"The AI of this server answers, model llama3.2:latest. {words}"
+    said = ai.post("chat", {"message": "What is BGP good for in a fabric?"}).get_json()
+    assert said["runs_on"]["on"] == on
+    assert words in ai.post("chat", {"message": "Do you use the GPU or the CPU?"}).get_json()["response"]
+
+
+@pytest.mark.parametrize("cards, idle, files, users, on", [
+    ([], False, [], None, "cpu"),                           # it has none
+    ([], True, ["/dev/dri/renderD128"], None, "cpu"),       # it has one without NVIDIA's driver
+    ([], False, ["/dev/dri/renderD128"], None, "both"),     # one of another maker
+    ([], False, ["/dev/kfd"], None, "both"),
+    (["NVIDIA L40S"], False, [], "", "cpu"),                # nobody uses it
+    (["NVIDIA L40S"], False, [], "71\n", "cpu"),            # somebody else uses it
+    (["NVIDIA L40S"], False, [], "71\n72\n", "both"),
+    (["NVIDIA L40S"], False, [], None, "both")])            # it can't be asked
+def test_memory_for_amx_is_not_a_gpu(monkeypatch, tmp_path, cards, idle, files, users, on):
+    """Seen on Intel processors with AMX: Ollama says that 70 % of the model is in
+    the memory of a GPU, on a server without one"""
+    ps = {"models": [{"name": "llama3.2:latest", "size": 2_928_871_996, "size_vram": 2_048_686_817}]}
+
+    class Session:
+        def __enter__(self): return self
+        def __exit__(self, *_a): return None
+        def get(self, *_a, **_k): return type("A", (), {"json": staticmethod(lambda: ps)})
+
+    def ask(cmd, **_k):
+        if users is None:
+            raise FileNotFoundError(cmd[0])
+        return subprocess.CompletedProcess(cmd, 0, users, "")
+    lines = {"/proc/71/cmdline": b"python3\0train.py", "/proc/72/cmdline": b"/usr/local/lib/ollama/llama-server\0-m"}
+    for path, line in lines.items():
+        (tmp_path / path.split("/")[2]).write_bytes(line)
+    real, folder = open, os.path.isdir
+    monkeypatch.setattr("builtins.open", lambda p, *a, **k: real(
+        tmp_path / p.split("/")[2] if p in lines else p, *a, **k))
+    monkeypatch.setattr(os.path, "isdir", lambda p: p == "/sys/bus/pci" or folder(p))
+    monkeypatch.setattr(model, "_session", lambda _url: Session())
+    monkeypatch.setattr(model, "gpus", lambda: cards)
+    monkeypatch.setattr(model, "gpu_without_driver", lambda: idle)
+    monkeypatch.setattr(model.glob, "glob", lambda p: [f for f in files if f.startswith(p.rstrip("*"))])
+    monkeypatch.setattr(model.subprocess, "run", ask)
+    said = model.runs_on("http://127.0.0.1:11434")
+    assert said["on"] == on and said["gpus"] == cards
+    assert ("CPU" in said["text"]) and ("A part of it" in said["text"]) is (on == "both")
+
+
+def test_the_names_of_the_gpus_come_from_their_driver(tmp_path, monkeypatch):
+    for n, name in enumerate(("NVIDIA L40S", "NVIDIA L40S", "NVIDIA H100")):
+        (tmp_path / str(n)).mkdir()
+        (tmp_path / str(n) / "information").write_text(f"Model: \t\t {name}\nIRQ: 5\n")
+    monkeypatch.setattr(model.glob, "glob", lambda _p: [str(tmp_path / str(n) / "information") for n in range(4)])
+    assert model.gpus() == ["NVIDIA L40S", "NVIDIA H100"]
 
 
 def test_without_an_ai_netgen_still_tells_what_it_measures(ai):
@@ -147,7 +223,7 @@ def test_netgen_itself_answers_questions_about_its_ai(ai, question, word):
 @pytest.mark.parametrize("question", [
     "Why is spine-1 down?", "Which streams lose packets?", "What is wrong here?", "Can you see any problem?",
     "How do I send traffic to a cloud router?", "How do I install DPDK?", "How do I set up a private VLAN?",
-    "How do I add a device?", "Which model of switch do I need?", "How do I install netgen on a new server?"])
+    "How do I add a device?", "Can RDMA write to a GPU?", "Which model of switch do I need?", "How do I install netgen on a new server?"])
 def test_other_questions_are_not_about_netgen_ai(ai, question):
     ai.post("chat", {"message": question})
     assert guide.itself(question) == "" and ai.llm.asked
