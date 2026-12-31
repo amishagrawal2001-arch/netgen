@@ -272,6 +272,16 @@ def test_a_file_on_the_server():
     assert out[3] == [{"file": "/data/Trained X.gguf", "model": "trained-x:latest", "use": True}]
 
 
+def test_a_name_of_another_kind_does_not_stay():
+    """It was the address at Hugging Face that a file of one's own got as its name."""
+    out = card("""const pick = v => { t.$('#oll-offer').value = v; t.$('#oll-offer').dispatch('change'); return t.$('#oll-name').value; };
+                  pick('?'); t.$('#oll-name').value = 'https://huggingface.co/a/b'; const other = pick('@file');
+                  t.$('#oll-file').files = [{ name: 'Mine.gguf' }]; t.$('#oll-file').dispatch('change');
+                  const mine = t.$('#oll-name').value; t.$('#oll-name').value = 'typed'; t.$('#oll-file').dispatch('change');
+                  return [other, mine, t.$('#oll-name').value, pick('?'), pick('@file')];""")
+    assert out == ["", "mine", "typed", "", "mine"]
+
+
 @pytest.mark.parametrize("pick, says", [("@file", "Choose the file of the model first."),
                                         ("@path", "Write the path of the file on the server first")])
 def test_own_models_without_a_file_or_a_name(pick, says):

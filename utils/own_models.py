@@ -137,7 +137,7 @@ def _about(path: str, size: int) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
 
 
 def _gb(size: float) -> str:
-    return f"{size / 1e9:.1f} GB" if size >= 1e8 else f"{size / 1e6:.0f} MB"
+    return f"{size / 1e9:.1f} GB" if size >= 1e9 else f"{size / 1e6:.0f} MB"
 
 
 def _no_file(path: str) -> str:

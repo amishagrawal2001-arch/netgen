@@ -30666,7 +30666,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 
     // ---------- Ollama ----------
     let oll = null, ollAsked = null, ollSoon = 0;
-    const gb = (bytes) => bytes == null ? 'unknown' : `${bytes < 1e10 ? Number((bytes / 1e9).toFixed(1)) : Math.round(bytes / 1e9)} GB`;
+    const gb = (bytes) => bytes == null ? 'unknown' : bytes && bytes < 1e9 ? `${Math.round(bytes / 1e6)} MB` : `${bytes < 1e10 ? Number((bytes / 1e9).toFixed(1)) : Math.round(bytes / 1e9)} GB`;
     const modelName = (name) => String(name || '').replace(/:latest$/, '');
     const WHERE = { gpu: 'on the GPU', cpu: 'on the CPU', both: 'on the GPU and the CPU' };
     const refreshOllama = () => (ollAsked = ollAsked || readOllama().finally(() => { ollAsked = null; }));
@@ -30750,10 +30750,14 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       field.value = ollNamed = String(path || '').split(/[\\/]/).pop().replace(/\.gguf$/i, '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+/, '').slice(0, 60);
     }
     $('oll-offer').addEventListener('change', () => {
-      if (ollNamed && $('oll-name').value === ollNamed) $('oll-name').value = ollNamed = '';
       showOwn();
+      // A name at ollama.com is none for a model of one's own, and the other way round.
+      $('oll-name').value = ollNamed = '';
       const own = OWN[$('oll-offer').value];
-      if (own) $(own.field).focus();
+      if (!own) return;
+      if (own.field === 'oll-file') nameOwn((($('oll-file').files || [])[0] || {}).name);
+      if (own.field === 'oll-path') nameOwn($('oll-path').value.trim());
+      $(own.field).focus();
     });
     $('oll-file').addEventListener('change', () => nameOwn((($('oll-file').files || [])[0] || {}).name));
     $('oll-path').addEventListener('change', () => { if (/\.gguf$/i.test($('oll-path').value.trim())) nameOwn($('oll-path').value.trim()); });
