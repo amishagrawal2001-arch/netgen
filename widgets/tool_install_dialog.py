@@ -267,14 +267,14 @@ class ToolInstallDialog(QDialog):
         raise NotImplementedError
 
     @classmethod
-    def cancelled_text(cls, kind: str) -> str:
+    def cancelled_text(cls, kind: str, log: str) -> str:
         return f"Cancelled. The install of {cls.WHAT} did not finish."
 
     @classmethod
     def end(cls, kind: str, said: Dict[str, Any]) -> End:
         """How it ended, in the words for the user"""
         if said.get("cancelled"):
-            return End(False, cls.cancelled_text(kind), "note", True)
+            return End(False, cls.cancelled_text(kind, str(said.get("log") or "")), "note", True)
         log = str(said.get("log") or "")
         reason = install_reason(log, kind.upper())
         if said.get("return_code") != 0:

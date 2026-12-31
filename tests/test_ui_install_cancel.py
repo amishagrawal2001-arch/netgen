@@ -76,18 +76,22 @@ def test_an_install_is_cancelled_after_a_question():
     assert out["boxes"] == [] and out["window"] == []
 
 
-def test_the_language_model_alone_is_cancelled_and_ollama_stays():
+@pytest.mark.parametrize("log, words", [
+    ("", "Ollama is installed, its language model is not"),
+    # Seen on a new machine: the model had come, and its first question was cancelled.
+    ("[✓] llama3.2 is here.\\n", "The model itself is installed")])
+def test_the_language_model_alone_is_cancelled_and_ollama_stays(log, words):
     out = ai('''
     S.answers[TOOL + "/log"] = ended(return_code=0, cancelled=False, then="model")
     S.answers[MODEL + "/log"] = runs("[INFO]   0% of 2019 MB\\n")
     wait(lambda: d.kind == "model" and b.isEnabled())
     def cancelled(_h):
-        S.answers[MODEL + "/log"] = ended("[INFO]   0% of 2019 MB\\n"); return {"cancelling": ["model"]}
+        S.answers[MODEL + "/log"] = ended("[INFO]   0% of 2019 MB\\nHERE"); return {"cancelling": ["model"]}
     S.answers[THE_MODEL] = cancelled
     answer("Cancel Install"); b.click(); wait(lambda: not b.isVisible())
     say(end=d.status.text(), sent=[len(sent(OLLAMA)), len(sent(THE_MODEL))], boxes=BOXES)
-    ''')
-    assert "Ollama is installed, its language model is not" in out["end"] and out["sent"] == [0, 1]
+    '''.replace("HERE", log))
+    assert words in out["end"] and out["sent"] == [0, 1]
     assert out["boxes"] == []
 
 
