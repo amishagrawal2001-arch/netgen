@@ -131,13 +131,9 @@ def test_paths_that_are_no_file(place, tmp_path):
                        (str(tmp_path), "Write one of its files too: My Model.gguf.")):
         with pytest.raises(Wrong, match=says):
             own.look_at(path, "x")
-    trained = tmp_path / "trained"
-    trained.mkdir()
-    with pytest.raises(Wrong, match="is a folder without a GGUF file"):
-        own.look_at(str(trained), "x")
-    (trained / "model.safetensors").write_bytes(b"x")
-    with pytest.raises(Wrong, match=r"format of Hugging Face.*convert_hf_to_gguf.py .*trained --outtype"):
-        own.look_at(str(trained), "x")
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(Wrong, match="There is no model in the folder .*empty"):
+        own.look_at(str(tmp_path / "empty"), "x")
 
 
 # ─── a file from the console ─────────────────────────────────────────────────

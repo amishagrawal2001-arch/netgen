@@ -56,6 +56,8 @@ DROP_IN_DIR = "/etc/systemd/system/netgen-server.service.d"
 DROP_INS = ("10-netgen-rlimits.conf", "50-netgen-workdir-safe.conf",
             "netgen-caps.conf")
 LINKS = ("/opt/OSTG", "/opt/netgen")
+# Makes a file for Ollama of a language model of one's own.
+CONVERTER = "/opt/netgen-convert"
 
 # Telegraf and Prometheus, which run as a user of their own.
 TELEMETRY_UNITS = ("netgen-telegraf.service", "netgen-prometheus.service")
@@ -148,6 +150,7 @@ def _remove_what_is_outside(install_root: Path) -> list[str]:
         for path in sorted(Path("/var/log").glob(f"{name}*")):
             _remove(path, "LOG")
     _remove(Path(STATE_DIR), "STATE")
+    _remove(Path(CONVERTER), "CONVERTER")
     stays = []
     had_drop_ins = Path(DROP_IN_DIR).is_dir()
     for folder, names, whose in (

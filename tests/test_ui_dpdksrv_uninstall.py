@@ -197,6 +197,13 @@ def test_telemetry_only_stops_and_says_so(uninstall):
         "This stays on the server:")[1]
 
 
+def test_purge_takes_the_converter_for_language_models(uninstall):
+    from utils import model_folders
+    uninstall.write(f"{model_folders.CONVERTER}/0123456789ab/ready", "x")
+    uninstall("--purge")
+    assert not uninstall.path(model_folders.CONVERTER).exists()
+
+
 def test_purge_takes_telemetry_with_its_passwords(uninstall):
     from utils import telemetry
     assert {telemetry.COLLECTOR, telemetry.DATABASE} == set(SERVICES)

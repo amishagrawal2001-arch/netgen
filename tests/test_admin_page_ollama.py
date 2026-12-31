@@ -280,6 +280,83 @@ def test_a_file_on_the_server():
     assert out[3] == [{"file": "/data/Trained X.gguf", "model": "trained-x:latest", "use": True}]
 
 
+HERE = "GET /api/ai/ollama/on_this_server"
+MODELS = {"complete": True, "models": [
+    {"path": "/root/runs/First Try/checkpoint-200/merged", "file": False, "about": "qwen2, 7.6B parameters",
+     "whole": 15.2 * GB, "size": 8.1 * GB, "reason": ""},
+    {"path": "/data/x.gguf", "file": True, "about": "llama, Q8_0", "whole": 3 * GB, "size": 3 * GB, "reason": ""},
+    {"path": "/data/<b>lora", "file": False, "about": "adapter", "whole": 0, "size": 0, "reason": "It is only an adapter."}]}
+PICK = "t.$('#oll-offer').value = '@path'; t.$('#oll-offer').dispatch('change');"
+CHOOSE = """await t.click(t.all('#oll-here button[data-here]')[0]);"""
+
+
+def test_the_models_of_the_server_can_be_chosen():
+    """Nobody should have to know the path of a model that a training left."""
+    out = card(PICK + """const looks = t.text('#oll-here'); await t.settle();
+        const rows = t.all('#oll-here tbody tr').map(r => r.textContent.replace(/\\s+/g, ' ').trim());
+        const buttons = t.all('#oll-here button[data-here]').length, bold = t.all('#oll-here td b').length;""" + CHOOSE + """
+        const chosen = [t.$('#oll-path').value, t.$('#oll-name').value];
+        t.$('#oll-offer').value = '@file'; t.$('#oll-offer').dispatch('change'); const hidden = t.$('#oll-here').hidden;
+        t.$('#oll-offer').value = '@path'; t.$('#oll-offer').dispatch('change'); await t.settle();
+        const asked = () => t.calls.filter(c => c.path.endsWith('on_this_server')).length, once = asked();
+        await t.click('#oll-here button[data-here="again"]'); await t.settle();
+        return [looks, rows, buttons, bold, chosen, hidden, once, asked()];""", **{HERE: {"json": MODELS}})
+    assert out[0].startswith("Looking for models")
+    assert out[1][0].startswith("First Try-200 qwen2, 7.6B parameters") and "/root/runs/First Try/checkpoint-200/merged" in out[1][0]
+    assert "15 GB" in out[1][0] and "8.1 GB in Ollama" in out[1][0] and "in Ollama" not in out[1][1]
+    assert "It is only an adapter." in out[1][2] and "Not usable" in out[1][2] and "/data/<b>lora" in out[1][2]
+    assert out[2:4] == [3, 3], "two to choose, and one to search again"
+    assert out[4] == ["/root/runs/First Try/checkpoint-200/merged", "first-try-200"]
+    assert out[5:] == [True, 1, 2], "it is not looked for again by itself"
+
+
+@pytest.mark.parametrize("answer, says", [
+    ({"json": {"models": [], "complete": True}}, "No model was found on the disks of this server. Write the path above"),
+    ({"json": {**MODELS, "complete": False}}, "There was no time to look everywhere."),
+    ({"status": 500, "json": {"error": "It broke."}}, "It broke."), ("down", "Search again")])
+def test_a_search_that_finds_little(answer, says):
+    assert says in card(PICK + "await t.settle(); return t.text('#oll-here');", **{HERE: answer})
+
+
+@pytest.mark.parametrize("path, name", [
+    ("/data/My Model/merged/", "my-model"), ("/data/m/config.json", "m"), ("/data/m/model-00001-of-00002.safetensors", "m"),
+    ("/root/.cache/huggingface/hub/models--Maker--Model-8B/snapshots/0a1b", "model-8b"), ("/x/final.gguf", "final"),
+    ("/runs/a/checkpoint-9", "a-9"), ("/merged", "merged")])
+def test_the_name_of_a_folder(path, name):
+    assert card(PICK + f"t.$('#oll-path').value = {path!r}; t.$('#oll-path').dispatch('change');"
+                "return t.$('#oll-name').value;", **{HERE: {"json": MODELS}}) == name
+
+
+def test_a_folder_is_converted_first():
+    folder = {**OWN, "name": "first-try-200:latest", "file": "/root/runs/first", "whole": 15.2 * GB, "size": 8.1 * GB,
+              "quantization": "", "room": "/data", "converter": False}
+    log = "═══ Part 1 of 3: Converter ═══\n{}\n═══ Part 2 of 3: Conversion ═══\n[INFO]   35% of 8100 MB\n"
+    ask = PICK + "await t.settle();" + CHOOSE + "t.$('#oll-new').dispatch('submit'); await t.settle();"
+    out = card(ask + """const asked = t.question(); await t.click('#ask-ok'); await t.settle();
+                        return [asked, t.posts('/api/admin/install_tool/model').map(c => c.body), t.text('#oll-comes')];""", **{
+        HERE: {"json": MODELS}, AT: {"json": folder}, **RUNS,
+        LOG: {"json": {**RUNS[LOG]["json"], "model": "first-try-200", "log": log}}})
+    for word in ("/root/runs/first: 15 GB (qwen2, 3.1B parameters).", "with 8 bits for each number: about 8.1 GB",
+                 "The folder stays as it is", "300 MB to download", "the converted file is in /data."):
+        assert word in out[0], word
+    assert out[1] == [{"file": "/root/runs/First Try/checkpoint-200/merged", "model": "first-try-200:latest", "use": True}]
+    assert out[2].startswith("first-try-200 is being converted: 35%.")
+    asked = card(ask + "return t.question();", **{HERE: {"json": MODELS}, AT: {
+        "json": {**folder, "converter": True, "room": "/var/tmp"}}})
+    assert "to download" not in asked and "Until Ollama has" not in asked
+
+
+@pytest.mark.parametrize("log, says", [
+    ("═══ Part 1 of 3: Converter ═══\n[INFO] Downloading", "waits for the converter, which is being installed."),
+    ("═══ Part 2 of 3: Conversion ═══\n[INFO]   95% of 8100 MB\n═══ Part 3 of 3: Ollama ═══\n[INFO] Giving",
+     "is being given to Ollama."),
+    ("═══ Part 3 of 3: Ollama ═══\n[INFO]   10% of 8100 MB", "is being given to Ollama: 10%.")])
+def test_where_a_folder_is_on_its_way(log, says):
+    out = card(PATH + "await t.click('#ask-ok'); await t.settle(); return t.text('#oll-comes');", **{
+        HERE: {"json": MODELS}, AT: {"json": OWN}, **RUNS, LOG: {"json": {**RUNS[LOG]["json"], "log": log}}})
+    assert out.startswith(f"my-model {says}")
+
+
 def test_a_name_of_another_kind_does_not_stay():
     """It was the address at Hugging Face that a file of one's own got as its name."""
     out = card("""const pick = v => { t.$('#oll-offer').value = v; t.$('#oll-offer').dispatch('change'); return t.$('#oll-name').value; };
@@ -291,7 +368,7 @@ def test_a_name_of_another_kind_does_not_stay():
 
 
 @pytest.mark.parametrize("pick, says", [("@file", "Choose the file of the model first."),
-                                        ("@path", "Write the path of the file on the server first")])
+                                        ("@path", "Choose a model of the server first, or write its path")])
 def test_own_models_without_a_file_or_a_name(pick, says):
     out = card(f"""t.$('#oll-offer').value = '{pick}'; t.$('#oll-offer').dispatch('change');
                    const seen = ['file', 'path', 'name', 'how'].filter(x => !t.$('#oll-' + x).hidden);
