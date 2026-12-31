@@ -32,9 +32,19 @@ class Model(BaseHTTPRequestHandler):
     asked: list = []
     still = 0           # after its lines: so many seconds of the last one again
     silent = 0          # before its lines: so many seconds without a word
+    turn = None         # the file with which the install and its cancel take turns
+    turns: list = []    # what is in it: (what Ollama says next, text)
+
+    def look_at_turn(self, what):
+        if self.turn:
+            self.wfile.flush()
+            time.sleep(.5)      # until the script has read what came before
+            self.turns.append((what, self.turn.read_text() if self.turn.exists() else ""))
 
     def do_POST(self):
         self.asked.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        if self.path == "/api/generate":
+            self.look_at_turn("answer")
         if self.path == "/api/generate":
             self.send_response(self.answer[0])
             self.end_headers()
@@ -44,6 +54,8 @@ class Model(BaseHTTPRequestHandler):
         self.end_headers()
         time.sleep(self.silent)
         for line in self.lines:
+            if not line.get("status", "").startswith("pulling"):
+                self.look_at_turn(line.get("status"))
             try:
                 self.wfile.write(json.dumps(line).encode() + b"\n")
             except OSError:
@@ -71,6 +83,7 @@ def ollama():
         {"status": "pulling", "total": size, "completed": size * n // 20}
         for n in range(21)), {"status": "success"}]
     Model.answer, Model.asked, Model.still, Model.silent = (200, {"response": "Ready"}), [], 0, 0
+    Model.turn, Model.turns = None, []
     yield web.server_address[1]
     web.shutdown()
     web.server_close()
@@ -228,6 +241,23 @@ def test_a_model_that_is_checked_for_a_long_time_is_not_a_download_that_stands_s
                                 {"status": "verifying sha256 digest"}], 1.5
     run = tool.run("model")
     assert run.rc == 1 and "No data for" not in run.out and "The download stopped early." in run.out, run
+
+
+@pytest.mark.parametrize("end, rc", [({"status": "success"}, 0), ({"error": "digest mismatch"}, 1)], ids=["good", "bad"])
+def test_a_model_that_is_checked_is_not_cancelled_in_the_middle(tool, end, rc):
+    """Seen on a new machine: cancelled there, Ollama finished it all the same,
+    and the client said that it is not installed."""
+    tool.set("runs")
+    tool.script.write_text(tool.script.read_text().replace("STANDS_STILL=0.3", "STANDS_STILL=20"))
+    size, Model.turn = 2_019_377_376, tool.root / "turn"
+    Model.lines = [{"status": "pulling", "total": size, "completed": size}, {"status": "verifying sha256 digest"},
+                   {"status": "writing manifest"}, end]
+    run = tool.run("model", env={"NETGEN_INSTALL_TURN": str(Model.turn)})
+    assert run.rc == rc, run
+    # Free while it downloads, held while Ollama checks it, free for the question.
+    assert Model.turns == [("verifying sha256 digest", ""), ("writing manifest", "held"), (end.get("status"), "held"),
+                           *([("answer", "")] if rc == 0 else [])]
+    assert not Model.turn.exists() and left_over(tool) == []
 
 
 @pytest.mark.parametrize("error, says, tries, firewall", [

@@ -384,8 +384,9 @@ def open_from_menu():
         w = app.activeModalWidget()
         if w is not None:
             stuck.append(w); w.close()
-    QTimer.singleShot(300, end_it)
+    watch = QTimer(singleShot=True); watch.timeout.connect(end_it); watch.start(300)
     main.show_install_server_dialog()
+    watch.stop()        # or it closes a question that is asked later
     assert not stuck, 'the main window has to wait for the install window'
     dlg = main._install_window
     dlg.tabs.setCurrentIndex(1)
@@ -626,6 +627,7 @@ assert said[0][1] == ['Cancel Install', 'Let It Go On'] and said[0][2] == 'stay'
 reply[0] = 'cancel'
 dlg.cancel_btn.click()
 assert w.stopped and chip() == '' and not dlg.cancel_btn.isVisible() and dlg.ssh_btn.isEnabled()
+w.status.emit('Copying the package to the server: 4 of 196 MB')     # it was on its way
 assert dlg.isVisible() and dlg.status_lbl.text().startswith('Cancels the install')
 w.end(False)
 assert dlg.status_lbl.text() == 'Cancelled. Nothing was installed.' and boxes == []

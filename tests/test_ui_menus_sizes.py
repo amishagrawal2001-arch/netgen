@@ -21,11 +21,11 @@ def shown(window, width=0, height=0):
         window.resize(width, height)
     pump(0.3)
     return window
-def seen(widget):
-    "All of it is on the screen."
+def seen(widget, less=0):
+    "All of it is on the screen, or all but so many pixels at the top and bottom."
     above = widget.parentWidget()
     while above is not None:
-        if not above.rect().contains(QRect(widget.mapTo(above, QPoint(0, 0)), widget.size())):
+        if not above.rect().contains(QRect(widget.mapTo(above, QPoint(0, 0)), widget.size()).adjusted(0, less, 0, -less)):
             return False
         above = None if above.isWindow() else above.parentWidget()
     return widget.isVisible()
@@ -203,7 +203,14 @@ assert seen(d.up_btn) and seen(d.up_ssh_manual_btn)
 log = d.log_view.height()
 d.up_ssh_enable_cb.setChecked(True); pump(0.3)
 for field in (d.up_ssh_user, d.up_ssh_port, d.up_ssh_pw_rb, d.up_ssh_password, d.up_btn):
-    assert wait(lambda: seen(field) and field.height() >= field.minimumSizeHint().height()), field
+    # Now and then the layout takes one pixel of each.
+    assert wait(lambda: seen(field, 1) and field.height() >= field.minimumSizeHint().height() - 1), (field, field.height())
+# The answer of GitHub comes later, and its text is longer.
+d._up_info_lbl.setText(d._up_info_lbl.text() + "<br>one<br>more"); pump(0.3)
+assert wait(lambda: seen(d.up_ssh_password, 1)), "the last field is cut off"
+bar = d._up_scroll.verticalScrollBar(); bar.setValue(0); pump(0.1)
+d._up_info_lbl.setText(d._up_info_lbl.text() + "<br>and more"); pump(0.3)
+assert bar.value() == 0, "the user had scrolled up"
 # With room, the fields take what they need and the log has the rest.
 d.resize(900, 780); pump(0.3)
 with_fields = d.log_view.height()

@@ -401,6 +401,7 @@ keep_ollama_on_ipv4() {
 get_model() {
     python3 - "$OLLAMA_ADDRESS" "$MODEL" "$STANDS_STILL" "$WORK/why" <<'PY'
 import json
+import os
 import queue
 import re
 import sys
@@ -435,6 +436,16 @@ def stands_still():
     sys.exit(2)
 
 
+def hold_cancel():
+    """As in apt_wait.sh. When Ollama has it all, it checks it and keeps it,
+    also when nobody waits for that. Ended now, nobody knew what is there."""
+    try:
+        with open(os.environ.get("NETGEN_INSTALL_TURN") or "", "x") as file:
+            file.write("held")
+    except OSError:
+        pass
+
+
 # Beside it, because Ollama can say nothing for a long time.
 threading.Thread(target=read, daemon=True).start()
 said, printed, last, moved, answer = -5, 0.0, (0, 0), time.monotonic(), {}
@@ -454,7 +465,10 @@ while True:
         total, done = answer["total"] or 0, answer.get("completed") or 0
     # Only data counts, not the name of the next file. When all is here, Ollama
     # checks it, which takes minutes on a slow disk.
-    limit = still if str(answer.get("status")).startswith("pulling") else 600
+    pulls = str(answer.get("status")).startswith("pulling")
+    limit = still if pulls else 600
+    if total and not pulls:
+        hold_cancel()
     if done and (total, done) != last:
         last, moved = (total, done), now
     elif now - moved >= limit:
@@ -581,6 +595,10 @@ install_model() {
     for try in 1 2 3; do
         rc=0
         get_model || rc=$?
+        if [[ "$(cat "${NETGEN_INSTALL_TURN:-}" 2>/dev/null)" == held ]]; then
+            CANCEL_HELD=1
+            allow_cancel
+        fi
         if [[ $rc != [23] || $try == 3 ]]; then break; fi
         if [[ $rc == 3 ]]; then sleep 10; fi
         log_info "Tries again, with what is here already..."

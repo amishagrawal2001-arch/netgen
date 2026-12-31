@@ -2696,6 +2696,8 @@ class InstallServerDialog(QDialog):
         self._up_ssh_form = ssh_form_wrap
         self.up_ssh_enable_cb.toggled.connect(
             lambda: QTimer.singleShot(0, self._ssh_fields_toggled))
+        self._up_bottom = 0
+        self._up_scroll.verticalScrollBar().rangeChanged.connect(self._up_form_grew)
 
         form.addRow(ssh_box)
         # Used downstream to decide whether to actually invoke the SSH
@@ -2740,6 +2742,15 @@ class InstallServerDialog(QDialog):
         self.layout().activate()
         if self._up_ssh_form.isVisible():
             self._up_scroll.ensureWidgetVisible(self._up_ssh_form, 0, 4)
+
+    def _up_form_grew(self, _low: int, high: int) -> None:
+        """The answer of GitHub can make the text above the SSH fields longer.
+        They stay in view then."""
+        bar = self._up_scroll.verticalScrollBar()
+        # The fields end a few pixels above the end of the form.
+        if self._up_bottom and bar.value() >= self._up_bottom - 8 and self._up_ssh_form.isVisible():
+            bar.setValue(high)
+        self._up_bottom = high
 
     @staticmethod
     def _wrap_row(layout) -> QWidget:
@@ -4246,7 +4257,9 @@ class InstallServerDialog(QDialog):
             self._append_log(text)
 
     def _on_worker_status(self, text: str) -> None:
-        if self._may_speak(self.sender()):
+        # Not from a stopped one: how far its download was can still be on its
+        # way, and would stand there in place of "Cancelled".
+        if self._is_current(self.sender()):
             self._set_status(text)
             self._show_following()
 

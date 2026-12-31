@@ -327,7 +327,9 @@ assert not dlg.cancel_btn.isVisible()
 dlg.up_btn.click()
 assert spin(lambda: fetched and dlg.cancel_btn.isVisible() and dlg.cancel_btn.isEnabled(), 20), dlg.log_view.toPlainText()
 assert dlg.cancel_btn.text() == 'Cancel Upgrade'
+w = dlg._worker
 dlg.cancel_btn.click()
+w.status.emit('This computer is downloading v1.1.0: 2 of 6 MB')      # it was on its way
 assert 'Cancel the upgrade?' in said[0] and dlg.status_lbl.text() == 'Cancelled. Nothing was changed.'
 assert not dlg.cancel_btn.isVisible() and dlg.up_btn.isEnabled() and dlg.isVisible()
 spin(lambda: False, .5)

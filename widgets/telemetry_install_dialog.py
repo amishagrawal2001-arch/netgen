@@ -60,7 +60,12 @@ class TelemetryInstallDialog(ToolInstallDialog):
         self.stop_button.hide()
         self._say("Cancels the install…")
 
+    def _show_doing(self, what: str, percent: int) -> None:
+        if not self._stop.is_set():     # what comes after the click is of no interest
+            super()._show_doing(what, percent)
+
     def _brought(self, _answer, error) -> None:
+        self._stop.clear()
         self.stop_button.hide()
         if error is None:
             self._install()
