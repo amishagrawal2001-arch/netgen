@@ -4,6 +4,7 @@ make-believe, and so are the converter and its Python."""
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
 import signal
@@ -19,7 +20,7 @@ from tests.test_install_tool_script import Model, left_over, ollama, tool  # noq
 
 # That of llama.cpp loads a tokenizer this way, and writes how far it is.
 CONVERTER = '''
-import argparse, os, sys, time
+import argparse, json, os, sys, time
 from transformers.dynamic_module_utils import get_class_from_dynamic_module, resolve_trust_remote_code
 import conversion
 p = argparse.ArgumentParser()
@@ -36,6 +37,13 @@ print("INFO:gguf.gguf_writer:model.gguf: n_tensors = 290, total_size = 8.1G", fi
 for percent in (0, 3, 28, 100):
     print(f"\\rWriting: {percent:3}%|##  | 1.00G/8.10G [00:00<00:01, 198Mbyte/s]", end="", file=sys.stderr, flush=True)
     time.sleep(1.2 if os.environ.get("SLOW") else 0)
+if os.environ.get("SEEN"):       # what it was given
+    own = {n: os.readlink(p) if os.path.islink(p) else json.load(open(p))
+           for n in os.listdir(a.model) for p in [os.path.join(a.model, n)]}
+    parts = {}
+    if hasattr(conversion, "ModelBase"):
+        parts = {name: get().ready().rows for name, get in conversion.ModelBase().index_local_tensors("model").items()}
+    json.dump({"folder": a.model, "files": own, "parts": parts}, open(os.environ["SEEN"], "w"))
 time.sleep(60 if os.path.exists(os.path.join(a.model, "hangs")) else 0)
 open(a.outfile, "w").write(f"GGUF {a.outtype} {os.environ['HF_HUB_OFFLINE']}")
 '''
@@ -47,6 +55,43 @@ def resolve_trust_remote_code(trust_remote_code, name, has_local_code, has_remot
 def get_class_from_dynamic_module(reference, folder):
     exec(open(f"{folder}/tokenizer.py").read())
 '''
+# Enough of torch, safetensors and the converter to add an adapter to a model.
+NUMBERS = '''
+float32 = "32 bits"
+class Tensor:
+    def __init__(self, rows, kind=float32): self.rows, self.dtype = rows, kind
+    shape = property(lambda self: (len(self.rows), len(self.rows[0])))
+    def to(self, kind): return Tensor(self.rows, kind)
+    def __matmul__(self, other):
+        assert self.dtype == other.dtype == float32
+        return Tensor([[sum(x * y for x, y in zip(row, column)) for column in zip(*other.rows)] for row in self.rows])
+    def __mul__(self, by): return Tensor([[x * by for x in row] for row in self.rows])
+    def __add__(self, other):
+        assert self.dtype == other.dtype == float32 and self.shape == other.shape
+        return Tensor([[x + y for x, y in zip(*rows)] for rows in zip(self.rows, other.rows)])
+'''
+LOADER = """
+import json
+from torch import Tensor
+def load_file(path): return {name: Tensor(rows, "16 bits") for name, rows in json.load(open(path)).items()}
+"""
+INDEX = """
+from torch import Tensor
+class LazyTorchTensor:
+    def __init__(self, meta, args, func): self.meta, self.args, self.func = meta, args, func
+    shape = property(lambda self: self.meta[1])
+    meta_with_dtype_and_shape = staticmethod(lambda kind, shape: (kind, shape))
+    def ready(self):
+        its = self.func(*(a.ready() if isinstance(a, LazyTorchTensor) else a for a in self.args))
+        assert (its.dtype, its.shape) == self.meta
+        return its
+class ModelBase:
+    def index_local_tensors(self, prefix):
+        its = {"model.a.weight": [[1, 2], [3, 4], [5, 6]], "model.b.weight": [[1, 1], [1, 1]], "vision.c.weight": [[0]]}
+        self._source_tensor_names = {n: None if "vision" in n else n.replace("model.", "text.") for n in its}
+        lazy = lambda rows: LazyTorchTensor(("16 bits", (len(rows), len(rows[0]))), (Tensor(rows, "16 bits"),), lambda t: t)
+        return {self._source_tensor_names[n]: (lambda rows=rows: lazy(rows)) for n, rows in its.items() if "vision" not in n}
+"""
 
 
 @pytest.fixture
@@ -117,6 +162,110 @@ def test_from_a_folder_to_an_answer(trained):
     trained.set("no_github")
     run = convert(trained)
     assert run.rc == 0 and "is on this server already" in run.out and "Downloading" not in run.out, run
+
+
+def seen(trained, **env):
+    file = trained.root / "seen.json"
+    run = convert(trained, SEEN=str(file), **env)
+    assert run.rc == 0, run
+    return json.loads(file.read_text())
+
+
+def test_what_transformers_5_saves_can_be_read(trained):
+    """The converter has transformers 4, which ends at these two. "'list' object has no attribute 'keys'" """
+    told = trained.folder / "tokenizer_config.json"
+    told.write_text(json.dumps({"tokenizer_class": "TokenizersBackend", "extra_special_tokens": ["<a>", "<b>"], "x": 1}))
+    before, got = told.read_text(), seen(trained)
+    assert got["files"].pop("tokenizer_config.json") == {
+        "tokenizer_class": "PreTrainedTokenizerFast", "additional_special_tokens": ["<a>", "<b>"], "x": 1}
+    assert got["files"] == {"config.json": f"{trained.folder}/config.json"} and got["folder"].endswith("/model/merged"), "the rest are links"
+    assert told.read_text() == before and left_over(trained) == [], "the model stays as it is"
+    told.write_text(json.dumps({"tokenizer_class": "A", "extra_special_tokens": {"image": "<i>"}}))     # that of 4
+    assert seen(trained)["files"]["tokenizer_config.json"] == json.loads(told.read_text())
+
+
+@pytest.fixture
+def lora(trained):
+    """An adapter and its model"""
+    base = trained.root / "data/base"
+    base.mkdir()
+    for name, text in {"config.json": "{}", "tokenizer.json": "base", "merges.txt": "base", "model.safetensors": "base",
+                       "tokenizer_config.json": '{"chat_template": "base", "of": "base"}'}.items():
+        (base / name).write_text(text)
+    (trained.folder / "config.json").unlink()
+    trained.lora = {"base_model.model.model.a.lora_A.weight": [[1, 10]],
+                    "base_model.model.model.a.lora_B.weight": [[1], [2], [3]]}
+    trained.settings = {"r": 1, "lora_alpha": 2}
+    for name, text in {"torch/__init__.py": NUMBERS, "safetensors/__init__.py": "", "safetensors/torch.py": LOADER}.items():
+        trained.write(f"stubs/{name}", text)
+    archive = trained.state / "converter"
+    with tarfile.open(archive) as tar:
+        files = {m.name: tar.extractfile(m).read() for m in tar.getmembers()}
+    top = next(iter(files)).split("/")[0]
+    files[f"{top}/conversion/__init__.py"] = b"from conversion.base import ModelBase"
+    files[f"{top}/conversion/base.py"] = INDEX.encode()
+    with tarfile.open(archive, "w:gz") as tar:
+        for name, text in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(text)
+            tar.addfile(info, io.BytesIO(text))
+    trained.base, trained.with_it = base, {**trained.with_it, "NETGEN_OLLAMA_BASE": str(base)}
+
+    def ready():
+        (trained.folder / "adapter_config.json").write_text(json.dumps(trained.settings))
+        (trained.folder / "adapter_model.safetensors").write_text(json.dumps(trained.lora))
+        return trained
+    trained.ready = ready
+    return ready()
+
+
+def test_an_adapter_is_added_to_its_model(lora):
+    got = seen(lora)
+    assert got["parts"] == {"text.a.weight": [[1 + 2, 2 + 20], [3 + 4, 4 + 40], [5 + 6, 6 + 60]], "text.b.weight": [[1, 1], [1, 1]]}
+    assert set(got["files"]) == {"config.json", "tokenizer.json", "merges.txt", "model.safetensors", "tokenizer_config.json"}
+    lora.settings = {"r": 4, "lora_alpha": 6, "use_rslora": True}
+    lora.lora = {"base_model.model.model.b.lora_A.weight": [[1, 0]] * 4, "base_model.model.model.b.lora_B.weight": [[1] * 4] * 2}
+    assert seen(lora.ready())["parts"]["text.b.weight"] == [[1 + 4 * 6 / 2, 1]] * 2, "alpha / the root of the rank"
+    run = convert(lora)
+    assert f"Adding the adapter {lora.folder} to its model {lora.base}, and converting both" in run.out
+    assert "The folders stay as they are" in run.out and left_over(lora) == []
+    assert len(list(lora.folder.iterdir())) == 2 and len(list(lora.base.iterdir())) == 5
+
+
+@pytest.mark.parametrize("own, chat, tokenizer", [
+    ({}, "base", "base"),
+    ({"tokenizer.json": "own", "tokenizer_config.json": '{"of": "own"}'}, "base", "own"),
+    ({"tokenizer.json": "own"}, "base", "own"),
+    ({"tokenizer.json": "own", "tokenizer_config.json": '{"of": "own", "chat_template": "own"}'}, "own", "own"),
+    ({"tokenizer_config.json": '{"chat_template": "own"}'}, "own", "base")])
+def test_the_words_of_an_adapter(lora, own, chat, tokenizer):
+    """A training can bring its own tokenizer or chat template, or none."""
+    for name, text in own.items():
+        (lora.folder / name).write_text(text)
+    files = seen(lora)["files"]
+    of = lora.base if tokenizer == "base" else lora.folder
+    assert files["tokenizer.json"] == f"{of}/tokenizer.json" and files["config.json"] == f"{lora.base}/config.json"
+    told = json.loads((of / "tokenizer_config.json").read_text()) if (of / "tokenizer_config.json").exists() else {}
+    assert files["tokenizer_config.json"] == {**told, "chat_template": chat}
+    assert ("merges.txt" in files) == (tokenizer == "base"), "not half of each"
+
+
+def test_the_chat_template_of_an_adapter_as_a_file(lora):
+    (lora.base / "chat_template.json").write_text("{}")
+    (lora.folder / "chat_template.jinja").write_text("own")
+    files = seen(lora)["files"]
+    assert "chat_template.jinja" in files and "chat_template.json" not in files
+
+
+def test_an_adapter_whose_model_is_gone_or_other(lora):
+    lora.lora = {k.replace("model.model.a", "model.vision.c"): v for k, v in lora.lora.items()}
+    run = convert(lora.ready(), SEEN=str(lora.root / "x"))
+    assert run.rc != 0 and "The adapter changes vision.c.weight, which the converter leaves out." in run.last, run
+    for file in lora.base.iterdir():
+        file.unlink()
+    lora.base.rmdir()
+    run = convert(lora)
+    assert run.rc != 0 and f"{lora.base}, the model of this adapter, is not on this server any more." in run.last, run
 
 
 def test_how_far_it_is(trained):

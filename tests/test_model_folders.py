@@ -35,6 +35,16 @@ def tensors(path, shapes=((64, 32), (64,)), cut=0, head=None):
     path.write_bytes(whole[:len(whole) - cut])
 
 
+def named(path, shapes):
+    """The same with these {name: sides}"""
+    said, at = {}, 0
+    for name, sides in shapes.items():
+        said[name] = {"dtype": "F32", "shape": list(sides), "data_offsets": [at, at + 4]}
+        at += 4
+    said = json.dumps(said).encode()
+    path.write_bytes(struct.pack("<Q", len(said)) + said + b"\1" * at)
+
+
 def model(path, kind="Qwen2ForCausalLM", chat=True, parts=1, **config):
     path.mkdir(parents=True, exist_ok=True)
     (path / "config.json").write_text(json.dumps({"architectures": [kind], "model_type": "qwen2", **config}))
@@ -107,13 +117,131 @@ def test_models_that_can_not_be_used(tmp_path):
     assert after(lambda f: None, quantization_config={"quant_method": "gptq"}) == ""
 
 
-def test_an_adapter_is_not_a_whole_model(tmp_path):
-    folder = tmp_path / "lora"
-    folder.mkdir()
-    (folder / "adapter_config.json").write_text('{"base_model_name_or_path": "/models/Base-7B/"}')
-    tensors(folder / "adapter_model.safetensors")
-    said = stops(mf.look_in(str(folder)))
-    assert "only an adapter (LoRA)" in said and "Merge it with its model /models/Base-7B/ first" in said
+# ─── an adapter and its model ────────────────────────────────────────────────
+
+SHAPES = {"model.layers.0.mlp.up_proj.weight": (64, 32), "model.layers.0.self_attn.q_proj.weight": (32, 32),
+          "model.norm.weight": (32,)}
+
+
+def halves(part="model.layers.0.mlp.up_proj", rows=64, columns=32, rank=4, **more):
+    return {f"base_model.model.{part}.lora_A.weight": (rank, columns),
+            f"base_model.model.{part}.lora_B.weight": (rows, rank), **more}
+
+
+def adapter(path, of, parts=None, chat=False, **config):
+    """What a training with peft leaves"""
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "adapter_config.json").write_text(json.dumps(
+        {"peft_type": "LORA", "base_model_name_or_path": str(of), "r": 4, "lora_alpha": 8, "bias": "none",
+         "init_lora_weights": True, "use_dora": False, "alpha_pattern": {}, "modules_to_save": None, **config}))
+    named(path / "adapter_model.safetensors", halves() if parts is None else parts)
+    if chat:
+        (path / "chat_template.jinja").write_text("{{ messages }}")
+    return path
+
+
+@pytest.fixture
+def base(tmp_path, monkeypatch):
+    """A model in the store of Hugging Face of this server"""
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.setattr(mf, "_folders", lambda until: iter(()))
+    folder = model(tmp_path / "hf/hub/models--Maker--Model-4B/snapshots/abc")
+    named(folder / "model.safetensors", SHAPES)
+    return folder
+
+
+def test_an_adapter_comes_with_its_model(tmp_path, base):
+    about = mf.look_in(str(adapter(tmp_path / "run/adapters", "Maker/Model-4B")))
+    assert about["problems"] == [] and about["folder"] == str(tmp_path / "run/adapters")
+    assert (about["base"], about["base_name"], about["architecture"]) == (str(base), "Model-4B", "qwen2")
+    alone = mf.look_in(str(base))
+    assert (about["size"], about["parameters"]) == (alone["size"], alone["parameters"]), "both become one"
+    assert about["whole"] == os.path.getsize(tmp_path / "run/adapters/adapter_model.safetensors")
+
+
+@pytest.mark.parametrize("said", ["{base}", "{base}/", "/other/server/hub/models--Maker--Model-4B/snapshots/zzz",
+                                  "maker/model-4b", "/other/server/Model-4B"])
+def test_how_an_adapter_calls_its_model(tmp_path, base, monkeypatch, said):
+    """Its name, or its path on the server where it was trained"""
+    if not said.startswith(("{", "/other/server/hub")):
+        monkeypatch.setattr(mf, "_folders", lambda until: iter([
+            (str(tmp_path / "Model-4B"), ["config.json"]), (str(base.parent.parent), [])]))
+        model(tmp_path / "Model-4B").joinpath("model.safetensors").unlink()     # one that is not complete
+        named(model(tmp_path / "again/Model-4B") / "model.safetensors", SHAPES)
+    if said == "/other/server/Model-4B":
+        monkeypatch.setattr(mf, "_folders", lambda until: iter([
+            (str(tmp_path / "Model-4B"), ["config.json"]), (str(tmp_path / "again/Model-4B"), ["config.json"]), None]))
+        base = tmp_path / "again/Model-4B"
+    about = mf.look_in(str(adapter(tmp_path / "a", said.format(base=base))))
+    # On a Mac Model-4B and model-4b are the same folder.
+    assert (stops(about), about["base"].lower(), about["base_name"].lower()) == (
+        "", str(base).lower(), "abc" if said.startswith("{") and "models--" not in said.format(base=base) else "model-4b")
+
+
+def test_the_model_of_an_adapter_is_not_here(tmp_path, base):
+    said = stops(mf.look_in(str(adapter(tmp_path / "a", "Maker/Other-8B"))))
+    assert "its model Maker/Other-8B was not found on this server" in said and "with the name Other-8B" in said
+    assert "hf download Maker/Other-8B" in said
+    assert "hf download" not in stops(mf.look_in(str(adapter(tmp_path / "b", "/home/me/Other-8B"))))
+    assert "does not say of which model" in stops(mf.look_in(str(adapter(tmp_path / "c", ""))))
+
+
+def test_the_model_of_an_adapter_can_not_be_used(tmp_path, base):
+    lora = adapter(tmp_path / "a", "Maker/Model-4B")
+    (base / "config.json").write_text(json.dumps({"architectures": ["Qwen2ForCausalLM"],
+                                                  "quantization_config": {"quant_method": "gptq"}}))
+    assert "was made smaller already. Merge it with its model where it was trained" in stops(mf.look_in(str(lora)))
+    (base / "model.safetensors").unlink()
+    said = stops(mf.look_in(str(lora)))
+    assert f"for the model in {base}, which can't be used:" in said and "there is no safetensors file" in said
+
+
+@pytest.mark.parametrize("parts, says", [
+    (halves("model.layers.7.mlp.up_proj"), "changes model.layers.7.mlp.up_proj, and the model does not have that part"),
+    (halves(rows=128), "changes model.layers.0.mlp.up_proj, and the model has another size there"),
+    (halves("model.norm"), "has another size there"),
+    ({"base_model.model.model.embed_tokens.weight": (9, 9), **halves()}, "changes more than netgen can add"),
+    ({"base_model.model.model.embed_tokens.lora_embedding_A": (4, 9), **halves()}, "changes more than netgen can add"),
+    (halves(rank=4) | {"base_model.model.model.layers.0.mlp.up_proj.lora_B.weight": (64, 8)}, "is damaged"),
+    ({"base_model.model.a.lora_A.weight": (4, 32)}, "one half of a is missing"), ({}, "it is empty")])
+def test_an_adapter_that_does_not_fit(tmp_path, base, parts, says):
+    assert says in stops(mf.look_in(str(adapter(tmp_path / "a", "Maker/Model-4B", parts))))
+
+
+@pytest.mark.parametrize("config, says", [
+    ({"use_dora": True}, "(DoRA)"), ({"peft_type": "IA3"}, "(IA3)"), ({"bias": "lora_only"}, "(bias)"),
+    ({"modules_to_save": ["lm_head"]}, "(modules_to_save)"), ({"alpha_pattern": {"up_proj": 3}}, "(alpha_pattern)"),
+    ({"init_lora_weights": "pissa_niter_16"}, "(pissa_niter_16)"), ({"init_lora_weights": "olora"}, "(olora)"),
+    ({"init_lora_weights": "gaussian", "use_rslora": True, "rank_pattern": {"up_proj": 4}}, "")])
+def test_which_kinds_of_adapter_can_be_added(tmp_path, base, config, says):
+    said = stops(mf.look_in(str(adapter(tmp_path / "a", "Maker/Model-4B", **config))))
+    assert (says in said and "merge_and_unload() of peft" in said) if says else said == ""
+
+
+def test_an_adapter_without_its_numbers(tmp_path, base):
+    lora = adapter(tmp_path / "a", "Maker/Model-4B")
+    (lora / "adapter_model.safetensors").rename(lora / "adapter_model.bin")
+    assert "old format of PyTorch" in stops(mf.look_in(str(lora)))
+    (lora / "adapter_model.bin").unlink()
+    assert "its numbers is missing" in stops(mf.look_in(str(lora)))
+
+
+def test_an_adapter_with_the_settings_of_its_model(tmp_path, base):
+    """Some trainings put them beside it. With the whole model beside it, that counts."""
+    lora = adapter(tmp_path / "a", "Maker/Model-4B")
+    (lora / "config.json").write_text((base / "config.json").read_text())
+    assert mf.look_in(str(lora))["base"] == str(base)
+    whole = model(tmp_path / "whole")
+    adapter(whole, "Maker/Model-4B")
+    assert "base" not in mf.look_in(str(whole))
+
+
+def test_the_chat_template_of_an_adapter_or_of_its_model(tmp_path, base):
+    (base / "tokenizer_config.json").write_text("{}")
+    lora = adapter(tmp_path / "a", "Maker/Model-4B")
+    assert [p["level"] for p in mf.look_in(str(lora))["problems"]] == ["warn"]
+    assert mf.look_in(str(adapter(lora, "Maker/Model-4B", chat=True)))["problems"] == []
 
 
 def test_a_folder_without_a_model(tmp_path):
@@ -225,7 +353,18 @@ def test_the_job_gets_the_folder(place, installs, tmp_path, monkeypatch):  # noq
     assert r.status_code == 200, r.get_json()
     said = " ".join(installs.host.ran("install_tool.sh")[-1])
     assert f"--setenv=NETGEN_OLLAMA_FILE={os.path.realpath(folder)}" in said
-    assert "--setenv=NETGEN_OLLAMA_ROOM=/data" in said
+    assert "--setenv=NETGEN_OLLAMA_ROOM=/data" in said and "NETGEN_OLLAMA_BASE" not in said
+
+
+def test_the_job_gets_the_model_of_an_adapter(place, installs, base, tmp_path, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(mf, "room", lambda size: ("/data", []))
+    lora = adapter(tmp_path / "run/adapters", "Maker/Model-4B", chat=True)
+    it = own.look_at(str(lora), "mine")
+    assert it["base"] == str(base) and it["can_start"] and it["size"] > 1e7
+    r = post(installs, "/api/admin/install_tool/model", {"model": "mine", "file": str(lora)})
+    assert r.status_code == 200, r.get_json()
+    said = " ".join(installs.host.ran("install_tool.sh")[-1])
+    assert f"--setenv=NETGEN_OLLAMA_FILE={lora}" in said and f"--setenv=NETGEN_OLLAMA_BASE={base}" in said
 
 
 # ─── the models of a server ──────────────────────────────────────────────────
@@ -245,7 +384,7 @@ def disk(tmp_path, monkeypatch):
     look, size, changed = mf.look_in, os.path.getsize, os.path.getmtime
 
     def inside(ask):
-        return lambda path: ask(path if path.startswith(str(top)) else f"{top}{path}")
+        return lambda path, *more: ask(path if path.startswith(str(top)) else f"{top}{path}", *more)
     monkeypatch.setattr(mf, "look_in", inside(look))
     monkeypatch.setattr(mf.os.path, "getsize", inside(size))
     monkeypatch.setattr(mf.os.path, "getmtime", inside(changed))
@@ -278,6 +417,23 @@ def test_the_models_that_are_here(disk):
     assert found["/data/x.gguf"]["file"] is True and found["/data/x.gguf"]["about"] == "llama, 1M parameters, F16"
     assert found["/data/base"]["about"] == "qwen2, 0M parameters, no chat template"
     assert found["/data/base"]["file"] is False and found["/data/base"]["size"] > 1e7
+
+
+def test_the_adapters_that_are_here(disk, monkeypatch):
+    """Of 127 models on a server 113 were adapters."""
+    monkeypatch.setenv("HF_HOME", "/nowhere")
+    named(model(disk.top / "z/hub/models--Maker--Model-4B/snapshots/abc") / "model.safetensors", SHAPES)
+    for name, at in (("a/adapters", 3), ("a/checkpoints/200", 9e9), ("b/adapters", 5)):
+        os.utime(adapter(disk.top / "runs" / name, "Maker/Model-4B"), (at, at))
+    adapter(disk.top / "runs/lost", "Maker/Gone-1B")
+    adapter(disk.top / "runs/itself", "/runs/itself")
+    said = mf.on_this_server()["models"]
+    assert [m["path"] for m in said if not m["reason"]][1:] == ["/runs/b/adapters", "/runs/a/adapters", "/runs/a/checkpoints/200"]
+    its = said[1]
+    assert its["about"] == "adapter for Model-4B, qwen2, 0M parameters" and its["file"] is False
+    assert its["whole"] < 2000 and its["size"] > 1e7, "what it needs is what its model needs"
+    why = {m["path"]: m["reason"] for m in said}
+    assert "Maker/Gone-1B was not found on this server" in why["/runs/lost"] and "/runs/itself was not found" in why["/runs/itself"]
 
 
 def test_a_disk_that_takes_too_long(disk, monkeypatch):

@@ -22,6 +22,7 @@
 #   A folder in the format of Hugging Face is converted first. The converter of
 #   llama.cpp comes from github.com, pypi.org and download.pytorch.org, and stays in
 #   /opt/netgen-convert. The new file is in NETGEN_OLLAMA_ROOM until Ollama has it.
+#   Of an adapter (LoRA) NETGEN_OLLAMA_BASE is the folder of its model: both become one.
 #
 # telemetry: Telegraf, which reads the switches, and Prometheus, which stores
 #   what comes and answers queries. The versions that netgen is tested with, from
@@ -49,6 +50,7 @@ export HOME
 
 MODEL="${NETGEN_OLLAMA_MODEL:-llama3.2}"
 MODEL_FILE="${NETGEN_OLLAMA_FILE:-}"    # one's own model on this server, a GGUF file or a folder
+MODEL_BASE="${NETGEN_OLLAMA_BASE:-}"    # when it is an adapter: the folder of its model
 MODEL_ROOM="${NETGEN_OLLAMA_ROOM:-/var/tmp}"
 OLLAMA_RELEASES="https://github.com/ollama/ollama/releases"
 OLLAMA_ADDRESS="http://127.0.0.1:11434"
@@ -864,11 +866,18 @@ convert_folder() {
         fail "The converted file can't be stored in $MODEL_ROOM."
     fi
     printf '%s' "$ROOM" > "$CONVERTER/room"
-    log_info "Converting $MODEL_FILE to a GGUF file with 8 bits for each number. The folder stays as it is..."
+    if [[ -n "$MODEL_BASE" ]]; then
+        log_info "Adding the adapter $MODEL_FILE to its model $MODEL_BASE, and converting both to a GGUF file with 8 bits for each number. The folders stay as they are..."
+    else
+        log_info "Converting $MODEL_FILE to a GGUF file with 8 bits for each number. The folder stays as it is..."
+    fi
     # Few processors, and those last: the rest is for the traffic.
     HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4 PYTHONDONTWRITEBYTECODE=1 \
-        nice -n 10 "$CONVERTER_HERE/venv/bin/python" -I - "$CONVERTER_HERE" "$MODEL_FILE" "$ROOM/model.gguf" \
+        nice -n 10 "$CONVERTER_HERE/venv/bin/python" -I - "$CONVERTER_HERE" "$MODEL_FILE" "$ROOM/model.gguf" "$MODEL_BASE" \
         > "$log" 2>&1 <<'PY' &
+import json
+import math
+import os
 import runpy
 import sys
 
@@ -887,9 +896,95 @@ def refuse(*_, **__):
 
 
 own_code.resolve_trust_remote_code, own_code.get_class_from_dynamic_module = never, refuse
-source, folder, file = sys.argv[1:]
-sys.path.insert(0, source)
-sys.argv = ["convert_hf_to_gguf.py", folder, "--outtype", "q8_0", "--outfile", file]
+source, folder, file, base = sys.argv[1:]
+sys.path[:0] = [source, f"{source}/gguf-py"]
+
+# The converter gets a folder of links, so that nothing in the model is changed.
+# With an adapter these are the files of its model, and the words of the adapter:
+# a training can bring its own tokenizer or chat template.
+TOKENIZER = {"tokenizer.json", "tokenizer.model", "vocab.json", "tekken.json", "spiece.model", "vocab.txt"}
+WORDS = TOKENIZER | {"tokenizer_config.json", "special_tokens_map.json", "added_tokens.json", "merges.txt"}
+CHAT = {"chat_template.jinja", "chat_template.json", "additional_chat_templates"}
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as said:
+            return json.load(said)
+    except FileNotFoundError:
+        return {}
+
+
+own, chat = set(os.listdir(folder)), None
+files = {name: f"{folder}/{name}" for name in own}
+if base:
+    chat = read(f"{folder}/tokenizer_config.json").get("chat_template")
+    of_adapter = (WORDS if TOKENIZER & own else set()) | (CHAT if CHAT & own or chat else set())
+    files = {name: f"{base}/{name}" for name in os.listdir(base) if name not in of_adapter}
+    files.update({name: f"{folder}/{name}" for name in own & of_adapter})
+    if CHAT & own:
+        chat = None
+    elif not chat:
+        chat = read(f"{base}/tokenizer_config.json").get("chat_template")
+room = os.path.join(os.path.dirname(file), "model", os.path.basename(folder.rstrip("/")) or "model")
+os.makedirs(room)
+for name, path in files.items():
+    os.symlink(path, f"{room}/{name}")
+
+# transformers 5 writes two things in a way that the one of the converter can't read.
+words = read(f"{room}/tokenizer_config.json")
+special = words.get("extra_special_tokens")
+if isinstance(special, list):
+    del words["extra_special_tokens"]
+    words["additional_special_tokens"] = words.get("additional_special_tokens") or special
+if str(words.get("tokenizer_class")).startswith("TokenizersBackend"):
+    words["tokenizer_class"] = "PreTrainedTokenizerFast"
+if chat:
+    words["chat_template"] = chat
+if words:
+    if "tokenizer_config.json" in files:
+        os.remove(f"{room}/tokenizer_config.json")
+    with open(f"{room}/tokenizer_config.json", "w", encoding="utf-8") as said:
+        json.dump(words, said)
+
+
+def add_adapter():
+    """Each part of the model that the adapter changes comes with its change:
+    W + B x A x alpha / rank. In 32 bits, one part at a time."""
+    import torch
+    from conversion import base as converter
+    from safetensors.torch import load_file
+    about, halves = read(f"{folder}/adapter_config.json"), {}
+    for key, numbers in load_file(f"{folder}/adapter_model.safetensors").items():
+        part, _, half = key.removeprefix("base_model.model.").rpartition(".lora_")
+        halves.setdefault(f"{part}.weight", {})[half[0]] = numbers.to(torch.float32)
+    lazy, index = converter.LazyTorchTensor, converter.ModelBase.index_local_tensors
+
+    def changed(get, both):
+        rank = both["A"].shape[0]
+        by = about.get("lora_alpha", 8) / (math.sqrt(rank) if about.get("use_rslora") else rank)
+
+        def part():
+            its = get()
+            return lazy(meta=lazy.meta_with_dtype_and_shape(torch.float32, tuple(its.shape)), args=(its,),
+                        func=lambda numbers: numbers.to(torch.float32) + (both["B"] @ both["A"]) * by)
+        return part
+
+    def with_adapter(self, prefix):
+        found = index(self, prefix)
+        for name, both in halves.items():
+            its = self._source_tensor_names.get(name)
+            if its not in found:
+                raise ValueError(f"The adapter changes {name}, which the converter leaves out")
+            found[its] = changed(found[its], both)
+        print(f"{len(halves)} parts of the model are changed by the adapter", file=sys.stderr)
+        return found
+    converter.ModelBase.index_local_tensors = with_adapter
+
+
+if base:
+    add_adapter()
+sys.argv = ["convert_hf_to_gguf.py", room, "--outtype", "q8_0", "--outfile", file]
 runpy.run_path(f"{source}/convert_hf_to_gguf.py", run_name="__main__")
 PY
     pid=$!
@@ -934,6 +1029,9 @@ own_model() {
     local rc=0 from="$MODEL_FILE"
     if [[ ! -e "$MODEL_FILE" ]]; then
         fail "$MODEL_FILE is not on this server any more."
+    fi
+    if [[ -n "$MODEL_BASE" && ! -d "$MODEL_BASE" ]]; then
+        fail "$MODEL_BASE, the model of this adapter, is not on this server any more."
     fi
     WORK="$(mktemp -d /var/tmp/netgen-ollama.XXXXXX)"
     if [[ -d "$MODEL_FILE" ]]; then
