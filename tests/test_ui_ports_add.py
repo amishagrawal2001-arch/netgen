@@ -208,6 +208,7 @@ def test_a_single_port_with_nothing_ticked_makes_all_devices():
 def test_a_new_device_is_shown_when_the_filter_would_hide_it():
     """Apply takes no hidden row, and it was said to be selected."""
     out = run("""
+    import random; random.seed(1)        # the filter finds a MAC address with "a1" in it too
     left(); look = d._device_filter_input
     def hidden(): return [row[0] for n, row in enumerate(rows(d.devices_table)) if d.devices_table.isRowHidden(n)]
     look.setText("device"); add([A], vlan_input="5"); say(fits=[look.text(), hidden(), chosen()])
