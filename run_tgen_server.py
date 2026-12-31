@@ -28929,7 +28929,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     </div>
 
     <section class="card wide" id="card-ollama" tabindex="-1" hidden>
-      <div class="card-head"><h2>Netgen AI (Ollama)</h2><span class="pill" id="p-oll">…</span></div>
+      <div class="card-head"><h2>Netgen AI (Ollama)</h2><span class="pill" id="p-oll">Not known</span></div>
       <p class="note" id="oll-text">…</p>
       <p class="t-bad" id="oll-bad" role="status" hidden></p>
       <p id="oll-comes" role="status" hidden></p>

@@ -311,7 +311,8 @@ def test_the_calls(installs, ollama):  # noqa: F811
     for what, body in (("use", {"model": "nosuch"}), ("load", {}), ("delete", None), ("use", [1])):
         r = post(installs, f"/api/ai/ollama/{what}", body)
         assert r.status_code == 400 and r.get_json()["error"], (what, body)
-    assert post(installs, "/api/ai/ollama/reboot", {}).status_code in (404, 405)
+    r = post(installs, "/api/ai/ollama/reboot", {})
+    assert r.status_code == 404 and "only use, load, unload, delete and restart" in r.get_json()["error"]
 
 
 def found(name="llama3.1:8b", **more):

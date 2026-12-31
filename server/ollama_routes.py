@@ -68,11 +68,13 @@ _DO = {"use": (models.use, "answers in Netgen AI now."), "load": (models.load, "
        "unload": (models.unload, "is not in the memory any more."), "delete": (models.delete, "is removed.")}
 
 
-@ollama_bp.route("/api/ai/ollama/<any(use, load, unload, delete):what>", methods=["POST"])
+@ollama_bp.route("/api/ai/ollama/<what>", methods=["POST"])
 @require_role("admin")
 def ollama_do(what):
     """With {"model": name}. use: it answers in Netgen AI from now on. load: into
     the memory, in the background. unload: out of it. delete: from the disk."""
+    if what not in _DO:
+        return jsonify({"error": f"There is no {what!r} here, only {', '.join(_DO)} and restart."}), 404
     work, says = _DO[what]
     said = request.get_json(silent=True)
     try:
