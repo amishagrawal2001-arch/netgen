@@ -2,7 +2,7 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
-## [Unreleased]
+## [0.5.439] - 2026-12-30
 
 Netgen AI: one window for all of it, a button that is always there, and an
 install from the client. Its answers come from what netgen measures. Upgrade
