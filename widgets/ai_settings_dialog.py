@@ -27,6 +27,7 @@ SERVICES = (("OpenAI", "", ("gpt-4o", "gpt-4o-mini", "gpt-4.1")),
             ("OpenRouter", "https://openrouter.ai/api/v1", ()),
             ("Azure OpenAI", None, ()))
 BEST = "Choose for me"
+OF_THE_SERVER = "The active one of the server"
 
 
 class AISettingsDialog(QDialog):
@@ -62,7 +63,7 @@ class AISettingsDialog(QDialog):
         self.here = QGroupBox("AI of the Server")
         form = WideForm(self.here)
         self.model = QComboBox()
-        self.model.addItem(BEST, "")
+        self.model.addItem(OF_THE_SERVER, "")
         if kept["ollama_model"]:
             self.model.addItem(kept["ollama_model"], kept["ollama_model"])
             self.model.setCurrentIndex(1)
@@ -173,7 +174,8 @@ class AISettingsDialog(QDialog):
         here = said.data["local"]
         chosen = self.model.currentData()
         self.model.clear()
-        self.model.addItem(f"{BEST} ({here['model']})" if here["model"] else BEST, "")
+        active = here.get("active") or here["model"]        # an older server has only the second
+        self.model.addItem(f"{OF_THE_SERVER} ({active})" if active else OF_THE_SERVER, "")
         for model in here["models"]:
             self.model.addItem(model, model)
         if chosen and self.model.findData(chosen) < 0:

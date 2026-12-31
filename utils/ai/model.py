@@ -443,7 +443,9 @@ def state(chosen: Settings) -> Dict[str, Any]:
     mine = _of(models, chosen.ollama_model, LOCAL_FIRST)
     return {"answers": from_cloud or from_here,
             "local": {"running": here is not None, "version": here["version"] if here else "",
-                      "models": models, "model": mine, "runs_on": runs_on(chosen.ollama_url, mine)},
+                      "models": models, "model": mine,
+                      # What answers a client that chose none for itself: see the server console.
+                      "active": _of(models, settings().ollama_model, LOCAL_FIRST), "runs_on": runs_on(chosen.ollama_url, mine)},
             "cloud": {"key": cloud, "address": chosen.base or OPENAI, "models": offered,
                       "model": chosen.cloud_model or _of(offered, "", CLOUD_FIRST)}}
 
