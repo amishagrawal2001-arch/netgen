@@ -349,6 +349,28 @@ def test_the_model_that_started_in_that_moment_is_cancelled_too(running, monkeyp
     assert until(lambda: log_of(running, "model")["cancelled"]) and running.stops == ["model"]
 
 
+@pytest.mark.parametrize("name, there, here", [
+    ("", ["llama3.2:latest"], True), ("", ["llama3.2:1b"], False), ("llama3.2:1b", ["llama3.2:1b"], True),
+    ("", None, None)], ids=["here", "another", "its-name", "ollama-is-off"])
+def test_the_server_says_whether_the_model_had_come(running, monkeypatch, name, there, here):
+    """Not the log: Ollama can have it all a moment before the script says so."""
+    from utils import ollama_models as om
+
+    def ask(_url, what, *_a, **_k):
+        asked.append(what)
+        if there is None:
+            raise om.Wrong("Ollama does not answer.")
+        return {"models": [{"name": n} for n in there]}
+    asked = []
+    monkeypatch.setattr(om, "_ask", ask)
+    running.start("model")["model"] = name
+    assert "model_here" not in log_of(running, "model") and asked == []     # not while it runs
+    assert cancel(running, "model").status_code == 200
+    assert until(lambda: log_of(running, "model")["cancelled"])
+    end = log_of(running, "model")
+    assert end["model_here"] is here and end["model"] == name
+
+
 def test_what_can_not_be_cancelled(running):
     r = cancel(running, "docker")
     assert r.status_code == 409 and r.get_json()["code"] == "NOT_RUNNING"

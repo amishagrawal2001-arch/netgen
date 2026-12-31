@@ -314,6 +314,15 @@ def _is_here(name: str) -> str:
     raise Wrong(f"{short(name)} is not on this server. Install it first.")
 
 
+def installed(name: str) -> Optional[bool]:
+    """Whether the Ollama that netgen installs has it. None: it does not say."""
+    try:
+        there = _ask("http://127.0.0.1:11434", "tags", seconds=2).get("models") or []
+        return name_of(name) in [m.get("name") for m in there]
+    except Wrong:
+        return None
+
+
 def use(name: str) -> str:
     """Netgen AI asks this one from now on."""
     name = _is_here(name)

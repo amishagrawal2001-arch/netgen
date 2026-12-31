@@ -4,7 +4,7 @@ that says when the server has none."""
 from __future__ import annotations
 
 import re
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Optional
 
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton
@@ -45,14 +45,13 @@ class AiInstallDialog(ToolInstallDialog):
         return f"Netgen AI is installed and answers. {runs[1] if runs else ''}".strip()
 
     @classmethod
-    def cancelled_text(cls, kind: str, log: str) -> str:
-        if kind == cls.THEN and re.search(r"^\[✓\] \S+ is here\.", log, re.M):
-            return ("Cancelled during the first question to the language model. The model itself is installed, "
-                    "so Netgen AI can be used.")
+    def cancelled_text(cls, kind: str, said: Dict[str, Any]) -> str:
+        if kind == cls.THEN and said.get("model_here"):
+            return "Cancelled, but the language model had come already. It is installed, so Netgen AI can be used."
         if kind == cls.THEN:
             return ("Cancelled. The program Ollama is installed, its language model is not, so Netgen AI can't "
                     "answer yet. The next install only gets what is missing.")
-        return super().cancelled_text(kind, log)
+        return super().cancelled_text(kind, said)
 
     @classmethod
     def open_for(cls, client, server: str) -> None:

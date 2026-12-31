@@ -28217,13 +28217,20 @@ def api_admin_install_tool_log(kind):
             log = "" if starts else f.read().decode("utf-8", errors="replace")
     except (OSError, TypeError):
         log = ""
+    about = {}
+    if kind == "model":
+        about["model"] = state.get("model") or ""
+        if cancel["cancelled"]:
+            # The log does not know it: Ollama can have it all a moment
+            # before the script says so.
+            from utils.ollama_models import installed
+            about["model_here"] = installed(about["model"] or "llama3.2")
     return jsonify({
-        **cancel,
+        **cancel, **about,
         "running": running, "return_code": code, "log": log, "then": then,
         "log_size": len(log), "log_path": state["log_path"],
         "started_at": state["started_at"],
-        "finished_at": state["finished_at"],
-        **({"model": state.get("model") or ""} if kind == "model" else {})})
+        "finished_at": state["finished_at"]})
 
 
 @app.route("/api/admin/upgrade_wheel", methods=["POST"])
