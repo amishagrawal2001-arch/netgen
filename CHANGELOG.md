@@ -2,6 +2,20 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [Unreleased]
+
+### New
+
+- **Cancel Install:** every install that netgen starts on a server can be cancelled: Netgen AI and its language model, Docker, telemetry, DPDK and the RDMA tools. The button is in the install window of the client and beside the log in the server console. A download or a build ends at once. Packages that are being set up, and files that take the place of others, are finished first, so that nothing is left half done. What is there by then stays, and the next install goes on with it. In the API: `POST /api/admin/install/<kind>/cancel`. An upgrade of netgen itself can't be cancelled.
+- **Netgen AI (Ollama) in the server console:** a card says whether Ollama is well, which model answers in Netgen AI ("Active model"), which one is in the memory right now and for how long, and whether it works on the GPU or the CPU, with the memory of the GPU and the reason when the GPU is not used. There you can take another active model, load and unload one, remove one, and install any model of ollama.com. Before a download the server looks up its size and says whether the disk, the GPU and the memory are enough. It comes in the background, can be cancelled, and answers in Netgen AI as soon as it is there. The calls are `/api/ai/ollama…`, see the API guide.
+- A server that got Ollama before it had a GPU can get the files for one: Install Ollama again, in the same card.
+
+### Fixed
+
+- A server that was restarted or upgraded while Ollama was installed did not get the language model afterwards.
+- Docker did not start when it had been removed from the server before (Ubuntu 22.04 and 24.04 leave its old socket open). The install opens a new one then, and a Docker that still does not start says why in the message.
+- An install that was stopped from outside, for example with systemctl, was shown as finished. It says that it was stopped, and its temporary files are removed.
+
 ## [0.5.440] - 2026-12-31
 
 The language model of Netgen AI comes in the background, and netgen says

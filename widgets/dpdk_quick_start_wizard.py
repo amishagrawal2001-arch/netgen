@@ -41,6 +41,7 @@ from utils.dpdk_orchestrator import (
 )
 from widgets.dpdk_cards import (
     ask_to_bind, ask_to_go_on, card_name, choose_card, color, colored,
+    host_of,
 )
 
 
@@ -429,6 +430,12 @@ class _RunPage(QWizardPage):
         self._go_on_btn.clicked.connect(self._on_go_on)
         self._go_on_btn.hide()
         v.addWidget(self._go_on_btn)
+        # While the installer runs. The Cancel of the wizard only closes it.
+        from widgets.tool_install_dialog import CancelButton
+        self._cancel_btn = CancelButton("DPDK", lambda: (self._server_url, "dpdk", host_of(self._server_url)),
+                                        self._ask_install)
+        self._cancel_btn.says.connect(self._on_cancel_says)
+        v.addWidget(self._cancel_btn)
 
     def initializePage(self):
         self._status = dict(self.wizard().property("status_data") or {})
@@ -615,6 +622,7 @@ class _RunPage(QWizardPage):
         self._install_timer.setInterval(5000)
         self._install_timer.timeout.connect(self._ask_install)
         self._install_timer.start()
+        self._cancel_btn.begin()
         self._detail.setText(
             "<b>Installing DPDK and building tx_worker.</b> This takes 5 to "
             "10 minutes on a fresh server."
@@ -630,6 +638,10 @@ class _RunPage(QWizardPage):
         if timer is not None:
             timer.stop()
         self._install_timer = None
+        self._cancel_btn.over()
+
+    def _on_cancel_says(self, text: str, kind: str) -> None:
+        self._detail.setText(colored(kind, html.escape(text), self))
 
     def _ask_install(self) -> None:
         Worker = _api_worker()
@@ -662,7 +674,19 @@ class _RunPage(QWizardPage):
                 f"{html.escape(str(phase.get('step_name') or ''))} "
                 f"About {phase['overall_pct']}% done."
             )
+        cancels = self._cancel_btn.look(data)
+        if cancels:
+            self._on_cancel_says(cancels, "note")
         if data.get("running"):
+            return
+        if data.get("cancelled"):
+            self._stop_waiting()
+            self._set_row(self._step_idx, "skip", "cancelled")
+            self._on_cancel_says(
+                "Cancelled. The steps after it did not run either. What is there by now "
+                "stays: Run again goes on with it.", "note")
+            self._go_on_btn.setText("Run again")
+            self._go_on_btn.show()
             return
         code = data.get("return_code")
         if code is None:

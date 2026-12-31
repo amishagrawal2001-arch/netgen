@@ -115,7 +115,10 @@ case "$*" in
   "show ollama.service -p Environment") echo "Environment=PATH=/bin $(cat "$STATE/listens" 2>/dev/null)";;
   "restart ollama.service") if [ -e "$STATE/needs_ipv6" ] && [ -e "$ROOT/{IPV4}" ]
      then rm -f "$STATE/runs"; else : > "$STATE/runs"; fi;;
-  "enable --now docker.service") [ -e "$STATE/dies" ] || : > "$STATE/docker_runs";;
+  "enable --now docker.service") [ -e "$STATE/dies" ] || [ -e "$STATE/old_socket" ] || : > "$STATE/docker_runs";;
+  "is-failed --quiet docker.service"|"is-active --quiet docker.service") [ ! -e "$STATE/docker_runs" ]
+     case "$1$?" in is-failed*) ;; *0) false;; *) true;; esac;;
+  "stop docker.service docker.socket") rm -f "$STATE/old_socket";;
 esac''',
         "journalctl": 'echo "Error: something is in the way"',
         "id": '[ "$1" != ollama ] || exit 1; echo "${FAKE_UID:-0}"',
@@ -183,6 +186,13 @@ def test_the_language_model(tool):
     assert left_over(tool) == []
 
 
+def test_another_language_model(tool):
+    tool.set("runs")
+    run = tool.run("model", env={"NETGEN_OLLAMA_MODEL": "llama3.1:8b"})
+    assert run.rc == 0 and "[INFO] Downloading llama3.1:8b...\n" in run.out and "(2 GB)" not in run.out, run
+    assert Model.asked[-1]["model"] == "llama3.1:8b" and "llama3.2" not in run.out
+
+
 @pytest.mark.parametrize("says", ["It runs on the CPU.", "It runs on the GPU (NVIDIA L40S).", ""])
 def test_the_log_says_what_the_model_runs_on(tool, says):
     """The same part of netgen says it as in the client and on the console"""
@@ -248,6 +258,19 @@ def test_a_server_with_an_nvidia_gpu_gets_its_files(tool):
     tool.card("0x10de", kind="0x030200")
     assert tool.run("ollama").rc == 0
     assert (tool.root / "usr/local/lib/ollama/cuda_v13").is_dir()
+
+
+def test_ollama_again_gets_the_files_for_a_gpu_that_came_later(tool):
+    assert tool.run("ollama").rc == 0
+    lib = tool.root / "usr/local/lib/ollama"
+    assert not (lib / "cuda_v13").exists()
+    tool.card("0x10de", kind="0x030200")
+    assert "on this server already" in tool.run("ollama").out and not (lib / "cuda_v13").exists()
+    run = tool.run("ollama", env={"NETGEN_OLLAMA_AGAIN": "1", "NETGEN_INSTALL_TURN": str(tool.root / "turn")})
+    assert run.rc == 0 and run.last == "OLLAMA-RESULT ok reason=", run
+    assert "The newest one takes its place, the language models stay." in run.out and (lib / "cuda_v13").is_dir()
+    assert "systemctl restart ollama.service" in run.called("systemctl")
+    assert not (tool.root / "turn").exists() and left_over(tool) == []
 
 
 def test_the_proxy_of_the_server_is_used(tool):
@@ -398,6 +421,18 @@ def test_docker_next_to_the_containerd_of_a_cluster(tool):
         " docker-ce docker-ce-cli containerd.io=2.4.3")
 
 
+def test_docker_after_an_earlier_one_was_removed(tool):
+    """Seen on Ubuntu 24.04: the old socket is still there and does not work"""
+    tool.set("old_socket")
+    run = tool.run("docker")
+    assert run.rc == 0 and "Docker 28.2.2 answers." in run.out, run
+    done = run.called("systemctl")
+    assert done.index("systemctl stop docker.service docker.socket") < done.index("systemctl start docker.socket")
+    # One that runs is never stopped.
+    again = tool.run("docker")
+    assert again.rc == 0 and len([c for c in again.called("systemctl") if " stop " in c]) == 1
+
+
 def test_docker_that_is_here_is_only_started(tool):
     shutil.copy(tool.state / "tools/docker.io/docker", tool.bin / "docker")
     run = tool.run("docker")
@@ -407,7 +442,7 @@ def test_docker_that_is_here_is_only_started(tool):
 @pytest.mark.parametrize("break_it, why", [
     (lambda t: (t.state / "unavailable/docker.io").write_text(""),
      "Unable to locate package docker.io"),
-    (lambda t: t.set("dies"), "Docker is installed, but it does not answer"),
+    (lambda t: t.set("dies"), "Docker is installed, but it does not answer: Error: something is in the way. More is"),
     (lambda t: (t.bin / "apt-get").unlink(), "only on Ubuntu and Debian"),
 ])
 def test_docker_says_why_it_failed(tool, break_it, why):

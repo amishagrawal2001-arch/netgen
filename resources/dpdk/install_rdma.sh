@@ -82,13 +82,19 @@ SAY_RESULT=0
 WORK=""
 on_exit() {
     local rc=$?
+    trap '' TERM INT        # this is to be finished
+    if [[ -n "${APT_PART:-}" ]]; then rm -f "$APT_PART"; fi
     if [[ -n "$WORK" ]]; then rm -rf "$WORK"; fi
+    if declare -F allow_cancel >/dev/null; then allow_cancel; fi    # install_dpdk.sh can go on
     if [[ $SAY_RESULT -eq 1 ]]; then
         echo "RDMA-RESULT $RESULT_STATE reason=$(printf '%s' "$RESULT_REASON" | tr '\r\n\t' '   ')"
     fi
     exit "$rc"
 }
 trap on_exit EXIT
+# Without these, on_exit has the code of the last command, which can be 0.
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 # CLI flag parsing
 for arg in "$@"; do
@@ -304,6 +310,7 @@ if [[ ! -f /usr/include/infiniband/mlx5dv.h ]] && \
     fi
 fi
 
+hold_cancel     # the rest takes some seconds
 # Step 2: load kernel modules
 log_step "RDMA, part 2 of 4: Kernel modules"
 

@@ -4,7 +4,7 @@ that says when the server has none."""
 from __future__ import annotations
 
 import re
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Optional
 
 from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton
@@ -24,7 +24,7 @@ class AiInstallDialog(ToolInstallDialog):
              "other code. It runs <b>on the netgen server</b> you choose, not on this computer: Ollama "
              "with the language model llama3.2. It needs no cloud service and no key, and what you ask "
              "stays on that server. Install it on the server you "
-             "work with. About 4 GB are downloaded.")
+             "work with. About 4 GB are downloaded. Other models can be added in the admin console of the server.")
     READY = ("Ready to install. First comes the program, then the language model in the background. It takes 1 to "
              "20 minutes, depending on the internet line. You can go on working meanwhile.")
     STARTS = "Installs Netgen AI…"
@@ -43,6 +43,15 @@ class AiInstallDialog(ToolInstallDialog):
             return "Netgen AI is installed."
         runs = re.search(r"^\[INFO\] (.* on the [GC]PU\b.*)$", log, re.M)
         return f"Netgen AI is installed and answers. {runs[1] if runs else ''}".strip()
+
+    @classmethod
+    def cancelled_text(cls, kind: str, said: Dict[str, Any]) -> str:
+        if kind == cls.THEN and said.get("model_here"):
+            return "Cancelled, but the language model had come already. It is installed, so Netgen AI can be used."
+        if kind == cls.THEN:
+            return ("Cancelled. The program Ollama is installed, its language model is not, so Netgen AI can't "
+                    "answer yet. The next install only gets what is missing.")
+        return super().cancelled_text(kind, said)
 
     @classmethod
     def open_for(cls, client, server: str) -> None:

@@ -82,6 +82,8 @@ RESULT_REASON="The install was stopped before its end."
 WORK=""
 on_exit() {
     local rc=$?
+    trap '' TERM INT        # this is to be finished
+    if [[ -n "${APT_PART:-}" ]]; then rm -f "$APT_PART"; fi
     if [[ "$WORK" == /var/tmp/netgen-ollama.* || "$WORK" == /var/tmp/netgen-telemetry.* ]]; then
         rm -rf "${WORK:?}"
     fi
@@ -89,6 +91,9 @@ on_exit() {
     exit "$rc"
 }
 trap on_exit EXIT
+# Without these, on_exit has the code of the last command, which can be 0.
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 fail() {
     RESULT_REASON="$1"
@@ -157,6 +162,18 @@ docker_version() {
     timeout 20 docker version --format '{{.Server.Version}}' 2>/dev/null
 }
 
+DOCKER=""           # its version, when it answers
+docker_answers() {
+    local _
+    for _ in $(seq 1 30); do
+        DOCKER="$(docker_version || true)"
+        if [[ -n "$DOCKER" ]]; then return 0; fi
+        if systemctl is-failed --quiet docker.service 2>/dev/null; then return 1; fi
+        sleep 1
+    done
+    return 1
+}
+
 install_docker() {
     log_step "Part 1 of 2: Package"
     if command -v docker >/dev/null 2>&1; then
@@ -171,17 +188,24 @@ install_docker() {
     log_step "Part 2 of 2: Start"
     systemctl enable --now docker.service 2>&1 | tail -3 || \
         log_warning "The service of Docker did not start at once."
-    local version="" _
-    for _ in $(seq 1 30); do
-        version="$(docker_version || true)"
-        if [[ -n "$version" ]]; then break; fi
-        sleep 1
-    done
-    if [[ -z "$version" ]]; then
-        { journalctl -u docker.service -n 15 --no-pager 2>/dev/null || true; } | cut -c1-300
-        fail "Docker is installed, but it does not answer. The lines above say why."
+    local why=""
+    if ! docker_answers && ! systemctl is-active --quiet docker.service 2>/dev/null; then
+        # When Docker was removed from this server before, its old socket can
+        # still be open, and then the new Docker does not start (Ubuntu 24.04).
+        log_info "Docker did not start. It is tried once more with a new socket..."
+        systemctl stop docker.service docker.socket 2>/dev/null || true
+        systemctl reset-failed docker.service docker.socket 2>/dev/null || true
+        systemctl start docker.socket 2>/dev/null || true
+        systemctl enable --now docker.service 2>&1 | tail -3 || true
+        docker_answers || true
     fi
-    log_success "Docker $version answers."
+    if [[ -z "$DOCKER" ]]; then
+        { journalctl -u docker.service -n 15 --no-pager 2>/dev/null || true; } | cut -c1-300
+        why="$({ journalctl -u docker.service -t dockerd -n 30 -o cat --no-pager 2>/dev/null || true; } | \
+            { grep -iE 'fail|error' || true; } | tail -1 | sed -E 's/^time=.* msg=//; s/"//g; s/\.$//' | cut -c1-250)"
+        fail "Docker is installed, but it does not answer${why:+: $why}. More is in its log: journalctl -u docker.service"
+    fi
+    log_success "Docker $DOCKER answers."
     done_with
 }
 
@@ -272,6 +296,7 @@ get_ollama() {
     if [[ ! -x "$WORK/new/bin/ollama" || ! -d "$WORK/new/lib/ollama" ]]; then
         fail "The download of Ollama has other files than this script expects."
     fi
+    hold_cancel
     # Files of an earlier Ollama without its program: a new one brings its own.
     mkdir -p /usr/local/bin /usr/local/lib
     rm -rf /usr/local/lib/ollama
@@ -281,12 +306,14 @@ get_ollama() {
         rm -f /usr/local/bin/ollama
         fail "Ollama could not be copied to /usr/local. Is there enough disk space?"
     fi
+    allow_cancel
     log_success "Ollama $tag is in /usr/local."
 }
 
 start_ollama() {
     local unit=/etc/systemd/system/ollama.service group _
     if ! systemctl cat ollama.service >/dev/null 2>&1; then
+        hold_cancel
         if ! id ollama >/dev/null 2>&1; then
             useradd -r -s /bin/false -U -m -d /usr/share/ollama ollama
         fi
@@ -315,6 +342,7 @@ start_ollama() {
             echo "WantedBy=multi-user.target"
         } > "$unit"
         systemctl daemon-reload
+        allow_cancel
         log_success "Wrote $unit. Ollama starts with the server."
     fi
     systemctl enable --now ollama.service 2>&1 | tail -3 || true
@@ -346,6 +374,7 @@ keep_ollama_on_ipv4() {
         return 0
     fi
     log_info "This server has no way out over IPv6. Ollama will use IPv4 only."
+    hold_cancel         # Ollama starts again with it, or it is taken away
     mkdir -p "${extra%/*}"
     {
         echo "# From netgen: IPv6 leads nowhere on this server, downloads would hang."
@@ -355,13 +384,14 @@ keep_ollama_on_ipv4() {
     systemctl daemon-reload
     systemctl restart ollama.service 2>&1 | tail -3 || true
     for _ in $(seq 1 60); do
-        if [[ -n "$(ollama_version)" ]]; then return 0; fi
+        if [[ -n "$(ollama_version)" ]]; then allow_cancel; return 0; fi
         sleep 1
     done
     # It must not be worse than before.
     rm -f "$extra"
     systemctl daemon-reload
     systemctl restart ollama.service 2>&1 | tail -3 || true
+    allow_cancel
     log_warning "Ollama did not start with IPv4 only, it runs as before."
 }
 
@@ -503,9 +533,25 @@ use_proxy() {
 }
 
 install_ollama() {
+    local _
     use_proxy
     log_step "Part 1 of 2: Program"
-    if command -v ollama >/dev/null 2>&1; then
+    if [[ "${NETGEN_OLLAMA_AGAIN:-}" == 1 ]] && command -v ollama >/dev/null 2>&1; then
+        # A newer one, or one that has its files for the GPU of this server.
+        if [[ "$(command -v ollama)" != /usr/local/bin/ollama ]]; then
+            fail "Ollama is in $(command -v ollama) here. Neither netgen nor the installer of Ollama puts it there, so it is left as it is. Update it in the way it was installed."
+        fi
+        log_info "Ollama $(ollama_version) is here. The newest one takes its place, the language models stay."
+        get_ollama
+        hold_cancel         # the old one runs without its files until then
+        log_info "Ollama starts again..."
+        systemctl restart ollama.service 2>&1 | tail -3 || true
+        for _ in $(seq 1 60); do
+            if [[ -n "$(ollama_version)" ]]; then break; fi
+            sleep 1
+        done
+        allow_cancel
+    elif command -v ollama >/dev/null 2>&1; then
         log_info "Ollama is on this server already."
     else
         get_ollama
@@ -523,14 +569,15 @@ install_ollama() {
 
 STANDS_STILL=90         # seconds without data
 install_model() {
-    local said try rc
+    local said try rc size=""
     use_proxy
     if [[ -z "$(ollama_version)" ]]; then
         fail "Ollama does not run on this server, so it can't get a language model. Install Ollama first."
     fi
     keep_ollama_on_ipv4
     WORK="$(mktemp -d /var/tmp/netgen-ollama.XXXXXX)"
-    log_info "Downloading $MODEL (2 GB)..."
+    if [[ "$MODEL" == llama3.2 ]]; then size=" (2 GB)"; fi
+    log_info "Downloading $MODEL$size..."
     for try in 1 2 3; do
         rc=0
         get_model || rc=$?
@@ -628,6 +675,7 @@ install_telemetry() {
         versions="$versions${versions:+, }\"$program\": \"$version\""
         log_success "$program $version runs here."
     done <<< "$list"
+    hold_cancel         # to the end, that takes some seconds
     mkdir -p "$TELEMETRY/bin"
     for program in "$WORK/bin/"*; do
         # A running program can't be written over, but its name can be given

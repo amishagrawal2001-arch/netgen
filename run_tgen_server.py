@@ -2004,6 +2004,12 @@ def _install_result(kind):
     """Like _job_result for an install with a log; notes its end once."""
     state = _job_states()[kind]
     running, code = _job_result(kind)
+    if not running and state.get("cancel_asked"):
+        # systemd-run says 0 for an install that was stopped, so only the code
+        # that the install left itself tells that it was over before.
+        left = state.get("exit_code_path")
+        if (_read_exit_code(left) if left else code) not in _JOB_OK_CODES[kind]:
+            code = _CANCELLED
     if state.get("started_at") and not running and \
             not state.get("finished_at"):
         state["finished_at"] = (_log_end_time(state.get("log_path"))
@@ -2025,9 +2031,12 @@ def _keep_exit_code(cmd, path):
     """`cmd`, with its exit code written to `path`.
 
     systemd forgets a finished install, and a server that was restarted
-    meanwhile has no process to ask.
+    meanwhile has no process to ask. When the install is stopped, this shell
+    waits for it: the script has the time to clean up, and the code is not 0.
+    systemd calls a stopped unit a success.
     """
-    return ["sh", "-c", '"$@"; code=$?; echo "$code" > "$0"; exit "$code"',
+    return ["sh", "-c",
+            'trap : TERM INT; "$@"; code=$?; echo "$code" > "$0"; exit "$code"',
             path, *cmd]
 
 
@@ -2066,11 +2075,30 @@ def _install_state_load():
         pass
 
 
-def _install_started(kind, proc, log_path, unit, exit_code_path, force=False):
+def _install_state_go_on():
+    """What this server had in mind when it was restarted during an install"""
+    if _job_states()["model"].get("use_model"):
+        _use_model_when_there()     # it can be here by now
+    for kind in _INSTALL_KINDS:
+        state = _job_states()[kind]
+        if not state["started_at"] or state["finished_at"] or \
+                not _job_result(kind)[0]:
+            continue
+        if state["cancel_asked"]:
+            _start_cancel(kind)
+        elif kind == "ollama" and not state["no_model"]:
+            _let_model_follow()
+
+
+def _install_started(kind, proc, log_path, unit, exit_code_path, force=False,
+                     turn=None):
     """Record a new install; the caller holds _ADMIN_INSTALL_LOCK."""
+    _delete_turn(_job_states()[kind])
     _job_states()[kind].update({
         "process": proc, "log_path": log_path, "systemd_unit": unit,
-        "exit_code_path": exit_code_path,
+        "exit_code_path": exit_code_path, "turn_path": turn,
+        "cancel_asked": None, "cancel_waits": None, "no_model": None,
+        "model": None, "use_model": None,
         "started_at": datetime.now().isoformat(),
         "finished_at": None, "return_code": None,
     })
@@ -2130,14 +2158,137 @@ def _with_what_runs(kind, answer):
         "fix": "Wait until it has finished, then check again."}])}
 
 
-def _stop_install(kind):
+# The result of an install that the user cancelled.
+_CANCELLED = 130
+
+
+def _new_turn(kind):
+    """Path of the file with which an install and its cancel take turns
+    (utils/install_cancel.py), or None if there can't be one."""
+    folder = os.path.dirname(_ADMIN_INSTALL_STATE_FILE)
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        return None
+    return os.path.join(folder,
+                        f"install-{kind}-{_transient_unit_suffix()}.turn")
+
+
+def _delete_turn(state):
+    try:
+        os.unlink(state.get("turn_path"))
+    except (OSError, TypeError):
+        pass
+
+
+def _cancel_state(kind, running, code):
+    """For the answers with a log: whether it can be cancelled, whether that
+    goes on, and whether it ended that way."""
+    state = _job_states()[kind]
+    asked = bool(state.get("cancel_asked"))
+    return {"can_cancel": running and not asked,
+            "cancelling": running and asked,
+            "cancel_text": (state.get("cancel_waits") or "")
+            if running and asked else "",
+            "cancelled": not running and (
+                code == _CANCELLED if asked else False)}
+
+
+def _ask_cancel(kind):
+    """Cancel a running install; the caller holds _ADMIN_INSTALL_LOCK."""
+    state = _job_states()[kind]
+    if state.get("cancel_asked"):
+        return
+    state["cancel_asked"] = datetime.now().isoformat()
+    state["cancel_waits"] = None
+    _install_state_save()
+    _admin_audit("cancel_install", kind, rc="ok")
+    _start_cancel(kind)
+
+
+def _start_cancel(kind):
+    threading.Thread(target=_cancel_install, daemon=True,
+                     args=(kind, _job_states()[kind].get("started_at")),
+                     name=f"cancel-{kind}").start()
+
+
+def _cancel_install(kind, started_at, poll=0.5, end_seconds=100):
+    """Ends it at the next moment that does no harm."""
+    from utils import install_cancel
+    state = _job_states()[kind]
+
+    def runs():
+        return state.get("started_at") == started_at and _job_result(kind)[0]
+
+    def pids():
+        unit, proc = state.get("systemd_unit"), state.get("process")
+        found = install_cancel.in_unit(unit) if unit else \
+            install_cancel.in_group(proc.pid) if proc is not None else []
+        # Not known which are its own: then no package work at all may run.
+        return found or install_cancel.everyone()
+
+    def end():
+        _stop_install(kind, seconds=end_seconds)
+    try:
+        while runs():
+            waits = install_cancel.end_when_harmless(
+                pids, state.get("turn_path"), end)
+            state["cancel_waits"] = waits
+            if not waits:
+                break
+            time.sleep(poll)
+        until = time.monotonic() + 10
+        while runs() and time.monotonic() < until:
+            time.sleep(poll)
+        if runs():
+            raise RuntimeError("it still runs")
+    except Exception:
+        logging.exception(f"[INSTALL] {_JOB_NAMES[kind]} not cancelled")
+        if state.get("started_at") == started_at:
+            state["cancel_asked"] = None    # it can be asked again
+            _install_state_save()
+        return
+    if state.get("started_at") == started_at:
+        _install_result(kind)
+        _delete_turn(state)
+        _INSTALL_CHECKS.clear()
+
+
+@app.route("/api/admin/install/<kind>/cancel", methods=["POST"])
+@require_role("admin")
+def api_admin_install_cancel(kind):
+    """Cancel a running install: dpdk, rdma, docker, ollama, model (its
+    language model) or telemetry. Answers at once; the log of the install says
+    how it goes on ("cancelling", "cancel_text") and that it was cancelled
+    ("cancelled"). A download or a build ends right away. Packages that are
+    being set up, and files that take the place of others, are finished first.
+    What is there by then stays, the next install goes on with it. An upgrade
+    of netgen can't be cancelled."""
+    if kind not in _INSTALL_KINDS:
+        return jsonify({"error": f"There is no install {kind!r}, only "
+                                 f"{', '.join(_INSTALL_KINDS)}."}), 404
+    with _ADMIN_INSTALL_LOCK:
+        running = [k for k in ((kind, "model") if kind == "ollama" else (kind,))
+                   if _install_result(k)[0]]
+        coming = kind in ("ollama", "model") and _OLLAMA_THEN_MODEL.is_set()
+        if not running and not coming:
+            return jsonify({"error": f"No {_JOB_NAMES[kind]} is running.",
+                            "code": "NOT_RUNNING"}), 409
+        if coming:      # so that the model is not started after it
+            _job_states()["ollama"]["no_model"] = True
+        for k in running:
+            _ask_cancel(k)
+    return jsonify({"cancelling": running or ["model"]})
+
+
+def _stop_install(kind, seconds=30):
     """End a running install. Ending systemd-run alone leaves the unit,
     and with it the install, running."""
     state = _job_states()[kind]
     if state.get("systemd_unit"):
         try:
             subprocess.run(["systemctl", "stop", state["systemd_unit"]],
-                           capture_output=True, timeout=30)
+                           capture_output=True, timeout=seconds)
         except Exception as exc:
             logging.warning(f"[INSTALL] unit not stopped: {exc}")
     proc = state.get("process")
@@ -2154,6 +2305,7 @@ def _stop_process_group(proc, wait=5.0):
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)
+            os.killpg(proc.pid, signal.SIGCONT)     # one can stand still
         except OSError:
             return      # nobody is left
         until = time.monotonic() + wait
@@ -2234,12 +2386,16 @@ def _ended_installs():
             continue
         ended = state.get("finished_at") or _log_end_time(
             state.get("log_path")) or state["started_at"]
-        reason = _install_reason(kind, state)
+        cancelled = kind != "upgrade" and \
+            _cancel_state(kind, False, code)["cancelled"]
+        reason = "" if cancelled else _install_reason(kind, state)
         done[kind] = {
             "kind": kind,
+            "cancelled": cancelled,
             "started": _with_timezone(state["started_at"]),
             "ended": _with_timezone(ended),
-            "ok": None if code is None else code in _JOB_OK_CODES[kind],
+            "ok": None if code is None or cancelled
+            else code in _JOB_OK_CODES[kind],
             "text": _job_text(kind, code, state, reason),
             "reason": reason,
             "log_path": state.get("log_path"),
@@ -2276,6 +2432,8 @@ def _job_text(kind, code, state, reason=""):
         parts = str(state.get("wheel_name") or "").split("-")
         if len(parts) > 1:
             name += f" to {parts[1]}"
+    if code == _CANCELLED and state.get("cancel_asked"):
+        return f"{name} was cancelled."
     if code is None:
         return f"{name} ended, but its result is not known. See the log."
     if code == 75 and kind == "dpdk":
@@ -18760,6 +18918,20 @@ except Exception as _bp_err:
     logging.error(f"[TELEMETRY] Blueprint registration failed: {_bp_err}")
 
 
+# Ollama and its language models: server/ollama_routes.py, utils/ollama_models.py.
+try:
+    from server.ollama_routes import (
+        ollama_bp,
+        configure as _configure_ollama_bp,
+    )
+    _configure_ollama_bp(
+        check_role=require_role,
+        audit=lambda *args, **fields: _admin_audit(*args, **fields))
+    app.register_blueprint(ollama_bp)
+except Exception as _bp_err:
+    logging.error(f"[OLLAMA] Blueprint registration failed: {_bp_err}")
+
+
 def _streams_of_a_day():
     """[(row of /api/streams/stats, its settings)] of the streams that run or
     have ended in the last 24 hours, with their last counts."""
@@ -24447,6 +24619,12 @@ _ADMIN_INSTALL_STATE = {
     "process": None,     # subprocess.Popen of the running install (None when idle)
     "systemd_unit": None,    # the install's own unit; outlives this process
     "exit_code_path": None,  # file the install leaves its exit code in
+    "turn_path": None,       # utils/install_cancel.py
+    "cancel_asked": None,    # when the user cancelled it
+    "cancel_waits": None,    # why it still runs after that
+    "no_model": None,        # Ollama: the language model shall not follow
+    "model": None,           # which language model
+    "use_model": None,       # it shall answer in Netgen AI when it is here
     "log_path": None,    # path to the captured install log
     "started_at": None,  # ISO timestamp
     "finished_at": None,
@@ -27016,6 +27194,8 @@ def api_admin_install_dpdk():
         cmd = ["bash", script, "--auto", "--with-rdma"]
         unit_name = None
         exit_code_path = _exit_code_path("dpdk")
+        turn = _new_turn("dpdk")
+        env["NETGEN_INSTALL_TURN"] = turn or ""
         if exit_code_path:
             cmd = _keep_exit_code(cmd, exit_code_path)
         systemd_run = _systemd_run_available()
@@ -27032,6 +27212,7 @@ def api_admin_install_dpdk():
                 f"--unit={unit_name}",
                 "--description=netgen install_dpdk.sh (cgroup-escape)",
                 "--setenv=HOME=/root",
+                f"--setenv=NETGEN_INSTALL_TURN={turn or ''}",
                 "--setenv=AUTO_MODE=1",
                 "--setenv=TERM=xterm",
                 "--setenv=DEBIAN_FRONTEND=noninteractive",
@@ -27058,7 +27239,7 @@ def api_admin_install_dpdk():
                 env=env, start_new_session=True,
             )
             _install_started("dpdk", new_proc, log_path, unit_name,
-                             exit_code_path, force)
+                             exit_code_path, force, turn)
     except Exception as e:
         _admin_audit("install_dpdk", rc="fail", force=force)
         return jsonify({"error": f"Failed to launch install: {e}"}), 500
@@ -27310,6 +27491,7 @@ def api_admin_install_dpdk_log():
     phase_data = _parse_install_phase(phase_text) if running else None
 
     response = {
+        **_cancel_state("dpdk", running, return_code),
         "running": running,
         "return_code": return_code,
         # v0.5.71 (audit M2): surface install_dpdk.sh's
@@ -27642,6 +27824,10 @@ _ADMIN_INSTALL_RDMA_STATE = {
     "process": None,
     "systemd_unit": None,
     "exit_code_path": None,
+    "turn_path": None,
+    "cancel_asked": None,
+    "cancel_waits": None,
+    "no_model": None,
     "log_path": None,
     "started_at": None,
     "finished_at": None,
@@ -27732,6 +27918,8 @@ def api_admin_install_rdma():
             cmd.append("--reinstall")
         unit_name = None
         exit_code_path = _exit_code_path("rdma")
+        turn = _new_turn("rdma")
+        env["NETGEN_INSTALL_TURN"] = turn or ""
         if exit_code_path:
             cmd = _keep_exit_code(cmd, exit_code_path)
         systemd_run = _systemd_run_available()
@@ -27747,6 +27935,7 @@ def api_admin_install_rdma():
                 f"--unit={unit_name}",
                 "--description=netgen install_rdma.sh (cgroup-escape)",
                 "--setenv=HOME=/root",
+                f"--setenv=NETGEN_INSTALL_TURN={turn or ''}",
                 "--setenv=AUTO_MODE=1",
                 "--setenv=TERM=xterm",
                 "--setenv=DEBIAN_FRONTEND=noninteractive",
@@ -27774,7 +27963,7 @@ def api_admin_install_rdma():
                 env=env, start_new_session=True,
             )
             _install_started("rdma", new_proc, log_path, unit_name,
-                             exit_code_path, force)
+                             exit_code_path, force, turn)
     except Exception as e:
         _admin_audit("install_rdma", rc="fail", force=force)
         return jsonify({"error": f"Failed to launch RDMA install: {e}"}), 500
@@ -27818,6 +28007,7 @@ def api_admin_install_rdma_log():
         data = f"[error reading log: {e}]"
 
     return jsonify({
+        **_cancel_state("rdma", running, return_code),
         "running": running,
         "return_code": return_code,
         "log_path": log_path,
@@ -27829,7 +28019,9 @@ def api_admin_install_rdma_log():
 
 
 # How the script finds the Python and the modules of this server.
-_FOR_THE_TOOL_SCRIPT = ("NETGEN_PYTHON", "NETGEN_HOME", "NETGEN_SERVER_PORT")
+_FOR_THE_TOOL_SCRIPT = ("NETGEN_PYTHON", "NETGEN_HOME", "NETGEN_SERVER_PORT",
+                        "NETGEN_INSTALL_TURN", "NETGEN_OLLAMA_MODEL",
+                        "NETGEN_OLLAMA_AGAIN")
 
 
 @app.route("/api/admin/install_tool/<kind>", methods=["POST"])
@@ -27839,14 +28031,32 @@ def api_admin_install_tool(kind):
     telemetry. Answers at once; the log is at
     /api/admin/install_tool/<kind>/log. {"force": true} stops a running
     install of the same kind first. After Ollama the server gets the language
-    model by itself, as an install of its own that nothing has to wait for."""
+    model by itself, as an install of its own that nothing has to wait for.
+    For kind "model", {"model": "llama3.1:8b", "use": true} gets another one, and
+    with "use" it answers in Netgen AI when it is there. For kind "ollama",
+    {"again": true} replaces an Ollama that is here by the newest one."""
     if kind not in _ADMIN_INSTALL_TOOL_STATES:
         return jsonify({"error": f"There is no install for {kind!r}."}), 404
+    said = request.get_json(silent=True)
+    said = said if isinstance(said, dict) else {}
+    name = ""
+    if kind == "model" and said.get("model"):
+        from utils import ollama_models
+        try:
+            found = ollama_models.look_up(said["model"])
+        except ollama_models.Wrong as exc:
+            return jsonify({"error": str(exc)}), 400
+        if not found["can_start"]:
+            return jsonify({"error": " ".join(
+                p["text"] for p in found["problems"] if p["level"] == "stop"),
+                "code": "NOT_READY"}), 409
+        name = found["name"]
     return _start_install_tool(
-        kind, (request.get_json(silent=True) or {}).get("force") is True)
+        kind, said.get("force") is True, name, said.get("use") is True,
+        kind == "ollama" and said.get("again") is True)
 
 
-def _start_install_tool(kind, force=False):
+def _start_install_tool(kind, force=False, model="", use=False, again=False):
     with _ADMIN_INSTALL_LOCK:
         refused = _install_refusal(kind, force)
         if refused:
@@ -27857,9 +28067,15 @@ def _start_install_tool(kind, force=False):
         return jsonify({"error": f"{script} is not on this server and could "
                                  f"not be put there."}), 500
     log_path = f"/tmp/netgen_install_{kind}_{datetime.now():%Y%m%d_%H%M%S}.log"
+    turn = _new_turn(kind)
     env = {**os.environ, "HOME": "/root", "TERM": "xterm",
+           "NETGEN_INSTALL_TURN": turn or "",
            "NETGEN_PYTHON": sys.executable, "NETGEN_SERVER_PORT": str(_SELF_PORT),
            "NETGEN_HOME": os.path.dirname(os.path.abspath(__file__))}
+    if model:
+        env["NETGEN_OLLAMA_MODEL"] = model.removesuffix(":latest")
+    if again:
+        env["NETGEN_OLLAMA_AGAIN"] = "1"
     try:
         exit_code_path = _exit_code_path(kind)
         cmd = ["bash", script, kind, "--auto"]
@@ -27884,11 +28100,16 @@ def _start_install_tool(kind, force=False):
                 proc = subprocess.Popen(
                     cmd, stdout=log, stderr=subprocess.STDOUT, env=env,
                     stdin=subprocess.DEVNULL, start_new_session=True)
-            _install_started(kind, proc, log_path, unit, exit_code_path, force)
+            _install_started(kind, proc, log_path, unit, exit_code_path,
+                             force, turn)
             if kind == "ollama":
-                _OLLAMA_THEN_MODEL.set()
-                threading.Thread(target=_model_after_ollama, daemon=True,
-                                 name="model-after-ollama").start()
+                _let_model_follow()
+            if model:
+                _job_states()["model"].update(
+                    model=model, use_model=model if use else None)
+                _install_state_save()
+                if use:
+                    _use_model_when_there()
     except Exception as exc:
         _admin_audit(f"install_{kind}", rc="fail", force=force)
         return jsonify({"error": f"The {_JOB_NAMES[kind]} could not be "
@@ -27902,16 +28123,26 @@ def _start_install_tool(kind, force=False):
 _OLLAMA_THEN_MODEL = threading.Event()
 
 
+def _let_model_follow():
+    _OLLAMA_THEN_MODEL.set()
+    threading.Thread(target=_model_after_ollama, daemon=True,
+                     name="model-after-ollama").start()
+
+
 def _model_after_ollama(poll=1.0):
+    state = _job_states()["ollama"]
     try:
         while _install_result("ollama")[0]:
             time.sleep(poll)
-        if _install_result("ollama")[1] != 0:
+        if _install_result("ollama")[1] != 0 or state.get("no_model"):
             return
         if (_local_ollama() or {}).get("models"):
             return
         with app.app_context():
             answer = _start_install_tool("model")
+        with _ADMIN_INSTALL_LOCK:
+            if state.get("no_model") and _install_result("model")[0]:
+                _ask_cancel("model")    # it was cancelled in that moment
         if isinstance(answer, tuple):
             logging.warning(f"[INSTALL] the language model was not started: "
                             f"{answer[0].get_json()}")
@@ -27919,6 +28150,29 @@ def _model_after_ollama(poll=1.0):
         logging.exception("[INSTALL] the language model was not started")
     finally:
         _OLLAMA_THEN_MODEL.clear()
+
+
+def _use_model_when_there():
+    threading.Thread(target=_use_new_model, daemon=True,
+                     name="use-new-model").start()
+
+
+def _use_new_model(poll=1.0):
+    """Netgen AI asks the new language model once it is here."""
+    state = _job_states()["model"]
+    name, started = state.get("use_model"), state.get("started_at")
+    try:
+        while _install_result("model")[0]:
+            time.sleep(poll)
+        if not name or state.get("started_at") != started:
+            return
+        if _install_result("model")[1] == 0:
+            from utils.ai.model import choose_model
+            choose_model(name)
+        state["use_model"] = None
+        _install_state_save()
+    except Exception:
+        logging.exception(f"[INSTALL] {name} is here, but it is not used")
 
 
 def _model_progress():
@@ -27940,21 +28194,39 @@ def api_admin_install_tool_log(kind):
         return jsonify({"error": f"There is no install for {kind!r}."}), 404
     state = _job_states()[kind]
     running, code = _install_result(kind)
+    ollama = _job_states()["ollama"]
+    # Cancelled before the model was started.
+    no_model = bool(ollama.get("no_model")) and not running and \
+        (_job_states()["model"]["started_at"] or "") < (ollama["started_at"] or "")
     # "then": what the server does after this one, for who follows it.
     then = ""
     if kind == "ollama" and (_OLLAMA_THEN_MODEL.is_set() or (
             _job_states()["model"]["started_at"] or "") > (state["started_at"] or "~")):
         then = "model"
-    starts = kind == "model" and not running and \
+    if no_model:
+        then = ""
+    starts = kind == "model" and not running and not no_model and \
         _OLLAMA_THEN_MODEL.is_set() and not _job_result("ollama")[0]
     if starts:      # in a moment; the log is still the one of the last time
         running, code = True, None
+    cancel = _cancel_state(kind, running, code)
+    if kind in ("ollama", "model") and no_model:
+        cancel["cancelled"], code = True, _CANCELLED
     try:
         with open(state["log_path"], "rb") as f:
             log = "" if starts else f.read().decode("utf-8", errors="replace")
     except (OSError, TypeError):
         log = ""
+    about = {}
+    if kind == "model":
+        about["model"] = state.get("model") or ""
+        if cancel["cancelled"]:
+            # The log does not know it: Ollama can have it all a moment
+            # before the script says so.
+            from utils.ollama_models import installed
+            about["model_here"] = installed(about["model"] or "llama3.2")
     return jsonify({
+        **cancel, **about,
         "running": running, "return_code": code, "log": log, "then": then,
         "log_size": len(log), "log_path": state["log_path"],
         "started_at": state["started_at"],
@@ -28663,6 +28935,34 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 
     </div>
 
+    <section class="card wide" id="card-ollama" tabindex="-1" hidden>
+      <div class="card-head"><h2>Netgen AI (Ollama)</h2><span class="pill" id="p-oll">Not known</span></div>
+      <p class="note" id="oll-text">…</p>
+      <p class="t-bad" id="oll-bad" role="status" hidden></p>
+      <p id="oll-comes" role="status" hidden></p>
+      <div id="oll-facts" hidden>
+        <div class="row"><span class="label">Ollama</span><span class="value"><span id="oll-service"></span> <button type="button" class="link" id="btn-oll-restart">Restart</button></span></div>
+        <div class="row"><span class="label">Active model</span><span class="value" id="oll-active"></span></div>
+        <div class="row"><span class="label">Running now</span><span class="value" id="oll-loaded"></span></div>
+        <div class="row"><span class="label">GPU or CPU</span><span class="value" id="oll-works"></span></div>
+        <div class="row"><span class="label">GPU</span><span class="value" id="oll-gpus"></span></div>
+        <div class="row"><span class="label">CPU</span><span class="value" id="oll-cpu"></span></div>
+        <div class="row"><span class="label">Disk</span><span class="value" id="oll-disk"></span></div>
+        <h3>Language models</h3>
+        <div id="oll-models"></div>
+        <form class="actions" id="oll-new">
+          <select id="oll-offer" aria-label="Model to install"></select>
+          <input type="text" id="oll-name" hidden autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Name at ollama.com/library" aria-label="Name of the model">
+          <label><input type="checkbox" id="oll-use" checked>Use it in Netgen AI when it is there</label>
+          <button type="submit" id="btn-oll-install" data-change>Install model…</button>
+        </form>
+        <p class="note">A client can choose another one of these models for itself: Tools → Netgen AI → Settings.</p>
+      </div>
+      <div class="actions">
+        <button type="button" id="btn-install-ollama" data-change hidden>Install Netgen AI</button>
+      </div>
+    </section>
+
     <section class="card wide" id="card-telemetry" tabindex="-1">
       <div class="card-head"><h2>Telemetry</h2><span class="pill" id="p-tele">…</span></div>
       <p class="note" id="tele-text">…</p>
@@ -28721,6 +29021,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       </div>
       <p class="note" id="last-install" hidden></p>
       <p id="install-status" role="status"></p>
+      <div class="actions" id="cancel-row" hidden><button type="button" id="btn-cancel-install" class="secondary">Cancel install</button></div>
       <div id="phase-wrap" hidden>
         <div class="card-head" style="margin: 0;">
           <span><b id="phase-step"></b> <span id="phase-name" class="small"></span></span>
@@ -29074,7 +29375,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     // question that takes the place of another one: a second click must not answer it unread.
     // checks: { kind, rebuild } asks the server whether this install can work. The button
     // to start stays off until the answer is there, and while something is in the way.
-    function ask({ title, lines = [], ok = 'OK', danger = false, type = '', wait = false, checks = null }) {
+    function ask({ title, lines = [], ok = 'OK', no = 'Cancel', danger = false, type = '', wait = false, checks = null }) {
       const d = $('ask');
       if (!d.showModal) {   // very old browser
         const text = [title, ...lines].join('\n\n');
@@ -29089,6 +29390,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       setText($('ask-word'), type);
       $('ask-input').value = '';
       setText($('ask-ok'), ok);
+      setText($('ask-cancel'), no);
       $('ask-ok').className = danger ? 'danger solid' : '';
       let ready = !checks;
       const allow = () => { $('ask-ok').disabled = wait || !ready || (!!type && $('ask-input').value.trim() !== type); };
@@ -29591,7 +29893,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       return all ? all[kind] || null : last.kind === kind ? last : null;
     }
     const lastText = (l) => l.text || `${(INSTALLS[l.kind] || { title: l.kind }).title} ${l.ok === true ? 'finished' : l.ok === false ? 'failed' : 'ended, but its result is not known'}.`;
-    const lastPill = (l) => l.ok === false ? pillHtml('bad', 'Failed') : l.ok ? pillHtml('ok', 'Finished') : pillHtml('', 'Ended');
+    const lastPill = (l) => l.cancelled ? pillHtml('', 'Cancelled') : l.ok === false ? pillHtml('bad', 'Failed') : l.ok ? pillHtml('ok', 'Finished') : pillHtml('', 'Ended');
     const lastFailed = (l, kind) => `${escapeHtml(lastText(l))} <span class="small">${escapeHtml(when(l.ended || l.started))}</span> <button type="button" class="link" data-show-log="${kind}">Show its log</button>`;
     // The line above the log is about the log that is shown.
     function renderLastInstall(d) {
@@ -30343,6 +30645,131 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     });
     $('btn-refresh-deps').addEventListener('click', () => busyWhile($('btn-refresh-deps'), refreshDeps));
 
+    // ---------- Ollama ----------
+    let oll = null, ollAsked = null, ollSoon = 0;
+    const gb = (bytes) => bytes == null ? 'unknown' : `${bytes < 1e10 ? Number((bytes / 1e9).toFixed(1)) : Math.round(bytes / 1e9)} GB`;
+    const modelName = (name) => String(name || '').replace(/:latest$/, '');
+    const WHERE = { gpu: 'on the GPU', cpu: 'on the CPU', both: 'on the GPU and the CPU' };
+    const refreshOllama = () => (ollAsked = ollAsked || readOllama().finally(() => { ollAsked = null; }));
+    async function readOllama() {
+      let d;
+      try {
+        const r = await api('/api/ai/ollama');
+        if (r.status === 404) return;       // an older server
+        d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+      } catch (e) {
+        if (!oll) { $('p-oll').className = 'pill'; setText($('p-oll'), 'Not known'); setText($('oll-text'), `Could not be read. ${problem(e)}`); }
+        return;
+      }
+      oll = d;
+      renderOllama(d);
+      clearTimeout(ollSoon);
+      // A model that is being loaded is soon there.
+      if (d.loading || d.state === 'starts') ollSoon = setTimeout(refreshOllama, 2000);
+    }
+    function renderOllama(d) {
+      const service = d.service || {}, h = d.hardware || {}, gpus = h.gpus || [], models = d.models || [], loaded = d.loaded || [], disk = d.disk || {};
+      const [level, word] = { ready: ['ok', 'Ready'], no_model: ['warn', 'No model'], stopped: ['bad', 'Does not run'], starts: ['', 'Starts'], not_installed: ['', 'Not installed'] }[d.state] || ['', 'Not known'];
+      $('card-ollama').hidden = false;
+      $('p-oll').className = `pill ${level}`;
+      setText($('p-oll'), word);
+      setText($('oll-text'), d.text);
+      $('oll-bad').hidden = !d.load_error;
+      setText($('oll-bad'), d.load_error);
+      $('oll-facts').hidden = !d.installed;
+      const again = h.gpu_files === false && gpus.length > 0;     // it has no files for the GPU
+      $('btn-install-ollama').hidden = d.installed && !again || !d.here;
+      setText($('btn-install-ollama'), d.installed ? 'Install Ollama again' : 'Install Netgen AI');
+      if (!d.installed) return;
+      setHtml($('oll-service'), (d.running ? `${tone('ok', 'Running')}, version ${escapeHtml(d.version)}` : tone('bad', 'Does not run'))
+        + (d.running && service.since != null ? ` <span class="small">for ${escapeHtml(duration(service.since))}</span>` : '')
+        + (d.here ? '' : ` <span class="small">on ${escapeHtml(d.address)}</span>`));
+      $('btn-oll-restart').hidden = !service.state;
+      setText($('btn-oll-restart'), d.running ? 'Restart' : 'Start');
+      setHtml($('oll-active'), d.active ? `<b>${escapeHtml(modelName(d.active))}</b>${d.chosen ? '' : ' <span class="small">chosen by netgen</span>'}`
+        : tone('warn', d.running ? 'No model of this server' : 'Not known'));
+      setHtml($('oll-loaded'), d.loading ? `${escapeHtml(modelName(d.loading))} is being loaded…` : !d.running ? 'None' : !loaded.length ? 'None. The first question starts the active model, which takes some seconds.'
+        : loaded.map(m => `<div>${escapeHtml(modelName(m.name))}: ${gb(m.size)} ${escapeHtml(WHERE[m.on] || 'in memory')}${m.on === 'both' && m.gpu_percent != null ? ` (${m.gpu_percent}% on the GPU)` : ''}${
+          m.until != null ? ` <span class="small">stays for ${escapeHtml(duration(m.until))} without a question</span>` : ''}</div>`).join(''));
+      setHtml($('oll-works'), tone(again || h.gpu_without_driver ? 'warn' : '', d.works_on || 'Not known'));
+      setHtml($('oll-gpus'), !gpus.length ? (h.gpu_without_driver ? tone('warn', 'An NVIDIA GPU without a driver') : 'No NVIDIA GPU')
+        : gpus.map(g => `<div>${escapeHtml(g.name)}${g.total ? `: ${gb(g.used)} of ${gb(g.total)} used` : ''}${g.busy != null ? `, ${g.busy}% busy` : ''}${g.driver ? ` <span class="small">driver ${escapeHtml(g.driver)}</span>` : ''}</div>`).join(''));
+      setText($('oll-cpu'), h.processors ? `A model gets at most ${plural(h.used_processors, 'processor')} of ${num(h.processors)}, the rest stays for traffic. ${gb(h.memory)} of memory are free.` : 'Not known');
+      setText($('oll-disk'), disk.free == null ? 'Not known' : `${d.running ? `${gb(models.reduce((n, m) => n + m.size, 0))} of models, ` : ''}${gb(disk.free)} free in ${disk.folder}`);
+      $('oll-new').hidden = !d.running;
+      setHtml($('oll-models'), !models.length ? `<div class="empty">${d.running ? 'None yet. Choose one below.' : 'Ollama does not run, so nobody can say which ones are here. Start it first.'}</div>`
+        : `<table class="stack"><thead><tr><th>Model</th><th>Size</th><th>State</th><th></th></tr></thead><tbody>${models.map(m => {
+          const name = escapeHtml(modelName(m.name)), b = (what, text, cls = 'secondary') => `<button type="button" class="${cls}" data-oll="${what}" data-model="${escapeHtml(m.name)}" aria-label="${text}: ${name}"${what === 'load' && d.loading ? ' disabled' : ''}>${text}</button>`;
+          return `<tr><td><b>${name}</b>${m.parameters ? ` <span class="small">${escapeHtml([`${m.parameters} parameters`, m.quantization].filter(Boolean).join(', '))}</span>` : ''}</td><td data-label="Size">${gb(m.size)}</td>
+          <td data-label="State">${[m.active ? pillHtml('ok', 'Active') : '', m.loaded ? pillHtml('', 'Loaded') : d.loading === m.name ? pillHtml('', 'Is being loaded') : '', m.chat ? '' : pillHtml('', 'Cannot answer questions')].filter(Boolean).join(' ') || '<span class="small">On the disk</span>'}</td>
+          <td><span class="row-actions">${m.chat && !m.active ? b('use', 'Use') : ''}${m.chat ? m.loaded ? b('unload', 'Unload') : b('load', 'Load') : ''}${b('delete', 'Remove', 'danger')}</span></td></tr>`;
+        }).join('')}</tbody></table>`);
+      const pick = $('oll-offer'), was = pick.value, fits = { gpu: 'works on the GPU', both: 'too big for the GPU alone, slow', no: 'too big for this server' };
+      setHtml(pick, (d.offers || []).map(o => `<option value="${escapeHtml(o.name)}"${o.fits === 'no' ? ' disabled' : ''}>${escapeHtml(o.name)}: ${gb(o.size)}, ${escapeHtml(o.about)}${fits[o.fits] ? ` (${fits[o.fits]})` : o.fits === 'cpu' && o.size > 3e9 ? ' (slow on the CPU)' : ''}</option>`).join('')
+        + '<option value="?">Another model…</option>');
+      if (was === '?' || (d.offers || []).some(o => o.name === was)) pick.value = was;
+      $('oll-name').hidden = pick.value !== '?';
+      refreshButtons();
+    }
+    $('oll-offer').addEventListener('change', () => { $('oll-name').hidden = $('oll-offer').value !== '?'; if (!$('oll-name').hidden) $('oll-name').focus(); });
+    // How far the download is, from the log that is followed anyway.
+    function showModelDownload(d) {
+      const line = $('oll-comes'), percent = (String(d.log || '').match(/^\[INFO\]\s+\d+% of \d+ MB/gm) || ['']).pop().match(/\d+%/);
+      line.hidden = !d.running;
+      if (d.running) setHtml(line, `${escapeHtml(modelName(d.model) || 'The language model')} ${d.cancelling ? 'is being cancelled' : /is here\./.test(d.log || '') ? 'is here and gets a first question' : `is being downloaded${percent ? `: ${percent[0]}` : ''}`}. <a href="#card-log">Show the log, or cancel it</a>`);
+    }
+    $('oll-new').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      busyWhile($('btn-oll-install'), async () => {
+        const offer = $('oll-offer').value, name = offer === '?' ? $('oll-name').value.trim() : offer, use = $('oll-use').checked;
+        if (!name) { toast('Write the name of a model first, for example qwen3:8b.', true); $('oll-name').focus(); return; }
+        const r = await api(`/api/ai/ollama/look_up?model=${encodeURIComponent(name)}`, { limit: 45 }), d = await readJson(r);
+        if (!r.ok) { toast(reason(d, r.status), true); return; }
+        const it = modelName(d.name), stop = (d.problems || []).filter(p => p.level === 'stop').map(p => p.text);
+        if (d.here) { toast(`${it} is on this server already.`); return; }
+        if (stop.length) { toast(stop.join(' '), true); return; }
+        if (!await ask({ title: `Install ${it}?`, ok: 'Install', lines: [
+          d.size ? `${gb(d.size)} are downloaded in the background. Nothing has to wait for it, and you can cancel it.${d.free ? ` ${gb(d.free - d.size)} of the disk stay free.` : ''}` : 'It is downloaded in the background. You can cancel it.',
+          d.fits === 'gpu' ? 'It fits into the memory of the GPU.' : '', ...(d.problems || []).map(p => p.text),
+          use ? `Netgen AI uses it as soon as it is there. Until then ${oll && oll.active ? `${modelName(oll.active)} answers` : 'nobody answers'}.` : 'Netgen AI goes on with the model that it uses now.'].filter(Boolean) })) return;
+        const res = await change('/api/admin/install_tool/model', { model: d.name, use }, { busyOk: 'Stop it and start again', limit: 60 });
+        if (!res.done) { report(res); return; }
+        toast(`${it} is being downloaded.`);
+        logText.model = '';
+        if (shownLog === 'model') shownLog = null;
+        follow('model');
+        refreshOllama();
+      });
+    });
+    $('oll-models').addEventListener('click', (ev) => {
+      const btn = ev.target.closest && ev.target.closest('button[data-oll]');
+      if (!btn) return;
+      const what = btn.dataset.oll, model = btn.dataset.model, name = modelName(model);
+      busyWhile(btn, async () => {
+        if (what === 'delete' && !await ask({ title: `Remove ${name}?`, ok: 'Remove', danger: true, lines: [
+          `Its ${gb(((oll.models || []).find(m => m.name === model) || {}).size)} are deleted from the disk, for every program on this server that uses it. It can be downloaded again.`,
+          model !== oll.active ? '' : oll.models.some(m => m.chat && m.name !== model) ? 'Netgen AI uses another model of this server then.' : 'It is the only one that can answer: Netgen AI does not answer without it.'].filter(Boolean) })) return;
+        const res = await change(`/api/ai/ollama/${what}`, { model }, { limit: 90 });
+        report(res, res.data.text);
+        // The first question to it does not have to wait then.
+        if (what === 'use' && res.done && !oll.loading && !(oll.loaded || []).some(m => m.name === model)) await change('/api/ai/ollama/load', { model });
+        await refreshOllama();
+      });
+    });
+    $('btn-oll-restart').addEventListener('click', () => busyWhile($('btn-oll-restart'), async () => {
+      const runs = (oll || {}).running;
+      if (runs && !await ask({ title: 'Restart Ollama?', ok: 'Restart', danger: true, lines: ['An answer that is being written ends, and so does a language model that is being downloaded. What is here of it stays.', 'Traffic and devices are not touched.'] })) return;
+      report(await change('/api/ai/ollama/restart', {}, { limit: 100 }), 'Ollama runs.');
+      await refreshOllama();
+    }));
+    $('btn-install-ollama').addEventListener('click', () => busyWhile($('btn-install-ollama'), () => {
+      const [title, lines] = TOOL_INSTALLS.ollama;
+      return (oll || {}).installed ? startInstall('ollama', '/api/admin/install_tool/ollama', 'Install Ollama again on this server?', [
+        'Gets the newest Ollama, with its files for the GPU of this server (1.8 GB to download), and starts it again. That takes some minutes.', 'The language models stay.'], 'Install', { again: true })
+        : startInstall('ollama', '/api/admin/install_tool/ollama', title, lines, 'Install');
+    }));
+
     // ---------- telemetry ----------
     let tele = null, telePassword = '', teleAsked = null;
     const teleHost = () => location.hostname.includes(':') && !location.hostname.startsWith('[') ? `[${location.hostname}]` : location.hostname;
@@ -30477,7 +30904,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       iface_flash: 'Blink light', iface_details: 'Read card details', caches_flush: 'Read cards again',
       bind: 'Bind to DPDK', unbind: 'Give back to Linux', address_add: 'Add address', address_remove: 'Remove address',
       hugepages: 'Set memory aside', iommu: 'Change IOMMU', install_dpdk: 'Install DPDK', install_rdma: 'Install RDMA tools',
-      install_docker: 'Install Docker', install_ollama: 'Install Ollama', install_model: 'Download the language model', install_telemetry: 'Install telemetry',
+      install_docker: 'Install Docker', install_ollama: 'Install Ollama', install_model: 'Download the language model',
+      ollama_use: 'Use language model', ollama_load: 'Load language model', ollama_unload: 'Unload language model', ollama_delete: 'Remove language model', ollama_restart: 'Restart Ollama',
+      install_telemetry: 'Install telemetry',
       telemetry_start: 'Start telemetry', telemetry_stop: 'Stop telemetry', telemetry_delete_data: 'Delete stored telemetry',
       telemetry_storage: 'Set how long telemetry is kept', telemetry_new_password: 'New password for telemetry',
       telemetry_add_switch: 'Add switch to telemetry', telemetry_edit_switch: 'Change switch of telemetry',
@@ -30666,7 +31095,29 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       pre.scrollTop = pre.scrollHeight;
       $('phase-wrap').hidden = !(follows[kind] && follows[kind].phase);
       setText($('install-status'), note[kind] || (follows[kind] ? `${INSTALLS[kind].title} is running.` : ''));
+      showCancel();
     }
+    // An older server and an upgrade can't cancel: they don't say can_cancel.
+    function showCancel() {
+      const f = follows[shownLog] || {}, b = $('btn-cancel-install');
+      $('cancel-row').hidden = !f.canCancel && !f.cancelling;
+      b.disabled = !!f.cancelling;
+      setText(b, f.cancelling ? 'Cancelling…' : 'Cancel install');
+    }
+    $('btn-cancel-install').addEventListener('click', async () => {
+      const kind = shownLog, f = follows[kind];
+      if (!f || !f.canCancel) return;
+      const it = kind === 'model' ? 'download of the language model' : INSTALLS[kind].title;
+      if (!await ask({ title: `Cancel the ${it}?`, ok: 'Cancel install', no: 'Let it go on', danger: true,
+        lines: ['What is there by then stays on the server, and the next install goes on with it.'] })) return;
+      if (follows[kind] !== f) return;      // it ended meanwhile
+      f.canCancel = false; f.cancelling = true;
+      showCancel();
+      const res = await change(`/api/admin/install/${kind}/cancel`, {});
+      if (!res.done && follows[kind] === f) { f.cancelling = false; f.canCancel = true; showCancel(); }
+      if (!res.done && res.data.code !== 'NOT_RUNNING') { report(res); return; }
+      pollInstall(kind);
+    });
     const note = {};   // last status line of each install
     function setNote(kind, text) {
       note[kind] = text;
@@ -30694,12 +31145,12 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       pausedUntil[kind] = Date.now() + pauseMs;
       if (kind === 'upgrade') { restarting = false; store.set(UPGRADE_KEY, ''); }
       if (text) { setNote(kind, text); toast(text, failed); }
-      if (shownLog === kind) $('phase-wrap').hidden = true;
+      if (shownLog === kind) { $('phase-wrap').hidden = true; showCancel(); }
       // The last health answer still says "running"; a new one follows at once.
       if (health) { health[INSTALLS[kind].flag] = false; if ((health.busy || {}).kind === kind) health.busy = null; renderTop(health); }
       refreshButtons();
       refreshHealth();
-      if (kind !== 'upgrade') { refreshInterfaces(); refreshDeps(); refreshTelemetry(); }
+      if (kind !== 'upgrade') { refreshInterfaces(); refreshDeps(); refreshTelemetry(); refreshOllama(); }
     }
 
     async function pollInstall(kind) {
@@ -30715,6 +31166,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         if (kind === 'upgrade') restarting = false;
         takeLog(kind, d, f);
         showPhase(kind, d, f);
+        f.canCancel = !!d.can_cancel; f.cancelling = !!d.cancelling;
+        showCancel();
+        if (kind === 'model') showModelDownload(d);
+        if (d.cancelling) { setNote(kind, `${INSTALLS[kind].title} is being cancelled. ${d.cancel_text || ''}`.trim()); return; }
         if (d.running) { f.endedAt = 0; setNote(kind, `${INSTALLS[kind].title} is running.${d.started_at ? ` Started ${when(d.started_at)}.` : ''}`); return; }
         if (kind === 'upgrade') await judgeUpgrade(d, f);
         else unfollow(kind, ...installResult(kind, d));
@@ -30750,6 +31205,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       const t = INSTALLS[kind].title, took = d.elapsed_sec ? ` after ${duration(d.elapsed_sec)}` : '', rc = d.return_code;
       // The last line of the installer has a reason: why it failed, or what is still missing.
       const why = ((logText[kind] || '').match(new RegExp(`^${kind.toUpperCase()}-RESULT .*$`, 'gm')) || ['']).pop().replace(/^.*? reason=/, '').trim();
+      if (d.cancelled) return [`${t} was cancelled${took}.`, false];
       if (d.reboot_required || rc === 75) return [`${t} finished${took}. The server needs a reboot before DPDK works.`, false];
       if (d.success === true || rc === 0) return [`${t} finished${took}.${why && ' ' + why}`, false];
       if (rc == null) return [`${t} has ended, but the server did not keep the result. Read the end of the log.`, true];
@@ -30987,7 +31443,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     for (const [id, load] of Object.entries(SECTION_LOAD)) $(id).addEventListener('toggle', () => { if ($(id).open) load(); });
 
     function refreshAll() {
-      const work = [refreshHealth(), refreshStreams(), refreshInterfaces(), refreshContainers(), refreshDeps(), refreshTelemetry()];
+      const work = [refreshHealth(), refreshStreams(), refreshInterfaces(), refreshContainers(), refreshDeps(), refreshTelemetry(), refreshOllama()];
       for (const [id, load] of Object.entries(SECTION_LOAD)) if ($(id).open) work.push(load());
       return Promise.all(work);
     }
@@ -31007,7 +31463,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       // Every 30 seconds, and sooner while the server does not answer.
       if (!force && Date.now() - lastTry < (lastHealthError ? 5000 : 30000)) return;
       lastTry = Date.now();
-      refreshHealth().then(() => { if (_lastHealthOkMs >= lastTry) refreshTelemetry(); });
+      refreshHealth().then(() => { if (_lastHealthOkMs >= lastTry) { refreshTelemetry(); refreshOllama(); } });
       refreshStreams();
     }
     setInterval(tick, 5000);
@@ -35589,6 +36045,10 @@ def main(argv=None):
             logging.error(f"[AI MODEL VERSIONS] Error: {e}")
             return jsonify({"error": str(e)}), 500
     
+    try:
+        _install_state_go_on()
+    except Exception:
+        logging.exception("[INSTALL] what ran before the restart")
     app.run(host=args.host, port=args.port)
 
 

@@ -459,7 +459,7 @@ def test_the_settings_open_at_once_and_list_the_models_of_the_server():
     say(took=took, listed=listed, cloud=d.cloud.isEnabled(), told=len(sent("/api/ai/settings")), open=d.isVisible(),
         kept=json.load(open(os.path.expanduser("~/.ostg_ai_settings.json"))), waited=in_window())
     ''')
-    assert out["took"] < .6 and out["listed"] == ["Choose for me (a:latest)", "a:latest", "b:7b"]
+    assert out["took"] < .6 and out["listed"] == ["The active one of the server (a:latest)", "a:latest", "b:7b"]
     # No key: nothing to tell the servers.
     assert out["kept"]["ollama_model"] == "b:7b" and out["told"] == 0 and not out["open"] and not out["cloud"]
     assert out["waited"] == []

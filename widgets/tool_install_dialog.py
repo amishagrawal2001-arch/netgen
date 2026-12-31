@@ -23,6 +23,8 @@ from widgets.dpdk_cards import checks_html, colored
 from widgets.install_log_view import InstallLogView
 from widgets.scroll_body import in_scroll_area
 
+CANT_CANCEL = ("This server runs an older netgen, which can't cancel an install. Upgrade it first: "
+               "Install → Install / Upgrade Server…, tab Upgrade running server.")
 OLDER = ("This server runs an older netgen, which can't install this from here. Upgrade it first: "
          "Install → Install / Upgrade Server…, tab Upgrade running server.")
 
@@ -30,11 +32,98 @@ OLDER = ("This server runs an older netgen, which can't install this from here. 
 class End(NamedTuple):
     good: bool
     text: str
-    tone: str       # "ok", "warn", "bad"
+    tone: str       # "ok", "warn", "bad", "note"
+    cancelled: bool = False
 
 
 def log_path(kind: str) -> str:
     return f"/api/admin/install_tool/{kind}/log"
+
+
+def cancel(server: str, kind: str) -> str:
+    """In the background. "" when the server cancels it, or it has just ended;
+    else why not"""
+    answer = tc.ask(server, f"/api/admin/install/{kind}/cancel", {}, seconds=30)
+    if not answer.error or answer.code == 409:
+        return ""
+    if answer.code in (404, 405):
+        return CANT_CANCEL
+    return login_problem(answer.code, answer.error) if answer.code in (401, 403) else tc.sentence(answer.error)
+
+
+class CancelButton(QPushButton):
+    """Cancels the install that a window follows, after a question. The
+    window passes every answer with the log on to look()."""
+    says = pyqtSignal(str, str)     # a line for the user, "note" or "warn"
+
+    def __init__(self, what: str, where: Callable[[], tuple], cancelled: Callable[[], None] = lambda: None):
+        """where() -> (server, kind, name of the server). cancelled(): the server has agreed."""
+        super().__init__("Cancel Install")
+        self._what, self._where, self._cancelled = what, where, cancelled
+        self._on = self._going = False      # an install runs; it is being cancelled
+        self._turn = 0
+        self.setAutoDefault(False)
+        self.setProperty("quiet", True)
+        self.clicked.connect(lambda _c=False: self._ask())
+        self.hide()
+
+    def begin(self) -> None:
+        """The window follows an install now."""
+        self._turn += 1
+        self._on, self._going = True, False
+        self._draw(False)
+
+    def over(self) -> None:
+        self._turn += 1
+        self._on = self._going = False
+        self.hide()
+
+    def look(self, said: Dict[str, Any]) -> str:
+        """What to tell the user while it is being cancelled, else "" """
+        if not said.get("running"):
+            return ""
+        self._going = self._going or bool(said.get("cancelling"))
+        self._draw(bool(said.get("can_cancel")))
+        self.setToolTip("" if "can_cancel" in said else CANT_CANCEL)
+        return f"Cancels the install… {said.get('cancel_text') or ''}".strip() if self._going else ""
+
+    def _draw(self, can: bool) -> None:
+        self.setText("Cancelling…" if self._going else "Cancel Install")
+        self.setEnabled(can and not self._going)
+        self.show()
+
+    def _agreed(self, name: str) -> bool:
+        box = QMessageBox(QMessageBox.Question, "Cancel Install", f"Cancel the install of {self._what} on {name}?",
+                          QMessageBox.NoButton, self.window())
+        box.setInformativeText("What is there by then stays on the server, and the next install goes on with it.")
+        yes = box.addButton("Cancel Install", QMessageBox.DestructiveRole)
+        go_on = box.addButton("Let It Go On", QMessageBox.RejectRole)
+        box.setDefaultButton(go_on)
+        box.setEscapeButton(go_on)
+        box.exec_()
+        return box.clickedButton() is yes
+
+    def _ask(self) -> None:
+        turn = self._turn
+        server, kind, name = self._where()
+        if not self._agreed(name) or turn != self._turn or not self._on:
+            return      # it ended while the question was open
+        server, kind, name = self._where()      # after Ollama its language model
+        self._going = True
+        self._draw(False)
+        self.says.emit("Cancels the install…", "note")
+        in_background(self, lambda: cancel(server, kind),
+                      lambda why, error: self._answered(why or (str(error) if error else ""), turn))
+
+    def _answered(self, why: str, turn: int) -> None:
+        if turn != self._turn or not self._on:
+            return
+        if why:
+            self._going = False
+            self._draw(why != CANT_CANCEL)
+            self.says.emit(f"{why} The install goes on.", "warn")
+            return
+        self._cancelled()
 
 
 def percent_of(log: str) -> Optional[int]:
@@ -101,6 +190,9 @@ class ToolInstallDialog(QDialog):
         self.go = QPushButton("Install")
         self.go.setDefault(True)
         self.go.clicked.connect(lambda _c=False: self._go())
+        self.cancel_button = CancelButton(
+            self.WHAT, lambda: (self.server, self.kind, self.server_box.currentText()), self._ask_log)
+        self.cancel_button.says.connect(self._say_and_keep)
         self.close_button = QPushButton("Close")
         self.close_button.setAutoDefault(False)
         self.close_button.setProperty("quiet", True)
@@ -108,8 +200,10 @@ class ToolInstallDialog(QDialog):
         self.doing.connect(self._show_doing)
 
         top, bottom = QHBoxLayout(), QHBoxLayout()
+        self.buttons = bottom
         top.addWidget(QLabel("Install it on:"))
         top.addWidget(self.server_box, 1)
+        bottom.addWidget(self.cancel_button)
         bottom.addStretch(1)
         bottom.addWidget(self.go)
         bottom.addWidget(self.close_button)
@@ -173,8 +267,14 @@ class ToolInstallDialog(QDialog):
         raise NotImplementedError
 
     @classmethod
+    def cancelled_text(cls, kind: str, said: Dict[str, Any]) -> str:
+        return f"Cancelled. The install of {cls.WHAT} did not finish."
+
+    @classmethod
     def end(cls, kind: str, said: Dict[str, Any]) -> End:
         """How it ended, in the words for the user"""
+        if said.get("cancelled"):
+            return End(False, cls.cancelled_text(kind, said), "note", True)
         log = str(said.get("log") or "")
         reason = install_reason(log, kind.upper())
         if said.get("return_code") != 0:
@@ -256,6 +356,8 @@ class ToolInstallDialog(QDialog):
         self.server_box.setEnabled(not on)
         self.go.setEnabled(not on)
         self.progress.setVisible(on)
+        if not on:
+            self.cancel_button.over()
 
     def _show_doing(self, what: str, percent: int) -> None:
         if what:
@@ -299,8 +401,14 @@ class ToolInstallDialog(QDialog):
         self.checks_area.hide()
         self.log.show()
         self._following = what
+        self.cancel_button.begin()
         self._timer.start()
         self._ask_log()
+
+    def _say_and_keep(self, text: str, kind: str) -> None:
+        if kind == "warn":
+            self._following = text      # also after the next answer
+        self._say(text, kind)
 
     def _ask_log(self) -> None:
         if self._asks_log:
@@ -324,6 +432,9 @@ class ToolInstallDialog(QDialog):
             self._missed = 0
             self._say(self._following)
         self._add_log(answer.data)
+        cancels = self.cancel_button.look(answer.data)
+        if cancels:
+            self._say(cancels)
         percent = percent_of(answer.data.get("log")) if answer.data.get("running") else None
         self.progress.setRange(0, 0 if percent is None else 100)
         if percent is not None:
@@ -350,7 +461,7 @@ class ToolInstallDialog(QDialog):
         self._working(False)
         self._say(end.text, end.tone)
         if not end.good:
-            self._show_step("check", "Check Again")
+            self._show_step("check", "Install Again…" if end.cancelled else "Check Again")
             return
         self.installed = True
         self.close_button.hide()
@@ -417,7 +528,7 @@ class InstallWatch(QObject):
         one.chip = QPushButton(self.client)
         one.chip.setFlat(True)
         one.chip.setCursor(Qt.PointingHandCursor)
-        one.chip.setToolTip("Show the install")
+        one.chip.setToolTip("Show the install. It can be cancelled there.")
         one.chip.clicked.connect(lambda _on=False: dialog.open_for(self.client, server))
         self._show(one, None)
         self.client.statusBar().addPermanentWidget(one.chip)
@@ -437,7 +548,10 @@ class InstallWatch(QObject):
         self.watched.clear()
 
     @staticmethod
-    def _show(one: _Watched, percent: Optional[int]) -> None:
+    def _show(one: _Watched, percent: Optional[int], cancels: bool = False) -> None:
+        if cancels:
+            one.chip.setText(f"Cancelling the install of {one.dialog.WHAT} on {one.name}…")
+            return
         what = f"{one.dialog.THEN_WHAT} " if one.kind == one.dialog.THEN else ""
         one.chip.setText(f"Installing {one.dialog.WHAT} on {one.name}" +
                          ("…" if percent is None else f": {what}{percent} %"))
@@ -462,7 +576,7 @@ class InstallWatch(QObject):
             return
         one.missed, said = 0, answer.data
         if said.get("running"):
-            self._show(one, percent_of(said.get("log")))
+            self._show(one, percent_of(said.get("log")), bool(said.get("cancelling")))
         elif said.get("return_code") == 0 and said.get("then"):
             one.kind = said["then"]
         else:
@@ -471,6 +585,9 @@ class InstallWatch(QObject):
     def _over(self, one: _Watched, end: End) -> None:
         self.leave(one.dialog, one.server)
         one.dialog.ended_behind(self.client, one.server, end.good)
+        if end.cancelled:       # the user knows it
+            self.client.statusBar().showMessage(f"{one.name}: {end.text}", 15000)
+            return
         # Not modal: the user is in the middle of something else.
         box = QMessageBox(QMessageBox.Information if end.good else QMessageBox.Warning, one.dialog.WHAT,
                           f"{one.name}: {end.text}", QMessageBox.NoButton, self.client)
