@@ -1980,8 +1980,8 @@ class TrafficGeneratorClient(
         it forward. There is one, and it does not block this window: an
         install goes on while it is closed, and is there again here.
 
-        upgrade: the server to upgrade, for a window that knows which one
-        (a menu sends False).
+        upgrade: the servers to upgrade, separated by commas, for a window
+        that knows which ones (a menu sends False).
 
         Pre-fills the Server URL field from the currently-connected server;
         the window finds the login for it. So the common 'upgrade the server

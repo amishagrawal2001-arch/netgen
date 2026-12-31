@@ -63,9 +63,11 @@ open_it()
 '''
 
 
-def several(code, count=5):
+def several(code, count=5, older=1):
+    """older: 2 for a TG 2 that is as old as TG 3"""
+    more = "del U.answers[MODEL + '/log']; U.answers['/api/health'] = V.answers['/api/health']\n" if older > 1 else ""
     return run_client("from widgets.ai_window import open_for\n" + CANCEL + OPEN.replace("COUNT", str(count)) +
-                      textwrap.dedent(code), before=BEFORE + CANCEL + SERVERS)
+                      textwrap.dedent(code), before=BEFORE + CANCEL + SERVERS + more)
 
 
 def test_the_window_says_what_each_server_has_and_installs_on_the_ticked_ones():
@@ -109,6 +111,16 @@ def test_what_is_there_already_is_named_and_an_older_server_is_upgraded_first():
     assert out["other"] == "Install on 1 Server", "the ticked one, which is not the one that is shown"
     assert "runs netgen 0.5.433" in out["old"][0] and out["old"][1:] == ["Upgrade This Server…", True]
     assert out["up"] == [0, out["same"][0]] and out["same"][1] == 0 and out["checks"] == []
+
+
+def test_all_older_servers_go_to_the_upgrade_together():
+    out = several('''
+    d.show_server(U.url); there = [d.go.text(), d.pages[2].again.text()]; tick(0, False); there += [d.go.text()]
+    d.go.click(); wait(lambda: getattr(w, "_install_window", None) and w._install_window.isVisible())
+    up = w._install_window; say(there=there, up=[up.up_server.currentText(), up.up_btn.text()], want=f"{U.url}, {V.url}")
+    ''', older=2)
+    assert out["there"] == ["Install on 1 Server", "Upgrade These 2 Servers…", "Upgrade These 2 Servers…"]
+    assert out["up"] == [out["want"], "Upgrade 2 Servers"]
 
 
 def test_back_from_the_upgrade_the_server_is_asked_again():

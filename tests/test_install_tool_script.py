@@ -34,6 +34,12 @@ class Model(BaseHTTPRequestHandler):
     silent = 0          # before its lines: so many seconds without a word
     turn = None         # the file with which the install and its cancel take turns
     turns: list = []    # what is in it: (what Ollama says next, text)
+    here: list = []     # the models that it has
+
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({"models": [{"name": name} for name in self.here]}).encode())
 
     def look_at_turn(self, what):
         if self.turn:
@@ -83,7 +89,7 @@ def ollama():
         {"status": "pulling", "total": size, "completed": size * n // 20}
         for n in range(21)), {"status": "success"}]
     Model.answer, Model.asked, Model.still, Model.silent = (200, {"response": "Ready"}), [], 0, 0
-    Model.turn, Model.turns = None, []
+    Model.turn, Model.turns, Model.here = None, [], []
     yield web.server_address[1]
     web.shutdown()
     web.server_close()
@@ -197,6 +203,27 @@ def test_the_language_model(tool):
     assert Model.asked[-1]["model"] == "llama3.2" and Model.asked[-1]["prompt"]
     assert "It answers. Netgen AI can use it." in run.out
     assert left_over(tool) == []
+
+
+@pytest.mark.parametrize("here, model", [("llama3.2:latest", "llama3.2"), ("llama3.1:8b", "llama3.1:8b")])
+def test_a_model_that_is_here_already_is_not_downloaded(tool, here, model):
+    """Also without internet: the log said "Downloading" each time."""
+    for name in ("runs", "no_ipv4"):
+        tool.set(name)
+    Model.here = ["qwen3:4b", here]
+    Model.lines = [{"error": "pull model manifest: no route"}]
+    run = tool.run("model", env={"NETGEN_OLLAMA_MODEL": model})
+    assert run.rc == 0 and run.last == "MODEL-RESULT ok reason=", run
+    assert f"{model} is on this server already. Nothing has to be downloaded." in run.out
+    assert "Downloading" not in run.out and "It answers. Netgen AI can use it." in run.out
+    assert len(Model.asked) == 1 and Model.asked[0]["prompt"], "only the question, no download"
+
+
+def test_another_size_of_a_model_is_another_model(tool):
+    tool.set("runs")
+    Model.here = ["llama3.1:8b", "llama3.2:1b"]
+    run = tool.run("model")
+    assert run.rc == 0 and "Downloading llama3.2 (2 GB)..." in run.out and "already" not in run.out, run
 
 
 def test_another_language_model(tool):

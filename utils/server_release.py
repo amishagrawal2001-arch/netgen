@@ -18,6 +18,8 @@ import hashlib
 import os
 import re
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from shlex import quote as _shquote
 from typing import Callable, Optional
@@ -319,33 +321,87 @@ def _download(release, dest, progress, should_stop, timeout) -> None:
             response.close()
 
 
-class NewestWheel:
-    """The wheel of the newest release, for an upgrade. It is looked up and
-    downloaded once, and stays on this computer as long as this object: the
-    upgrade can go on after a question, or over SSH. Both calls block."""
+class SharedDownload:
+    """One file for several servers: the first that needs it downloads it, the
+    others wait for that. It stays on this computer as long as this object.
+    The calls block."""
 
-    def __init__(self):
-        self.release: Optional[ServerRelease] = None
+    def __init__(self, release: Optional[ServerRelease] = None):
+        self.release = release
         self.path = ""
         self._folder = None
+        self._there = 0         # bytes, for those who wait
+        self._looks, self._loads = _Turn(), _Turn()
 
     def look_up(self) -> ServerRelease:
-        if self.release is None:
-            self.release = fetch_latest_wheel()
         return self.release
 
     def download(self, progress=None, should_stop=None) -> str:
         """Where it is now. A server takes a wheel only under its own name."""
         release = self.look_up()
-        if not self.path:
+
+        def told(done: int, total: int) -> None:
+            self._there = done
+            if progress is not None:
+                progress(done, total)
+
+        def waits() -> None:
+            if should_stop is not None and should_stop():
+                raise DownloadStopped()
+            if progress is not None:
+                progress(self._there, release.size)
+
+        def work() -> str:
+            if not self.path:
+                try:
+                    self._folder = self._folder or tempfile.TemporaryDirectory(prefix="netgen-download-")
+                except OSError as e:
+                    raise DownloadFailed("This computer could not save the package.", str(e)) from e
+                path = os.path.join(self._folder.name, release.name)
+                download(release, path, told, should_stop)
+                self.path = path
+            return self.path
+        return self._loads.take(work, waits)
+
+
+class NewestWheel(SharedDownload):
+    """The wheel of the newest release, for an upgrade. It is looked up and
+    downloaded once: the upgrade can go on after a question, or over SSH, and
+    several servers can be upgraded with it at the same time."""
+
+    def look_up(self) -> ServerRelease:
+        def work() -> ServerRelease:
+            if self.release is None:
+                self.release = fetch_latest_wheel()
+            return self.release
+        return self._looks.take(work)
+
+
+class _Turn:
+    """One at a time does the work. Whoever waited while that failed gets the
+    same answer: five servers don't wait five times for a GitHub that is not
+    there."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._failed = (0.0, None)
+
+    def take(self, work, waits=lambda: None):
+        since = time.monotonic()
+        while not self._lock.acquire(timeout=.2):
+            waits()
+        try:
+            when, error = self._failed
+            if error is not None and when >= since:
+                raise error
             try:
-                self._folder = self._folder or tempfile.TemporaryDirectory(prefix="netgen-wheel-")
-            except OSError as e:
-                raise DownloadFailed("This computer could not save the package.", str(e)) from e
-            path = os.path.join(self._folder.name, release.name)
-            download(release, path, progress, should_stop)
-            self.path = path
-        return self.path
+                return work()
+            except ServerReleaseError as e:
+                if not isinstance(e, DownloadStopped):      # that is the wish of one only
+                    self._failed = (time.monotonic(), e)
+                raise
+        finally:
+            self._lock.release()
 
 
 # ───────────────────────────────────────────────── scripts for the server

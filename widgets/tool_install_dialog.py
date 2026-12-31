@@ -686,8 +686,12 @@ class ToolInstallDialog(QDialog):
         self.go.setEnabled(not asks and bool(ready or page.step))
         if self.go.isEnabled() and not was and not self.list.hasFocus():
             self.go.setFocus()
+        older = sum(p.step == "upgrade" for p in self.pages)
+        if older > 1 and page.step == "upgrade" and not ready:
+            self.go.setText(f"Upgrade These {older} Servers…")
         for one in self.pages:
-            one.again.setText(one.step_name)
+            one.again.setText(f"Upgrade These {older} Servers…" if older > 1 and one.step == "upgrade"
+                              else one.step_name)
             one.again.setVisible(bool(ready) and one.step in ("check", "upgrade"))
         # At the end one button is enough.
         self.close_button.setVisible(len(self.pages) > 1 or not page.installed)
@@ -707,7 +711,8 @@ class ToolInstallDialog(QDialog):
         elif page.step == "upgrade":
             if self.isModal():      # the other window could not be used
                 self.reject()
-            self._client.show_install_server_dialog(page.server)
+            older = [p.server for p in self.pages if p.step == "upgrade" and p is not page]
+            self._client.show_install_server_dialog(", ".join([page.server, *older]))
         else:
             page.go()
 
