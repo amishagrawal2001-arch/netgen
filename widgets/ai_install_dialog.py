@@ -34,7 +34,10 @@ class AiInstallDialog(ToolInstallDialog):
 
     def done_text(self, log: str) -> str:
         # The script asked it a question. With a reason it has no answer to that.
-        return "" if install_reason(log, self.REASON) else "Netgen AI is installed and answers."
+        if install_reason(log, self.REASON):
+            return ""
+        # A server with an older netgen doesn't ask.
+        return "Netgen AI is installed and answers." if "It answers. " in log else "Netgen AI is installed."
 
 
 class InstallFromAssistant(AiInstallDialog):

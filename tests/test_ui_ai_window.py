@@ -251,7 +251,7 @@ def test_the_install_from_the_first_check_to_the_open_window():
         wait(lambda: d.go.isEnabled()); seen["ready"] = [d.go.text(), d.checks.text().count("There is one.")]
         seen["before"] = sent(TOOL); d.go.click(); assert wait(lambda: "Downloads" in d.log.toPlainText())
         S.answers["/api/ai/status"] = READY
-        S.answers[TOOL + "/log"] = {"running": False, "return_code": 0, "log": "[INFO] Downloads\\nOLLAMA-RESULT: ok"}
+        S.answers[TOOL + "/log"] = {"running": False, "return_code": 0, "log": "[INFO] Downloads\\n[OK] It answers. Netgen AI can use it.\\nOLLAMA-RESULT ok reason=\\n"}
         wait(lambda: d.installed); seen["end"] = [d.go.text(), d.status.text()]; d.go.click()
     QTimer.singleShot(200, go); install_menu()["Install Netgen AI..."].trigger()
     wait(lambda: getattr(w, "_ai_window", None) and w._ai_window.who.text())
@@ -260,6 +260,18 @@ def test_the_install_from_the_first_check_to_the_open_window():
     assert out["ready"] == ["Install", 1] and out["before"] == [] and out["started"] == 1
     assert out["end"][0] == "Open Netgen AI" and "installed and answers" in out["end"][1]
     assert out["who"].startswith("The AI of this server answers") and out["waited"] == [] and out["boxes"] == []
+
+
+def test_a_server_that_did_not_ask_the_model_is_not_said_to_answer():
+    """netgen up to 0.5.438 installs it, but asks it nothing"""
+    out = run('''
+    from widgets.ai_install_dialog import AiInstallDialog
+    class D: REASON = "OLLAMA"
+    f = AiInstallDialog.done_text
+    say(old=f(D, "[OK] Ollama 1 answers on this server.\\n[OK] llama3.2 is here.\\nOLLAMA-RESULT ok reason=\\n"),
+        new=f(D, "[OK] It answers. Netgen AI can use it.\\nOLLAMA-RESULT ok reason=\\n"))
+    ''')
+    assert out["old"] == "Netgen AI is installed." and out["new"] == "Netgen AI is installed and answers."
 
 
 def test_an_install_whose_model_is_missing_does_not_say_that_it_answers():
