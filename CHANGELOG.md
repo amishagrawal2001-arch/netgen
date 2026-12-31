@@ -11,6 +11,11 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 - For the first folder netgen installs the converter of llama.cpp in `/opt/netgen-convert`: 300 MB to download from github.com, pypi.org and download.pytorch.org, 1.2 GB on the disk. It does not run program code that comes with a model. `netgen-uninstall --purge` removes it.
 - The calls are `/api/ai/ollama/on_this_server`, and a folder as `file` in `/api/ai/ollama/look_at` and `POST /api/admin/install_tool/model`, see the API guide.
 
+### Fixed
+
+- The console could go on showing the model of before as the active one when a new one had just been installed.
+- A model of your own was called a download in the messages of the console, and the question of Cancel said that a part of it stays. What was converted or copied by then is deleted.
+
 ## [0.5.442] - 2026-12-31
 
 Several servers from one window, and language models of your own in the server
