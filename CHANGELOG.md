@@ -2,6 +2,21 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [Unreleased]
+
+### New
+
+- **Models that a training left can be used as they are.** The server console, card Netgen AI (Ollama), takes a folder in the format of Hugging Face (`config.json` and safetensors files) as a model of your own. netgen converts it for Ollama in the background, with 8 bits for each number, shows how far it is, and it can be cancelled. The folder stays as it is. What is in it is checked first: whether it is complete, a whole model and one that answers questions, and whether the disks and the memory are enough.
+- **The console lists the models on the disks of the server**, GGUF files and folders, with their size and the reason when one can't be used. Nobody has to know a path.
+- For the first folder netgen installs the converter of llama.cpp in `/opt/netgen-convert`: 300 MB to download from github.com, pypi.org and download.pytorch.org, 1.2 GB on the disk. It does not run program code that comes with a model. `netgen-uninstall --purge` removes it.
+- The calls are `/api/ai/ollama/on_this_server`, and a folder as `file` in `/api/ai/ollama/look_at` and `POST /api/admin/install_tool/model`, see the API guide.
+
+### Fixed
+
+- The console could go on showing the model of before as the active one when a new one had just been installed.
+- A model of your own was called a download in the messages of the console, and the question of Cancel said that a part of it stays. What was converted or copied by then is deleted.
+- An install that was cancelled in the moment when it failed by itself could leave its temporary files, and no reason in its log.
+
 ## [0.5.442] - 2026-12-31
 
 Several servers from one window, and language models of your own in the server

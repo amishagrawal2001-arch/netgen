@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, Optional
 
 from flask import Blueprint, jsonify, request
 
+from utils import model_folders
 from utils import ollama_models as models
 from utils import own_models as own
 
@@ -69,9 +70,18 @@ def ollama_look_up():
 @ollama_bp.route("/api/ai/ollama/look_at", methods=["GET"])
 @require_role("admin")
 def ollama_look_at():
-    """The same for a model of one's own, which gets the name ?model=. It is the
-    GGUF file ?file= on this server, or the one that is being sent as ?upload="""
+    """The same for a model of one's own, which gets the name ?model=. It is ?file=
+    on this server, a GGUF file or a folder in the format of Hugging Face, or the
+    file that is being sent as ?upload="""
     return jsonify(own_model(request.args))
+
+
+@ollama_bp.route("/api/ai/ollama/on_this_server", methods=["GET"])
+@require_role("admin")
+def ollama_on_this_server():
+    """The GGUF files and model folders on the disks of this server, for ?file= of
+    look_at. "complete" is false when there was no time to look everywhere."""
+    return jsonify(model_folders.on_this_server())
 
 
 def own_model(said: Dict[str, Any]) -> Dict[str, Any]:

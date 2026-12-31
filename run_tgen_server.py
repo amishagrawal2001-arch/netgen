@@ -2427,6 +2427,8 @@ _JOB_OK_CODES = {"dpdk": (0, 75), "rdma": (0,), "docker": (0,),
 
 def _job_text(kind, code, state, reason=""):
     name = _JOB_NAMES[kind]
+    if kind == "model" and state.get("own_model") and state.get("model"):
+        name = f"install of {state['model'].removesuffix(':latest')}"
     name = name[0].upper() + name[1:]
     if kind == "upgrade":
         parts = str(state.get("wheel_name") or "").split("-")
@@ -28023,7 +28025,8 @@ def api_admin_install_rdma_log():
 # How the script finds the Python and the modules of this server.
 _FOR_THE_TOOL_SCRIPT = ("NETGEN_PYTHON", "NETGEN_HOME", "NETGEN_SERVER_PORT",
                         "NETGEN_INSTALL_TURN", "NETGEN_OLLAMA_MODEL",
-                        "NETGEN_OLLAMA_AGAIN", "NETGEN_OLLAMA_FILE")
+                        "NETGEN_OLLAMA_AGAIN", "NETGEN_OLLAMA_FILE",
+                        "NETGEN_OLLAMA_ROOM")
 
 
 @app.route("/api/admin/install_tool/<kind>", methods=["POST"])
@@ -28036,13 +28039,14 @@ def api_admin_install_tool(kind):
     model by itself, as an install of its own that nothing has to wait for.
     For kind "model", {"model": "llama3.1:8b", "use": true} gets another one, and
     with "use" it answers in Netgen AI when it is there. With {"file": "/data/x.gguf"}
-    or {"upload": id} it is one's own, which gets that name. For kind "ollama",
+    or {"upload": id} it is one's own, which gets that name. "file" can be a folder in
+    the format of Hugging Face too, which is converted first. For kind "ollama",
     {"again": true} replaces an Ollama that is here by the newest one."""
     if kind not in _ADMIN_INSTALL_TOOL_STATES:
         return jsonify({"error": f"There is no install for {kind!r}."}), 404
     said = request.get_json(silent=True)
     said = said if isinstance(said, dict) else {}
-    name = own = ""
+    name = own = room = ""
     if kind == "model" and (said.get("model") or said.get("file") or said.get("upload")):
         from utils import ollama_models, own_models
         try:
@@ -28051,7 +28055,7 @@ def api_admin_install_tool(kind):
             if said.get("file") or said.get("upload"):
                 from server.ollama_routes import own_model
                 found = own_model(said)
-                own = found["file"]
+                own, room = found["file"], found.get("room", "")
             else:
                 found = ollama_models.look_up(said["model"])
         except ollama_models.Wrong as exc:
@@ -28063,11 +28067,11 @@ def api_admin_install_tool(kind):
         name = found["name"]
     return _start_install_tool(
         kind, said.get("force") is True, name, said.get("use") is True,
-        kind == "ollama" and said.get("again") is True, own)
+        kind == "ollama" and said.get("again") is True, own, room)
 
 
 def _start_install_tool(kind, force=False, model="", use=False, again=False,
-                        own=""):
+                        own="", room=""):
     with _ADMIN_INSTALL_LOCK:
         refused = _install_refusal(kind, force)
         if refused:
@@ -28087,6 +28091,8 @@ def _start_install_tool(kind, force=False, model="", use=False, again=False,
         env["NETGEN_OLLAMA_MODEL"] = model.removesuffix(":latest")
     if own:
         env["NETGEN_OLLAMA_FILE"] = own
+    if room:
+        env["NETGEN_OLLAMA_ROOM"] = room
     if again:
         env["NETGEN_OLLAMA_AGAIN"] = "1"
     try:
@@ -28173,21 +28179,35 @@ def _use_model_when_there():
 
 def _use_new_model(poll=1.0):
     """Netgen AI asks the new language model once it is here."""
-    state = _job_states()["model"]
-    name, started = state.get("use_model"), state.get("started_at")
     try:
         while _install_result("model")[0]:
             time.sleep(poll)
-        if not name or state.get("started_at") != started:
-            return
-        # With a reason it is here, but did not answer a question.
-        if _install_result("model")[1] == 0 and not _install_reason("model", state):
-            from utils.ai.model import choose_model
-            choose_model(name)
-        state["use_model"] = None
-        _install_state_save()
     except Exception:
-        logging.exception(f"[INSTALL] {name} is here, but it is not used")
+        logging.exception("[INSTALL] the end of the model's install is not seen")
+    _switch_to_new_model()
+
+
+_NEW_MODEL_LOCK = threading.Lock()
+
+
+def _switch_to_new_model():
+    """After the end of its install. Who asks how that ended does it too, and
+    so never sees the model of before as the active one."""
+    state = _job_states()["model"]
+    with _NEW_MODEL_LOCK:
+        name = state.get("use_model")
+        try:
+            running, code = _install_result("model")
+            if not name or running:
+                return
+            # With a reason it is here, but did not answer a question.
+            if code == 0 and not _install_reason("model", state):
+                from utils.ai.model import choose_model
+                choose_model(name)
+            state["use_model"] = None
+            _install_state_save()
+        except Exception:
+            logging.exception(f"[INSTALL] {name} is here, but it is not used")
 
 
 def _model_progress():
@@ -28234,6 +28254,7 @@ def api_admin_install_tool_log(kind):
         log = ""
     about = {}
     if kind == "model":
+        _switch_to_new_model()
         about["model"] = state.get("model") or ""
         about["own"] = bool(state.get("own_model"))
         if cancel["cancelled"]:
@@ -28766,6 +28787,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
     .empty { padding: 10px 0; color: var(--muted); }
     .mgmt { background: #fffbeb; }
+    #oll-here table { margin-top: 10px; }
+    #oll-here .mono { overflow-wrap: anywhere; }
+    #oll-here td + td { white-space: nowrap; }
     .row-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
     .more-actions > summary { cursor: pointer; color: var(--accent); padding: 5px 0; font-size: 13px; }
     details.collapse { border-top: 1px solid #e5e7eb; }
@@ -28969,12 +28993,13 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         <form class="actions" id="oll-new">
           <select id="oll-offer" aria-label="Model to install"></select>
           <input type="file" id="oll-file" hidden accept=".gguf" aria-label="File of the model">
-          <input type="text" id="oll-path" hidden autocomplete="off" autocapitalize="off" spellcheck="false" size="36" placeholder="/data/my-model.gguf" aria-label="Path of the model on this server">
+          <input type="text" id="oll-path" hidden autocomplete="off" autocapitalize="off" spellcheck="false" size="36" placeholder="/data/my-model" aria-label="Path of the model on this server">
           <input type="text" id="oll-name" hidden autocomplete="off" autocapitalize="off" spellcheck="false" size="34" aria-label="Name of the model">
           <label><input type="checkbox" id="oll-use" checked>Use it in Netgen AI when it is there</label>
           <button type="submit" id="btn-oll-install" data-change>Install model…</button>
         </form>
         <p class="note" id="oll-how" hidden></p>
+        <div id="oll-here" role="status" hidden></div>
         <p id="oll-sends" role="status" hidden><span id="oll-sent"></span> <button type="button" class="link" id="btn-oll-stop">Cancel</button></p>
         <p class="note">A client can choose another one of these models for itself: Tools → Netgen AI → Settings.</p>
       </div>
@@ -30737,19 +30762,66 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     const OWN = {
       '?': { text: 'Another model of ollama.com or Hugging Face…', field: 'oll-name', name: 'llama3.1:8b, or hf.co/user/model-GGUF', how: 'The name as the site shows it, or the address of its page. From Hugging Face it has to be a model with GGUF files that asks for no login.' },
       '@file': { text: 'My own model: a file on this computer…', field: 'oll-file', name: 'A name for it, such as my-model', how: 'A GGUF file, for example one that llama.cpp made of a model that you trained. It is sent to the server; keep this page open until it is there.' },
-      '@path': { text: 'My own model: a file on the server…', field: 'oll-path', name: 'A name for it, such as my-model', how: 'A GGUF file that is on the server already. Ollama makes its own copy; the file stays as it is.' },
+      '@path': { text: 'My own model: a file or folder on the server…', field: 'oll-path', name: 'A name for it, such as my-model', how: 'A GGUF file, or a folder in the format of Hugging Face (config.json and safetensors files), as a training leaves it. netgen converts a folder for Ollama. What is there stays as it is.' },
     };
     function showOwn() {
       const own = OWN[$('oll-offer').value];
       for (const id of ['oll-file', 'oll-path']) $(id).hidden = !own || own.field !== id;
       $('oll-name').hidden = $('oll-how').hidden = !own;
       if (own) { $('oll-name').placeholder = own.name; setText($('oll-how'), own.how); }
+      $('oll-here').hidden = !own || own.field !== 'oll-path';
+      if (!$('oll-here').hidden && !ollHere) lookHere();
+    }
+    // The models that are on the disks of the server, so that nobody has to know their path.
+    let ollHere = null;     // { looking } or { models, complete, all: whether all are shown } or { error }
+    async function lookHere() {
+      ollHere = { looking: true };
+      showHere();
+      try {
+        const r = await api('/api/ai/ollama/on_this_server', { limit: 60 }), d = await readJson(r);
+        ollHere = r.ok ? d : { error: reason(d, r.status) };
+      } catch (e) {
+        ollHere = { error: problem(e) };
+      }
+      showHere();
+    }
+    function showHere() {
+      const box = $('oll-here'), d = ollHere, all = d.models || [];
+      if (d.looking) { setText(box, 'Looking for models on the disks of this server…'); return; }
+      // A server where models are trained has hundreds of folders that are only a part of one.
+      const good = all.filter(m => !m.reason), shown = d.all ? all : good.length ? good.slice(0, 12) : all.slice(0, 5), others = all.length - good.length;
+      setHtml(box, `${all.length ? `<table class="stack"><thead><tr><th>On this server</th><th>Size</th><th></th></tr></thead><tbody>${shown.map((m, i) => `<tr>
+          <td><b>${escapeHtml(ownName(m.path))}</b> <span class="small">${escapeHtml(m.about)}</span><div class="small mono">${escapeHtml(m.path)}</div>${m.reason ? `<div class="small">${escapeHtml(m.reason)}</div>` : ''}</td>
+          <td data-label="Size">${m.whole ? gb(m.whole) : ''}${m.whole && !m.file && !m.reason ? `<div class="small">${gb(m.size)} in Ollama</div>` : ''}</td>
+          <td>${m.reason ? '<span class="small">Not usable</span>' : `<button type="button" class="secondary" data-here="${i}" aria-label="Choose ${escapeHtml(m.path)}">Choose</button>`}</td></tr>`).join('')}</tbody></table>` : ''}
+        <p class="note">${shown.length < all.length ? `<button type="button" class="link" data-here="all">Show all ${all.length}${others && good.length ? `, also ${others} that can't be used as they are` : ''}</button> ` : ''}${escapeHtml(d.error || `${all.length ? '' : 'No model was found on the disks of this server. '}${d.complete === false ? 'There was no time to look everywhere. ' : ''}${all.length && d.complete !== false ? 'Is yours not there? Write its path above.' : 'Write the path above if you know where yours is.'}`)} <button type="button" class="link" data-here="again">Search again</button></p>`);
+    }
+    $('oll-here').addEventListener('click', (ev) => {
+      const btn = ev.target.closest && ev.target.closest('button[data-here]');
+      if (!btn) return;
+      if (btn.dataset.here === 'again') { lookHere(); return; }
+      if (btn.dataset.here === 'all') { ollHere.all = true; showHere(); return; }
+      $('oll-path').value = ollHere.models[btn.dataset.here].path;
+      $('oll-name').value = ollNamed = '';
+      nameOwn($('oll-path').value);
+      $('oll-name').focus();
+    });
+    // What people call the model in this file or folder. The last folder of a training is often only "merged".
+    function ownName(path) {
+      const parts = String(path || '').split(/[\\/]+/).filter(p => p && !/\.(json|safetensors)$/i.test(p)), store = parts.map(p => p.match(/^models--.+--(.+)$/)).filter(Boolean).pop();
+      if (store && !/\.gguf$/i.test(path)) return store[1];
+      let name = parts.pop() || '', step = '';
+      while (parts.length && /^(merged|final|best|latest|last|(base[-_]?)?model|output|hf|weights|adapters?|checkpoint-\d+)$/i.test(name)) {
+        step = step || (name.match(/-\d+$/) || [''])[0];
+        name = parts.pop();
+      }
+      return name.replace(/\.gguf$/i, '') + step;
     }
     let ollNamed = '';      // what the page wrote there
     function nameOwn(path) {
       const field = $('oll-name');
       if (field.value && field.value !== ollNamed) return;
-      field.value = ollNamed = String(path || '').split(/[\\/]/).pop().replace(/\.gguf$/i, '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+/, '').slice(0, 60);
+      field.value = ollNamed = ownName(path).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+/, '').slice(0, 60);
     }
     $('oll-offer').addEventListener('change', () => {
       showOwn();
@@ -30762,7 +30834,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       $(own.field).focus();
     });
     $('oll-file').addEventListener('change', () => nameOwn((($('oll-file').files || [])[0] || {}).name));
-    $('oll-path').addEventListener('change', () => { if (/\.gguf$/i.test($('oll-path').value.trim())) nameOwn($('oll-path').value.trim()); });
+    $('oll-path').addEventListener('change', () => nameOwn($('oll-path').value.trim()));
 
     // A file of this computer goes to the server in pieces, so that one that gets lost is sent again.
     let ollSending = null;  // { id, piece, stopped, stop }
@@ -30797,9 +30869,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     }
     // How far the download is, from the log that is followed anyway.
     function showModelDownload(d) {
-      const line = $('oll-comes'), percent = (String(d.log || '').match(/^\[INFO\]\s+\d+% of \d+ MB/gm) || ['']).pop().match(/\d+%/);
+      const line = $('oll-comes'), log = String(d.log || ''), part = log.split('═══ Part ').pop(), percent = (part.match(/^\[INFO\]\s+\d+% of \d+ MB/gm) || ['']).pop().match(/\d+%/);
       line.hidden = !d.running;
-      if (d.running) setHtml(line, `${escapeHtml(modelName(d.model) || 'The language model')} ${d.cancelling ? 'is being cancelled' : /is here\./.test(d.log || '') ? 'is here and gets a first question' : `is being ${d.own ? 'given to Ollama' : 'downloaded'}${percent ? `: ${percent[0]}` : ''}`}. <a href="#card-log">Show the log, or cancel it</a>`);
+      if (d.running) setHtml(line, `${escapeHtml(modelName(d.model) || 'The language model')} ${d.cancelling ? 'is being cancelled' : /is here\./.test(log) ? 'is here and gets a first question' : /^1 of 3: Converter/.test(part) ? 'waits for the converter, which is being installed' : `is being ${/^2 of 3: Conversion/.test(part) ? 'converted' : !d.own ? 'downloaded' : percent || /^\[INFO\] Giving /m.test(part) ? 'given to Ollama' : 'prepared'}${percent ? `: ${percent[0]}` : ''}`}. <a href="#card-log">Show the log, or cancel it</a>`);
     }
     $('oll-new').addEventListener('submit', (ev) => {
       ev.preventDefault();
@@ -30834,7 +30906,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     // A model of one's own: what is in the file is looked at first, of one that is sent already in its first piece.
     async function installOwn(send, use) {
       const file = ($('oll-file').files || [])[0], path = $('oll-path').value.trim(), name = $('oll-name').value.trim();
-      if (send ? !file : !path) { toast(send ? 'Choose the file of the model first.' : 'Write the path of the file on the server first, for example /data/my-model.gguf.', true); $(send ? 'oll-file' : 'oll-path').focus(); return; }
+      if (send ? !file : !path) { toast(send ? 'Choose the file of the model first.' : 'Choose a model of the server first, or write its path, for example /data/my-model.', true); $(send ? 'oll-file' : 'oll-path').focus(); return; }
       if (!name) { toast('Give the model a name first, for example my-model.', true); $('oll-name').focus(); return; }
       let taken = !send;
       try {
@@ -30853,11 +30925,14 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         if (!r.ok) { toast(reason(d, r.status), true); return; }
         const its = modelName(d.name), stop = (d.problems || []).filter(p => p.level === 'stop').map(p => p.text);
         if (stop.length) { toast(stop.join(' '), true); return; }
-        const kind = [d.architecture, d.parameters && `${d.parameters} parameters`, d.quantization].filter(Boolean).join(', ');
+        const folder = d.whole != null, kind = [d.architecture, d.parameters && `${d.parameters} parameters`, d.quantization].filter(Boolean).join(', ');
         if (!await ask({ title: `Install your model as ${its}?`, ok: d.here ? 'Replace it' : 'Install', danger: d.here, lines: [
-          `${send ? file.name : d.file}: ${gb(d.size)}${kind ? ` (${kind})` : ''}.`,
+          `${send ? file.name : d.file}: ${gb(folder ? d.whole : d.size)}${kind ? ` (${kind})` : ''}.`,
           d.here ? `There is a model ${its} on this server already. This one takes its place.` : '',
-          send ? 'It is sent to the server first. Keep this page open until it is there.' : 'Ollama makes its own copy in the background. The file stays as it is.',
+          folder ? `netgen converts it for Ollama, with 8 bits for each number: about ${gb(d.size)}. That goes on in the background, and you can cancel it. The folder stays as it is.` : '',
+          folder && !d.converter ? 'The converter of llama.cpp is installed first: 300 MB to download, 1.2 GB on the disk. It stays there for the next model.' : '',
+          folder && d.room !== '/var/tmp' ? `Until Ollama has its copy, the converted file is in ${d.room}.` : '',
+          folder ? '' : send ? 'It is sent to the server first. Keep this page open until it is there.' : 'Ollama makes its own copy in the background. The file stays as it is.',
           ...ollLines(d, use)].filter(Boolean) })) return;
         if (send && await sendPieces(file, it, at, file.size) < file.size) return;
         $('btn-oll-stop').hidden = true;
@@ -31241,9 +31316,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     $('btn-cancel-install').addEventListener('click', async () => {
       const kind = shownLog, f = follows[kind];
       if (!f || !f.canCancel) return;
-      const it = kind === 'model' ? 'download of the language model' : INSTALLS[kind].title;
+      const it = f.own ? `install of ${f.own}` : kind === 'model' ? 'download of the language model' : INSTALLS[kind].title;
       if (!await ask({ title: `Cancel the ${it}?`, ok: 'Cancel install', no: 'Let it go on', danger: true,
-        lines: ['What is there by then stays on the server, and the next install goes on with it.'] })) return;
+        lines: [f.own ? 'What was converted or copied by then is deleted. Your own file or folder on the server stays as it is.' : 'What is there by then stays on the server, and the next install goes on with it.'] })) return;
       if (follows[kind] !== f) return;      // it ended meanwhile
       f.canCancel = false; f.cancelling = true;
       showCancel();
@@ -31302,9 +31377,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         showPhase(kind, d, f);
         f.canCancel = !!d.can_cancel; f.cancelling = !!d.cancelling;
         showCancel();
-        if (kind === 'model') showModelDownload(d);
-        if (d.cancelling) { setNote(kind, `${INSTALLS[kind].title} is being cancelled. ${d.cancel_text || ''}`.trim()); return; }
-        if (d.running) { f.endedAt = 0; setNote(kind, `${INSTALLS[kind].title} is running.${d.started_at ? ` Started ${when(d.started_at)}.` : ''}`); return; }
+        if (kind === 'model') { showModelDownload(d); f.own = d.own ? modelName(d.model) : ''; }
+        if (d.cancelling) { setNote(kind, `${jobTitle(kind, d)} is being cancelled. ${d.cancel_text || ''}`.trim()); return; }
+        if (d.running) { f.endedAt = 0; setNote(kind, `${jobTitle(kind, d)} is running.${d.started_at ? ` Started ${when(d.started_at)}.` : ''}`); return; }
         if (kind === 'upgrade') await judgeUpgrade(d, f);
         else unfollow(kind, ...installResult(kind, d));
       } catch (e) {
@@ -31335,8 +31410,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (first) keepLog(kind, text); else if (text) keepLog(kind, logText[kind] + text);
       f.offset = size;
     }
+    // A model of one's own is not downloaded.
+    const jobTitle = (kind, d) => d.own ? `Install of ${modelName(d.model)}` : INSTALLS[kind].title;
     function installResult(kind, d) {
-      const t = INSTALLS[kind].title, took = d.elapsed_sec ? ` after ${duration(d.elapsed_sec)}` : '', rc = d.return_code;
+      const t = jobTitle(kind, d), took = d.elapsed_sec ? ` after ${duration(d.elapsed_sec)}` : '', rc = d.return_code;
       // The last line of the installer has a reason: why it failed, or what is still missing.
       const why = ((logText[kind] || '').match(new RegExp(`^${kind.toUpperCase()}-RESULT .*$`, 'gm')) || ['']).pop().replace(/^.*? reason=/, '').trim();
       if (d.cancelled) return [`${t} was cancelled${took}.`, false];

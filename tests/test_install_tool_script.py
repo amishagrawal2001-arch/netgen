@@ -355,7 +355,7 @@ def test_a_file_that_is_gone_or_an_ollama_that_ends(tool):
     file, env = own_model(tool)
     file.unlink()
     run = tool.run("model", env=env)
-    assert run.rc != 0 and f"The file {file} is not on this server any more." in run.last, run
+    assert run.rc != 0 and f"{file} is not on this server any more." in run.last, run
     file.write_bytes(b"GGUF")
     Model.blob_code = 507
     run = tool.run("model", env=env)

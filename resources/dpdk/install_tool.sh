@@ -19,6 +19,9 @@
 # model: the language model for it, 2 GB. An install of its own: it takes long on
 #   a slow line, and nothing else has to wait for it. With NETGEN_OLLAMA_FILE it is
 #   one's own, a GGUF file on this server, which gets the name NETGEN_OLLAMA_MODEL.
+#   A folder in the format of Hugging Face is converted first. The converter of
+#   llama.cpp comes from github.com, pypi.org and download.pytorch.org, and stays in
+#   /opt/netgen-convert. The new file is in NETGEN_OLLAMA_ROOM until Ollama has it.
 #
 # telemetry: Telegraf, which reads the switches, and Prometheus, which stores
 #   what comes and answers queries. The versions that netgen is tested with, from
@@ -45,7 +48,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export HOME
 
 MODEL="${NETGEN_OLLAMA_MODEL:-llama3.2}"
-MODEL_FILE="${NETGEN_OLLAMA_FILE:-}"    # one's own model, a GGUF file on this server
+MODEL_FILE="${NETGEN_OLLAMA_FILE:-}"    # one's own model on this server, a GGUF file or a folder
+MODEL_ROOM="${NETGEN_OLLAMA_ROOM:-/var/tmp}"
 OLLAMA_RELEASES="https://github.com/ollama/ollama/releases"
 OLLAMA_ADDRESS="http://127.0.0.1:11434"
 MODEL_STORE="https://registry.ollama.ai/"
@@ -88,6 +92,21 @@ drop_sent_file() {
         rm -f "${MODEL_FILE:?}"
     fi
 }
+# What this conversion of a folder made, and its converter when that is not complete.
+CONVERTER=/opt/netgen-convert
+CONVERTER_VERSION=f1abd29bce8675f9c57a8d970e8a520b37f87b2a      # v1.3.0 of llama.cpp
+CONVERTER_HERE="$CONVERTER/${CONVERTER_VERSION:0:12}"
+CONVERTER_SOURCE="https://github.com/ggml-org/llama.cpp/archive"
+ROOM=""
+CONVERTER_BEGUN=""      # by this one: other installs can run at the same time
+drop_converted() {
+    if [[ "$ROOM" == /*/netgen-convert.?????? && "$ROOM" != *..* ]]; then
+        rm -rf "${ROOM:?}"
+        rm -f "$CONVERTER/room"
+    fi
+    ROOM=""
+    if [[ -n "$CONVERTER_BEGUN" && ! -f "$CONVERTER_HERE/ready" ]]; then rm -rf "${CONVERTER_HERE:?}"; fi
+}
 # The model that had this name before one's own took it. It comes back when the
 # new one can't run.
 OLD_MODEL=""
@@ -99,21 +118,25 @@ settle_old_model() {
     OLD_MODEL=""
 }
 on_exit() {
-    local rc=$?
-    trap '' TERM INT        # this is to be finished
+    local rc="${1:-$?}"
+    trap '' TERM INT        # this is to be finished, also when a part of it fails
+    trap - EXIT
+    set +e
     if [[ -n "${APT_PART:-}" ]]; then rm -f "$APT_PART"; fi
     if [[ "$WORK" == /var/tmp/netgen-ollama.* || "$WORK" == /var/tmp/netgen-telemetry.* ]]; then
         rm -rf "${WORK:?}"
     fi
     drop_sent_file
+    drop_converted
     settle_old_model
     echo "$(printf '%s' "$TOOL" | tr '[:lower:]' '[:upper:]')-RESULT $RESULT_STATE reason=$(printf '%s' "$RESULT_REASON" | tr '\r\n\t' '   ')"
     exit "$rc"
 }
 trap on_exit EXIT
-# Without these, on_exit has the code of the last command, which can be 0.
-trap 'exit 143' TERM
-trap 'exit 130' INT
+# The code of the last command can be 0. Not "exit 143": when the script was
+# ending by itself in that moment, that would leave out the rest of on_exit.
+trap 'on_exit 143' TERM
+trap 'on_exit 130' INT
 
 fail() {
     RESULT_REASON="$1"
@@ -753,7 +776,7 @@ install_ollama() {
 STANDS_STILL=90         # seconds without data
 install_model() {
     local said why
-    if [[ -z "$MODEL_FILE" ]]; then use_proxy; fi
+    if [[ -z "$MODEL_FILE" || -d "$MODEL_FILE" ]]; then use_proxy; fi
     if [[ -z "$(ollama_version)" ]]; then
         fail "Ollama does not run on this server, so it can't get a language model. Install Ollama first."
     fi
@@ -783,12 +806,145 @@ install_model() {
     done_with
 }
 
+# The converter of llama.cpp with what it needs, in a folder of its own: 300 MB to
+# download, 1.2 GB on the disk.
+get_converter() {
+    local missing=() why="" folder top="llama.cpp-$CONVERTER_VERSION"
+    log_step "Part 1 of 3: Converter"
+    if [[ -f "$CONVERTER_HERE/ready" ]] && \
+            "$CONVERTER_HERE/venv/bin/python" -I -c 'import torch, transformers, sentencepiece' 2>/dev/null; then
+        log_info "The converter is on this server already."
+        return 0
+    fi
+    if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
+        fail "The converter needs Python 3.10 or newer, which this server does not have."
+    fi
+    command -v curl >/dev/null 2>&1 || missing+=(curl)
+    python3 -c 'import venv, ensurepip' 2>/dev/null || missing+=(python3-venv)
+    if [[ ${#missing[@]} -gt 0 ]]; then get_packages "${missing[@]}"; fi
+
+    log_info "Downloading the converter of llama.cpp (44 MB)..."
+    if ! download "$CONVERTER_SOURCE/$CONVERTER_VERSION.tar.gz" "$WORK/converter.tar.gz"; then
+        fail "The converter could not be downloaded from github.com: $WHY. $NO_CONVERTER"
+    fi
+    CONVERTER_BEGUN=1
+    rm -rf "${CONVERTER_HERE:?}"
+    mkdir -p "$CONVERTER_HERE"
+    if ! tar -xzf "$WORK/converter.tar.gz" -C "$CONVERTER_HERE" --strip-components=1 --no-same-owner \
+            "$top/convert_hf_to_gguf.py" "$top/conversion" "$top/gguf-py" "$top/requirements" "$top/LICENSE"; then
+        fail "The converter could not be unpacked to $CONVERTER. Is there enough disk space?"
+    fi
+    log_info "Installing what it needs (250 MB to download)..."
+    if ! python3 -m venv "$CONVERTER_HERE/venv" || \
+            ! TMPDIR="$WORK" "$CONVERTER_HERE/venv/bin/python" -I -m pip install --no-cache-dir \
+                --disable-pip-version-check --progress-bar off --timeout 30 \
+                -r "$CONVERTER_HERE/requirements/requirements-convert_hf_to_gguf.txt" 2>&1 | \
+                tee "$WORK/pip.log" | { grep --line-buffered -E '^ *Downloading|ERROR|rror:' || true; }; then
+        if grep -qsE 'ConnectionError|NewConnection|ConnectTimeout|ReadTimeout|name resolution|ProxyError|SSLError' "$WORK/pip.log"; then
+            why="pypi.org or download.pytorch.org can't be reached from this server"
+        elif grep -qs 'No space left' "$WORK/pip.log"; then
+            why="the disk is full"
+        else
+            why="$({ grep -hE '^ERROR: ' "$WORK/pip.log" 2>/dev/null || true; } | tail -1 | cut -c8-250)"
+        fi
+        fail "The converter could not be installed: ${why:-see the lines above}. $NO_CONVERTER"
+    fi
+    echo "$CONVERTER_VERSION" > "$CONVERTER_HERE/ready"
+    for folder in "$CONVERTER"/????????????; do     # those of an older netgen
+        if [[ -d "$folder" && "$folder" != "$CONVERTER_HERE" ]]; then rm -rf "${folder:?}"; fi
+    done
+    log_success "The converter is in $CONVERTER. It stays there for the next model."
+}
+NO_CONVERTER="On a server without internet, use a GGUF file that was made on another computer."
+
+convert_folder() {
+    local pid rc=0 percent last=-1 total="" log="$WORK/converter.log"
+    log_step "Part 2 of 3: Conversion"
+    if ! ROOM="$(mktemp -d "$MODEL_ROOM/netgen-convert.XXXXXX")"; then
+        fail "The converted file can't be stored in $MODEL_ROOM."
+    fi
+    printf '%s' "$ROOM" > "$CONVERTER/room"
+    log_info "Converting $MODEL_FILE to a GGUF file with 8 bits for each number. The folder stays as it is..."
+    # Few processors, and those last: the rest is for the traffic.
+    HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4 PYTHONDONTWRITEBYTECODE=1 \
+        nice -n 10 "$CONVERTER_HERE/venv/bin/python" -I - "$CONVERTER_HERE" "$MODEL_FILE" "$ROOM/model.gguf" \
+        > "$log" 2>&1 <<'PY' &
+import runpy
+import sys
+
+import transformers.dynamic_module_utils as own_code
+
+# The converter would run the program code that a model can bring, as root.
+allowed = own_code.resolve_trust_remote_code
+
+
+def never(trust_remote_code=None, *rest, **more):
+    return allowed(False, *rest, **more)
+
+
+def refuse(*_, **__):
+    raise ValueError("It contains custom code which must be executed")
+
+
+own_code.resolve_trust_remote_code, own_code.get_class_from_dynamic_module = never, refuse
+source, folder, file = sys.argv[1:]
+sys.path.insert(0, source)
+sys.argv = ["convert_hf_to_gguf.py", folder, "--outtype", "q8_0", "--outfile", file]
+runpy.run_path(f"{source}/convert_hf_to_gguf.py", run_name="__main__")
+PY
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep 1
+        percent="$(tail -c 500 "$log" | tr '\r' '\n' | sed -n 's/^Writing: *\([0-9]*\)%.*/\1/p' | tail -1)"
+        if [[ -z "$total" ]]; then
+            total="$(sed -nE 's/.*total_size = ([0-9.]+)([KMGT]?).*/\1 \2/p' "$log" | tail -1 | \
+                awk '{print int($1 * ($2 == "T" ? 1e6 : $2 == "G" ? 1e3 : $2 == "M" ? 1 : 0))}')"
+        fi
+        if [[ -n "$percent" && "${total:-0}" -gt 0 && $((percent / 5)) -ne $last ]]; then
+            last=$((percent / 5))
+            log_info "  $percent% of $total MB"
+        fi
+    done
+    wait "$pid" || rc=$?
+    if [[ $rc != 0 || ! -s "$ROOM/model.gguf" ]]; then
+        tail -c 3000 "$log" | tr '\r' '\n' | tail -15
+        fail "This model could not be converted: $(why_not_converted "$log" "$rc")."
+    fi
+    MODEL_FILE="$ROOM/model.gguf"
+    log_success "Converted."
+}
+why_not_converted() {
+    local kind
+    kind="$(sed -nE 's/.*Model ([A-Za-z0-9_]+) is not supported.*/\1/p' "$1" | tail -1)"
+    if [[ -n "$kind" ]]; then
+        echo "the converter does not know its kind ($kind)"
+    elif grep -q 'custom code which must be executed' "$1"; then
+        echo "it needs program code that comes with it, and netgen does not run code of a model"
+    elif grep -q 'No space left' "$1"; then
+        echo "the disk with $MODEL_ROOM is full"
+    elif grep -q 'pre-tokenizer was not recognized' "$1"; then
+        echo "the converter does not know its tokenizer"
+    elif [[ "$2" == 137 || "$2" == 9 ]] || grep -q 'MemoryError' "$1"; then
+        echo "the memory of this server is not enough"
+    else
+        { grep -E '^[A-Za-z_.]*(Error|Exception|Exit)\b' "$1" || tail -1 "$1"; } | tail -1 | tr '\r' ' ' | cut -c1-250 | sed 's/[. ]*$//'
+    fi
+}
 own_model() {
     local rc=0 from="$MODEL_FILE"
-    if [[ ! -f "$MODEL_FILE" ]]; then
-        fail "The file $MODEL_FILE is not on this server any more."
+    if [[ ! -e "$MODEL_FILE" ]]; then
+        fail "$MODEL_FILE is not on this server any more."
     fi
     WORK="$(mktemp -d /var/tmp/netgen-ollama.XXXXXX)"
+    if [[ -d "$MODEL_FILE" ]]; then
+        # Of a conversion that ended together with the server.
+        ROOM="$(cat "$CONVERTER/room" 2>/dev/null || true)"
+        drop_converted
+        get_converter
+        convert_folder
+        from="the converted file"
+        log_step "Part 3 of 3: Ollama"
+    fi
     if [[ "$from" == */netgen-uploads/* ]]; then from="the file that was sent"; fi
     if [[ "$(have_model)" == yes ]] && at_ollama copy "$MODEL" "$MODEL-before"; then OLD_MODEL="$MODEL-before"; fi
     log_info "Giving $from to Ollama, as $MODEL. It makes its own copy..."
@@ -799,6 +955,7 @@ own_model() {
         fail "$MODEL could not be given to Ollama: $(cat "$WORK/why" 2>/dev/null || echo "it ended without a reason")."
     fi
     drop_sent_file
+    drop_converted
 }
 download_model() {
     local try rc size="" from="registry.ollama.ai" files="r2.cloudflarestorage.com"

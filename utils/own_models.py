@@ -1,7 +1,8 @@
 """A language model of one's own for the Ollama of this server: a GGUF file that
-is on this server already, or that the server console sends in pieces. What is in
-it is read before Ollama gets it. To give it to Ollama is a job like every other
-install: own_model() in resources/dpdk/install_tool.sh."""
+is on this server already, or that the server console sends in pieces, or a folder
+in the format of Hugging Face (model_folders.py). What is in it is read before
+Ollama gets it. To give it to Ollama is a job like every other install: own_model()
+in resources/dpdk/install_tool.sh."""
 from __future__ import annotations
 
 import logging
@@ -13,7 +14,9 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from utils import model_folders
 from utils import ollama_models as models
+from utils.model_folders import gb as _gb, in_words as _in_words
 from utils.ollama_models import Wrong
 
 logger = logging.getLogger(__name__)
@@ -93,10 +96,6 @@ def _head(file, size: int) -> Dict[str, Any]:
     return {"fields": fields, "numbers": numbers, "end": start + ends}
 
 
-def _in_words(numbers: int) -> str:
-    return f"{numbers / 1e9:.1f}B" if numbers >= 1e9 else f"{numbers / 1e6:.0f}M" if numbers else ""
-
-
 def _about(path: str, size: int) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
     """What the file says about itself, and what is wrong with it. `size` is
     that of the whole file: of one that is being sent only the start is here."""
@@ -136,28 +135,6 @@ def _about(path: str, size: int) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
     return about, problems
 
 
-def _gb(size: float) -> str:
-    return f"{size / 1e9:.1f} GB" if size >= 1e9 else f"{size / 1e6:.0f} MB"
-
-
-def _no_file(path: str) -> str:
-    """Why `path` is no model, with what there is instead"""
-    if not os.path.isdir(path):
-        return f"There is no file {path} on this server."
-    try:
-        inside = sorted(os.listdir(path))
-    except OSError as exc:
-        return f"{path} can't be read: {exc.strerror}."
-    files = [name for name in inside if name.lower().endswith(".gguf")]
-    if files:
-        more = f", and {len(files) - 6} more" if len(files) > 6 else ""
-        return f"{path} is a folder. Write one of its files too: {', '.join(files[:6])}{more}."
-    if any(name.endswith((".safetensors", ".bin")) for name in inside):
-        return (f"{path} has a model in the format of Hugging Face. Ollama on a server takes only a GGUF file. Make one "
-                f"with llama.cpp: python3 convert_hf_to_gguf.py {path} --outtype q8_0 --outfile model.gguf")
-    return f"{path} is a folder without a GGUF file."
-
-
 def name_of(said: Any) -> str:
     """The name that one's own model gets. Raises Wrong."""
     name = str(said or "").strip()
@@ -168,19 +145,31 @@ def name_of(said: Any) -> str:
 
 def look_at(path: Any, name: Any, sent: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """What a model of one's own needs, before Ollama gets it: the answer of
-    ollama_models.look_up(). `sent`: it comes from the console."""
+    ollama_models.look_up(). `sent`: it comes from the console. A folder has to be
+    converted: "whole" is its size, "size" that of the new file, "room" where that
+    is meanwhile, and "converter" whether the converter is here already."""
     name = name_of(name)
     path = str(path or "").strip()
     if not sent:
         path = os.path.expanduser(path)
         if not path.startswith("/") or re.search(r"[\x00-\x1f]", path):
-            raise Wrong("Write the whole path of the file on this server, for example /data/my-model.gguf.")
-        if not os.path.isfile(path):
-            raise Wrong(_no_file(path))
+            raise Wrong("Write the whole path of the model on this server, for example /data/my-model.gguf.")
+        if os.path.basename(path) == "config.json" or path.endswith((".safetensors", ".safetensors.index.json")):
+            path = os.path.dirname(path)
+        if not os.path.exists(path):
+            raise Wrong(f"There is no file {path} on this server.")
         path = os.path.realpath(path)
+    more: Dict[str, Any] = {}
     try:
-        size = sent["size"] if sent else os.path.getsize(path)
-        about, problems = _about(path, size)
+        if os.path.isdir(path):
+            about = model_folders.look_in(path)
+            path, size, problems = about.pop("folder"), about.pop("size"), about.pop("problems")
+            room, full = model_folders.room(size) if size else (model_folders.WORK, [])
+            problems += full
+            more = {"whole": about.pop("whole"), "room": room, "converter": model_folders.has_converter()}
+        else:
+            size = sent["size"] if sent else os.path.getsize(path)
+            about, problems = _about(path, size)
     except OSError as exc:
         raise Wrong(f"{path} can't be read: {exc.strerror}.") from None
     here, disk = False, models.disk()
@@ -190,11 +179,11 @@ def look_at(path: Any, name: Any, sent: Optional[Dict[str, Any]] = None) -> Dict
         problems.append({"level": "stop", "text": f"{exc} Start it first."})
     # Ollama makes its own copy. Of a file that is sent, what is missing yet is needed too.
     need = size + (size - os.path.getsize(path) if sent else 0)
-    if disk["free"] is not None and need + models.SPARE > disk["free"]:
+    if not more and disk["free"] is not None and need + models.SPARE > disk["free"]:
         problems.append({"level": "stop", "text": _no_room(need, disk)})
     where = models.fits(size, models.cards(), models.free_memory())
     problems += models.too_big(where, size)
-    return {"name": name, "file": path, "size": size, **about, "here": here, "fits": where, "free": disk["free"],
+    return {"name": name, "file": path, "size": size, **about, **more, "here": here, "fits": where, "free": disk["free"],
             "problems": problems, "can_start": not any(p["level"] == "stop" for p in problems)}
 
 
@@ -304,7 +293,10 @@ def _delete(path: str) -> None:
 
 
 def clean() -> None:
-    """Delete the files of consoles that were closed in the middle."""
+    """Delete the files of consoles that were closed in the middle, and of
+    conversions that ended together with the server."""
+    if not _busy():
+        model_folders.clean()
     try:
         folder = _folder()
         if _busy() or not os.path.isdir(folder):

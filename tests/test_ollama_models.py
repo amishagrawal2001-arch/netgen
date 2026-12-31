@@ -336,6 +336,29 @@ def test_another_model_is_installed_and_then_used(installs, ollama, monkeypatch,
     assert ai.chosen_model() == ("llama3.1:8b" if use and code == 0 else "")
 
 
+def test_who_sees_the_end_sees_the_new_model(installs, ollama, monkeypatch):  # noqa: F811
+    """The console asked in the second before the server had noticed the end,
+    and went on showing the model of before as the active one."""
+    monkeypatch.setattr(om, "look_up", lambda said: found())
+    monkeypatch.setattr(installs.srv._use_new_model, "__defaults__", (30,))
+    post(installs, "/api/admin/install_tool/model", {"model": "llama3.1:8b", "use": True})
+    assert log_of(installs, "model")["running"] and ai.chosen_model() == ""
+    installs.srv._job_states()["model"]["process"].poll = lambda: 0
+    assert log_of(installs, "model")["return_code"] == 0
+    assert ai.chosen_model() == "llama3.1:8b"
+    ai.choose_model("other")        # by hand, after that
+    log_of(installs, "model")
+    assert ai.chosen_model() == "other"
+
+
+def test_a_model_of_ones_own_is_not_called_a_download(installs):  # noqa: F811
+    text = installs.srv._job_text
+    own = {"own_model": True, "model": "my-model:latest"}
+    assert text("model", 0, own) == "Install of my-model finished."
+    assert text("model", 1, own, "No room.") == "Install of my-model failed: No room."
+    assert text("model", 0, {"own_model": False, "model": "x"}).startswith("Download of the language model")
+
+
 def test_one_that_did_not_answer_is_not_used(installs, ollama, monkeypatch, tmp_path):  # noqa: F811
     """It is here, but Netgen AI goes on with the one that answers."""
     monkeypatch.setattr(installs.srv._use_new_model, "__defaults__", (.01,))
