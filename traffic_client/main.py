@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QTabWidget, QSplitter,
-    QMenu, QAction, QApplication, QDockWidget
+    QMenu, QAction, QApplication, QDockWidget, QPushButton
 )
 
 from PyQt5 import QtCore
@@ -270,16 +270,8 @@ class TrafficGeneratorClient(
                 f"[MAIN] License chip unavailable: {_e}")
 
 
-        # Setup AI menu (if available)
-        try:
-            from traffic_client.ai_menu_actions import TrafficGenClientAIMenuActions
-            # Add AI menu actions as mixin
-            TrafficGenClientAIMenuActions.setup_ai_menu(self)
-            # Store reference for access
-            self.ai_menu_actions = TrafficGenClientAIMenuActions
-        except ImportError as e:
-            logging.warning(f"AI features not available: {e}")
-            pass  # AI features not available
+        from traffic_client.ai_menu_actions import TrafficGenClientAIMenuActions
+        TrafficGenClientAIMenuActions.setup_ai_menu(self)
 
         # Top section: server tree (left) + tabs (right). Lives in the central widget.
         self.top_section = QSplitter(Qt.Horizontal)
@@ -332,6 +324,7 @@ class TrafficGeneratorClient(
         if self.telemetry_tab is not None:
             self.tab_widget.addTab(self.telemetry_tab, "Telemetry")
         self.tab_widget.tabBar().setExpanding(False)
+        self._add_ai_button()
         self.tab_widget.setStyleSheet("""
             QTabWidget::pane {
                 border: 1px solid #cbd5e1;
@@ -949,6 +942,8 @@ class TrafficGeneratorClient(
             return
         if getattr(self, "_about_window", None):
             self._about_window.stop(3000)
+        if getattr(self, "_ai_window", None):       # it has no parent either
+            self._ai_window.shutdown()
 
         # v0.5.388 (audit devices-tab D4): persist window layout
         # BEFORE the shutdown teardown starts destroying widgets.
@@ -1834,6 +1829,15 @@ class TrafficGeneratorClient(
             lambda _checked=False: self.show_install_telemetry())
         install_menu.addAction(install_telemetry_action)
 
+        install_ai_action = QAction("Install Netgen AI...", self)
+        install_ai_action.setToolTip(
+            "Ollama with a language model on one of your netgen servers: "
+            "it answers in Netgen AI, without a cloud service."
+        )
+        install_ai_action.triggered.connect(
+            lambda _checked=False: self.show_install_ai())
+        install_menu.addAction(install_ai_action)
+
         install_menu.addSeparator()
         about_action = QAction("About Netgen Client...", self)
         about_action.setMenuRole(QAction.NoRole)    # macOS would move it away
@@ -2023,6 +2027,34 @@ class TrafficGeneratorClient(
             return
         self.tab_widget.setCurrentWidget(self.telemetry_tab)
         self.telemetry_tab.install()
+
+    def _add_ai_button(self):
+        """Right of the tabs, so that it is there in each of them"""
+        self.ai_button = QPushButton("🤖 Netgen AI")
+        self.ai_button.setToolTip("Ask Netgen AI. In the Devices tab it knows the device that you have selected.")
+        self.ai_button.setCursor(Qt.PointingHandCursor)
+        self.ai_button.setFocusPolicy(Qt.NoFocus)
+        self.ai_button.setStyleSheet("""
+            QPushButton {
+                background-color: #2563eb; color: white; font-weight: 600; font-size: 11px;
+                border: 1px solid #1d4ed8; border-radius: 5px; padding: 3px 10px; margin: 2px 4px;
+            }
+            QPushButton:hover { background-color: #1d4ed8; }
+        """)
+        self.ai_button.clicked.connect(lambda _checked=False: self.show_ai_assistant())
+        self.tab_widget.setCornerWidget(self.ai_button, Qt.TopRightCorner)
+
+    def show_ai_assistant(self):
+        if self.tab_widget.currentWidget() is self.devices_tab:
+            self.devices_tab.open_ai_assistant_for_selected()
+        else:       # a device that is selected there is out of sight
+            from traffic_client.ai_menu_actions import TrafficGenClientAIMenuActions
+            TrafficGenClientAIMenuActions.open_ai(self)
+
+    def show_install_ai(self):
+        from widgets.ai_install_dialog import install_ai
+        if install_ai(self):
+            self.show_ai_assistant()
 
     def show_about_dialog(self):
         """The version of this client, and its update (Install menu)."""

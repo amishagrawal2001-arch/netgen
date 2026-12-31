@@ -60,7 +60,7 @@ text = words(box)
 for part in ('Upgrade netgen on lab-1 from v0.5.427 to v0.5.428',
              'v0.5.427, running, 12 devices, 3 running streams',
              'Docker', 'not installed. BGP, OSPF, IS-IS and DHCP need it',
-             'Ollama (AI assistant)', 'Internet', 'Free space',
+             'Ollama (Netgen AI)', 'Internet', 'Free space',
              'The server downloads the full package (v0.5.428, 196 MB) from GitHub.',
              'Restart the netgen server.', 'Install DPDK: 10 to 30 minutes',
              '12 devices and 3 running streams will be interrupted.'):

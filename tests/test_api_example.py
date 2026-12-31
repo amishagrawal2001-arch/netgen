@@ -21,7 +21,7 @@ class Pretend(HTTPServer):
         self.ports = [{"name": n, "status": s, "speed": 400000, "mac_address": f"02:00:00:00:00:0{i}"}
                       for i, (n, s) in enumerate((("ens1f0", "up"), ("ens1f1", "up"), ("ens1f2", "down")))]
         self.end = {"status": "Stopped", "tx_count": 5000, "rx_count": 5000}
-        self.asked, self.token, self.refuses, self.polls = [], None, None, 0
+        self.asked, self.token, self.refuses, self.polls, self.states = [], None, None, 0, {}
         self.url = f"http://127.0.0.1:{self.server_port}"
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -50,6 +50,9 @@ class Answers(BaseHTTPRequestHandler):
             return self.say({"netgen_version": "0.5.437"})
         if self.path == "/api/interfaces":
             return self.say(s.ports)
+        for path, answers in s.states.items():
+            if self.path.startswith(path):
+                return self.say(answers.pop(0) if len(answers) > 1 else answers[0])
         s.polls += 1
         row = {"stream_name": "x", "interface": "ens1f0", "last_error": None}
         for path, body in s.asked:
@@ -202,3 +205,64 @@ def test_the_real_server_takes_the_stream(server, more):
     assert calculate_interval(stream["stream_rate_type"], stream) == (0.1, 200)
     assert resolve_tx_vlan_id(stream) == (100 if more else None)
     FarReceiver("x", {"url": server.url, "interface": "ens1f0", "ticket": "t1", "at": "127.0.0.1:5050"})
+
+
+# ---- routers ----
+
+@pytest.fixture
+def example(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import netgen_example
+    monkeypatch.setattr(netgen_example.time, "sleep", lambda _s: None)
+    return netgen_example
+
+
+def test_a_router_with_bgp_and_ospf(server, example):
+    netgen = example.Netgen(server.url)
+    router = netgen.add_router("ens1f0", "192.0.2.10/24", "192.0.2.1", vlan=100, bgp=(65001, 65100),
+                               ospf_area="0.0.0.0")
+    netgen.remove_router(router)
+    (made, body), (removed, which) = server.asked
+    assert (made, removed) == ("/api/device/apply", "/api/device/remove")
+    assert which == {"device_id": router} and body["device_id"] == router
+    assert (body["interface"], body["vlan"], body["ipv4"], body["ipv4_mask"], body["ipv4_gateway"]) == \
+        ("ens1f0", "100", "192.0.2.10", "24", "192.0.2.1")
+    assert body["protocols"] == ["BGP", "OSPF"] and body["ospf_config"]["area_id"] == "0.0.0.0"
+    assert body["bgp_config"]["bgp_asn"] == 65001 and body["bgp_config"]["bgp_remote_asn"] == 65100
+    assert body["bgp_config"]["bgp_neighbor_ipv4"] == "192.0.2.1"
+
+
+# How a real server (0.5.436) answered: BGP has its state on top, the other two in a part of its own.
+@pytest.mark.parametrize("protocol, down, up", [
+    ("bgp", {"bgp_established": False, "status": "ok"}, {"bgp_established": True, "status": "ok"}),
+    ("ospf", {"ospf_status": {"ospf_established": False}}, {"ospf_status": {"ospf_established": True}}),
+    ("isis", {"isis_status": None}, {"isis_status": {"isis_established": True}}),
+])
+def test_wait_until_a_protocol_is_up(server, example, protocol, down, up):
+    netgen = example.Netgen(server.url)
+    path = f"/api/{protocol}/status/"
+    server.states = {path: [down, down, up]}
+    assert netgen.wait_for("r1", protocol, 30) is True
+    server.states = {path: [down]}
+    assert netgen.wait_for("r1", protocol, 0) is False
+
+
+def test_an_address_needs_its_mask(server, example):
+    netgen = example.Netgen(server.url)
+    for wrong in ("192.0.2.10", "192.0.2.10/33", "leaf-1/24"):
+        with pytest.raises(example.NetgenError, match="with a mask, like 192.0.2.10/24"):
+            netgen.add_router("ens1f0", wrong, "192.0.2.1")
+    assert server.asked == []
+
+
+@pytest.mark.parametrize("protocol", ["ospf", "isis"])
+def test_the_real_server_answers_as_the_example_reads_it(server, example, monkeypatch, protocol):
+    import tests.admin_console_host  # noqa: F401  sets the database before the server's import
+    import run_tgen_server as srv
+    monkeypatch.setattr(srv.device_db, "get_device", lambda _id: {"device_id": "r1", "device_name": "r1"})
+    monkeypatch.setattr(srv, "_isis_device_container_name", lambda *_a: ("r1", "ostg-frr-r1", None))
+    for name in ("ospf", "isis"):
+        monkeypatch.setattr(f"utils.{name}.get_{name}_status", lambda *_a, n=name: {f"{n}_established": True})
+    path = f"/api/{protocol}/status/"
+    server.states = {path: [srv.app.test_client().get(path + "r1").get_json()]}
+    assert example.Netgen(server.url).wait_for("r1", protocol, 0) is True

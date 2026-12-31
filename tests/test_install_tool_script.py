@@ -25,11 +25,18 @@ IPV4 = f"{UNIT}.d/netgen-ipv4.conf"
 
 
 class Model(BaseHTTPRequestHandler):
-    """Ollama's own answers while it gets a language model."""
+    """Ollama's own answers while it gets a language model, and to a question."""
     lines: list = []
+    answer = (200, {"response": "Ready"})
+    asked: list = []
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        self.asked.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        if self.path == "/api/generate":
+            self.send_response(self.answer[0])
+            self.end_headers()
+            self.wfile.write(json.dumps(self.answer[1]).encode())
+            return
         self.send_response(200)
         self.end_headers()
         for line in self.lines:
@@ -47,6 +54,7 @@ def ollama():
     Model.lines = [{"status": "pulling manifest"}, *(
         {"status": "pulling", "total": size, "completed": size * n // 20}
         for n in range(21)), {"status": "success"}]
+    Model.answer, Model.asked = (200, {"response": "Ready"}), []
     yield web.server_address[1]
     web.shutdown()
     web.server_close()
@@ -144,6 +152,9 @@ def test_ollama_on_a_fresh_server(tool):
     assert run.out.count("% of 2019 MB") == 11
     assert not run.called("apt-get") and left_over(tool) == []
     assert "nvidia" not in "\n".join(run.calls).lower()
+    # At the end the model is asked something, so "installed" also means "answers".
+    assert Model.asked[-1]["model"] == "llama3.2" and Model.asked[-1]["prompt"]
+    assert "It answers. Netgen AI can use it." in run.out
 
 
 def test_a_server_with_an_nvidia_gpu_gets_its_files(tool):
@@ -246,6 +257,19 @@ def test_ollama_says_why_it_failed(tool, break_it, why):
     assert left_over(tool) == []
     if why != "does not answer":
         assert not (tool.root / "usr/local/bin/ollama").exists()
+
+
+@pytest.mark.parametrize("answer, why", [
+    ((500, {"error": "model requires more system memory (3.5 GiB) than is available (1.2 GiB)"}),
+     "model requires more system memory (3.5 GiB) than is available (1.2 GiB)"),
+    ((200, {"response": ""}), "the answer was empty"),
+])
+def test_a_model_that_does_not_answer_is_told(tool, answer, why):
+    Model.answer = answer
+    run = tool.run("ollama")
+    assert run.rc == 0 and "It answers." not in run.out, run
+    assert run.last.startswith("OLLAMA-RESULT ok reason=Ollama and llama3.2 are installed, but it did not "
+                               f"answer a question: {why}. Try it in"), run
 
 
 @pytest.mark.parametrize("lines, why", [

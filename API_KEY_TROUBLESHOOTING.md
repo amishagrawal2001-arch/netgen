@@ -1,107 +1,30 @@
-# API Key Troubleshooting Guide
+# The API key of a cloud AI
 
-## Issue
-API key is configured in settings but test plan generation still fails with "Cloud-only mode is enabled but no API key is configured."
+Netgen AI needs no key: the AI of the netgen server answers when it is installed (client: Install → Install Netgen AI…). This is about the other way, a cloud AI with the interface of OpenAI.
 
-## Enhanced Logging
+## Set it
 
-The server now logs detailed information about API key status:
+In the client: Tools → Netgen AI → Settings. Choose who answers, the service and the key, and press Save. The key goes to every server in your list, because the server asks the cloud AI, not your computer. The window says when a server could not use it.
 
-### Server Logs to Check
+Or over the API:
 
-When you try to generate a test plan, look for these log messages:
-
-```
-[AI TEST PLAN] API Key Status: present=True/False, length=XX, preview=sk-...
-[AI TEST PLAN] API Base: https://api.groq.com/openai/v1 or (default - OpenAI)
-[AI TEST PLAN] AI Mode Preference: cloud, cloud_only=True, local_only=False
-[AI SETTINGS] API key found: length=XX, source=ai_settings/environment
-```
-
-### Debugging Steps
-
-1. **Check if API key is saved:**
-   - Look for: `[AI SETTINGS] API key updated from client`
-   - This confirms the key was received by the server
-
-2. **Check if API key is retrieved:**
-   - Look for: `[AI SETTINGS] API key found: length=XX`
-   - If you see: `[AI SETTINGS] API key not found` → Key is not being retrieved
-
-3. **Check API key source:**
-   - `source=ai_settings` → Key is in memory
-   - `source=environment` → Key is in environment variable
-   - If neither → Key needs to be reloaded
-
-## Common Issues
-
-### Issue 1: API Key Not Persisted
-**Symptom:** Key works until server restart
-
-**Solution:**
-- Check if `/opt/OSTG/.ostg_ai_server_settings.env` exists
-- Check file permissions (should be 600)
-- Verify file contains: `export OPENAI_API_KEY='your-key'`
-
-### Issue 2: API Key Not Loaded on Startup
-**Symptom:** Key is in file but not loaded
-
-**Solution:**
-- Server should auto-reload from file
-- Check logs for: `[AI SETTINGS] Reloaded API key from file`
-- If missing, key format might be wrong
-
-### Issue 3: API Key Empty or Invalid
-**Symptom:** Key is present but API calls fail
-
-**Solution:**
-- Check key length (should be > 20 characters)
-- Verify key starts with `sk-` (OpenAI) or appropriate prefix
-- Test key manually: `curl https://api.openai.com/v1/models -H "Authorization: Bearer YOUR_KEY"`
-
-## Manual Verification
-
-### Check Server Settings
 ```bash
-# SSH to server
-ssh root@san-rt-ai-srv01
-
-# Check if settings file exists
-cat /opt/OSTG/.ostg_ai_server_settings.env
-
-# Check environment variable
-echo $OPENAI_API_KEY
-
-# Check server logs
-tail -f /var/log/ostg/server.log | grep "AI SETTINGS\|AI TEST PLAN"
+curl -X POST http://<server>:5050/api/ai/settings -H "Content-Type: application/json" \
+     -d '{"openai_api_key": "<key>", "openai_api_base": "https://api.groq.com/openai/v1"}'
 ```
 
-### Test API Key Endpoint
+Leave `openai_api_base` out for OpenAI. Azure OpenAI, OpenRouter, Groq and programs on the server itself (localhost) are accepted, other addresses are refused, so that nobody can send the key somewhere else.
+
+## Look what is wrong
+
 ```bash
-# Check if API key is set
-curl http://san-rt-ai-srv01:5000/api/ai/settings
-
-# Should return:
-# {
-#   "has_api_key": true,
-#   "has_api_base": true,
-#   ...
-# }
+curl "http://<server>:5050/api/ai/status?ai_mode_preference=cloud"
 ```
 
-## Quick Fix
+| It says | What helps |
+|---|---|
+| "A cloud AI is chosen, but there is no API key yet." | Save the key in the settings of the client again. |
+| `cloud.models` is empty | The key is wrong, or the server has no way to the internet. Test it on the server: `curl https://api.openai.com/v1/models -H "Authorization: Bearer <key>"` |
+| The answer says that the model is not there | Choose another one in the settings, or "Choose for me". |
 
-If API key is configured but not detected:
-
-1. **Restart the server** to reload settings
-2. **Re-save the API key** via UI to ensure it's persisted
-3. **Check server logs** for the debug messages above
-
-## Next Steps
-
-After applying the fix:
-1. Restart the server
-2. Try generating a test plan
-3. Check server logs for the new debug messages
-4. Share the log output if issue persists
-
+The server keeps the key in `/opt/OSTG/.ostg_ai_server_settings.env`, which only root can read, so it is still there after a restart. `OPENAI_API_KEY` in the environment of the server works too. To remove the key, empty the field in the settings and press Save.

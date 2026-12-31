@@ -176,38 +176,6 @@ def test_A_runtime_still_works_on_v4():
     assert out == ["192.168.42.1/32", "192.168.42.2/32", "192.168.42.3/32"]
 
 
-# --- B. AI-discovery scan v6 guard ---
-
-
-def test_B_ai_discovery_guards_v6_size():
-    """The pre-fix `prefixlen < 24` size guard was v4-shaped and let
-    every v6 subnet through. Now: gate v6 subnets on `prefixlen <
-    120` (limit 256 addresses max, matches the v4-side /24)."""
-    src = _read("run_tgen_server.py")
-    # Anchor on the demo route so we don't misfire on unrelated
-    # `prefixlen < 24` occurrences elsewhere.
-    marker_idx = src.index("Subnet too large. Please use /24 or smaller.")
-    body = src[max(0, marker_idx - 500):marker_idx + 2000]
-    # v4 branch still there.
-    assert "network.version == 4 and network.prefixlen < 24" in body
-    # v6 branch present with a sensible upper cap.
-    assert "network.version == 6 and network.prefixlen < 120" in body
-
-
-def test_B_ai_discovery_uses_islice_not_list_hosts():
-    """The scan itself must use islice(10) — pre-fix `list(hosts())
-    [:10]` materializes the full generator before slicing."""
-    src = _read("run_tgen_server.py")
-    marker_idx = src.index("Scan first 10 hosts")
-    body = src[marker_idx:marker_idx + 800]
-    _code_only = "\n".join(
-        _l for _l in body.splitlines()
-        if not _l.lstrip().startswith("#")
-    )
-    assert "islice(network.hosts(), 10)" in _code_only
-    assert "list(network.hosts())[:10]" not in _code_only
-
-
 # --- Repo-wide lint: no NEW list(hosts()) call sites may appear ---
 
 

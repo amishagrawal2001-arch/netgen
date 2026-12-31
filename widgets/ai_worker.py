@@ -6,9 +6,6 @@ from urllib3.exceptions import LocationParseError
 
 from utils.server_errors import body_reason, login_problem, request_error_reason, response_reason
 
-AI_SETTINGS = "Tools > AI Assistant > AI Settings"
-HOW_TO_GET_AI = ("Start Ollama on the server, or turn on Cloud AI in "
-                 f"{AI_SETTINGS}: with an API key, and Hybrid as the mode.")
 NO_SERVER = "There is no server yet. Add one: Server > Add TGEN Chassis."
 
 

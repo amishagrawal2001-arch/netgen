@@ -144,16 +144,12 @@ def test_MP3_rfc2544_start_gated():
 
 def test_MP4_ai_discover_gated_and_silent():
     """`/api/ai/device/discover` gets both fixes: operator role
-    AND `get_json(silent=True)` so an empty body 400s cleanly
-    instead of raising."""
+    AND an empty body 400s cleanly instead of raising."""
     assert _has_operator_role(_decos_for("/api/ai/device/discover"))
-    src = _server_src()
-    fn_idx = src.index("def ai_discover_devices(")
-    # Fenced by the next `def` at same indent (~8 spaces here since
-    # nested inside a `try:` block). Use next @app.route as boundary.
-    _end = src.index("\n    @app.route", fn_idx + 1)
-    body = src[fn_idx:_end]
-    assert "get_json(silent=True)" in body
+    import flask
+    from server import ai_calls
+    with flask.Flask("x").test_request_context(method="POST", data="not JSON"):
+        assert ai_calls.discover()[1] == 400
 
 
 # --- GET routes that should NOT have gained a role gate ---

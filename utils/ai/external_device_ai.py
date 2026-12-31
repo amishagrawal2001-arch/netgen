@@ -29,26 +29,8 @@ class ExternalDeviceAI:
         Returns:
             Diagnosis dictionary
         """
-        device_type = device_info.get("device_type", "frr_container")
-        
-        if device_type == "frr_container":
-            # Use existing FRR troubleshooting
-            return self._diagnose_frr_device(device_id, device_info, symptoms)
-        else:
-            # Use external device troubleshooting
-            return self._diagnose_external_device(device_id, device_info, symptoms)
-    
-    def _diagnose_frr_device(self, device_id: str, device_info: Dict, 
-                             symptoms: Dict) -> Dict[str, Any]:
-        """Diagnose FRR container device"""
-        # Use existing troubleshooting logic
-        from utils.ai import NetworkTroubleshooter, ConfigKnowledgeBase
-        
-        kb = ConfigKnowledgeBase()
-        troubleshooter = NetworkTroubleshooter(knowledge_base=kb, use_local_ai=True)
-        
-        return troubleshooter.diagnose(device_id, symptoms)
-    
+        return self._diagnose_external_device(device_id, device_info, symptoms)
+
     def _diagnose_external_device(self, device_id: str, device_info: Dict,
                                  symptoms: Dict) -> Dict[str, Any]:
         """Diagnose external device"""
@@ -113,97 +95,3 @@ class ExternalDeviceAI:
             # Could parse config for more detailed diagnosis
         
         return diagnosis
-    
-    def test_external_device(self, device_id: str, device_info: Dict,
-                            test_ids: List[str]) -> Dict[str, Any]:
-        """Run tests on external device"""
-        if not self.external_manager:
-            from utils.external_device_manager import ExternalDeviceManager
-            self.external_manager = ExternalDeviceManager()
-        
-        device_type = device_info.get("device_type", "frr_container")
-        
-        if device_type == "frr_container":
-            # Use existing test framework
-            from utils.ai import NetworkTestFramework, ConfigKnowledgeBase
-            kb = ConfigKnowledgeBase()
-            framework = NetworkTestFramework(knowledge_base=kb)
-            return framework.run_test_suite(test_ids, device_id, device_info.get("device_name", ""))
-        else:
-            # Run tests on external device
-            return self._test_external_device(device_id, device_info, test_ids)
-    
-    def _test_external_device(self, device_id: str, device_info: Dict,
-                              test_ids: List[str]) -> Dict[str, Any]:
-        """Run tests on external device"""
-        results = []
-        
-        for test_id in test_ids:
-            if test_id == "ping_test":
-                result = self._test_ping_external(device_id)
-            elif test_id == "interface_status":
-                result = self._test_interface_status_external(device_id)
-            else:
-                result = {
-                    "test_id": test_id,
-                    "status": "skipped",
-                    "message": "Test not supported for external devices"
-                }
-            results.append(result)
-        
-        return {
-            "device_id": device_id,
-            "test_results": results,
-            "total_tests": len(results),
-            "passed_tests": sum(1 for r in results if r.get("status") == "passed"),
-            "failed_tests": sum(1 for r in results if r.get("status") == "failed")
-        }
-    
-    def _test_ping_external(self, device_id: str) -> Dict[str, Any]:
-        """Test ping to external device"""
-        if not self.external_manager:
-            return {"status": "error", "error": "External device manager not available"}
-        
-        device_info = self.external_manager.ssh_configs.get(device_id) or \
-                     self.external_manager.snmp_configs.get(device_id)
-        if not device_info:
-            return {"status": "error", "error": "Device not found"}
-        
-        host = device_info["connection_info"].get("host")
-        if not host:
-            return {"status": "error", "error": "Host not configured"}
-        
-        import subprocess
-        result = subprocess.run(
-            ["ping", "-c", "5", host],
-            capture_output=True,
-            text=True,
-            timeout=10
-        )
-        
-        return {
-            "test_id": "ping_test",
-            "status": "passed" if result.returncode == 0 else "failed",
-            "output": result.stdout,
-            "error": result.stderr if result.returncode != 0 else None
-        }
-    
-    def _test_interface_status_external(self, device_id: str) -> Dict[str, Any]:
-        """Test interface status on external device"""
-        if not self.external_manager:
-            return {"status": "error", "error": "External device manager not available"}
-        
-        interfaces = self.external_manager.get_interface_status(device_id)
-        down_interfaces = [iface for iface in interfaces if iface.get("status") == "down"]
-        
-        return {
-            "test_id": "interface_status",
-            "status": "passed" if len(down_interfaces) == 0 else "failed",
-            "total_interfaces": len(interfaces),
-            "down_interfaces": len(down_interfaces),
-            "interfaces": interfaces
-        }
-
-
-
-

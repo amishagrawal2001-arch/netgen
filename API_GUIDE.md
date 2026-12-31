@@ -37,6 +37,11 @@ stream = netgen.start("ens1f0", "ens1f1", pps=5000, seconds=10, size=1500)
 result = netgen.wait(stream)                    # {"sent": 50000, "received": 50000, "lost": 0, ...}
 
 devices = netgen.call("GET", "/api/device/database/devices")    # any other call of this guide
+
+# A router on a port, for as long as the test needs it. The gateway is its BGP neighbor.
+router = netgen.add_router("ens1f0", "192.0.2.10/24", "192.0.2.1", vlan=100, bgp=(65001, 65100))
+print("BGP is up" if netgen.wait_for(router, "bgp", seconds=60) else "BGP is down")
+netgen.remove_router(router)
 ```
 
 ## Live event stream (Server-Sent Events)
@@ -909,7 +914,7 @@ curl -X POST -H "Authorization: Bearer $NETGEN_AUTH_TOKEN" \
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/bgp/status` | Overall BGP status. |
-| GET | `/api/bgp/status/<device_id>` | BGP status for a device. |
+| GET | `/api/bgp/status/<device_id>` | BGP status for a device: `bgp_established`, `bgp_state`, `neighbors`. |
 | POST | `/api/bgp/status/batch` | BGP status for multiple devices. |
 | GET | `/api/bgp/neighbors` | BGP neighbors. |
 | GET | `/api/bgp/routes` | BGP routes. |
@@ -944,7 +949,7 @@ curl -X POST -H "Authorization: Bearer $NETGEN_AUTH_TOKEN" \
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/ospf/status/<device_id>` | OSPF status for device. |
+| GET | `/api/ospf/status/<device_id>` | OSPF status for a device: `ospf_status` with `ospf_established`, `ospf_state`, `neighbors`. |
 | GET | `/api/ospf/status/database/<device_id>` | OSPF LSDB for device. |
 | POST | `/api/ospf/cleanup` | Clean up OSPF. |
 | POST | `/api/ospf/monitor/start` | Start OSPF monitor. |
@@ -963,7 +968,7 @@ curl -X POST -H "Authorization: Bearer $NETGEN_AUTH_TOKEN" \
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/isis/status/<device_id>` | ISIS status for device. |
+| GET | `/api/isis/status/<device_id>` | IS-IS status for a device: `isis_status` with `isis_established`, `isis_state`, `neighbors`. |
 | GET | `/api/isis/status/database/<device_id>` | ISIS LSDB for device. |
 | POST | `/api/isis/cleanup` | Clean up ISIS. |
 
@@ -1087,75 +1092,110 @@ A stream with `"rx_engine": "dpdk"` starts its receiver by itself. These are for
 
 ## 20. AI & Assistant
 
+Netgen AI runs on the netgen server. What netgen measures itself (states, loss, what is wrong with a device) needs no language model. For the rest somebody has to answer: Ollama with a language model on this server (in the client: Install → Install Netgen AI…; or `POST /api/admin/install_tool/ollama`), or a cloud AI with the interface of OpenAI, whose key is set with `/api/ai/settings`. Without one, a call that needs it answers 503 with the reason and `"code": "NO_AI"`.
+
+```bash
+# Who would answer? {"answers": true, "text": "The AI of this server answers, model llama3.2:latest.", ...}
+curl http://<server>:5050/api/ai/status
+
+# A question. It is answered from the devices, streams and ports of this server, and from netgen's guides.
+curl -X POST http://<server>:5050/api/ai/chat -H "Content-Type: application/json" \
+     -d '{"message": "Why is BGP of leaf-1 down?"}'
+
+# What is wrong with a device, without a language model
+curl -X POST http://<server>:5050/api/ai/troubleshoot -H "Content-Type: application/json" \
+     -d '{"device_id": "leaf-1", "explain": false}'
+```
+
+From requirements to results: a plan, a pytest script, and its run on the server.
+
+```python
+from netgen_example import Netgen
+
+netgen = Netgen("http://tgen-1:5050")
+plan = netgen.call("POST", "/api/ai/test/plan/generate", {"functional_spec": {
+    "title": "After the upgrade",
+    "requirements": ["BGP of leaf-1 comes up within 60 seconds",
+                     "5000 packets per second with VLAN 20 from ens1f0 to ens1f1 for 10 seconds arrive without loss"]}},
+                   timeout=300)
+script = netgen.call("POST", "/api/ai/test/plan/generate-pytest", {"test_plan": plan["test_plan"]})["pytest_script"]
+result = netgen.call("POST", "/api/ai/pytest/execute-devices", {"pytest_script": script}, timeout=400)
+for test in result["tests"]:
+    print(test["outcome"], test["name"], test["message"])
+```
+
+Fields that every call with a language model takes: `ai_mode_preference` (`local`, `cloud`, or `hybrid`: the cloud AI, and the one of the server when it does not answer), `ollama_model`, `cloud_model`, and `cloud_sees_devices` (only with `true` a cloud AI gets the names, addresses and states of devices and streams). The answer names its `model`, its `source` (`local_llm`, `cloud_api`, or `netgen` when no language model wrote it, then `answered` is `false`) and a `note` when there is something to know. An answer of a language model can be wrong: read it before you use it.
+
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/ai/settings` | Get AI settings. |
-| POST | `/api/ai/settings` | Update AI settings. |
-| POST | `/api/ai/troubleshoot` | Run troubleshooting. |
-| POST | `/api/ai/troubleshoot/unified` | Unified troubleshoot. |
-| POST | `/api/ai/troubleshoot/code` | Code troubleshoot. |
-| POST | `/api/ai/troubleshoot/system` | System troubleshoot. |
-| POST | `/api/ai/troubleshoot/integration` | Integration troubleshoot. |
-| POST | `/api/ai/chat` | AI chat. |
-| POST | `/api/ai/add-config` | Add configuration. |
-| POST | `/api/ai/train-case` | Train case. |
-| POST | `/api/ai/import-ostg-configs` | Import OSTG configs. |
-| POST | `/api/ai/suggest-config-fix` | Suggest config fix. |
-| POST | `/api/ai/device/discover` | Discover devices. |
-| POST | `/api/ai/device/provision` | Provision device. |
-| POST | `/api/ai/device/manage-config` | Manage device config. |
-| GET | `/api/ai/device/health/<device_id>` | Device health. |
-| POST | `/api/ai/device/auto-remediate` | Auto-remediate device. |
-| POST | `/api/ai/test/suggest` | Suggest tests. |
-| POST | `/api/ai/test/run` | Run tests. |
-| GET | `/api/ai/test/report/<report_id>` | Get test report. |
-| GET | `/api/ai/test/reports/<device_id>` | Get device test reports. |
-| POST | `/api/ai/test/case/create` | Create test case. |
-| GET | `/api/ai/test/case/list` | List test cases. |
-| GET/PUT/DELETE | `/api/ai/test/case/<test_id>` | Get/update/delete test case. |
-| POST | `/api/ai/pytest/generate` | Generate pytest. |
-| POST | `/api/ai/pytest/run` | Run pytest. |
-| GET | `/api/ai/pytest/scripts` | List pytest scripts. |
-| GET/DELETE | `/api/ai/pytest/script/<script_name>` | Get/delete pytest script. |
-| POST | `/api/ai/pytest/generate-device-specific` | Generate device-specific pytest. |
-| POST | `/api/ai/pytest/execute-devices` | Execute pytest on devices. |
-| POST | `/api/ai/pytest/execute-device-type` | Execute pytest by device type. |
-| POST | `/api/ai/code/generate` | Generate code. |
-| POST | `/api/ai/code/refactor` | Refactor code. |
-| POST | `/api/ai/code/fix` | Fix code. |
-| POST | `/api/ai/code/explain` | Explain code. |
-| POST | `/api/ai/code/optimize` | Optimize code. |
-| POST | `/api/ai/code/test` | Generate tests for code. |
-| POST | `/api/ai/code/documentation` | Generate documentation. |
-| POST | `/api/ai/code/generate-advanced` | Advanced code generation. |
-| POST | `/api/ai/code/generate-network-script` | Generate network script. |
-| POST | `/api/ai/code/generate-config` | Generate config. |
-| POST | `/api/ai/code/analyze` | Analyze code. |
-| POST | `/api/ai/code/security-scan` | Security scan. |
-| POST | `/api/ai/code/optimize-suggestions` | Optimization suggestions. |
-| POST | `/api/ai/assistant/suggest` | Assistant suggestion. |
-| POST | `/api/ai/assistant/learn` | Assistant learn. |
-| GET | `/api/ai/assistant/personalize/<user_id>` | Get personalized assistant. |
-| POST | `/api/ai/assistant/contextual-help` | Contextual help. |
-| POST | `/api/ai/analytics/performance` | Performance analytics. |
-| POST | `/api/ai/analytics/traffic` | Traffic analytics. |
-| GET | `/api/ai/analytics/protocol/<protocol>` | Protocol analytics. |
-| POST | `/api/ai/analytics/insights` | Analytics insights. |
-| POST | `/api/ai/test/plan/generate` | Generate test plan. |
-| POST | `/api/ai/test/plan/generate-unit` | Generate unit test plan. |
-| POST | `/api/ai/test/plan/generate-document` | Generate test document. |
-| POST | `/api/ai/test/plan/generate-pytest` | Generate pytest from plan. |
-| POST | `/api/ai/test/plan/generate-pytest-from-spec` | Generate pytest from spec. |
-| POST | `/api/ai/test/plan/agent` | Test plan agent. |
-| POST | `/api/ai/test/generate-unit` | Generate unit tests. |
-| POST | `/api/ai/test/generate-integration` | Generate integration tests. |
-| POST | `/api/ai/test/generate-suite` | Generate test suite. |
-| POST | `/api/ai/test/coverage` | Test coverage. |
-| POST | `/api/ai/model/backup` | Backup AI model. |
-| POST | `/api/ai/model/train` | Train AI model. |
-| POST | `/api/ai/model/activate` | Activate model. |
-| POST | `/api/ai/model/rollback` | Rollback model. |
-| GET | `/api/ai/model/versions` | List model versions. |
+| GET | `/api/ai/status` | Who would answer: `answers`, `text`, and the models of this server (`local`) and of the cloud AI (`cloud`). |
+| GET | `/api/ai/settings` | Whether a key for a cloud AI is set. The key itself is not shown. |
+| POST | `/api/ai/settings` | Set the cloud AI: `openai_api_key`, `openai_api_base` (OpenAI, Azure OpenAI, OpenRouter, Groq, or a program on this server). An empty key removes it. |
+| POST | `/api/ai/chat` | Ask: `message`, optionally `history`, `devices` (names or ids), `stream`. With `"stream": true` the answer comes in lines of JSON: `{"text": …}` for each piece, then the whole answer with `"done": true`. |
+| POST | `/api/ai/troubleshoot` | What is wrong with a device: `device_id` (or its name), `symptoms.description`, `explain` (`false`: no language model). Gives `root_cause`, `solutions`, `confidence`, `more`, `solved_before`. |
+| POST | `/api/ai/troubleshoot/unified` | The same for a device, or with `domain` (`code`, `system`, `integration`) and `issue` for another problem. |
+| POST | `/api/ai/troubleshoot/code` | The cause of an error in code: `issue`. |
+| POST | `/api/ai/troubleshoot/system` | The cause of an error on a Linux server: `issue`. |
+| POST | `/api/ai/troubleshoot/integration` | The cause of an error between two programs: `issue`. |
+| POST | `/api/ai/train-case` | Keep what solved a problem: `device_id`, `solution`, `root_cause`. It is shown when this device has a problem again. |
+| POST | `/api/ai/add-config` | Keep the configuration of a device: `device_id`, `device_name`, `config_text`, `vendor`. |
+| POST | `/api/ai/import-ostg-configs` | Keep the configurations of all devices of this server. Says how many. |
+| POST | `/api/ai/suggest-config-fix` | What to change in a configuration: `device_id`, `issue`, `current_config`. |
+| POST | `/api/ai/device/discover` | The addresses of a network that answer a ping: `subnet`, at most 256 addresses. |
+| POST | `/api/ai/device/provision` | Not possible any more: 400, and the text names the calls to use. |
+| POST | `/api/ai/device/manage-config` | Not possible: 501, nothing is changed. |
+| GET | `/api/ai/device/health/<device_id>` | How a device is: `status`, `healthy`, `state`, `problems`. |
+| POST | `/api/ai/device/auto-remediate` | What helps a device: `diagnosis`, `solutions`. It changes nothing (`applied` is `false`). |
+| POST | `/api/ai/test/suggest` | The quick checks that make sense for `device_id`. |
+| POST | `/api/ai/test/run` | Check a device: `device_id`, `test_ids`. Gives a report. |
+| GET | `/api/ai/test/report/<report_id>` | A report, as a page with `?format=html`. |
+| GET | `/api/ai/test/reports/<device_id>` | The reports of a device, the newest first. |
+| POST | `/api/ai/test/case/create` | A check of your own: `test_id`, `name`, and in `description` a sentence that has to be true, such as "web-upload has no loss". The answer says how it is tested. |
+| GET | `/api/ai/test/case/list` | All checks. |
+| GET/PUT/DELETE | `/api/ai/test/case/<test_id>` | Read, change or delete one. Those of netgen can only be read. |
+| POST | `/api/ai/pytest/generate` | pytest from requirements: `test_requirements`, optionally kept on the server with `save_file`. |
+| POST | `/api/ai/pytest/run` | Run a script: `script_content`, or `script_path` of one that is kept. |
+| GET | `/api/ai/pytest/scripts` | The scripts that are kept on this server. |
+| GET/DELETE | `/api/ai/pytest/script/<script_name>` | Read or delete one. |
+| POST | `/api/ai/pytest/generate-device-specific` | Gives the script back as it is: it is the same for all vendors. |
+| POST | `/api/ai/pytest/execute-devices` | Run a script on this server: `pytest_script`, `device_ids` (devices of this server, or addresses of switches), and in `test_config` the `timeout` in seconds, `env`, and `device_credentials` for switches. Gives `tests`, `summary`, `output`, and `error` when it could not run. |
+| POST | `/api/ai/pytest/execute-device-type` | The same for all devices of a `device_type`. |
+| POST | `/api/ai/code/generate` | A script from a description: `prompt`, `language`, `code_type`, `requirements`. netgen checks it: `problems` has what is wrong with it. |
+| POST | `/api/ai/code/generate-advanced` | The same. |
+| POST | `/api/ai/code/generate-network-script` | A script for the network: `requirements.description`, and `requirements.library`, such as `netmiko`. |
+| POST | `/api/ai/code/generate-config` | A configuration for a switch: `vendor`, `requirements`. Check it before you use it. |
+| POST | `/api/ai/code/refactor` | Make `code` easier to read. |
+| POST | `/api/ai/code/fix` | Correct `code`: with `error_message`. |
+| POST | `/api/ai/code/explain` | Explain `code`. |
+| POST | `/api/ai/code/optimize` | Make `code` faster. |
+| POST | `/api/ai/code/test` | Tests for `code`. |
+| POST | `/api/ai/code/documentation` | Documentation for `code`. |
+| POST | `/api/ai/code/analyze` | What rules find in Python `code`. No language model. |
+| POST | `/api/ai/code/security-scan` | Risky calls in Python `code`. No language model. |
+| POST | `/api/ai/code/optimize-suggestions` | Slow parts of Python `code`. No language model. |
+| POST | `/api/ai/assistant/suggest` | What is worth doing now, the most urgent first: optionally `context.device_id` or `context.stream_id`. |
+| POST | `/api/ai/assistant/contextual-help` | The same in short sentences. |
+| POST | `/api/ai/assistant/learn` | Not possible: 501. netgen does not keep what its users do. |
+| GET | `/api/ai/assistant/personalize/<user_id>` | Not possible: 501. |
+| POST | `/api/ai/analytics/performance` | Loss and rate of the streams of the last 24 hours, optionally of one `device_id`. What nobody measures is `null`. |
+| POST | `/api/ai/analytics/traffic` | The streams, the largest first: `filters.device_id`, `filters.protocol`. |
+| GET | `/api/ai/analytics/protocol/<protocol>` | On how many devices `bgp`, `ospf`, `isis`, `dhcp` or `vxlan` is up. |
+| POST | `/api/ai/analytics/insights` | The problems that netgen sees now. |
+| POST | `/api/ai/test/plan/generate` | A test plan: `functional_spec` with `title` and `requirements`, one for each test. Each test case says in `automation` how netgen can test it, or that a person has to look. |
+| POST | `/api/ai/test/plan/generate-pytest` | A pytest script for a `test_plan`. `by_hand` counts the tests that need a person. |
+| POST | `/api/ai/test/plan/generate-pytest-from-spec` | Straight from a `functional_spec`. No language model. |
+| POST | `/api/ai/test/plan/generate-unit` | The same. |
+| POST | `/api/ai/test/plan/generate-document` | A plan as Markdown: `test_plan` or `functional_spec`. |
+| POST | `/api/ai/test/plan/agent` | A plan from one text: `message`. |
+| POST | `/api/ai/test/generate-unit` | Tests for `code`. |
+| POST | `/api/ai/test/generate-integration` | Tests for `components` that work together. |
+| POST | `/api/ai/test/generate-suite` | Tests for `code`, as one file. |
+| POST | `/api/ai/test/coverage` | Which functions of `code` the `tests` name. No test is run. |
+| POST | `/api/ai/model/train` | Train a small classifier from the solved cases, at least 10. It has no effect on the answers of Netgen AI. |
+| POST | `/api/ai/model/backup` | Keep a copy of the classifier. |
+| POST | `/api/ai/model/activate` | Use another version of it. |
+| POST | `/api/ai/model/rollback` | The same, for an older version. |
+| GET | `/api/ai/model/versions` | Its versions. |
 
 ---
 

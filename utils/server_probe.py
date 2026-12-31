@@ -611,12 +611,12 @@ def checks(s: ServerState) -> List[Check]:
     out.append(_dpdk_check(s, unknown))
 
     if s.ollama in ("running", "stopped"):
-        out.append(Check(OK, "Ollama (AI assistant)",
+        out.append(Check(OK, "Ollama (Netgen AI)",
                          "running" if s.ollama == "running" else "installed, not running"))
     elif s.ollama == "missing":
-        out.append(Check(NONE, "Ollama (AI assistant)", "not installed (optional)"))
+        out.append(Check(NONE, "Ollama (Netgen AI)", "not installed (optional)"))
     else:
-        out.append(Check(UNKNOWN, "Ollama (AI assistant)", unknown))
+        out.append(Check(UNKNOWN, "Ollama (Netgen AI)", unknown))
 
     if s.internet:
         out.append(Check(OK, "Internet", "the server can reach GitHub"))

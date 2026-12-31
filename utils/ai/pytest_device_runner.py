@@ -1,557 +1,246 @@
-"""
-Pytest Device Runner
-Execute pytest scripts against external network devices (Cisco, Juniper, Arista, etc.)
-"""
+"""Runs a pytest script on this server, for its own devices and for switches
+that it reaches with SSH."""
+from __future__ import annotations
 
-import logging
-import subprocess
 import json
-import tempfile
+import logging
 import os
-from typing import Dict, List, Optional, Any, Tuple
-from datetime import datetime, timezone
-from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ElementTree
+from typing import Any, Dict, Iterable, List, Optional
 
 logger = logging.getLogger(__name__)
 
+HOME = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+LONGEST = 1800          # seconds that a run may take
+MOST_TEXT = 60_000      # characters of the output
 
-class PytestDeviceRunner:
-    """Execute pytest scripts against external network devices"""
-    
-    def __init__(self):
-        # Initialize external device manager
-        try:
-            from utils.external_device_manager import ExternalDeviceManager
-            self.external_manager = ExternalDeviceManager()
-        except Exception as e:
-            logger.warning(f"External device manager not available: {e}")
-            self.external_manager = None
-        
-        # Initialize device database
-        try:
-            from utils.device_database import DeviceDatabase
-            self.device_db = DeviceDatabase()
-        except Exception as e:
-            logger.error(f"Device database not available: {e}")
-            self.device_db = None
-    
-    def execute_pytest_for_devices(self, pytest_script: str, device_ids: List[str],
-                                   test_config: Optional[Dict] = None) -> Dict[str, Any]:
-        """
-        Execute pytest script against multiple external devices
-        
-        Args:
-            pytest_script: Pytest script code
-            device_ids: List of device IDs to test
-            test_config: Optional test configuration
-                - parallel: Run tests in parallel (default: False)
-                - timeout: Test timeout in seconds (default: 300)
-                - verbose: Verbose output (default: True)
-        
-        Returns:
-            Execution results dictionary
-        """
-        try:
-            # Extract optional, ad-hoc device credentials passed from client
-            # Format (from Test Framework CSV):
-            #   test_config = {
-            #       "device_credentials": {
-            #           "device_id_1": {"username": "...", "password": "..."},
-            #           ...
-            #       },
-            #       ...
-            #   }
-            device_credentials = {}
-            if test_config and isinstance(test_config, dict):
-                device_credentials = test_config.get("device_credentials") or {}
-                if not isinstance(device_credentials, dict):
-                    device_credentials = {}
-            
-            # Validate devices
-            devices = self._validate_devices(device_ids, device_credentials=device_credentials)
-            if not devices:
-                return {
-                    "success": False,
-                    "error": "No valid devices found",
-                    "results": []
-                }
-            
-            # Create temporary pytest file
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as f:
-                # Inject device information into pytest script
-                enhanced_script = self._enhance_pytest_script(pytest_script, devices, test_config)
-                f.write(enhanced_script)
-                pytest_file = f.name
-            
-            try:
-                # Execute pytest
-                raw_results = self._run_pytest(pytest_file, devices, test_config)
-                
-                # Parse results from pytest (per-test details)
-                parsed_results = self._parse_pytest_results(raw_results, devices)
-                summary = self._generate_summary(parsed_results)
-                
-                # Shape results per device so the UI can render per-device status.
-                # For now we apply the same summary to each device, since pytest is
-                # executed once for the whole script across all devices.
-                per_device_results: Dict[str, Dict[str, Any]] = {}
-                overall_status = "success" if summary.get("failed", 0) == 0 and summary.get("error", 0) == 0 else "failed"
-                combined_output = (raw_results.get("stdout") or "") + ("\n" + raw_results.get("stderr") if raw_results.get("stderr") else "")
-                
-                for dev in devices:
-                    dev_id = dev.get("device_id")
-                    if not dev_id:
-                        continue
-                    per_device_results[dev_id] = {
-                        "status": overall_status,
-                        "passed": summary.get("passed", 0),
-                        "failed": summary.get("failed", 0) + summary.get("error", 0),
-                        "total": summary.get("total_tests", 0),
-                        "summary": summary,
-                        "output": combined_output.strip(),
-                    }
-                
-                return {
-                    "success": True,
-                    "devices_tested": device_ids,
-                    "results": per_device_results,
-                    "summary": summary,
-                }
-            finally:
-                # Clean up temporary file
-                try:
-                    os.unlink(pytest_file)
-                except Exception:
-                    pass
-        
-        except Exception as e:
-            logger.error(f"Pytest execution failed: {e}")
-            return {
-                "success": False,
-                "error": str(e),
-                "results": []
-            }
-    
-    def _validate_devices(self, device_ids: List[str],
-                          device_credentials: Optional[Dict[str, Dict[str, str]]] = None) -> List[Dict]:
-        """
-        Validate and get device information.
-        
-        This function now supports two modes:
-        1) Devices defined in the DeviceDatabase (existing behavior)
-        2) Ad-hoc devices provided via Test Framework (device ID + username/password),
-           completely independent of the Devices tab / database.
-        """
-        valid_devices = []
+# Beside the script, so its lines keep their numbers. The names are those that
+# scripts of older versions use.
+CONFTEST = '''"""What netgen gives to a test script"""
+import builtins
+import json
+import os
+import re
 
-        device_credentials = device_credentials or {}
-        has_device_db = self.device_db is not None
-
-        for device_id in device_ids:
-            creds = device_credentials.get(device_id) or {}
-            device: Optional[Dict[str, Any]] = None
-
-            # First, try to resolve from DeviceDatabase if available
-            if has_device_db:
-                try:
-                    device = self.device_db.get_device(device_id)
-                except Exception as e:
-                    logger.warning(f"[PYTEST DEVICE RUNNER] Error looking up device '{device_id}' in database: {e}")
-                    device = None
-            
-            if device:
-                # Existing, database-backed device
-                device_type = device.get("device_type", "frr_container")
-                # Only include external devices as before
-                if device_type != "frr_container":
-                    conn_info = self._get_connection_info(device)
-                    # Allow ad-hoc credentials from Test Framework to override DB values
-                    if creds:
-                        username = creds.get("username")
-                        password = creds.get("password")
-                        if username:
-                            conn_info["username"] = username
-                        if password:
-                            conn_info["password"] = password
-                    # Ensure connection_method/host defaults
-                    conn_info.setdefault("connection_method", "ssh")
-                    conn_info.setdefault("host", device.get("management_ip") or device.get("ip") or device_id)
-                    
-                    valid_devices.append({
-                        "device_id": device_id,
-                        "device_name": device.get("device_name", device_id),
-                        "device_type": device_type,
-                        "connection_info": conn_info
-                    })
-            else:
-                # Ad-hoc device path – independent of Devices tab / database
-                # We only require that user provided some credentials; otherwise we
-                # still create a minimal entry and let the pytest script / fixtures decide.
-                conn_info: Dict[str, Any] = {}
-
-                if creds:
-                    # Treat device_id as host/hostname by default
-                    conn_info = {
-                        "connection_method": "ssh",
-                        "host": device_id,
-                        "port": 22,
-                        "username": creds.get("username"),
-                        "password": creds.get("password"),
-                    }
-                else:
-                    # Minimal connection info; user pytest script is expected to use
-                    # device_id however it wants (for fully custom tests).
-                    conn_info = {
-                        "connection_method": "ssh",
-                        "host": device_id,
-                    }
-
-                # Include device_type in connection_info so ExternalDeviceManager
-                # can handle device-specific CLI entry (e.g., "cli" for Juniper)
-                conn_info["device_type"] = "external"  # Default, but can be overridden
-                valid_devices.append({
-                    "device_id": device_id,
-                    "device_name": device_id,
-                    "device_type": "external",  # Generic external device
-                    "connection_info": conn_info,
-                })
-
-        return valid_devices
-    
-    def _get_connection_info(self, device: Dict) -> Dict:
-        """Get connection information for device"""
-        connection_info_str = device.get("connection_info", "{}")
-        try:
-            if isinstance(connection_info_str, str):
-                return json.loads(connection_info_str)
-            return connection_info_str
-        except Exception:
-            return {}
-    
-    def _enhance_pytest_script(self, pytest_script: str, devices: List[Dict],
-                               test_config: Optional[Dict]) -> str:
-        """Enhance pytest script with device fixtures and helpers"""
-        
-        # Device fixtures
-        # NOTE: We intentionally do NOT depend on DeviceDatabase here so that
-        # pytest execution can work with devices that are not present in the
-        # main device database (pure Test Framework / CSV devices).
-        device_fixtures = """
-# Device fixtures for pytest execution
 import pytest
-from utils.external_device_manager import ExternalDeviceManager
 
-# Initialize manager (shared across fixtures)
-device_manager = ExternalDeviceManager()
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "targets.json")) as _file:
+    TARGETS = json.load(_file)
+_manager = None
 
-# Device fixtures
-"""
-        
-        # Create fixture for each device
-        for device in devices:
-            device_id = device["device_id"]
-            device_name = device["device_name"]
-            device_type = device["device_type"]
-            # Connection info was already prepared in _validate_devices()
-            connection_info = device.get("connection_info") or {}
-            # Use repr() so we embed a valid Python dict literal directly
-            connection_info_literal = repr(connection_info)
-            fixture_name = device_name.lower().replace(" ", "_").replace("-", "_")
-            
-            device_fixtures += f'''
-@pytest.fixture(scope="module")
-def {fixture_name}_device():
-    """Fixture for device: {device_name} ({device_type})"""
-    connection_info = {connection_info_literal}
-    device_manager.add_device("{device_id}", "{device_type}", connection_info)
-    return {{
-        "device_id": "{device_id}",
-        "device_name": "{device_name}",
-        "device_type": "{device_type}",
-        "connection_info": connection_info,
-        "manager": device_manager
-    }}
+
+def _switches():
+    global _manager
+    if _manager is None:
+        from utils.external_device_manager import ExternalDeviceManager
+        _manager = ExternalDeviceManager()
+        for one in TARGETS:
+            if not one["ours"]:
+                _manager.add_device(one["device_id"], one["device_type"], one["connection_info"])
+    return _manager
+
+
+def _made(one):
+    return one["row"] if one["ours"] else {k: one[k] for k in (
+        "device_id", "device_name", "device_type", "connection_info")} | {"manager": _switches()}
+
+
+def _each(some):
+    return some or [pytest.param(None, marks=pytest.mark.skip(reason="no switch is chosen"))]
+
+
+@pytest.fixture(params=TARGETS or [None], ids=lambda one: one["device_name"] if one else "none")
+def device(request):
+    """Each device that was chosen"""
+    if request.param is None:
+        pytest.skip("no device is chosen")
+    return _made(request.param)
+
+
+@pytest.fixture(params=_each([one for one in TARGETS if not one["ours"]]),
+                ids=lambda one: one["device_name"] if one else "none")
+def switch(request):
+    """Each switch that was chosen"""
+    return _made(request.param)
+
+
+for _one in TARGETS:
+    _name = re.sub(r"\\W+", "_", _one["device_name"].lower()) + "_device"
+    if _name.isidentifier():
+        globals()[_name] = pytest.fixture(scope="module", name=_name)(lambda _one=_one: _made(_one))
+
+
+def execute_device_command(which, command):
+    return _switches().execute_command(which["device_id"], command)
+
+
+def get_device_status(which):
+    return _switches().get_device_status(which["device_id"])
+
+
+def get_device_config(which):
+    return _switches().get_configuration(which["device_id"])
+
+
+def apply_device_config(which, commands):
+    return _switches().apply_configuration(which["device_id"], commands)
+
+
+for _call in (execute_device_command, get_device_status, get_device_config, apply_device_config):
+    setattr(builtins, _call.__name__, _call)
 '''
-        
-        # Helper functions
-        helpers = """
-# Helper functions for device testing
-def execute_device_command(device_fixture, command):
-    \"\"\"Execute command on device\"\"\"
-    return device_fixture["manager"].execute_command(
-        device_fixture["device_id"],
-        command
-    )
 
-def get_device_status(device_fixture):
-    \"\"\"Get device status\"\"\"
-    return device_fixture["manager"].get_device_status(
-        device_fixture["device_id"]
-    )
 
-def get_device_config(device_fixture):
-    \"\"\"Get device configuration\"\"\"
-    return device_fixture["manager"].get_configuration(
-        device_fixture["device_id"]
-    )
-
-def apply_device_config(device_fixture, commands):
-    \"\"\"Apply configuration to device\"\"\"
-    return device_fixture["manager"].apply_configuration(
-        device_fixture["device_id"],
-        commands
-    )
-
-"""
-        
-        # Combine
-        enhanced_script = device_fixtures + helpers + pytest_script
-        
-        return enhanced_script
-    
-    def _run_pytest(self, pytest_file: str, devices: List[Dict],
-                   test_config: Optional[Dict]) -> Dict[str, Any]:
-        """Run pytest and capture results"""
-        timeout = test_config.get("timeout", 300) if test_config else 300
-        verbose = test_config.get("verbose", True) if test_config else True
-        
-        # Build pytest command
-        # NOTE: We intentionally avoid using the pytest-json-report plugin here,
-        # because it may not be installed on all target servers (which would
-        # cause errors like: "unrecognized arguments: --json-report").
-        cmd = ["pytest", pytest_file, "-v", "--tb=short"]
-        
-        if verbose and "-v" not in cmd:
-            cmd.append("-v")
-        
+def _dict(value: Any) -> Dict[str, Any]:
+    if isinstance(value, str):
         try:
-            # Run pytest
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                cwd=os.path.dirname(pytest_file)
-            )
-            
-            # Try to read JSON report if available
-            json_report = None
-            try:
-                with open("/tmp/pytest_report.json", "r") as f:
-                    json_report = json.load(f)
-            except Exception:
-                pass
-            
-            return {
-                "returncode": result.returncode,
-                "stdout": result.stdout,
-                "stderr": result.stderr,
-                "json_report": json_report,
-                "success": result.returncode == 0
-            }
-        
-        except subprocess.TimeoutExpired:
-            return {
-                "returncode": -1,
-                "stdout": "",
-                "stderr": f"Test execution timed out after {timeout} seconds",
-                "json_report": None,
-                "success": False,
-                "timeout": True
-            }
-        except Exception as e:
-            return {
-                "returncode": -1,
-                "stdout": "",
-                "stderr": str(e),
-                "json_report": None,
-                "success": False,
-                "error": str(e)
-            }
-    
-    def _parse_pytest_results(self, results: Dict, devices: List[Dict]) -> List[Dict]:
-        """Parse pytest execution results"""
-        parsed = []
-        
-        # Parse JSON report if available
-        if results.get("json_report"):
-            json_report = results["json_report"]
-            tests = json_report.get("tests", [])
-            
-            for test in tests:
-                parsed.append({
-                    "test_name": test.get("nodeid", ""),
-                    "outcome": test.get("outcome", "unknown"),
-                    "duration": test.get("duration", 0),
-                    "setup": test.get("setup", {}),
-                    "call": test.get("call", {}),
-                    "teardown": test.get("teardown", {})
-                })
-        else:
-            # Parse stdout for test results
-            stdout = results.get("stdout", "")
-            lines = stdout.split("\n")
-            
-            for line in lines:
-                if "PASSED" in line or "FAILED" in line or "ERROR" in line:
-                    # Extract test name and result
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        parsed.append({
-                            "test_name": parts[0] if parts[0].startswith("test_") else "unknown",
-                            "outcome": "passed" if "PASSED" in line else "failed" if "FAILED" in line else "error",
-                            "duration": 0,
-                            "raw_line": line
-                        })
-        
-        return parsed
-    
-    def _generate_summary(self, results: List[Dict]) -> Dict[str, Any]:
-        """Generate test execution summary"""
-        total = len(results)
-        passed = sum(1 for r in results if r.get("outcome") == "passed")
-        failed = sum(1 for r in results if r.get("outcome") == "failed")
-        error = sum(1 for r in results if r.get("outcome") == "error")
-        skipped = sum(1 for r in results if r.get("outcome") == "skipped")
-        
-        return {
-            "total_tests": total,
-            "passed": passed,
-            "failed": failed,
-            "error": error,
-            "skipped": skipped,
-            "pass_rate": (passed / total * 100) if total > 0 else 0
-        }
-    
-    def execute_pytest_for_device_type(self, pytest_script: str, device_type: str,
-                                      test_config: Optional[Dict] = None) -> Dict[str, Any]:
-        """
-        Execute pytest script for all devices of a specific type
-        
-        Args:
-            pytest_script: Pytest script code
-            device_type: Device type (juniper, cisco, arista, etc.)
-            test_config: Optional test configuration
-        
-        Returns:
-            Execution results
-        """
-        if not self.device_db:
-            return {
-                "success": False,
-                "error": "Device database not available"
-            }
-        
-        # Get all devices of specified type
-        all_devices = self.device_db.get_all_devices()
-        device_ids = [
-            d.get("device_id") for d in all_devices
-            if d.get("device_type", "").lower() == device_type.lower()
-        ]
-        
-        if not device_ids:
-            return {
-                "success": False,
-                "error": f"No devices found for type: {device_type}",
-                "results": []
-            }
-        
-        return self.execute_pytest_for_devices(pytest_script, device_ids, test_config)
-    
-    def generate_device_specific_pytest(self, base_pytest_script: str,
-                                        device_type: str) -> str:
-        """
-        Generate vendor-specific pytest script
-        
-        Args:
-            base_pytest_script: Base pytest script
-            device_type: Device type (juniper, cisco, arista)
-        
-        Returns:
-            Vendor-specific pytest script
-        """
-        # Add vendor-specific helpers
-        vendor_helpers = self._get_vendor_helpers(device_type)
-        
-        # Enhance script with vendor-specific functions
-        enhanced = vendor_helpers + "\n\n" + base_pytest_script
-        
-        return enhanced
-    
-    def _get_vendor_helpers(self, device_type: str) -> str:
-        """Get vendor-specific helper functions"""
-        if device_type.lower() == "juniper":
-            return """
-# Juniper-specific helper functions
-def juniper_show_command(device_fixture, command):
-    \"\"\"Execute Juniper show command\"\"\"
-    full_command = f"show {command}"
-    return execute_device_command(device_fixture, full_command)
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
 
-def juniper_set_command(device_fixture, config_path, value):
-    \"\"\"Execute Juniper set command\"\"\"
-    command = f"set {config_path} {value}"
-    return execute_device_command(device_fixture, command)
 
-def juniper_delete_command(device_fixture, config_path):
-    \"\"\"Execute Juniper delete command\"\"\"
-    command = f"delete {config_path}"
-    return execute_device_command(device_fixture, command)
+def targets(wanted: Iterable[Any], rows: List[Dict[str, Any]], logins: Any = None) -> List[Dict[str, Any]]:
+    """What a script is run for: devices of this server by id or name, or
+    switches by their address"""
+    from utils.ai import facts
+    logins = logins if isinstance(logins, dict) else {}
+    found = []
+    for name in dict.fromkeys(str(w).strip() for w in wanted or () if str(w).strip()):
+        row = facts.find(rows, name)
+        login = {k: v for k, v in _dict(logins.get(name)).items() if k in ("username", "password", "port") and v}
+        if row and facts._ours(row):
+            found.append({"ours": True, "device_id": row["device_id"], "device_name": facts._name(row), "row": row})
+            continue
+        row = row or {}
+        reach = {"connection_method": "ssh", "host": row.get("management_ip") or name, "device_type": "external",
+                 **_dict(row.get("connection_info")), **login}
+        found.append({"ours": False, "device_id": str(row.get("device_id") or name),
+                      "device_name": str(row.get("device_name") or name),
+                      "device_type": str(row.get("device_type") or "external"), "connection_info": reach})
+    return found
 
-def juniper_commit(device_fixture):
-    \"\"\"Commit Juniper configuration\"\"\"
-    return execute_device_command(device_fixture, "commit")
 
-def juniper_rollback(device_fixture):
-    \"\"\"Rollback Juniper configuration\"\"\"
-    return execute_device_command(device_fixture, "rollback")
-"""
-        
-        elif device_type.lower() == "cisco":
-            return """
-# Cisco-specific helper functions
-def cisco_show_command(device_fixture, command):
-    \"\"\"Execute Cisco show command\"\"\"
-    full_command = f"show {command}"
-    return execute_device_command(device_fixture, full_command)
+def _tests(report: str) -> List[Dict[str, Any]]:
+    """The tests of a JUnit report"""
+    try:
+        root = ElementTree.parse(report).getroot()
+    except (OSError, ElementTree.ParseError):
+        return []
+    found = []
+    for case in root.iter("testcase"):
+        outcome, why = "passed", ""
+        for kind, name in (("skipped", "skipped"), ("failure", "failed"), ("error", "error")):
+            for said in case.findall(kind):
+                outcome, why = name, said.get("message") or said.text or ""
+        if why == "collection failure":     # the script itself can't be read: _reason() says more
+            continue
+        found.append({"name": case.get("name") or "", "outcome": outcome, "message": _short(why)[:2000],
+                      "seconds": float(case.get("time") or 0)})
+    return found
 
-def cisco_config_command(device_fixture, command):
-    \"\"\"Execute Cisco configuration command\"\"\"
-    commands = ["configure terminal", command, "end"]
-    results = []
-    for cmd in commands:
-        result = execute_device_command(device_fixture, cmd)
-        results.append(result)
-    return results
 
-def cisco_write_memory(device_fixture):
-    \"\"\"Write Cisco configuration to memory\"\"\"
-    return execute_device_command(device_fixture, "write memory")
-"""
-        
-        elif device_type.lower() == "arista":
-            return """
-# Arista-specific helper functions
-def arista_show_command(device_fixture, command):
-    \"\"\"Execute Arista show command\"\"\"
-    full_command = f"show {command}"
-    return execute_device_command(device_fixture, full_command)
+def _short(why: str) -> str:
+    """The words of a failure: what pytest adds to them is in the output"""
+    why = why.strip()
+    said = re.match(r"(?:AssertionError|(?:\w+\.)?NetgenError): (.+?)(?=\nassert |\Z)", why, re.S)
+    return said[1].strip() if said else why
 
-def arista_config_command(device_fixture, command):
-    \"\"\"Execute Arista configuration command\"\"\"
-    commands = ["configure", command, "end"]
-    results = []
-    for cmd in commands:
-        result = execute_device_command(device_fixture, cmd)
-        results.append(result)
-    return results
-"""
-        
-        else:
-            return """
-# Generic device helper functions
-def device_show_command(device_fixture, command):
-    \"\"\"Execute show command on device\"\"\"
-    return execute_device_command(device_fixture, f"show {command}")
-"""
 
+def summary(tests: List[Dict[str, Any]]) -> Dict[str, Any]:
+    count = {name: sum(t["outcome"] == name for t in tests) for name in ("passed", "failed", "error", "skipped")}
+    ran = len(tests) - count["skipped"]
+    return {"total_tests": len(tests), **count, "pass_rate": round(100 * count["passed"] / ran, 1) if ran else 0}
+
+
+def run_pytest(folder: str, script: str, seconds: float = 300, more: Iterable[str] = (),
+               env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """{tests, summary, output, returncode, error}; error says why there is no
+    result."""
+    if getattr(sys, "frozen", False):
+        return _nothing("This netgen server has no Python of its own that could run a script.")
+    report = os.path.join(folder, "report.xml")
+    # `pytest` alone is often not in the PATH of a service, and could belong to another Python.
+    cmd = [sys.executable, "-m", "pytest", script, "-v", "--tb=short", "--color=no", "-p", "no:cacheprovider",
+           f"--junitxml={report}", *more]
+    try:
+        process = subprocess.Popen(cmd, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+    except OSError as exc:
+        return _nothing(f"pytest could not be started: {exc.strerror or exc}")
+    over = ""
+    try:
+        output, _ = process.communicate(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        over = f"The tests were stopped after {seconds:g} seconds."
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            process.kill()
+        output, _ = process.communicate()
+    tests = _tests(report)
+    if len(output) > MOST_TEXT:
+        output = "[…]\n" + output[-MOST_TEXT:]
+    result = {"tests": tests, "summary": summary(tests), "output": output.strip(),
+              "returncode": process.returncode, "error": over}
+    if not tests and not over:
+        result["error"] = (
+            "pytest is not installed on this server. Upgrade netgen on it." if "No module named pytest" in output
+            else "The script has no test. A test is a function whose name starts with test_." if process.returncode == 5
+            else _reason(output) or "pytest gave no result.")
+    return result
+
+
+def _reason(output: str) -> str:
+    """The last line of an error, for a script that can't be read"""
+    lines = [line[2:].strip() for line in output.split("\n") if line.startswith("E  ")]
+    return f"The script can't be run: {lines[-1]}" if lines else ""
+
+
+def _nothing(why: str) -> Dict[str, Any]:
+    return {"tests": [], "summary": summary([]), "output": "", "returncode": -1, "error": why}
+
+
+def environment(server: str, token: str = "") -> Dict[str, str]:
+    """What a script sees: the address of this netgen, and no key of the AI"""
+    env = {k: v for k, v in os.environ.items() if k not in ("OPENAI_API_KEY", "NETGEN_AUTH_TOKENS_JSON",
+                                                            "NETGEN_AUTH_TOKEN", "PYTEST_ADDOPTS")}
+    env["NETGEN_SERVER"] = server
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [HOME, env.get("PYTHONPATH", "")]))
+    if token:
+        env["NETGEN_AUTH_TOKEN"] = token
+    return env
+
+
+def run_for(script: str, chosen: List[Dict[str, Any]], server: str, token: str = "",
+            config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """server: the address of this netgen, for the calls that the script makes."""
+    config = config if isinstance(config, dict) else {}
+    try:
+        seconds = min(LONGEST, max(1.0, float(config.get("timeout") or 300)))
+    except (TypeError, ValueError):
+        seconds = 300.0
+    env = environment(server, token)
+    for name, value in _dict(config.get("env")).items():        # such as SEND and RECEIVE
+        if re.fullmatch(r"[A-Z][A-Z0-9_]{0,40}", str(name)) and name not in ("PATH", "PYTHONPATH", "LD_PRELOAD"):
+            env[name] = str(value)
+    with tempfile.TemporaryDirectory(prefix="netgen-pytest-") as folder:     # only for this user
+        for name, text in (("test_script.py", script), ("conftest.py", CONFTEST), ("pytest.ini", "[pytest]\n"),
+                           ("targets.json", json.dumps(chosen, default=str))):
+            with open(os.path.join(folder, name), "w", encoding="utf-8") as file:
+                file.write(text)
+        said = run_pytest(folder, "test_script.py", seconds, env=env)
+    logger.info("[AI PYTEST] %s", said["summary"])
+    count = said["summary"]
+    bad = count["failed"] + count["error"]
+    each = {"status": "failed" if bad or said["error"] else "success", "passed": count["passed"], "failed": bad,
+            "total": count["total_tests"], "summary": count, "output": said["output"] or said["error"]}
+    return {"success": bool(said["tests"]), **({"error": said["error"]} if said["error"] else {}),
+            "tests": said["tests"], "summary": count, "output": said["output"],
+            "devices_tested": [t["device_id"] for t in chosen],
+            "results": {t["device_id"]: each for t in chosen} or {"server": each}}

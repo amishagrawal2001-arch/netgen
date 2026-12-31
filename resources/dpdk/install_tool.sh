@@ -11,7 +11,7 @@
 #   removed: a server that has containerd.io of Docker's own package source gets
 #   docker-ce from there, and that containerd stays in its version.
 #
-# ollama: answers in the AI assistant without a cloud service. Its own install
+# ollama: answers in Netgen AI without a cloud service. Its own install
 #   script also installs NVIDIA drivers, this one leaves the drivers alone. The
 #   program goes to /usr/local, runs as the user "ollama" and answers only on
 #   this server (127.0.0.1:11434). Its language model is 2 GB more.
@@ -390,8 +390,41 @@ if answer.get("status") != "success":
 PY
 }
 
+# "ok" when the model answers a question, else why it does not: a server
+# without enough memory can download a model and never load it.
+ask_model() {
+    python3 - "$OLLAMA_ADDRESS" "$MODEL" <<'PY'
+import json
+import sys
+import urllib.error
+import urllib.request
+
+address, model = sys.argv[1:]
+ask = urllib.request.Request(
+    address + "/api/generate",
+    json.dumps({"model": model, "prompt": "Answer with one word: ready?",
+                "stream": False, "options": {"num_predict": 8}}).encode(),
+    {"Content-Type": "application/json"})
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    with opener.open(ask, timeout=300) as said:
+        answer = json.load(said)
+    why = "" if answer.get("response") else answer.get("error") or "the answer was empty"
+except urllib.error.HTTPError as exc:
+    why = exc.read().decode("utf-8", "replace")
+    try:
+        why = json.loads(why)["error"]
+    except (ValueError, KeyError, TypeError):
+        pass
+except (OSError, ValueError) as exc:
+    why = str(exc)
+print("ok" if not why else " ".join(str(why).split())[:300].rstrip(".") + ".")
+PY
+}
+
 PROXY=""
 install_ollama() {
+    local said
     # The one that the package system uses, when the server has one.
     PROXY="${https_proxy:-${HTTPS_PROXY:-}}"
     if [[ -z "$PROXY" ]]; then
@@ -419,9 +452,15 @@ install_ollama() {
     keep_ollama_on_ipv4
     log_info "Downloading $MODEL (2 GB)..."
     if ! get_model; then
-        done_with "Ollama runs, but its language model $MODEL could not be downloaded. Until it is there the AI assistant can't use Ollama. Try again later, or run on the server: ollama pull $MODEL"
+        done_with "Ollama runs, but its language model $MODEL could not be downloaded. Until it is there Netgen AI can't use Ollama. Try again later, or run on the server: ollama pull $MODEL"
     fi
-    log_success "$MODEL is here. The AI assistant can use it."
+    log_success "$MODEL is here."
+    log_info "Asking it a question. The first answer can take a minute..."
+    said="$(ask_model)"
+    if [[ "$said" != "ok" ]]; then
+        done_with "Ollama and $MODEL are installed, but it did not answer a question: $said Try it in the window of Netgen AI. If it doesn't answer there either, look on the server: journalctl -u ollama"
+    fi
+    log_success "It answers. Netgen AI can use it."
     done_with
 }
 

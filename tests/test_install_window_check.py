@@ -112,7 +112,7 @@ def test_a_fresh_server(host):
                             "the server: sudo apt update && sudo apt install docker.io"),
         "VRF kernel module": (sp.UNKNOWN, "could not be checked"),
         "DPDK": (sp.NONE, "not installed"),
-        "Ollama (AI assistant)": (sp.NONE, "not installed (optional)"),
+        "Ollama (Netgen AI)": (sp.NONE, "not installed (optional)"),
         "Internet": (sp.OK, "the server can reach GitHub"),
         "Free space": (sp.OK, "60 GB in /opt, 60 GB in /tmp"),
     }
@@ -160,7 +160,7 @@ def test_a_running_server_with_devices_and_streams(host):
     assert found["netgen server"] == (sp.OK, "v0.5.427, running, 12 devices, 3 running streams")
     assert found["Docker"] == (sp.OK, "running (29.6.1)")
     assert found["VRF kernel module"][0] == sp.OK
-    assert found["Ollama (AI assistant)"] == (sp.OK, "installed, not running")
+    assert found["Ollama (Netgen AI)"] == (sp.OK, "installed, not running")
     plan = sp.make_plan(s, RELEASE, dpdk=True)
     assert plan.kind == sp.UPGRADE and plan.action == "Upgrade"
     assert plan.title == "Upgrade netgen on lab-1 from v0.5.427 to v0.5.428"

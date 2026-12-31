@@ -683,7 +683,7 @@ assert kind == 'information' and 'You can click Install' in text
 found = [c for c in log.splitlines() if c.startswith('[check] ')]
 for name in ('netgen server: not installed', 'Docker: running (29.6.1)',
              'VRF kernel module: found', 'DPDK: not installed',
-             'Ollama (AI assistant): not installed (optional)',
+             'Ollama (Netgen AI): not installed (optional)',
              'Internet: the server can reach GitHub', 'Free space: 60 GB in /opt'):
     assert name in text, (name, text)
     assert any(name in f for f in found), (name, found)

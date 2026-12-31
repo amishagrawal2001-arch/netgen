@@ -88,10 +88,11 @@ class Server:
                 code, said = (said if isinstance(said, tuple) else
                               (404, {"error": "not in this test"})
                               if said is None else (200, said))
-                data = json.dumps(said).encode()
+                lines = isinstance(said, bytes)     # of JSON, as the chat gets them
+                data = said if lines else json.dumps(said).encode()
                 try:
                     self.send_response(code)
-                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Type", "application/x-ndjson" if lines else "application/json")
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)

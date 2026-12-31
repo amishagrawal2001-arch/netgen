@@ -228,11 +228,13 @@ def test_openai_api_base_allowlist_enforced():
 
 def test_allowlist_covers_default_providers():
     src = _read("run_tgen_server.py")
-    for _h in ("api.openai.com", "openrouter.ai", "azure.com",
+    for _h in ("api.openai.com", "openrouter.ai", "openai.azure.com", "api.groq.com",
                "localhost", "127.0.0.1"):
         assert f'"{_h}"' in src, (
             f"Allowlist missing default provider host: {_h}"
         )
+    # Everybody can have a machine with a name below azure.com.
+    assert '"azure.com"' not in src
 
 
 # ─── DB F1 restore ───

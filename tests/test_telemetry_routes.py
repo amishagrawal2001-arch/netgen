@@ -139,6 +139,8 @@ def test_neighbors_come_with_the_usual_port(client, monkeypatch):
 def test_the_tests_of_a_day(client, monkeypatch):
     import server.telemetry_routes as routes
     monkeypatch.setattr(routes, "_neighbors", lambda: {"ens5": [{"sys_name": "switch-a"}]})
+    # Other tests load the server a second time, and the calls then have its streams.
+    monkeypatch.setattr(routes, "_streams", srv._streams_of_a_day)
     srv.stream_db.register_stream("tele-1", "storage", "ens5", rx_interface="ens6",
                                   flow_tracking_enabled=True,
                                   stream_config={"protocol_selection": {"frame_size": "900"}})
