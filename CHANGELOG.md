@@ -2,6 +2,25 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [0.5.442] - 2026-12-31
+
+Several servers from one window, and language models of your own in the server
+console. Upgrade the client and the servers together.
+
+### New
+
+- **Several servers from one window.** Install / Upgrade Server takes several names, separated by commas, in both tabs, and the button Several… next to the field picks servers that the client knows. They are installed or upgraded side by side. Each one has its own state and its own log, one that fails does not stop the others, and it can be started again alone. A package that is copied from the client is downloaded once for all of them. Install Netgen AI and Install Telemetry list the servers of the client, and several can be ticked.
+- **What a server has already.** The window of Netgen AI names the language models of each server.
+- **A language model of your own**, in the server console, card Netgen AI (Ollama): a GGUF file from the computer with the browser, or one that is on the server. What is in the file is checked first: whether it is complete and a whole model, and whether the disk, the GPU and the memory are enough. A file from the computer is sent in pieces, a piece that gets lost is sent again, and Cancel deletes what was sent. Ollama on Linux takes no folder in the format of Hugging Face; the console says with which command of llama.cpp it becomes a GGUF file.
+- **Models of Hugging Face** that are GGUF files, by name (`hf.co/user/model-GGUF:Q4_K_M`) or by the address of the page.
+- The calls are `/api/ai/ollama/look_at`, `/api/ai/ollama/upload` and `file` or `upload` in `POST /api/admin/install_tool/model`, see the API guide.
+
+### Fixed
+
+- A language model that was on the server already was looked for on the internet again. Now the install says that it is here, and needs no internet.
+- A language model that this Ollama can't run counted as installed. Now the install fails and says why. The copy of a model of your own is deleted then, and a model that had the same name before comes back.
+- Netgen AI changed to a new language model also when that one had not answered a question. It goes on with the one that answers.
+
 ## [0.5.441] - 2026-12-31
 
 Installs can be cancelled, and the server console shows and changes the
