@@ -339,5 +339,6 @@ def _line(path: str, file: bool, about: Dict[str, Any], whole: int, size: int) -
         changed = 0
     return {"path": path, "file": file, "whole": whole, "size": size, "changed": changed,
             "about": ", ".join(x for x in (about["architecture"], about["parameters"] and
-                                           f"{about['parameters']} parameters", about["quantization"]) if x),
+                                           f"{about['parameters']} parameters", about["quantization"], any(
+                                               p["level"] == "warn" for p in about["problems"]) and "no chat template") if x),
             "reason": " ".join(p["text"] for p in about["problems"] if p["level"] == "stop")}

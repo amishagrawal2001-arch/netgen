@@ -28770,7 +28770,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
     .empty { padding: 10px 0; color: var(--muted); }
     .mgmt { background: #fffbeb; }
-    .models-here { max-height: 340px; overflow: auto; margin-top: 10px; overflow-wrap: anywhere; }
+    #oll-here table { margin-top: 10px; }
+    #oll-here .mono { overflow-wrap: anywhere; }
+    #oll-here td + td { white-space: nowrap; }
     .row-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
     .more-actions > summary { cursor: pointer; color: var(--accent); padding: 5px 0; font-size: 13px; }
     details.collapse { border-top: 1px solid #e5e7eb; }
@@ -30754,7 +30756,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (!$('oll-here').hidden && !ollHere) lookHere();
     }
     // The models that are on the disks of the server, so that nobody has to know their path.
-    let ollHere = null;     // { looking } or { models, complete } or { error }
+    let ollHere = null;     // { looking } or { models, complete, all: whether all are shown } or { error }
     async function lookHere() {
       ollHere = { looking: true };
       showHere();
@@ -30769,16 +30771,18 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     function showHere() {
       const box = $('oll-here'), d = ollHere, all = d.models || [];
       if (d.looking) { setText(box, 'Looking for models on the disks of this server…'); return; }
-      setHtml(box, `${all.length ? `<div class="models-here"><table class="stack"><thead><tr><th>On this server</th><th>Size</th><th></th></tr></thead><tbody>${all.map((m, i) => `<tr>
+      const shown = d.all ? all : all.slice(0, 8);
+      setHtml(box, `${all.length ? `<table class="stack"><thead><tr><th>On this server</th><th>Size</th><th></th></tr></thead><tbody>${shown.map((m, i) => `<tr>
           <td><b>${escapeHtml(ownName(m.path))}</b> <span class="small">${escapeHtml(m.about)}</span><div class="small mono">${escapeHtml(m.path)}</div>${m.reason ? `<div class="small">${escapeHtml(m.reason)}</div>` : ''}</td>
           <td data-label="Size">${m.whole ? gb(m.whole) : ''}${m.whole && !m.file && !m.reason ? `<div class="small">${gb(m.size)} in Ollama</div>` : ''}</td>
-          <td>${m.reason ? '<span class="small">Not usable</span>' : `<button type="button" class="secondary" data-here="${i}" aria-label="Choose ${escapeHtml(m.path)}">Choose</button>`}</td></tr>`).join('')}</tbody></table></div>` : ''}
-        <p class="note">${escapeHtml(d.error || `${all.length ? '' : 'No model was found on the disks of this server. '}${d.complete === false ? 'There was no time to look everywhere. ' : ''}${all.length && d.complete !== false ? 'Is yours not there? Write its path above.' : 'Write the path above if you know where yours is.'}`)} <button type="button" class="link" data-here="again">Search again</button></p>`);
+          <td>${m.reason ? '<span class="small">Not usable</span>' : `<button type="button" class="secondary" data-here="${i}" aria-label="Choose ${escapeHtml(m.path)}">Choose</button>`}</td></tr>`).join('')}</tbody></table>` : ''}
+        <p class="note">${shown.length < all.length ? `<button type="button" class="link" data-here="all">Show all ${all.length} models</button> ` : ''}${escapeHtml(d.error || `${all.length ? '' : 'No model was found on the disks of this server. '}${d.complete === false ? 'There was no time to look everywhere. ' : ''}${all.length && d.complete !== false ? 'Is yours not there? Write its path above.' : 'Write the path above if you know where yours is.'}`)} <button type="button" class="link" data-here="again">Search again</button></p>`);
     }
     $('oll-here').addEventListener('click', (ev) => {
       const btn = ev.target.closest && ev.target.closest('button[data-here]');
       if (!btn) return;
       if (btn.dataset.here === 'again') { lookHere(); return; }
+      if (btn.dataset.here === 'all') { ollHere.all = true; showHere(); return; }
       $('oll-path').value = ollHere.models[btn.dataset.here].path;
       $('oll-name').value = ollNamed = '';
       nameOwn($('oll-path').value);

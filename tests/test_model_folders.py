@@ -275,6 +275,7 @@ def test_the_models_that_are_here(disk):
     assert [m["path"] for m in said["models"]][-2:] == ["/data/base", "/opt/embed"], "the usable ones first, new before old"
     assert "BertModel" in found["/opt/embed"]["reason"] and found["/data/base"]["reason"] == ""
     assert found["/data/x.gguf"]["file"] is True and found["/data/x.gguf"]["about"] == "llama, 1M parameters, F16"
+    assert found["/data/base"]["about"] == "qwen2, 0M parameters, no chat template"
     assert found["/data/base"]["file"] is False and found["/data/base"]["size"] > 1e7
 
 

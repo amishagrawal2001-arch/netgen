@@ -310,6 +310,14 @@ def test_the_models_of_the_server_can_be_chosen():
     assert out[5:] == [True, 1, 2], "it is not looked for again by itself"
 
 
+def test_many_models_are_not_all_shown_at_once():
+    out = card(PICK + """await t.settle(); const rows = () => t.all('#oll-here tbody tr').length, first = rows();
+                         await t.click('#oll-here button[data-here="all"]');
+                         return [first, rows(), t.all('#oll-here button[data-here="all"]').length];""",
+               **{HERE: {"json": {**MODELS, "models": MODELS["models"] * 4}}})
+    assert out == [8, 12, 0]
+
+
 @pytest.mark.parametrize("answer, says", [
     ({"json": {"models": [], "complete": True}}, "No model was found on the disks of this server. Write the path above"),
     ({"json": {**MODELS, "complete": False}}, "There was no time to look everywhere."),
