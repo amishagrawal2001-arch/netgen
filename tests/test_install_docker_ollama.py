@@ -225,9 +225,10 @@ def test_after_ollama_the_server_gets_the_model_by_itself(installs, monkeypatch)
             break
         time.sleep(.01)
     assert seen == [True]
-    # Who follows it, goes on with the model, also in the moment before it starts.
-    assert log_of(installs, "ollama")["then"] == "model" and log_of(installs, "model")["running"] is True
+    # Who follows it, goes on with the model, also in the moment before it starts, and not earlier.
+    assert log_of(installs, "ollama")["then"] == "model" and log_of(installs, "model")["running"] is False
     srv._job_states()["ollama"]["process"].poll = lambda: 0
+    assert log_of(installs, "ollama")["then"] == "model" and log_of(installs, "model")["running"] is True
     installs.then()
     assert installs.host.ran("install_tool.sh")[-1][-2:] == ["model", "--auto"]
     assert not srv._OLLAMA_THEN_MODEL.is_set()
@@ -393,6 +394,19 @@ def test_the_install_is_asked_for_and_followed(kind, words):
     assert out["end"] == f"{name} install failed. No disk space."
     assert out["again"] == 1, "the table shows the new state"
     assert out["still"] == [False, True]
+
+
+@pytest.mark.parametrize("flag, waits", [("model_install_running", False), ("telemetry_install_running", True)])
+def test_nothing_waits_for_the_language_model(flag, waits):
+    kind = flag.split("_")[0]
+    out = page_with("""
+        await t.advance(100);
+        const b = t.$('.btn-dep-install');
+        return {off: b.disabled, why: b.title, tab: t.$('.log-tab[data-source="KIND"]').hidden, log: t.text('#log')};
+    """.replace("KIND", kind), tool_row("Docker", "docker"), answer=health(**{flag: True}), **{
+        f"GET /api/admin/install_tool/{kind}/log": {"json": {"running": True, "log": "[INFO]   35% of 2019 MB\n"}}})
+    assert out["off"] is waits and out["tab"] is False and "35% of 2019 MB" in out["log"], out
+    assert ("is running" in out["why"]) is waits
 
 
 def test_dpdk_and_rdma_use_the_buttons_of_their_cards():

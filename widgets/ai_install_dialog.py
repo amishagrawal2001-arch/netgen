@@ -19,6 +19,7 @@ TITLE = "Install Netgen AI"
 
 class AiInstallDialog(ToolInstallDialog):
     KIND, THEN, WHAT, TITLE = "ollama", "model", "Netgen AI", TITLE
+    THEN_WHAT = "language model"
     ABOUT = ("Netgen AI answers questions about your devices and streams, writes test plans, pytest and "
              "other code. It runs <b>on the netgen server</b> you choose, not on this computer: Ollama "
              "with the language model llama3.2. It needs no cloud service and no key, and what you ask "

@@ -27945,11 +27945,13 @@ def api_admin_install_tool_log(kind):
     if kind == "ollama" and (_OLLAMA_THEN_MODEL.is_set() or (
             _job_states()["model"]["started_at"] or "") > (state["started_at"] or "~")):
         then = "model"
-    elif kind == "model" and _OLLAMA_THEN_MODEL.is_set():
-        running, code = True, None      # it starts in a moment
+    starts = kind == "model" and not running and \
+        _OLLAMA_THEN_MODEL.is_set() and not _job_result("ollama")[0]
+    if starts:      # in a moment; the log is still the one of the last time
+        running, code = True, None
     try:
         with open(state["log_path"], "rb") as f:
-            log = f.read().decode("utf-8", errors="replace")
+            log = "" if starts else f.read().decode("utf-8", errors="replace")
     except (OSError, TypeError):
         log = ""
     return jsonify({

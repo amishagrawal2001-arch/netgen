@@ -48,6 +48,7 @@ class ToolInstallDialog(QDialog):
     """What is different for each program is in its own class."""
     KIND = ""           # as the server calls it: /api/admin/install_tool/KIND
     THEN = ""           # what the server does by itself after it, also in KIND's words
+    THEN_WHAT = ""      # that in the words of the user
     WHAT = ""           # "Netgen AI", for the status bar and the message at the end
     TITLE = ABOUT = ""
     READY = ""          # all is there, the install can start
@@ -437,8 +438,9 @@ class InstallWatch(QObject):
 
     @staticmethod
     def _show(one: _Watched, percent: Optional[int]) -> None:
+        what = f"{one.dialog.THEN_WHAT} " if one.kind == one.dialog.THEN else ""
         one.chip.setText(f"Installing {one.dialog.WHAT} on {one.name}" +
-                         ("…" if percent is None else f": {percent} %"))
+                         ("…" if percent is None else f": {what}{percent} %"))
 
     def _ask(self) -> None:
         for key, one in list(self.watched.items()):

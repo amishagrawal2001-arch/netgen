@@ -361,10 +361,24 @@ def test_the_model_comes_in_the_background_and_the_user_is_told():
         who=w._ai_window.who.text(), posts=[p for m, p, _b in S.asked if m == "POST" and "install" in p])
     ''')
     assert "You can go on working" in out["says"] and out["usable"]
-    assert out["first"][0].startswith("Installing Netgen AI on ") and out["then"][0].endswith(": 35 %")
+    assert out["first"][0].startswith("Installing Netgen AI on ") and out["then"][0].endswith(": language model 35 %")
     assert out["told"].endswith(": Netgen AI is installed and answers. It runs on the GPU of this server.")
     assert not out["modal"] and out["left"] == [] and out["who"]
     assert out["posts"] == ["/api/admin/install_tool/ollama"], "the server goes on by itself"
+
+
+def test_the_window_opened_again_shows_what_runs_now():
+    out = behind('''
+    S.answers[MODEL + "/log"] = {"running": False, "return_code": None, "log": ""}
+    install_menu()["Install Netgen AI..."].trigger(); d = install()
+    wait(lambda: d.go.isEnabled()); d.go.click(); wait(lambda: "Downloads" in d.log.toPlainText())
+    d.close_button.click(); wait(chips)
+    [b for b in w.statusBar().findChildren(QPushButton) if "Netgen AI" in b.text()][0].click()
+    again = install(); wait(lambda: "Downloads" in again.log.toPlainText()); log = again.log.toPlainText()
+    program_is_there(); wait(lambda: again.progress.value() == 35)
+    say(new=again is not d, log=log, bar=again.progress.value(), chips=chips())
+    ''')
+    assert out["new"] and "Downloads" in out["log"] and out["bar"] == 35 and out["chips"] == []
 
 
 def test_a_model_that_does_not_come_is_told_too():
@@ -408,7 +422,7 @@ def test_the_ai_window_sees_an_install_that_somebody_else_started():
     say(line=line, name=name, chip=chip, while_open=while_open, after=a.no_ai.isVisible())
     ''')
     assert "language model is being downloaded in the background" in out["line"] and out["name"] == "Show"
-    assert out["chip"][0].endswith(": 80 %") and out["while_open"] == [] and not out["after"]
+    assert out["chip"][0].endswith(": language model 80 %") and out["while_open"] == [] and not out["after"]
 
 
 def test_the_client_ends_while_an_install_runs():
