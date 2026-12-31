@@ -21,6 +21,7 @@ from utils.ai import model as ai
 logger = logging.getLogger(__name__)
 
 STORE = "https://registry.ollama.ai"
+FACE = "https://huggingface.co"         # Ollama gets a GGUF model from there too, as hf.co/user/model
 KEEP = "30m"                # a model stays loaded that long after its last answer
 LONGEST_LOAD = 600          # seconds; a big one from a slow disk
 SPARE = 2e9                 # bytes of the disk that stay free
@@ -59,12 +60,21 @@ def _whole(text: Any) -> Optional[int]:
 # ------------------------------------------------------------ the names of models
 
 def name_of(said: Any) -> str:
-    """As Ollama lists it, with its tag. Raises Wrong. A name with an address in
-    front would make this server ask any computer."""
+    """As Ollama lists it, with its tag; also from the address of its page.
+    Raises Wrong. A name with another address in front would make this server ask
+    any computer."""
     name = str(said or "").strip().removeprefix("ollama pull ").removeprefix("ollama run ").strip()
-    if not re.fullmatch(r"[a-zA-Z0-9][\w.-]*(/[a-zA-Z0-9][\w.-]*)?(:[a-zA-Z0-9][\w.-]*)?", name) or len(name) > 120:
-        raise Wrong("Write the name of a model as ollama.com shows it, for example llama3.1:8b.")
-    return name if ":" in name else f"{name}:latest"
+    name = re.sub(r"^(?:https?://)?(?:www\.)?ollama\.com/(?:library/)?", "", name)
+    name, face = re.subn(r"^(?:https?://)?(?:www\.)?(?:hf\.co|huggingface\.co)/", "", name)
+    # The page of one file of it: the end of its name is the tag.
+    file = re.fullmatch(r"([^/]+/[^/]+)/(?:blob|resolve)/[^/]+/.*?((?:IQ|Q|BF|F)\d+[A-Z0-9_]*)\.gguf(?:\?.*)?", name, re.I)
+    name = f"{file[1]}:{file[2]}" if face and file else name.rstrip("/")
+    word = r"[a-zA-Z0-9][\w.-]*"
+    if not re.fullmatch(rf"{word}/{word}(:{word})?" if face else rf"{word}(/{word})?(:{word})?", name,
+                        re.A) or len(name) > 150:
+        raise Wrong("Write the name of a model as ollama.com shows it, for example llama3.1:8b, or one of Hugging Face, "
+                    "for example hf.co/user/model-GGUF:Q4_K_M.")
+    return ("hf.co/" if face else "") + (name if ":" in name else f"{name}:latest")
 
 
 def short(name: str) -> str:
@@ -152,6 +162,11 @@ def _folder(own: str) -> str:
         if folder and os.path.isdir(folder):
             return folder
     return ""
+
+
+def disk() -> Dict[str, Any]:
+    """The one for the models: {folder, free, total}"""
+    return _disk(_folder(service().get("folder", "")))
 
 
 def _disk(folder: str) -> Dict[str, Any]:
@@ -305,13 +320,27 @@ def _works_on(now: Dict[str, Any], loaded: Optional[Dict[str, Any]]) -> str:
 
 # ------------------------------------------------------------------- to change it
 
+def names() -> List[str]:
+    """The models that Ollama has. Raises Wrong when it does not answer."""
+    return [m["name"] for m in _ask(ai.settings().ollama_url, "tags").get("models") or [] if m.get("name")]
+
+
+def running() -> bool:
+    try:
+        return bool(_ask(ai.settings().ollama_url, "version"))
+    except Wrong:
+        return False
+
+
 def _is_here(name: str) -> str:
     """With its tag. Raises Wrong when Ollama does not have it."""
-    name, url = name_of(name), ai.settings().ollama_url
-    for m in _ask(url, "tags").get("models") or []:
-        if m.get("name") == name:
-            return name
-    raise Wrong(f"{short(name)} is not on this server. Install it first.")
+    here = names()
+    if name in here:        # also one with a name that netgen would not install
+        return name
+    name = name_of(name)
+    if name not in here:
+        raise Wrong(f"{short(name)} is not on this server. Install it first.")
+    return name
 
 
 def installed(name: str) -> Optional[bool]:
@@ -390,50 +419,73 @@ def restart() -> None:
 
 # ---------------------------------------------------------- before a new one comes
 
+def too_big(where: str, size: float) -> List[Dict[str, str]]:
+    """What is to be said about a model of this size that would work `where`"""
+    text = ""
+    if where == "no":
+        text = "It is too big for the memory of this server. It would be stored, but it could not be loaded."
+    elif where == "both":
+        text = "It is too big for the memory of the GPU. The CPU would do a part of the work, which is slow."
+    elif where == "cpu" and size > 3e9:
+        text = ("This server has no GPU for it. On the CPU an answer can take minutes, and the traffic has fewer "
+                "processors meanwhile.")
+    return [{"level": "warn", "text": text}] if text else []
+
+
+def _not_there(name: str, code: int, why: str) -> str:
+    """The reason of the site that has the models, or "" when it is not about this model"""
+    if not name.startswith("hf.co/"):
+        return "" if code != 404 else (f"There is no model {short(name)} at ollama.com. Look at its name there: "
+                                       f"ollama.com/library")
+    if code in (401, 403, 404):
+        return (f"Hugging Face has no open model {short(name)}. Look at its name, or whether it asks for a login: "
+                f"netgen can only get those that need none.")
+    if code == 400 and "not GGUF" in why:
+        return f"{short(name)} has no GGUF file, which Ollama needs. Many models have a second page that ends in -GGUF."
+    if code == 400 and "quantization" in why:
+        return f"This model has no {name.partition(':')[2]}. Its page at Hugging Face shows which ones there are."
+    return f"Hugging Face does not give {short(name)}: {why.rstrip('.')}." if code == 400 and why else ""
+
+
 def look_up(said: Any) -> Dict[str, Any]:
     """What a model needs, before it is downloaded: {name, size, here, fits,
     free, problems: [{level, text}], can_start}. level "stop" or "warn"."""
     name = name_of(said)
-    path, _, tag = name.partition(":")
-    path = path if "/" in path else f"library/{path}"
+    face = name.startswith("hf.co/")
+    path, _, tag = name.removeprefix("hf.co/").partition(":")
+    path, store = path if "/" in path else f"library/{path}", FACE if face else STORE
     problems, size, parameters = [], 0, ""
 
     def add(level, text):
         problems.append({"level": level, "text": text})
     try:
         with requests.Session() as session:
-            got = session.get(f"{STORE}/v2/{path}/manifests/{tag}", timeout=(6, 10), headers={
+            got = session.get(f"{store}/v2/{path}/manifests/{tag}", timeout=(6, 10), headers={
                 "Accept": "application/vnd.docker.distribution.manifest.v2+json"})
-            if got.status_code == 404:
-                raise Wrong(f"There is no model {short(name)} at ollama.com. Look at its name there: "
-                            f"ollama.com/library")
+            if got.status_code != 200:
+                why = _not_there(name, got.status_code, ai._reason(got) if face else "")
+                if why:
+                    raise Wrong(why)
             got.raise_for_status()
             size = sum(int(layer.get("size") or 0) for layer in got.json().get("layers") or [])
-            about = session.get(f"{STORE}/v2/{path}/blobs/{got.json()['config']['digest']}", timeout=(6, 10)).json()
+            about = session.get(f"{store}/v2/{path}/blobs/{got.json()['config']['digest']}", timeout=(6, 10)).json()
             parameters = str(about.get("model_type") or "")
             if about.get("remote_host") or not size:
                 raise Wrong(f"{short(name)} does its work at ollama.com, not on this server. Choose another one.")
     except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as exc:
         logger.info("[OLLAMA] %s can't be looked up: %s", name, exc)
         if not size:
-            add("warn", "This server can't look it up at registry.ollama.ai. If the download fails too, look whether "
-                        "the firewall of your network lets this server reach it.")
+            add("warn", f"This server can't look it up at {store.split('//')[1]}. If the download fails too, look "
+                        f"whether the firewall of your network lets this server reach it.")
     here = False
     try:
-        here = any(m.get("name") == name for m in _ask(ai.settings().ollama_url, "tags").get("models") or [])
+        here = name in names()
     except Wrong as exc:
         add("stop", f"{exc} Start it first.")
-    gpus = cards()
-    disk, where = _disk(_folder(service().get("folder", ""))), fits(size, gpus, free_memory()) if size else ""
-    if size and disk["free"] is not None and size + SPARE > disk["free"] and not here:
-        add("stop", f"It needs {size / 1e9:.1f} GB, and 2 GB of the disk stay free. {disk['free'] / 1e9:.1f} GB are "
-                    f"free in {disk['folder']}.")
-    if where == "no":
-        add("warn", "It is too big for the memory of this server. It would be downloaded, but it could not be loaded.")
-    elif where == "both":
-        add("warn", "It is too big for the memory of the GPU. The CPU would do a part of the work, which is slow.")
-    elif where == "cpu" and size > 3e9:
-        add("warn", "This server has no GPU for it. On the CPU an answer can take minutes, and the traffic has "
-                    "fewer processors meanwhile.")
-    return {"name": name, "size": size, "parameters": parameters, "here": here, "fits": where, "free": disk["free"],
+    space, where = disk(), fits(size, cards(), free_memory()) if size else ""
+    if size and space["free"] is not None and size + SPARE > space["free"] and not here:
+        add("stop", f"It needs {size / 1e9:.1f} GB, and 2 GB of the disk stay free. {space['free'] / 1e9:.1f} GB are "
+                    f"free in {space['folder']}.")
+    problems += too_big(where, size)
+    return {"name": name, "size": size, "parameters": parameters, "here": here, "fits": where, "free": space["free"],
             "problems": problems, "can_start": not any(p["level"] == "stop" for p in problems)}

@@ -14,12 +14,17 @@ install_ostg_complete.py).
 Both tabs use background QThreads so the UI stays responsive while long
 operations (pip install ~30 s, full install_ostg_complete.py ~15-45 min)
 run. Output is appended into a read-only log pane as it arrives.
+
+Several servers can be at work at the same time, each with a Run of its own
+(widgets/server_runs.py). The window shows one of them.
 """
 
 from __future__ import annotations
 
 import atexit
 import codecs
+import contextlib
+import functools
 import html as _html
 import os
 import re
@@ -34,11 +39,14 @@ from utils import install_log, server_login, server_probe, server_release
 from utils.qthread_keepalive import keep as _keep_thread
 from utils.server_errors import response_reason
 from utils.wide_form import WideForm
-from widgets.install_check_dialog import CANCEL, DPDK_ONLY, InstallCheckDialog
+from widgets.install_check_dialog import CANCEL, DPDK_ONLY, InstallCheckDialog, SeveralCheckDialog
 from widgets.install_log_view import InstallLogView, InstallLogWindow
 from widgets.scroll_body import wheel_scrolls
+from widgets.server_runs import (
+    INSTALL, TEST, UPGRADE, Batch, PickServers, Result, Run, RunList, host_of, name_of, split_names, url_of,
+)
 
-from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtCore import QElapsedTimer, QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
@@ -798,6 +806,8 @@ class SshInstallWorker(QThread):
         dpdk: Optional[bool] = None,
         # Touch nothing but DPDK, with the installer already on the server.
         dpdk_only: bool = False,
+        # For several servers: this computer downloads the package once.
+        shared: Optional[server_release.SharedDownload] = None,
     ):
         super().__init__()
         self.host = host
@@ -819,6 +829,7 @@ class SshInstallWorker(QThread):
         self.server_downloads = bool(server_downloads)
         self.dpdk = dpdk
         self.dpdk_only = bool(dpdk_only)
+        self.shared = shared
         # What the installer said at its end (install_log.Results).
         self.results: Optional[install_log.Results] = None
         self._stop = False
@@ -1113,8 +1124,10 @@ class SshInstallWorker(QThread):
 
     def _client_download_and_copy(self, client) -> None:
         rel = self.release
-        fd, local = tempfile.mkstemp(prefix="netgen-server-", suffix=".tar.gz")
-        os.close(fd)
+        local = ""
+        if self.shared is None:
+            fd, local = tempfile.mkstemp(prefix="netgen-server-", suffix=".tar.gz")
+            os.close(fd)
         try:
             self.log_chunk.emit(f"[client] this computer downloads {rel.url}\n")
             self.status.emit(f"This computer is downloading {rel.label}...")
@@ -1126,12 +1139,14 @@ class SshInstallWorker(QThread):
                 if e.detail:
                     self.log_chunk.emit(f"[client] download: {e.detail}\n")
                 raise _PackageError(str(e)) from e
-            self._copy_and_check(client, local)
+            self._copy_and_check(client, local or self.shared.path)
         finally:
-            try:
-                os.unlink(local)
-            except OSError:
-                pass
+            self.shared = None      # the last one that needs it is gone, then it is deleted
+            if local:
+                try:
+                    os.unlink(local)
+                except OSError:
+                    pass
 
     def _download_here(self, local: str) -> None:
         """Download to ``local`` on a helper thread. A connection that
@@ -1140,10 +1155,13 @@ class SshInstallWorker(QThread):
         rel, done, result = self.release, [0], []
 
         def work() -> None:
+            how = dict(should_stop=lambda: self._stop,
+                       progress=lambda n, _total: done.__setitem__(0, n))
             try:
-                server_release.download(
-                    rel, local, should_stop=lambda: self._stop,
-                    progress=lambda n, _total: done.__setitem__(0, n))
+                if self.shared is not None:
+                    self.shared.download(**how)
+                else:
+                    server_release.download(rel, local, **how)
                 result.append(None)
             except BaseException as e:  # noqa: BLE001 - raised again below
                 result.append(e)
@@ -2245,6 +2263,34 @@ def _typed_path(field: QLineEdit) -> str:
     return os.path.expanduser((field.text() or "").strip())
 
 
+def _of_run(name: str) -> property:
+    """What belongs to one server is kept in its Run."""
+    return property(lambda self: getattr(self._run, name),
+                    lambda self, value: setattr(self._run, name, value))
+
+
+def _for_its_run(slot):
+    """A slot for the signals of a worker: it works for the run of that
+    worker. One that nobody waits for any more has no say."""
+    @functools.wraps(slot)
+    def wrapped(self, *args):
+        run = self._run_of(self.sender())
+        if run is not None:
+            with self._for(run):
+                slot(self, *args)
+    return wrapped
+
+
+def _for_the_shown(slot):
+    """For the buttons above the log. The question they ask can stay on the
+    screen for long, while others have something to say."""
+    @functools.wraps(slot)
+    def wrapped(self, *_args):
+        with self._for(self._shown):
+            slot(self)
+    return wrapped
+
+
 class InstallServerDialog(QDialog):
     """Two-tab window: upgrade running server (HTTP) | fresh install (SSH).
 
@@ -2254,6 +2300,13 @@ class InstallServerDialog(QDialog):
 
     # "Installing netgen on <host>...", "" when nothing runs any more.
     install_state = pyqtSignal(str)
+
+    _worker, _told_worker, _stopped_worker, _stopping = map(
+        _of_run, ("worker", "told_worker", "stopped_worker", "stopping"))
+    _pending_install, _pending_test, _check, _plan, _before = map(
+        _of_run, ("pending_install", "pending_test", "check", "plan", "before"))
+    _pending_upgrade, _http_broken, _http_broken_reason, _reader = map(
+        _of_run, ("pending_upgrade", "http_broken", "http_broken_reason", "reader"))
 
     def __init__(
         self,
@@ -2288,7 +2341,12 @@ class InstallServerDialog(QDialog):
         except Exception:
             pass
 
-        self._worker: Optional[QThread] = None
+        # One for each server that is or was at work. All that was started
+        # together, or while another one still ran.
+        self._runs = [Run()]
+        self._shown = self._runs[0]             # its log is on the screen
+        self._speaks: Optional[Run] = None      # see _for()
+        self._said_state = ""
         # v0.5.428: newest GitHub release for the Fresh install tab.
         # Looked up when that tab is first shown, and again on Install
         # while there is no good result.
@@ -2301,36 +2359,21 @@ class InstallServerDialog(QDialog):
         # upgrade itself looks again: this window can be open for days.
         self._up_lookup: Optional[_ReleaseLookup] = None  # running one
         self._up_looked_up = 0.0                          # when it last worked
-        # Install was clicked and waits for the answers about the server and
-        # the newest release: what was filled in, and the answers so far.
-        self._pending_install: Optional[dict] = None
-        # The same for Test Connection.
-        self._pending_test: Optional[dict] = None
-        self._check: Optional[_ServerCheck] = None  # the one that counts
-        # The question that is on screen (does not block other windows).
+        self._up_newest = ""                              # and what it said
+        # The question that is on screen (does not block other windows), and
+        # those that wait for their turn.
         self._question: Optional[QDialog] = None
+        self._questions: list = []
         self._boxes: list = []
-        # What the running install was asked to do (server_probe.Plan), and
-        # what was on the server before (server_probe.ServerState).
-        self._plan: Optional[server_probe.Plan] = None
-        self._before: Optional[server_probe.ServerState] = None
-        # The worker whose result was told: its thread may need a moment more.
-        self._told_worker: Optional[QThread] = None
-        # Closing: (worker that was told to stop, was it still fetching).
-        self._stopping: Optional[tuple] = None
-        # A worker the user stopped. It may need a while to end.
-        self._stopped_worker: Optional[QThread] = None
         self._closed = False
         self._quitting = False
         self._quit_watch = _QuitWatch(self)
-        # Splits the stream into lines and keeps what a failure box quotes.
-        self._reader = install_log.Reader()
 
         layout = QVBoxLayout(self)
 
         intro = QLabel(
-            "Upgrade a running netgen server, or install netgen on a Linux "
-            "server over SSH."
+            "Upgrade running netgen servers, or install netgen on Linux "
+            "servers over SSH. Separate several names with commas."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -2406,6 +2449,9 @@ class InstallServerDialog(QDialog):
         self.popout_btn.clicked.connect(self._toggle_log_popout)
         log_header.addWidget(self.popout_btn)
         log_layout.addLayout(log_header)
+        self.run_list = RunList()
+        self.run_list.chosen.connect(self._show_run)
+        log_layout.addWidget(self.run_list)
 
         self.log_view = InstallLogView()
         # v0.5.40: setMinimumHeight floor + Expanding policy so the
@@ -2446,6 +2492,8 @@ class InstallServerDialog(QDialog):
             _go_sc.activated.connect(self._on_ctrl_return)
         except Exception:
             pass  # shortcut is convenience; never block dialog open
+        for combo in (self.up_server, self.ssh_host):
+            combo.currentTextChanged.connect(self._refresh)
 
     # v0.3.7: dispatch helper — the dialog has two tabs with
     # different primary buttons. Ctrl+Return needs to fire whichever
@@ -2464,7 +2512,11 @@ class InstallServerDialog(QDialog):
         830 it leaves the longest form of an upgrade its room, down to
         about 10 lines."""
         super().resizeEvent(event)
-        self.log_view.setMinimumHeight(max(140, min(280, self.height() - 550)))
+        self._floor_of_log()
+
+    def _floor_of_log(self) -> None:
+        listed = self.run_list.maximumHeight() if len(self._runs) > 1 else 0
+        self.log_view.setMinimumHeight(max(110 if listed else 140, min(280, self.height() - 550 - listed)))
 
     def _relayout_for_tab(self, _index=None) -> None:
         """v0.5.428: re-ask the tab pages for their height hints (see
@@ -2528,7 +2580,11 @@ class InstallServerDialog(QDialog):
         self.up_server.currentIndexChanged.connect(
             lambda i: self._on_chassis_picked(self.up_server, i, full_url=True)
         )
-        form.addRow("Server URL:", self.up_server)
+        self.up_several = self._several_button(UPGRADE)
+        server_row = QHBoxLayout()
+        server_row.addWidget(self.up_server, 1)
+        server_row.addWidget(self.up_several)
+        form.addRow("Server URL:", server_row)
 
         self.up_token = QLineEdit()
         self._offered_token = ""
@@ -3032,7 +3088,7 @@ class InstallServerDialog(QDialog):
     def _on_wheel_looked_up(self, result) -> None:
         self._up_lookup = None
         if isinstance(result, server_release.ServerRelease):
-            self._up_looked_up = time.time()
+            self._up_looked_up, self._up_newest = time.time(), result.version
             stale = self._stale_artifact_note(result.name)
             text = (f"<b>{_html.escape(result.label)}.</b> This computer downloads it and "
                     f"sends it to the server.") + (f" &nbsp;{stale}" if stale else "")
@@ -3055,24 +3111,48 @@ class InstallServerDialog(QDialog):
         return wheel
 
     def _set_upgrade_busy(self, busy: bool) -> None:
-        """Enable/disable BOTH upgrade buttons together so a run can't be
-        double-started from the other button."""
-        self.up_btn.setEnabled(not busy)
-        if hasattr(self, "up_ssh_manual_btn"):
-            self.up_ssh_manual_btn.setEnabled(not busy)
+        self._run.upgrading = busy
+        if not busy:
+            self._pending_upgrade.pop("ssh", None)      # it can hold a password
+        self._refresh()
+
+    def _several_button(self, what: str) -> QPushButton:
+        button = QPushButton("Several…")
+        button.setToolTip("Pick several servers. They are done at the same time.")
+        button.setAutoDefault(False)
+        button.clicked.connect(lambda _c=False: self._pick_several(what))
+        return button
+
+    def _pick_several(self, what: str) -> None:
+        from widgets.add_tgen_dialog import _load_history
+        combo = self.up_server if what == UPGRADE else self.ssh_host
+        known = {}
+        for e in _load_history():
+            url = f"{e.get('scheme', 'http')}://{e['address']}:{int(e.get('port', 5050))}"
+            label = e.get("label") or ""
+            known.setdefault(name_of(url).lower(), (
+                url if what == UPGRADE else e["address"], name_of(url) + (f"  —  {label}" if label else "")))
+        box = PickServers(list(known.values()), split_names(combo.currentText()), what, self._up_newest, self)
+        box.accepted.connect(lambda: combo.setEditText(", ".join(box.names())))
+        box.open()
 
     def _offer_token(self, _url: str = "") -> None:
         """Fill in the login of the server in the URL field, unless the user
         typed another one. One that did its work on another server is not for
         this one."""
-        url = self.up_server.currentText()
+        names = split_names(self.up_server.currentText())
+        # For several, each one gets its own login (see _start_upgrades).
+        url = url_of(names[0]) if len(names) == 1 else ""
         server, token = self._used_token
         if (token and self.up_token.text().strip() == token
                 and not server_login.same_server(server, url)):
             self._offered_token = self.up_token.text()
         if self.up_token.text() == self._offered_token:
-            self._offered_token = server_login.suggested_for(url)
+            self._offered_token = server_login.suggested_for(url) if url else ""
             self.up_token.setText(self._offered_token)
+        self.up_token.setPlaceholderText(
+            "(each server's own one, if this client knows it)" if len(names) > 1 else
+            "(only if NETGEN_AUTH_TOKEN is set on server)")
 
     def _start_ssh_upgrade_manual(self) -> None:
         """Direct SSH upgrade — skip the HTTP endpoint entirely.
@@ -3081,61 +3161,50 @@ class InstallServerDialog(QDialog):
         round-trip needed), or whenever the operator prefers the direct
         pip-over-SSH path. Reuses the SSH credentials entered on this tab.
         """
-        if self._worker and self._worker.isRunning():
-            self._say_busy()
-            return
-        url = (self.up_server.currentText() or "").strip()
-        token = (self.up_token.text() or "").strip()
-        if not url:
-            QMessageBox.warning(self, "Missing", "Server URL is required (used to derive the SSH host).")
-            return
-        wheel = self._picked_wheel()
-        if wheel is None:
-            return
-
-        self._new_log()
-        self._set_status("Starting manual SSH upgrade...")
-        self._set_upgrade_busy(True)
-        self._http_broken = False
-        self._http_broken_reason = ""
-        self._pending_upgrade = {"url": url, "wheel": wheel, "token": token}
-        self._try_ssh_fallback(manual=True)
+        self._start_upgrades(over_ssh=True)
 
     def _start_upgrade(self) -> None:
-        if self._worker and self._worker.isRunning():
-            self._say_busy()
+        self._start_upgrades(over_ssh=False)
+
+    def _start_upgrades(self, over_ssh: bool) -> None:
+        names = split_names(self.up_server.currentText())
+        urls = self._free([url_of(name) for name in names], UPGRADE)
+        if names and not urls:
             return
-        url = (self.up_server.currentText() or "").strip()
         token = (self.up_token.text() or "").strip()
-        if not url:
-            QMessageBox.warning(self, "Missing", "Server URL is required.")
+        if not urls:
+            QMessageBox.warning(self, "Missing", "Server URL is required" + (
+                " (used to derive the SSH host)." if over_ssh else "."))
             return
         wheel = self._picked_wheel()
         if wheel is None:
             return
-        fault = server_login.fault_in(token)
+        fault = "" if over_ssh else server_login.fault_in(token)
         if fault:
             QMessageBox.warning(self, "Auth token", fault)
             return
+        # As it is filled in now: the next server can need another one.
+        ssh = self._up_ssh_login() if over_ssh or self.up_ssh_box.isChecked() else None
+        if len(urls) > 1 and ssh and ssh[1]:
+            QMessageBox.warning(self, *ssh[1])
+            return
 
-        self._new_log()
-        self._set_status("Starting upgrade...")
-        self._set_upgrade_busy(True)
-        # Track whether HTTP failed in a recoverable way (5xx / network),
-        # so finished_ok handler knows whether to trigger SSH fallback
-        # vs just show the error dialog.
-        self._http_broken = False
-        self._http_broken_reason = ""
-        # Stash inputs for the fallback path (creating a new worker
-        # later needs them, can't re-read the QLineEdits from inside a
-        # connected slot reliably if the user is editing them)
-        self._pending_upgrade = {
-            "url": url,
-            "wheel": wheel,
-            "token": token,
-        }
-
-        self._launch_upgrade()
+        for run in self._new_runs(urls, UPGRADE):
+            with self._for(run):
+                url = run.host
+                # One that was typed for several does not replace the login
+                # that this client has for one of them.
+                own = server_login.token_for(url) if len(urls) > 1 else ""
+                self._pending_upgrade = {
+                    "url": url, "wheel": wheel, "ssh": ssh,
+                    "token": own or token or (server_login.suggested_for(url) if len(urls) > 1 else "")}
+                self._set_upgrade_busy(True)
+                if over_ssh:
+                    self._set_status("Starting manual SSH upgrade...")
+                    self._try_ssh_fallback(manual=True)
+                else:
+                    self._set_status("Starting upgrade...")
+                    self._launch_upgrade()
 
     def _launch_upgrade(self, agreed=()) -> None:
         """agreed: the questions that the user has said yes to."""
@@ -3150,6 +3219,7 @@ class InstallServerDialog(QDialog):
         self._worker.start()
         self._show_following()
 
+    @_for_its_run
     def _on_http_endpoint_broken(self, reason: str) -> None:
         """WheelUploadWorker says the HTTP endpoint can't be used (5xx
         or network error). Flag for the finish handler to trigger the
@@ -3158,25 +3228,34 @@ class InstallServerDialog(QDialog):
         self._http_broken = True
         self._http_broken_reason = reason
 
+    @_for_its_run
     def _upgrade_finished(self, ok: bool) -> None:
         if not self._is_current(self.sender()):
             return  # stopped by the user, who knows
-        self.cancel_btn.hide()
+        self._told_worker = worker = self._worker
+        self._show_following()
+        up = self._pending_upgrade
+        reason = getattr(worker, "reason", "")
         if ok:
             # Clean success — clear fallback state and report.
-            self._told_worker = self._worker
             self._http_broken = False
             self._http_broken_reason = ""
-            self._used_token = (self._pending_upgrade["url"],
-                                self._pending_upgrade["token"])
+            self._used_token = (up["url"], up["token"])
             self._set_upgrade_busy(False)
-            note, runs = (getattr(self._worker, name, "") for name in ("reason", "runs"))
-            self._tell_result("warning" if note else "information", "Upgrade complete",
-                              (f"The server runs netgen {runs} now." if runs else
-                               "Server has restarted with the new wheel.") + (note and f"\n\n{note}"))
+            runs = getattr(worker, "runs", "")
+            said = f"The server runs netgen {runs} now." if runs else "Server has restarted with the new wheel."
+            self._end_run("warning" if reason else "information", "Upgrade complete",
+                          said + (reason and f"\n\n{reason}"), good=True,
+                          short=(f"Runs netgen {runs} now" if runs else "Upgraded") + (reason and f". {reason}"))
             return
 
-        about, question = getattr(self._worker, "question", ("", ""))
+        about, question = getattr(worker, "question", ("", ""))
+        if question and about != "running" and self._run.batch.several:
+            # Nothing to do on this one is no reason to stop and ask.
+            self._set_upgrade_busy(False)
+            self._end_run("information", "Not upgraded", "Nothing was changed.", good=about == "same",
+                          short="Not changed. " + question.rsplit(". ", 1)[0] + ".")
+            return
         if question:
             self._ask_to_go_on(about, question)
             return
@@ -3184,12 +3263,11 @@ class InstallServerDialog(QDialog):
         # Failure path. Try SSH fallback if:
         #   (1) the failure was an HTTP-recoverable one (5xx / network), AND
         #   (2) the operator enabled the SSH fallback group with creds
-        if self._http_broken and getattr(self, "up_ssh_box", None) and self.up_ssh_box.isChecked():
-            self._try_ssh_fallback(agreed=getattr(self._worker, "agreed", ()))
+        if self._http_broken and up.get("ssh"):
+            self._try_ssh_fallback(agreed=getattr(worker, "agreed", ()))
             return
 
         # No fallback available — show the captured errors.
-        self._told_worker = self._worker
         self._set_upgrade_busy(False)
         if self._http_broken:
             self._show_failure_dialog(
@@ -3199,14 +3277,15 @@ class InstallServerDialog(QDialog):
                 f"SSH credentials — the dialog will then automatically "
                 f"fall back to a paramiko-based pip install (Install "
                 f"Guide §9a) when this happens.",
+                short=f"Not upgraded: {self._http_broken_reason}",
             )
-        elif getattr(self._told_worker, "not_fetched", False):
-            self._tell_result("critical", "Upgrade failed",
-                              "The new version could not be downloaded. Nothing was changed on the "
-                              f"server.\n\n{self._told_worker.reason}{self._way_round_github()}")
-        elif getattr(self._told_worker, "reason", ""):
-            self._tell_result("critical", "Upgrade failed",
-                              f"The wheel upgrade did not complete.\n\n{self._told_worker.reason}")
+        elif getattr(worker, "not_fetched", False):
+            self._end_run("critical", "Upgrade failed",
+                          "The new version could not be downloaded. Nothing was changed on the "
+                          f"server.\n\n{reason}{self._way_round_github()}", short=f"Not upgraded: {reason}")
+        elif reason:
+            self._end_run("critical", "Upgrade failed",
+                          f"The wheel upgrade did not complete.\n\n{reason}", short=f"Upgrade failed: {reason}")
         else:
             self._show_failure_dialog(
                 "Upgrade failed",
@@ -3224,7 +3303,10 @@ class InstallServerDialog(QDialog):
     def _ask_to_go_on(self, about: str, question: str) -> None:
         """Nothing was changed yet. The server runs traffic, or has this
         version already, or a newer one."""
-        self._told_worker = asked = self._worker
+        asked = self._worker
+        if len(self._runs) > 1:
+            question = question.replace("This server", self._run.name, 1) if "This server" in question else (
+                f"{self._run.name}: {question}")
         box = QMessageBox(QMessageBox.Warning, "Upgrade", question, QMessageBox.NoButton, self)
         box.setTextFormat(Qt.PlainText)
         yes = box.addButton({"older": "Install it anyway", "same": "Install it again"}.get(
@@ -3243,7 +3325,7 @@ class InstallServerDialog(QDialog):
                     self._launch_upgrade(agreed)
             else:
                 self._set_upgrade_busy(False)
-                self._set_status("Not upgraded. Nothing was changed.")
+                self._give_up("Not upgraded. Nothing was changed.")
         self._open_question(box, answered)
 
     def _try_ssh_fallback(self, manual: bool = False, agreed=()) -> None:
@@ -3257,39 +3339,15 @@ class InstallServerDialog(QDialog):
         """
         url = self._pending_upgrade.get("url", "")
         wheel = self._pending_upgrade.get("wheel", "")
-
-        # Parse hostname out of the URL (strip scheme + port)
-        host_from_url = re.sub(r"^https?://", "", url, flags=re.I)
-        host_from_url = host_from_url.split("/")[0]
-        # Drop :port suffix from hostname (paramiko uses port=)
-        if ":" in host_from_url:
-            host_from_url = host_from_url.rsplit(":", 1)[0]
-
-        user = (self.up_ssh_user.text() or "root").strip()
-        port = int(self.up_ssh_port.value())
-        if self.up_ssh_pw_rb.isChecked():
-            password = self.up_ssh_password.text() or ""
-            key_path = None
-            if not password:
-                self._set_upgrade_busy(False)
-                QMessageBox.warning(
-                    self, "SSH fallback: missing password",
-                    "The HTTP endpoint failed and SSH fallback was "
-                    "enabled, but no password was provided. Either "
-                    "fill in the password / pick a key, or disable "
-                    "the fallback to see the original error."
-                )
-                return
-        else:
-            password = None
-            key_path = _typed_path(self.up_ssh_key)
-            if not key_path or not os.path.isfile(key_path):
-                self._set_upgrade_busy(False)
-                QMessageBox.warning(
-                    self, "SSH fallback: missing key",
-                    "Pick a valid SSH key file or switch to password auth."
-                )
-                return
+        login, problem = self._pending_upgrade["ssh"]
+        if problem:
+            self._set_upgrade_busy(False)
+            if self._run.batch.several:
+                self._end_run("critical", *problem)
+            else:
+                QMessageBox.warning(self, *problem)
+            return
+        host = host_of(url)
 
         if manual:
             self._append_log(
@@ -3303,15 +3361,13 @@ class InstallServerDialog(QDialog):
                 f"[client] Falling back to SSH-based pip install + restart "
                 f"(Install Guide §9a)...\n"
             )
-        self._set_status(f"SSH fallback: connecting to {user}@{host_from_url}:{port}...")
+        self._set_status(f"SSH fallback: connecting to {login['user']}@{host}:{login['port']}...")
         # Reset for the new worker
         self._http_broken = False
         self._http_broken_reason = ""
 
         self._worker = SshUpgradeWorker(
-            host=host_from_url, user=user, port=port,
-            password=password, key_path=key_path,
-            wheel_path=wheel, server_url=url, agreed=agreed,
+            host=host, wheel_path=wheel, server_url=url, agreed=agreed, **login,
         )
         self._worker.log_chunk.connect(self._on_worker_log)
         self._worker.status.connect(self._on_worker_status)
@@ -3319,6 +3375,24 @@ class InstallServerDialog(QDialog):
         _keep_thread(self._worker)
         self._worker.start()
         self._show_following()
+
+    def _up_ssh_login(self) -> tuple:
+        """The SSH login on the Upgrade tab, and what is missing: (title,
+        text) or None"""
+        login = dict(user=(self.up_ssh_user.text() or "root").strip(), port=int(self.up_ssh_port.value()),
+                     password=None, key_path=None)
+        if self.up_ssh_pw_rb.isChecked():
+            login["password"] = self.up_ssh_password.text() or ""
+            return login, None if login["password"] else (
+                "SSH fallback: missing password",
+                "The HTTP endpoint failed and SSH fallback was "
+                "enabled, but no password was provided. Either "
+                "fill in the password / pick a key, or disable "
+                "the fallback to see the original error.")
+        login["key_path"] = _typed_path(self.up_ssh_key)
+        return login, None if login["key_path"] and os.path.isfile(login["key_path"]) else (
+            "SSH fallback: missing key",
+            "Pick a valid SSH key file or switch to password auth.")
 
     # -- Tab 2: SSH fresh install -------------------------------------------
 
@@ -3352,6 +3426,7 @@ class InstallServerDialog(QDialog):
         form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
 
         host_row = QHBoxLayout()
+        host_row.setSpacing(8)
         # Host — editable combobox seeded from chassis_history.json.
         # Same story as the Upgrade tab's Server URL field, but here we
         # pull just the hostname (no scheme, no port — those live in
@@ -3375,7 +3450,9 @@ class InstallServerDialog(QDialog):
         self.ssh_port.setValue(22)
         self.ssh_port.setMaximumWidth(80)
         self.ssh_port.setToolTip("SSH port (default 22)")
+        self.ssh_several = self._several_button(INSTALL)
         host_row.addWidget(self.ssh_host, 1)
+        host_row.addWidget(self.ssh_several)
         host_row.addWidget(QLabel("user:"))
         host_row.addWidget(self.ssh_user)
         host_row.addWidget(QLabel("SSH port:"))
@@ -3709,10 +3786,12 @@ class InstallServerDialog(QDialog):
         ok = isinstance(result, server_release.ServerRelease)
         self._set_release(result if ok else None,
                           result.label if ok else str(result))
-        if not ok and result.detail and (self._pending_install or self._pending_test):
-            self._append_log(f"[client] release lookup: {result.detail}\n")
-        self._finish_ssh_test()
-        self._continue_install()
+        for run in list(self._runs):
+            with self._for(run):
+                if not ok and result.detail and (self._pending_install or self._pending_test):
+                    self._append_log(f"[client] release lookup: {result.detail}\n")
+                self._finish_ssh_test()
+                self._continue_install()
 
     def _cancel_pending_install(self) -> None:
         """Install was clicked but nothing has started yet: call it off."""
@@ -3720,8 +3799,6 @@ class InstallServerDialog(QDialog):
             return
         self._pending_install = None
         self._check = None  # its answer is of no interest any more
-        self.ssh_btn.setEnabled(True)
-        self.ssh_test_btn.setEnabled(True)
         self._set_status("Ready.")
 
     def _update_fresh_more_hint(self) -> None:
@@ -3821,14 +3898,8 @@ class InstallServerDialog(QDialog):
     # -- Install and Test Connection: look at the server first ---------------
 
     def _login(self) -> Optional[dict]:
-        """The login that was filled in, or None after saying what is missing."""
-        if self._worker and self._worker.isRunning():
-            self._say_busy()
-            return None
-        host = (self.ssh_host.currentText() or "").strip()
-        if not host:
-            QMessageBox.warning(self, "Missing", "Host is required.")
-            return None
+        """The login that was filled in, the same for all servers, or None
+        after saying what is missing."""
         password = key_path = None
         if self.auth_pw_rb.isChecked():
             password = self.ssh_password.text() or ""
@@ -3840,15 +3911,38 @@ class InstallServerDialog(QDialog):
             if not key_path or not os.path.isfile(key_path):
                 QMessageBox.warning(self, "Missing", "Pick a valid SSH key file.")
                 return None
-        return dict(host=host, user=(self.ssh_user.text() or "root").strip(),
+        return dict(user=(self.ssh_user.text() or "root").strip(),
                     port=int(self.ssh_port.value()),
                     password=password, key_path=key_path)
 
+    def _look_at_servers(self, what: str) -> None:
+        """Install or Test Connection was clicked: look at each server off
+        the UI thread before anything is done."""
+        names = split_names(self.ssh_host.currentText())
+        hosts = self._free([host_of(name) for name in names], what)
+        if names and not hosts:
+            return
+        if not hosts:
+            QMessageBox.warning(self, "Missing", "Host is required.")
+            return
+        login = self._login()
+        if login is None:
+            return
+        problem = self._file_problem() if len(hosts) > 1 and self.pkg_file_rb.isChecked() else ""
+        if problem:
+            QMessageBox.warning(self, "Missing", problem)
+            return
+        for run in self._new_runs(hosts, what):
+            with self._for(run):
+                pending = dict(login=dict(host=run.host, **login), state=None)
+                if what == INSTALL:
+                    self._pending_install = pending
+                else:
+                    self._pending_test = pending
+                self._start_check(pending["login"],
+                                  self._on_install_check if what == INSTALL else self._on_test_check)
+
     def _start_check(self, login: dict, on_done) -> None:
-        """Look at the server off the UI thread. One at a time."""
-        self._new_log()
-        self.ssh_btn.setEnabled(False)
-        self.ssh_test_btn.setEnabled(False)
         self._set_status(f"Checking {login['host']}...")
         self._append_log(
             f"[check] looking at {login['user']}@{login['host']}:{login['port']} "
@@ -3863,12 +3957,12 @@ class InstallServerDialog(QDialog):
         check.done.connect(on_done)
         check.start(login)
 
-    def _is_awaited(self, check) -> bool:
-        """Is this the check that Install or Test Connection waits for?"""
-        if check is not self._check:
-            return False
-        self._check = None
-        return True
+    def _awaited(self, check) -> Optional[Run]:
+        """The run in which Install or Test Connection waits for this check"""
+        run = next((run for run in self._runs if run.check is check), None)
+        if run is not None:
+            run.check = None
+        return run
 
     def _log_checks(self, state) -> None:
         for check in server_probe.checks(state):
@@ -3914,26 +4008,29 @@ class InstallServerDialog(QDialog):
         return text
 
     def _start_ssh_install(self) -> None:
-        login = self._login()
-        if login is None:
-            return
-        self._pending_install = dict(login=login, state=None)
-        self._start_check(login, self._on_install_check)
+        self._look_at_servers(INSTALL)
 
     def _on_install_check(self, check, answer) -> None:
-        if not self._is_awaited(check) or self._pending_install is None:
-            return
+        run = self._awaited(check)
+        if run is not None and run.pending_install is not None:
+            with self._for(run):
+                self._go_on_with(answer)
+
+    def _go_on_with(self, answer) -> None:
+        """answer: what is on the server, or why nobody could look"""
         if isinstance(answer, server_probe.ProbeError):
             self._append_log(f"[check] [ERROR] {answer}\n")
             self._cancel_pending_install()
-            self._set_status("Install not started")
-            self._tell("warning", "Install not started",
-                       f"{answer}\n\nCheck the host, the SSH port, the user and "
-                       f"the password or key.")
+            self._not_started(f"{answer}\n\nCheck the host, the SSH port, the user and "
+                              f"the password or key.")
             return
         self._log_checks(answer)
         self._pending_install["state"] = answer
-        if answer.install_pid:
+        if answer.install_pid and self._run.batch.several:
+            self._run.ready = (None, answer)
+            self._set_status("An install is running there already.")
+            self._go_on_together(self._run.batch)
+        elif answer.install_pid:
             self._ask_resume(answer)
         else:
             self._continue_install()
@@ -3957,7 +4054,7 @@ class InstallServerDialog(QDialog):
     def _continue_install(self) -> None:
         """Once every answer is in: say what will be done, and ask."""
         pending = self._pending_install
-        if pending is None or pending["state"] is None or self._question is not None:
+        if pending is None or pending["state"] is None or self._run.question or self._run.ready:
             return
         from_file = self.pkg_file_rb.isChecked()
         if not from_file and self._release_lookup is not None:
@@ -3971,13 +4068,7 @@ class InstallServerDialog(QDialog):
         if not from_file and self._release is None:
             self._cancel_pending_install()
             self._append_log(f"[check] [ERROR] {self._release_text}\n")
-            self._set_status("Install not started")
-            self._tell("warning", "Install not started", self._release_problem())
-            return
-        if self._worker and self._worker.isRunning():
-            # An upgrade was started on the other tab meanwhile.
-            self._cancel_pending_install()
-            self._say_busy()
+            self._not_started(self._release_problem())
             return
         state = pending["state"]
         plan = server_probe.make_plan(state, self._picked_source(), self.dpdk_cb.isChecked())
@@ -3985,10 +4076,14 @@ class InstallServerDialog(QDialog):
             self._cancel_pending_install()
             for blocker in plan.blockers:
                 self._append_log(f"[check] [ERROR] {blocker}\n")
-            self._set_status("Install not started")
-            self._tell("warning", "Install not started", "\n\n".join(plan.blockers))
+            self._not_started("\n\n".join(plan.blockers))
             return
         self._say_plan(plan, state)
+        if self._run.batch.several:
+            self._run.ready = (plan, state)
+            self._set_status(f"Can start. {plan.title}")
+            self._go_on_together(self._run.batch)
+            return
         box = InstallCheckDialog(plan, server_probe.checks(state), self)
 
         def answered(_result: int) -> None:
@@ -4004,6 +4099,36 @@ class InstallServerDialog(QDialog):
                 self._plan, self._before = plan, state
                 self._start_planned(plan, waiting["login"])
         self._open_question(box, answered)
+
+    def _not_started(self, why: str) -> None:
+        self._set_status("Install not started")
+        self._end_run("warning", "Install not started", why, result=False)
+
+    def _ask_together(self, batch: Batch) -> None:
+        """The one question for several, now that each one was looked at"""
+        ready = [run for run in batch.runs if run.ready]
+        box = SeveralCheckDialog([(run.name, run.ready[0]) for run in ready],
+                                 [(run.name, run.result.short) for run in batch.runs if run.result], self)
+
+        def answered(_result: int) -> None:
+            plans = [(run, *run.ready) for run in ready]
+            for run in ready:
+                run.ready = None
+            for run, plan, state in plans:
+                with self._for(run):
+                    waiting = self._pending_install
+                    self._cancel_pending_install()
+                    if waiting is None or run.name not in box.chosen:
+                        self._append_log("[client] cancelled. Nothing was changed.\n")
+                        self._give_up("Cancelled. Nothing was changed.")
+                        continue
+                    self._plan, self._before = plan, state
+                    if plan is None:
+                        self._launch_install(resume_mode=True, **waiting["login"])
+                    else:
+                        self._start_planned(plan, waiting["login"])
+        with self._for(ready[0]):
+            self._open_question(box, answered)
 
     def _say_plan(self, plan, state) -> None:
         self._append_log(f"[check] {plan.title}\n")
@@ -4025,9 +4150,13 @@ class InstallServerDialog(QDialog):
 
     def _start_planned(self, plan, login: dict) -> None:
         if not self.pkg_file_rb.isChecked():
+            batch, more = self._run.batch, {}
+            if batch.several:
+                batch.package = batch.package or server_release.SharedDownload(self._release)
+                more = dict(shared=batch.package)
             self._launch_install(
                 release=self._release, server_downloads=plan.server_downloads,
-                dpdk=plan.dpdk, resume_mode=False, **login)
+                dpdk=plan.dpdk, resume_mode=False, **more, **login)
             return
         # The file field carries a wheel or a server tarball; the worker
         # takes a different way for each.
@@ -4052,8 +4181,8 @@ class InstallServerDialog(QDialog):
                         **package_args) -> None:
         """Start the worker. package_args (release, server_downloads, dpdk)
         are only given where they apply."""
+        self._run.installing = True
         self._set_status("Resuming monitoring..." if resume_mode else "Connecting...")
-        self.ssh_btn.setEnabled(False)
         self._worker = SshInstallWorker(
             host=host, user=user, port=port,
             password=password, key_path=key_path,
@@ -4072,37 +4201,43 @@ class InstallServerDialog(QDialog):
         # It may outlive this window (see _request_close).
         _keep_thread(self._worker)
         self._worker.start()
-        self.install_state.emit(
-            f"Installing {'DPDK' if dpdk_only else 'netgen'} on {host}...")
+        self._say_state()
         self._show_following()
+
+    def _say_state(self) -> None:
+        """For the status bar of the main window"""
+        at_work = [run for run in self._runs if run.installing]
+        text = f"Installing netgen on {len(at_work)} servers..." if len(at_work) > 1 else ""
+        for run in at_work if len(at_work) == 1 else ():
+            what = "DPDK" if getattr(run.worker, "dpdk_only", False) else "netgen"
+            text = f"Installing {what} on {run.host}..."
+        if text != self._said_state:
+            self._said_state = text
+            self.install_state.emit(text)
 
     def _start_ssh_test(self) -> None:
         """Test Connection: log in and show what is on the server and what
         is missing, as Install does before it starts. Changes nothing."""
-        login = self._login()
-        if login is None:
-            return
-        self._pending_test = dict(login=login, state=None)
-        self._start_check(login, self._on_test_check)
+        self._look_at_servers(TEST)
 
     def _on_test_check(self, check, answer) -> None:
-        if not self._is_awaited(check) or self._pending_test is None:
+        run = self._awaited(check)
+        if run is None or run.pending_test is None:
             return
-        if isinstance(answer, server_probe.ProbeError):
-            self._append_log(f"[check] [ERROR] {answer}\n")
-            self._end_test("Test failed")
-            self._tell("warning", "Test failed",
-                       f"{answer}\n\nCheck the host, the SSH port, the user and "
-                       f"the password or key.")
-            return
-        self._log_checks(answer)
-        self._pending_test["state"] = answer
-        self._finish_ssh_test()
+        with self._for(run):
+            if isinstance(answer, server_probe.ProbeError):
+                self._append_log(f"[check] [ERROR] {answer}\n")
+                self._end_test("Test failed")
+                self._end_run("warning", "Test failed",
+                              f"{answer}\n\nCheck the host, the SSH port, the user and "
+                              f"the password or key.", result=False)
+                return
+            self._log_checks(answer)
+            self._pending_test["state"] = answer
+            self._finish_ssh_test()
 
     def _end_test(self, status: str) -> None:
         self._pending_test = None
-        self.ssh_test_btn.setEnabled(True)
-        self.ssh_btn.setEnabled(True)
         self._set_status(status)
 
     def _finish_ssh_test(self) -> None:
@@ -4135,31 +4270,37 @@ class InstallServerDialog(QDialog):
                 + "".join(f"\n\n{note}" for note in notes))
         if problems:
             self._end_test("Test: Install can't start yet, see below")
-            self._tell("warning", "Test Connection",
-                       "Install can't start yet:\n\n• " + "\n• ".join(problems)
-                       + "\n\n" + text)
+            self._end_run("warning", "Test Connection",
+                          "Install can't start yet:\n\n• " + "\n• ".join(problems)
+                          + "\n\n" + text, short=problems[0], result=False)
         else:
             self._end_test("Test: the server is ready for Install")
-            self._tell("information", "Test Connection",
-                       text + "\n\nYou can click Install.")
+            self._end_run("information", "Test Connection",
+                          text + "\n\nYou can click Install.", good=True, result=False,
+                          short=" ".join(notes[:1]) if state.install_pid else f"Ready. {plan.title}")
 
     # -- the end of an install -----------------------------------------------
 
+    @_for_its_run
     def _on_worker_ended(self) -> None:
         """The thread is over, however it ended."""
         if self._is_current(self.sender()):
-            self.ssh_btn.setEnabled(True)
-            self.ssh_test_btn.setEnabled(True)
-            self.install_state.emit("")
+            self._run.installing = False
+            self._say_state()
             self._show_following()
+            if self._run.batch.several and self._run.result is None:
+                # The others wait for how this one ended.
+                self._show_failure_dialog(
+                    "Install failed", f"The install on {self._run.name} did not complete.")
 
+    @_for_its_run
     def _ssh_install_finished(self, ok: bool) -> None:
         if not self._is_current(self.sender()):
             return  # stopped by the user, who knows
         self._told_worker = self._worker
+        self._run.installing = False
         self._show_following()
-        self.ssh_btn.setEnabled(True)
-        self.install_state.emit("")
+        self._say_state()
         if self._quitting:
             return
         worker, plan = self._worker, self._plan
@@ -4171,10 +4312,10 @@ class InstallServerDialog(QDialog):
             note = result.reason if result else ""  # a card it can't use
             if note:
                 self._append_log(f"[client] [warn] {note}.\n")
-            self._tell_result(
+            self._end_run(
                 "warning" if note else "information", "DPDK installed",
                 f"DPDK is installed on {host}. netgen itself was not changed."
-                + (f"\n\nBut {note}." if note else ""))
+                + (f"\n\nBut {note}." if note else ""), good=True)
         elif ok:
             results = getattr(worker, "results", None)
             result = results.dpdk if results else None
@@ -4196,23 +4337,24 @@ class InstallServerDialog(QDialog):
                 self._append_log(f"[client] [warn] {line}\n")
             title = f"Server installed, {short}" if short else "Server installed"
             self._set_status(title)
-            self._tell_result(
+            self._end_run(
                 "warning" if short or todo else "information", title,
                 f"Server installed. It runs at http://{shown}:5050\n\n"
                 + "".join(f"{line}\n" for line in dpdk) + ("\n" if dpdk else "")
                 + "".join(f"{line}\n\n" for line in todo)
-                + "To use the server, add it with Server → Add TGEN Chassis.")
+                + "To use the server, add it with Server → Add TGEN Chassis.",
+                short=" ".join([f"{title}.", *todo]), good=True)
         elif reason:
             # The release may have been replaced meanwhile: the next
             # Install looks it up again.
             self._release_recheck = True
-            self._tell_result(
-                "critical", getattr(worker, "failure_title", "Install failed"), reason)
+            title = getattr(worker, "failure_title", "Install failed")
+            self._end_run("critical", title, reason, short=f"{title}: " + reason.split("\n\n")[0])
         else:
             self._show_failure_dialog(
                 "Install failed", f"The install on {host} did not complete.")
 
-    def _show_failure_dialog(self, title: str, lead: str) -> None:
+    def _show_failure_dialog(self, title: str, lead: str, short: str = "") -> None:
         """Name the cause, so that nobody has to search the log for it."""
         causes = self._reader.causes()
         if causes:
@@ -4221,24 +4363,145 @@ class InstallServerDialog(QDialog):
             text = f"{lead}\n\n{what}\n• " + "\n• ".join(c[:200] for c in causes)
         else:
             text = f"{lead}\n\nThe log does not say why."
-        self._tell_result("critical", title, text)
+        self._end_run("critical", title, text,
+                      short=short or f"{title}: {causes[0][:200] if causes else 'the log does not say why'}")
+
+    # -- Several servers -----------------------------------------------------
+
+    @property
+    def _run(self) -> Run:
+        """The one that everything here works for: the one that has something
+        to say, or else the one that is on the screen."""
+        return self._speaks or self._shown
+
+    @contextlib.contextmanager
+    def _for(self, run: Run):
+        before, self._speaks = self._speaks, run
+        try:
+            yield
+        finally:
+            self._speaks = before
+
+    def _run_of(self, worker) -> Optional[Run]:
+        if worker is None:
+            return self._run
+        return next((run for run in self._runs if worker in (run.worker, run.stopped_worker)), None)
+
+    def _startable(self, hosts: list, what: str, busy) -> list:
+        """Each one once, without those at work. One on which this is done is
+        not offered again as long as others still run."""
+        at = {run.key: run for run in self._runs}
+        named = {name_of(host).lower(): host for host in reversed(hosts)}
+        free = [(host, at.get(key)) for key, host in reversed(named.items()) if key not in at or not busy(at[key])]
+        if any(run.active() for run in self._runs):
+            free = [(host, run) for host, run in free
+                    if not (run and run.result and run.result.good and run.batch.what == what)] or free
+        return [host for host, _run in free]
+
+    def _free(self, hosts: list, what: str) -> list:
+        """Those to start now. None are left after saying so."""
+        free = self._startable(hosts, what, lambda run: run.active())
+        if hosts and not free:
+            at_work = {run.key: run for run in self._runs}
+            with self._for(at_work[name_of(hosts[0]).lower()]):
+                self._say_busy()
+        return free
+
+    def _new_runs(self, hosts: list, what: str) -> list:
+        """Start with an empty log for each. What ended before stays in the
+        list only as long as another one still runs."""
+        batch = Batch(what, hosts)
+        new, any_active = {run.key for run in batch.runs}, any(run.active() for run in self._runs)
+        self._runs = [run for run in self._runs
+                      if any_active and run.host and run.key not in new] + batch.runs
+        self._show_run(batch.runs[0])
+        self._say_state()
+        return batch.runs
+
+    def _show_run(self, run: Run) -> None:
+        """Its log and its buttons"""
+        if run is not self._shown:
+            self._shown = run
+            self.log_view.clear()
+            self.log_view.add_lines(run.lines)
+        if self._log_popout is not None:
+            self._log_popout.setWindowTitle(self._popout_title())
+        self._show_following()
+        self._floor_of_log()
+
+    def _refresh(self, *_args) -> None:
+        """The list, the line above the log, and what can be clicked. A
+        server that is at work can't be started again, others can."""
+        shown, several = self._shown, len(self._runs) > 1
+        self.status_lbl.setText(f"{shown.name}: {shown.status}" if several and shown.host else shown.status)
+        self.run_list.draw(self._runs, shown)
+
+        def free(combo, what: str, busy) -> list:
+            names = split_names(combo.currentText())
+            if not names:
+                return [] if any(busy(run) for run in self._runs) else [""]
+            return self._startable([host_of(name) for name in names] if combo is self.ssh_host else names, what, busy)
+
+        def say(button, one: str, many: str, combo, names: list) -> None:
+            button.setEnabled(bool(names))
+            typed = len(split_names(combo.currentText()))
+            button.setText(many.format(len(names)) if len(names) > 1 else
+                           f"{one} {name_of(names[0])}" if names and typed > 1 else one.split()[0])
+
+        looked = (lambda run: run.pending_install or run.pending_test)
+        say(self.ssh_btn, "Install on", "Install on {} Servers", self.ssh_host,
+            free(self.ssh_host, INSTALL, lambda run: run.installing or looked(run)))
+        say(self.up_btn, "Upgrade", "Upgrade {} Servers", self.up_server,
+            free(self.up_server, UPGRADE, lambda run: run.upgrading))
+        self.ssh_test_btn.setEnabled(bool(free(self.ssh_host, TEST, looked)))
+        self.up_ssh_manual_btn.setEnabled(self.up_btn.isEnabled())
+
+    def _end_run(self, kind: str, title: str, text: str, *, short: str = "", good: bool = False,
+                 result: bool = True) -> None:
+        """How it ended on this server. Of several, all are told together."""
+        run = self._run
+        run.result = Result(kind, title, text, " ".join((short or text.split("\n\n")[0]).split()), good)
+        if run.batch is None or not run.batch.several:
+            (self._tell_result if result else self._tell)(kind, title, text)
+        else:
+            self._go_on_together(run.batch)
+        self._refresh()
+
+    def _give_up(self, status: str) -> None:
+        """The user does not want it any more, on this server."""
+        self._set_status(status)
+        run = self._run
+        run.result = Result("", "", status, status, False)
+        if run.batch is not None and run.batch.several:
+            self._go_on_together(run.batch)
+        self._refresh()
+
+    def _go_on_together(self, batch: Batch) -> None:
+        """Another one of several got to where it has to wait for the rest:
+        it is known what will be done there, or it is over."""
+        if self._quitting or any(run.result is None and run.ready is None for run in batch.runs):
+            return
+        if any(run.ready for run in batch.runs):
+            if not batch.asked:
+                batch.asked = True
+                self._ask_together(batch)
+        elif not batch.told:
+            batch.told, batch.package = True, None
+            if any(run.result.kind for run in batch.runs):
+                self._tell_result(*batch.summary())
 
     # -- Shared helpers ------------------------------------------------------
 
     def _append_log(self, text: str) -> None:
         """Add a piece of streamed text to the log. It may start and end in
         the middle of a line."""
-        if text:
-            self.log_view.add_lines(self._reader.feed(text))
-
-    def _clear_log(self) -> None:
-        self.log_view.clear()
-        self._reader.reset()
-
-    def _new_log(self) -> None:
-        """For something new. One that was stopped has no say in it."""
-        self._stopped_worker = None
-        self._clear_log()
+        if not text:
+            return
+        run, lines = self._run, self._reader.feed(text)
+        run.lines += lines
+        del run.lines[:-self.log_view.MAX_LINES]
+        if run is self._shown:
+            self.log_view.add_lines(lines)
 
     # Slots of the worker's signals. A worker that the user has stopped can
     # still have something to say.
@@ -4252,10 +4515,12 @@ class InstallServerDialog(QDialog):
         return self._is_current(worker) or (
             self._worker is None and worker is self._stopped_worker)
 
+    @_for_its_run
     def _on_worker_log(self, text: str) -> None:
         if self._may_speak(self.sender()):
             self._append_log(text)
 
+    @_for_its_run
     def _on_worker_status(self, text: str) -> None:
         # Not from a stopped one: how far its download was can still be on its
         # way, and would stand there in place of "Cancelled".
@@ -4264,7 +4529,8 @@ class InstallServerDialog(QDialog):
             self._show_following()
 
     def _set_status(self, text: str) -> None:
-        self.status_lbl.setText(text)
+        self._run.status = text
+        self._refresh()
 
     # -- Questions and messages that leave the other windows usable ----------
 
@@ -4298,7 +4564,8 @@ class InstallServerDialog(QDialog):
             box.setProperty("result", True)
 
     def _say_busy(self) -> None:
-        text = "An operation is already in progress."
+        text = (f"An operation is already in progress on {self._run.name}. "
+                f"Other servers can be started meanwhile.")
         if self._is_following():
             text = (f"This window is following the install on {self._worker.host}. "
                     f"To do something else, click \"Stop following\" above the log. "
@@ -4306,15 +4573,30 @@ class InstallServerDialog(QDialog):
         QMessageBox.information(self, "Busy", text)
 
     def _open_question(self, box, answered) -> None:
-        """Show ``box`` without waiting. Only this window is blocked by it."""
-        self._question = box
+        """Show ``box`` without waiting, after those that came before it.
+        Only this window is blocked by it."""
+        run = self._run
+        run.question = box
 
         def finished(result: int) -> None:
-            self._question = None
-            answered(result)
+            self._question = run.question = None
+            with self._for(run):
+                answered(result)
+            self._refresh()
+            self._next_question()
         box.finished.connect(finished)
         box.setWindowModality(Qt.WindowModal)
-        box.open()
+        self._questions.append((run, box))
+        self._next_question()
+
+    def _next_question(self) -> None:
+        if self._question is None and self._questions:
+            run, self._question = self._questions.pop(0)
+            if self._closed:
+                self._question.reject()
+                return
+            self._show_run(run)
+            self._question.open()
 
     def _ask(self, title: str, text: str, buttons, default: str, stay: str) -> str:
         """Ask and wait. buttons: (answer, label, role); ``stay`` is what Esc
@@ -4336,16 +4618,16 @@ class InstallServerDialog(QDialog):
 
     def _busy_worker(self) -> Optional[QThread]:
         """The one that is at work and has not told its result yet."""
-        worker = self._worker
-        busy = worker is not None and worker.isRunning() and worker is not self._told_worker
-        return worker if busy else None
+        return self._run.busy_worker()
 
     def _is_following(self) -> bool:
         return bool(getattr(self._busy_worker(), "following", False))
 
     def _show_following(self) -> None:
-        self.unfollow_btn.setVisible(self._is_following())
-        worker = self._busy_worker()
+        """The buttons above the log"""
+        self._refresh()
+        worker = self._shown.busy_worker()
+        self.unfollow_btn.setVisible(bool(getattr(worker, "following", False)))
         self.cancel_btn.setVisible(worker is not None)
         if worker is None:
             return
@@ -4359,6 +4641,7 @@ class InstallServerDialog(QDialog):
             "The server gets the new version now. That is not cut off, so that it isn't left "
             "without a working netgen."))
 
+    @_for_the_shown
     def _cancel_work(self) -> None:
         """Only while this has not begun to change the server."""
         worker = self._busy_worker()
@@ -4369,7 +4652,7 @@ class InstallServerDialog(QDialog):
         what = "install" if install else "upgrade"
         answer = self._ask(
             f"Cancel {what.capitalize()}",
-            (self._not_started_text(worker) if install else
+            (self._not_started_text([worker]) if install else
              "The new version is still being downloaded to this computer.")
             + f" Cancel the {what}?\n\nNothing is changed on the server.",
             (("cancel", f"Cancel {what.capitalize()}", QMessageBox.DestructiveRole),
@@ -4384,35 +4667,41 @@ class InstallServerDialog(QDialog):
         self._stop_worker(worker, install)
         self._stopping = None       # nothing waits for it
         self._append_log(f"[client] [warn] {what} cancelled.\n")
-        self._set_status(f"Cancels the {what}…" if install else "Cancelled. Nothing was changed.")
-        if install:
-            worker.finished.connect(lambda: self._cancelled_install(worker))
-            if not worker.isRunning():
-                self._cancelled_install(worker)
+        if not install:
+            self._give_up("Cancelled. Nothing was changed.")
+            return
+        self._set_status(f"Cancels the {what}…")
+        run = self._run
+        worker.finished.connect(lambda: self._cancelled_install(run, worker))
+        if not worker.isRunning():
+            self._cancelled_install(run, worker)
 
-    def _cancelled_install(self, worker) -> None:
-        if worker is self._stopped_worker and self._worker is None:
+    def _cancelled_install(self, run: Run, worker) -> None:
+        with self._for(run):
+            if run not in self._runs or run.result or worker is not run.stopped_worker or run.worker is not None:
+                return
             if worker.spawned or worker.starting:
                 self._just_started()
             else:
-                self._set_status("Cancelled. Nothing was installed.")
+                self._give_up("Cancelled. Nothing was installed.")
 
     def _just_started(self) -> None:
         """It was stopped in the moment in which the installer began."""
         self._append_log(
             "[client] [warn] The install had just started and goes on. "
             "To follow it, click Install again.\n")
-        self._set_status("The install had just started and goes on. To follow it, click Install again.")
+        self._give_up("The install had just started and goes on. To follow it, click Install again.")
 
+    @_for_the_shown
     def _stop_following(self) -> None:
         """Leave the install alone and be ready for something else. The only
         way out when the server can't be reached any more."""
         if not self._is_following():
             return
         worker = self._worker
-        self._set_status(f"Not followed any more. The install on {worker.host} goes on.")
         self._stop_worker(worker, False)
         self._stopping = None  # nothing to wait for
+        self._give_up(f"Not followed any more. The install on {worker.host} goes on.")
 
     # -- Log popout window ---------------------------------------------------
 
@@ -4421,11 +4710,15 @@ class InstallServerDialog(QDialog):
         if self._log_popout is None:
             self._log_popout = InstallLogWindow(self.log_view, "Install log")
         window = self._log_popout
+        window.setWindowTitle(self._popout_title())
         if window.isMinimized():
             window.showNormal()
         window.show()
         window.raise_()
         window.activateWindow()
+
+    def _popout_title(self) -> str:
+        return f"Install log: {self._shown.name}" if len(self._runs) > 1 else "Install log"
 
     # -- Opening, closing, quitting ------------------------------------------
 
@@ -4437,10 +4730,15 @@ class InstallServerDialog(QDialog):
         self.raise_()
         self.activateWindow()
 
+    def choose_upgrade(self, servers: str) -> None:
+        """Another window wants these upgraded."""
+        self.tabs.setCurrentIndex(0)
+        self.up_server.setEditText(servers)
+
     def update_defaults(self, server_url: str) -> None:
         """Before it is shown again: servers added meanwhile, and the one
         selected now, unless the user typed another one."""
-        if self.isVisible() or (self._worker and self._worker.isRunning()):
+        if self.isVisible() or self._busy_runs():
             return
         typed = self.up_server.currentText() or ""
         host = self.ssh_host.currentText() or ""
@@ -4455,46 +4753,56 @@ class InstallServerDialog(QDialog):
             combo.blockSignals(False)
         self._offer_token()
 
+    def _busy_runs(self, install: Optional[bool] = None) -> list:
+        """Those at work: all of them, or only installs or upgrades"""
+        return [run for run in self._runs if run.busy_worker() is not None and install in (
+            None, isinstance(run.worker, SshInstallWorker))]
+
     def _request_close(self) -> bool:
         """The window is about to be closed: ask where that would stop
         something. False = the user wants to stay."""
-        self._stopping = None
-        worker = self._busy_worker()
-        if worker is None:
+        for run in self._runs:
+            run.stopping = None
+        # An install that runs on its server goes on; this window just hides.
+        loading = [run for run in self._busy_runs(True) if run.worker.fetching]
+        upgrades = self._busy_runs(False)
+        if not loading and not upgrades:
             return True
-        install = isinstance(worker, SshInstallWorker)
-        if install and not worker.fetching:
-            return True  # runs on the server; this window just hides
-        if install:
+        stop = False
+        if loading:
             answer = self._ask(
-                "Install in progress", self._not_started_text(worker),
+                "Install in progress", self._not_started_text([run.worker for run in loading]),
                 (("background", "Keep going in the background", QMessageBox.AcceptRole),
-                 ("stop", "Stop the install", QMessageBox.DestructiveRole),
+                 ("stop", "Stop the install" + ("s" if len(loading) > 1 else ""), QMessageBox.DestructiveRole),
                  ("stay", "Stay", QMessageBox.RejectRole)),
                 default="background", stay="stay")
-        else:
-            # Tab 1: the upload is a request of this client; it can't go on
-            # without it.
-            answer = "stop" if self._may_stop_upgrade(worker) else "stay"
-        if answer == "stay":
+            if answer == "stay":
+                return False
+            stop = answer == "stop"
+        # Tab 1: the upload is a request of this client; it can't go on
+        # without it.
+        if upgrades and not self._may_stop_upgrades(upgrades):
             return False
         # The question may have been on the screen for long: an upload that
         # failed may go on over SSH, with another worker.
-        worker = self._busy_worker()
-        if worker is None:
+        if not self._busy_runs():
             return False  # it ended meanwhile, and that is still to be read
-        if answer == "stop":
-            self._stop_worker(worker, install)
+        for run in self._busy_runs(False) + [run for run in self._busy_runs(True) if stop and run in loading]:
+            with self._for(run):
+                self._stop_worker(run.worker, run in loading)
         return True
 
-    def _not_started_text(self, worker) -> str:
-        if worker.dpdk_only:
-            return f"The DPDK install on {worker.host} has not started yet."
-        return f"The package for {worker.host} is still being downloaded or copied."
+    def _not_started_text(self, workers: list) -> str:
+        if len(workers) > 1:
+            return (f"The packages for {', '.join(w.host for w in workers)} are still being "
+                    f"downloaded or copied.")
+        if workers[0].dpdk_only:
+            return f"The DPDK install on {workers[0].host} has not started yet."
+        return f"The package for {workers[0].host} is still being downloaded or copied."
 
-    def _may_stop_upgrade(self, worker) -> bool:
+    def _may_stop_upgrades(self, runs: list) -> bool:
         """While this computer only downloads, the server knows of nothing."""
-        return getattr(worker, "fetching", False) or self._confirm_abort_upgrade()
+        return all(getattr(run.worker, "fetching", False) for run in runs) or self._confirm_abort_upgrade()
 
     def _confirm_abort_upgrade(self) -> bool:
         ret = QMessageBox.question(
@@ -4516,10 +4824,9 @@ class InstallServerDialog(QDialog):
         self._stopping = (worker, fetching)
         self._worker = None
         self._stopped_worker = worker
-        self.ssh_btn.setEnabled(True)
-        self.ssh_test_btn.setEnabled(True)
+        self._run.installing = False
         self._set_upgrade_busy(False)
-        self.install_state.emit("")
+        self._say_state()
         self._show_following()
 
     def _wait_for_stopped(self) -> None:
@@ -4527,37 +4834,51 @@ class InstallServerDialog(QDialog):
         end and clean up, in case the whole client is being closed. Short,
         because this blocks the main window. On a dead connection the
         worker needs longer and ends by itself (see _keep_thread)."""
-        worker, fetching = self._stopping or (None, False)
-        self._stopping = None
-        if worker is None:
-            return
-        try:
-            worker.wait(1500 if isinstance(worker, SshInstallWorker) else 2000)
-        except Exception:
-            pass
-        if fetching and (worker.spawned or worker.starting):
-            self._just_started()
+        clock, started = QElapsedTimer(), []
+        clock.start()
+        for run in self._runs:
+            worker, fetching = run.stopping or (None, False)
+            run.stopping = None
+            if worker is None:
+                continue
+            install = isinstance(worker, SshInstallWorker)
+            left = 2000 - clock.elapsed()
+            try:
+                worker.wait(max(10, min(left, 1500 if install else 2000)))
+            except Exception:
+                pass
+            with self._for(run):
+                if fetching and (worker.spawned or worker.starting):
+                    self._just_started()
+                    started.append(run)
+                elif fetching:
+                    self._give_up("Stopped. Nothing was installed.")
+                elif not install:
+                    self._append_log("[client] [warn] upgrade stopped by closing the window.\n")
+                    self._give_up("Upgrade stopped.")
+        if started:
+            where = f" on {', '.join(run.name for run in started)}" if len(self._runs) > 1 else ""
             QMessageBox.information(
                 self._box_parent(), "Install already started",
-                "The download had just finished, so the install has started "
+                f"The download had just finished, so the install has started{where} "
                 "and goes on without this window. To follow it, open "
                 "Install → Install / Upgrade Server again and click Install."
             )
-        elif fetching:
-            self._set_status("Stopped. Nothing was installed.")
-        elif not isinstance(worker, SshInstallWorker):
-            self._append_log("[client] [warn] upgrade stopped by closing the window.\n")
-            self._set_status("Upgrade stopped.")
 
     def _put_away(self) -> None:
         """Everything that must not stay on the screen without the window."""
         self._closed = True
         if self._question is not None:
-            self._question.reject()
-        self._cancel_pending_install()
-        if self._pending_test is not None:
-            self._check = None
-            self._end_test("Ready.")
+            self._question.reject()     # and those that wait behind it
+        for run in list(self._runs):
+            with self._for(run):
+                if run.pending_install is not None:
+                    self._cancel_pending_install()
+                    run.ready, run.result = None, Result("", "", "Ready.", "Ready.", False)
+                if run.pending_test is not None:
+                    self._check = None
+                    self._end_test("Ready.")
+                    run.result = Result("", "", "Ready.", "Ready.", False)
         for box in list(self._boxes):
             if self._quitting or not box.property("result"):
                 box.close()
@@ -4575,26 +4896,24 @@ class InstallServerDialog(QDialog):
 
         An install that already runs on the server goes on there; after a
         restart Install offers to follow it."""
-        worker = self._busy_worker()
-        if worker is not None:
-            fetching = isinstance(worker, SshInstallWorker) and worker.fetching
-            if fetching:
-                answer = self._ask(
-                    "Install in progress",
-                    f"{self._not_started_text(worker)} Quitting now stops that, "
-                    f"and nothing gets installed.",
-                    (("quit", "Quit anyway", QMessageBox.DestructiveRole),
-                     ("stay", "Stay", QMessageBox.RejectRole)),
-                    default="stay", stay="stay")
-                if answer != "quit":
-                    return False
-            elif not isinstance(worker, SshInstallWorker):
-                if not self._may_stop_upgrade(worker):
-                    return False
-            self._quitting = True
-            worker = self._busy_worker()  # may have changed meanwhile
-            if worker is not None:
-                self._stop_worker(worker, fetching)
+        loading = [run for run in self._busy_runs(True) if run.worker.fetching]
+        if loading:
+            answer = self._ask(
+                "Install in progress",
+                f"{self._not_started_text([run.worker for run in loading])} Quitting now stops that, "
+                f"and nothing gets installed.",
+                (("quit", "Quit anyway", QMessageBox.DestructiveRole),
+                 ("stay", "Stay", QMessageBox.RejectRole)),
+                default="stay", stay="stay")
+            if answer != "quit":
+                return False
+        upgrades = self._busy_runs(False)
+        if upgrades and not self._may_stop_upgrades(upgrades):
+            return False
+        self._quitting = True
+        for run in self._busy_runs():   # may have changed meanwhile
+            with self._for(run):
+                self._stop_worker(run.worker, run in loading)
         self._quitting = True
         self._put_away()
         self.hide()

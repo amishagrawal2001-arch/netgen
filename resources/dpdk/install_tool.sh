@@ -17,7 +17,8 @@
 #   this server (127.0.0.1:11434).
 #
 # model: the language model for it, 2 GB. An install of its own: it takes long on
-#   a slow line, and nothing else has to wait for it.
+#   a slow line, and nothing else has to wait for it. With NETGEN_OLLAMA_FILE it is
+#   one's own, a GGUF file on this server, which gets the name NETGEN_OLLAMA_MODEL.
 #
 # telemetry: Telegraf, which reads the switches, and Prometheus, which stores
 #   what comes and answers queries. The versions that netgen is tested with, from
@@ -44,6 +45,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export HOME
 
 MODEL="${NETGEN_OLLAMA_MODEL:-llama3.2}"
+MODEL_FILE="${NETGEN_OLLAMA_FILE:-}"    # one's own model, a GGUF file on this server
 OLLAMA_RELEASES="https://github.com/ollama/ollama/releases"
 OLLAMA_ADDRESS="http://127.0.0.1:11434"
 MODEL_STORE="https://registry.ollama.ai/"
@@ -80,6 +82,22 @@ fi
 RESULT_STATE="failed"
 RESULT_REASON="The install was stopped before its end."
 WORK=""
+# What the server console sent is only needed until Ollama has its own copy.
+drop_sent_file() {
+    if [[ "$MODEL_FILE" == */netgen-uploads/*.gguf && "$MODEL_FILE" != *..* ]]; then
+        rm -f "${MODEL_FILE:?}"
+    fi
+}
+# The model that had this name before one's own took it. It comes back when the
+# new one can't run.
+OLD_MODEL=""
+settle_old_model() {
+    if [[ -z "$OLD_MODEL" ]]; then return 0; fi
+    if [[ "$(have_model)" == yes ]] || at_ollama copy "$OLD_MODEL" "$MODEL"; then
+        at_ollama delete "$OLD_MODEL" || true
+    fi
+    OLD_MODEL=""
+}
 on_exit() {
     local rc=$?
     trap '' TERM INT        # this is to be finished
@@ -87,6 +105,8 @@ on_exit() {
     if [[ "$WORK" == /var/tmp/netgen-ollama.* || "$WORK" == /var/tmp/netgen-telemetry.* ]]; then
         rm -rf "${WORK:?}"
     fi
+    drop_sent_file
+    settle_old_model
     echo "$(printf '%s' "$TOOL" | tr '[:lower:]' '[:upper:]')-RESULT $RESULT_STATE reason=$(printf '%s' "$RESULT_REASON" | tr '\r\n\t' '   ')"
     exit "$rc"
 }
@@ -492,6 +512,146 @@ if answer.get("status") != "success":
 PY
 }
 
+# Where Ollama has its models: as its service says, or in the home of its user.
+ollama_folder() {
+    local own
+    own="$(systemctl show ollama.service -p Environment 2>/dev/null | grep -oE 'OLLAMA_MODELS=[^" ]+' | cut -d= -f2- || true)"
+    echo "${own:-/usr/share/ollama/.ollama/models}"
+}
+# give_model: Ollama gets $MODEL_FILE as $MODEL. Exit code 1: the reason is in
+# $WORK/why; 2: also that, and Ollama has the file, but can't use it.
+give_model() {
+    python3 - "$OLLAMA_ADDRESS" "$MODEL" "$MODEL_FILE" "$WORK/why" "$(ollama_folder)" <<'PY'
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+address, model, path, reason, folder = sys.argv[1:]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+size = os.path.getsize(path)
+said, printed, done, copy = -5, 0.0, 0, ""
+
+
+def fail(why, code):
+    # Ollama keeps a file that no model uses for an hour, and then until it starts again.
+    if code == 2 and copy:
+        try:
+            os.remove(copy)
+        except OSError as exc:
+            print(f"[!] The copy that Ollama has of it is not deleted: {exc}")
+    why = " ".join(str(why).split()).rstrip(".")
+    print(f"[✗] {why}.")
+    with open(reason, "w", encoding="utf-8") as file:
+        file.write(why[:250])
+    sys.exit(code)
+
+
+def ask(what, data=None, method=None, **headers):
+    return opener.open(urllib.request.Request(
+        f"{address}/api/{what}", data, headers, method=method), timeout=3600)
+
+
+def words(exc):
+    if not isinstance(exc, urllib.error.HTTPError):
+        return exc
+    text = exc.read().decode("utf-8", "replace")
+    try:
+        return json.loads(text)["error"]
+    except (ValueError, KeyError, TypeError):
+        return text or exc
+
+
+class Told:
+    """The file, which says how far it is. It is read twice: once to know its
+    sum, and once for Ollama."""
+    def __init__(self):
+        self.file = open(path, "rb")
+
+    def read(self, count=-1):
+        global said, printed, done
+        part = self.file.read(min(count, 1 << 20) if count > 0 else 1 << 20)
+        done += len(part)
+        percent, now = min(100, int(done * 50 / size + .001)), time.monotonic()
+        if size > 50e6 and part and (percent // 5 != said // 5 or percent != said and now - printed > 15):
+            said, printed = percent, now
+            print(f"[INFO]   {percent}% of {size // 1000000} MB", flush=True)
+        return part
+
+
+try:
+    file, total = Told(), hashlib.sha256()
+    while True:
+        part = file.read()
+        if not part:
+            break
+        total.update(part)
+    digest = "sha256:" + total.hexdigest()
+    try:
+        ask(f"blobs/{digest}", method="HEAD").close()
+        print("[INFO] Ollama has this file already.", flush=True)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        ask(f"blobs/{digest}", Told(), "POST", **{"Content-Length": str(size)}).close()
+        copy = os.path.join(folder, "blobs", digest.replace(":", "-"))
+except (OSError, ValueError) as exc:
+    fail(words(exc), 1)
+print("[INFO] Ollama reads it...", flush=True)
+try:
+    answer = {}
+    with ask("create", json.dumps({"model": model, "files": {"model.gguf": digest}}).encode(),
+             **{"Content-Type": "application/json"}) as lines:
+        for line in lines:
+            answer = json.loads(line)
+            if answer.get("error") or answer.get("status") == "success":
+                break
+    if answer.get("status") != "success":
+        fail(re.sub(r"\S*/blobs/\S+", "the file", str(answer.get("error") or "It ended without a reason")), 2)
+except (OSError, ValueError) as exc:
+    fail(words(exc), 2)
+PY
+}
+# at_ollama copy FROM TO, or at_ollama delete NAME: with the models that it has.
+at_ollama() {
+    python3 - "$OLLAMA_ADDRESS" "$@" <<'PY'
+import json
+import sys
+import urllib.request
+
+address, what, *names = sys.argv[1:]
+said = dict(zip(("source", "destination") if what == "copy" else ("model",), names))
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    opener.open(urllib.request.Request(
+        f"{address}/api/{what}", json.dumps(said).encode(), {"Content-Type": "application/json"},
+        method="POST" if what == "copy" else "DELETE"), timeout=60).close()
+except (OSError, ValueError) as exc:
+    sys.exit(f"[!] Ollama did not {what} the model {names[0]}: {exc}")
+PY
+}
+# "yes" when the model is on this server. Ollama names only those that are complete.
+have_model() {
+    python3 - "$OLLAMA_ADDRESS" "$MODEL" <<'PY'
+import json
+import sys
+import urllib.request
+
+address, model = sys.argv[1:]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    with opener.open(address + "/api/tags", timeout=10) as said:
+        have = [one.get("name") for one in json.load(said)["models"]]
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    have = []
+print("yes" if model in have or model + ":latest" in have else "")
+PY
+}
+
 # "ok" when the model answers a question, else why it does not: a server
 # without enough memory can download a model and never load it.
 ask_model() {
@@ -522,6 +682,15 @@ except (OSError, ValueError) as exc:
     why = str(exc)
 print("ok" if not why else " ".join(str(why).split())[:300].rstrip(".") + ".")
 PY
+}
+
+# never_runs ANSWER: why this Ollama can't load the model at all. "" when it may
+# answer the next time, for example when there is no memory for it right now.
+never_runs() {
+    local why="${1##*rror loading model: }"
+    if [[ "$1" != *"rror loading model"* && "$1" != *"nknown model architecture"* ]]; then return 0; fi
+    if printf '%s' "$1" | grep -qiE 'alloc|memory|cuda|killed'; then return 0; fi
+    printf '%s' "${why%.}"
 }
 
 # "It runs on the CPU.", or on the GPU with its name, "" when it is not known.
@@ -583,11 +752,57 @@ install_ollama() {
 
 STANDS_STILL=90         # seconds without data
 install_model() {
-    local said try rc size=""
-    use_proxy
+    local said why
+    if [[ -z "$MODEL_FILE" ]]; then use_proxy; fi
     if [[ -z "$(ollama_version)" ]]; then
         fail "Ollama does not run on this server, so it can't get a language model. Install Ollama first."
     fi
+    if [[ -n "$MODEL_FILE" ]]; then
+        own_model
+        log_success "$MODEL is here."
+    elif [[ "$(have_model)" == yes ]]; then
+        log_success "$MODEL is on this server already. Nothing has to be downloaded."
+    else
+        download_model
+        log_success "$MODEL is here."
+    fi
+    log_info "Asking it a question. The first answer can take a minute..."
+    said="$(ask_model)"
+    why="$(never_runs "$said")"
+    if [[ -n "$why" && -z "$MODEL_FILE" ]]; then
+        fail "Ollama $(ollama_version) can't run $MODEL: $why. A newer version of Ollama may be able to. It stays on the disk until you remove it."
+    elif [[ -n "$why" ]]; then
+        at_ollama delete "$MODEL" || true
+        fail "Ollama $(ollama_version) can't run this model: $why. A newer version of Ollama may be able to. Its copy is deleted${OLD_MODEL:+, and the $MODEL that was here before is back}."
+    elif [[ "$said" != "ok" ]]; then
+        done_with "Ollama and $MODEL are installed, but it did not answer a question: $said Try it in the window of Netgen AI, which goes on with another model if there is one. If it doesn't answer there either, look on the server: journalctl -u ollama"
+    fi
+    log_success "It answers. Netgen AI can use it."
+    said="$(where_it_runs)"
+    if [[ -n "$said" ]]; then log_info "$said"; fi
+    done_with
+}
+
+own_model() {
+    local rc=0 from="$MODEL_FILE"
+    if [[ ! -f "$MODEL_FILE" ]]; then
+        fail "The file $MODEL_FILE is not on this server any more."
+    fi
+    WORK="$(mktemp -d /var/tmp/netgen-ollama.XXXXXX)"
+    if [[ "$from" == */netgen-uploads/* ]]; then from="the file that was sent"; fi
+    if [[ "$(have_model)" == yes ]] && at_ollama copy "$MODEL" "$MODEL-before"; then OLD_MODEL="$MODEL-before"; fi
+    log_info "Giving $from to Ollama, as $MODEL. It makes its own copy..."
+    give_model || rc=$?
+    if [[ $rc == 2 ]]; then
+        fail "Ollama does not take this file as a language model: $(cat "$WORK/why" 2>/dev/null)."
+    elif [[ $rc != 0 ]]; then
+        fail "$MODEL could not be given to Ollama: $(cat "$WORK/why" 2>/dev/null || echo "it ended without a reason")."
+    fi
+    drop_sent_file
+}
+download_model() {
+    local try rc size="" from="registry.ollama.ai" files="r2.cloudflarestorage.com"
+    if [[ "$MODEL" == hf.co/* ]]; then from="huggingface.co"; files="the addresses that end in hf.co"; fi
     keep_ollama_on_ipv4
     WORK="$(mktemp -d /var/tmp/netgen-ollama.XXXXXX)"
     if [[ "$MODEL" == llama3.2 ]]; then size=" (2 GB)"; fi
@@ -604,22 +819,12 @@ install_model() {
         log_info "Tries again, with what is here already..."
     done
     if [[ $rc == 2 ]]; then
-        fail "The download of the language model $MODEL stands still: no data comes from registry.ollama.ai, or from r2.cloudflarestorage.com, where its files are. Look whether the firewall of your network lets this server reach both, then try again. What is here already is kept."
+        fail "The download of the language model $MODEL stands still: no data comes from $from, or from $files, where its files are. Look whether the firewall of your network lets this server reach both, then try again. What is here already is kept."
     elif [[ $rc == 3 ]]; then
-        fail "The language model $MODEL could not be downloaded: $(cat "$WORK/why"). Look whether the firewall of your network lets this server reach registry.ollama.ai and r2.cloudflarestorage.com, then try again. What is here already is kept."
+        fail "The language model $MODEL could not be downloaded: $(cat "$WORK/why"). Look whether the firewall of your network lets this server reach $from and $files, then try again. What is here already is kept."
     elif [[ $rc != 0 ]]; then
         fail "The language model $MODEL could not be downloaded: $(cat "$WORK/why"). What is here already is kept."
     fi
-    log_success "$MODEL is here."
-    log_info "Asking it a question. The first answer can take a minute..."
-    said="$(ask_model)"
-    if [[ "$said" != "ok" ]]; then
-        done_with "Ollama and $MODEL are installed, but it did not answer a question: $said Try it in the window of Netgen AI. If it doesn't answer there either, look on the server: journalctl -u ollama"
-    fi
-    log_success "It answers. Netgen AI can use it."
-    said="$(where_it_runs)"
-    if [[ -n "$said" ]]; then log_info "$said"; fi
-    done_with
 }
 
 # ---- Telemetry --------------------------------------------------------------

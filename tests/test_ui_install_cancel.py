@@ -60,7 +60,7 @@ def test_an_install_is_cancelled_after_a_question():
     S.answers[TOOL + "/log"] = ended(then=""); wait(lambda: not b.isVisible())
     end = [d.status.text(), d.go.text(), d.go.isEnabled(), d.installed, d.progress.isVisible()]
     asked = len([1 for m, p, _b in S.asked if (m, p) == ("POST", TOOL)])
-    d.go.click(); wait(lambda: "Install" == d.go.text()); d.go.click(); wait(lambda: b.isVisible() and b.isEnabled())
+    d.go.click(); wait(lambda: "Install" == d.go.text() and d.go.isEnabled()); d.go.click(); wait(lambda: b.isVisible() and b.isEnabled())
     say(there=there, kept=kept, going=going, end=end, sent=len(sent(OLLAMA)), again=b.text(), boxes=BOXES,
         window=in_window(), starts=[asked, len([1 for m, p, _b in S.asked if (m, p) == ("POST", TOOL)])])
     ''')

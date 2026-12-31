@@ -1,6 +1,6 @@
 """Whether a netgen server has an AI for the assistant (Netgen AI): Ollama with
 a language model on that server, or a cloud AI that it asks."""
-from typing import NamedTuple
+from typing import NamedTuple, Tuple
 
 from utils import ai_client
 from utils import telemetry_client as tc
@@ -40,12 +40,22 @@ def _look(server: str) -> Look:
     return Look("no_model" if now["local"]["running"] else "none", text)
 
 
-def installed(server: str) -> bool:
-    """Its own AI, whatever a cloud AI could do"""
+class Own(NamedTuple):
+    """The AI on the server itself, whatever a cloud AI could do"""
+    installed: bool                 # with a language model
+    models: Tuple[str, ...] = ()    # () also when they are not known
+    ollama: bool = False            # the program is there and runs
+
+
+def own(server: str) -> Own:
+    """Asks the server. Not in the window's thread. Never raises."""
     said = ai_client.status(server)
     if said.error or "local" not in said.data:
-        return _look_of_an_older_one(server).state == "old"
-    return bool(said.data["local"]["models"])
+        state = _look_of_an_older_one(server).state
+        return Own(state == "old", (), state in ("old", "no_model"))
+    local = said.data["local"]
+    models = tuple(str(m).removesuffix(":latest") for m in local["models"])
+    return Own(bool(models), models, bool(local["running"]))
 
 
 def _look_of_an_older_one(server: str) -> Look:

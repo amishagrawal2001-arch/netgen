@@ -191,7 +191,7 @@ const world = {
     setItem: (k, v) => { storage[k] = String(v); }, removeItem: (k) => { delete storage[k]; },
   },
   setTimeout: addTimer(false), setInterval: addTimer(true), clearInterval: drop, clearTimeout: drop,
-  Date: FakeDate, AbortController,
+  Date: FakeDate, AbortController, URLSearchParams,
   FormData: class { constructor() { this.fields = {}; } append(k, v) { this.fields[k] = v; } set(k, v) { this.fields[k] = v; } },
   URL: { createObjectURL: () => 'blob:test', revokeObjectURL() {} },
   console: { log() {}, error(...a) { warnings.push(a.join(' ')); }, warn(...a) { warnings.push(a.join(' ')); } },

@@ -336,6 +336,18 @@ def test_another_model_is_installed_and_then_used(installs, ollama, monkeypatch,
     assert ai.chosen_model() == ("llama3.1:8b" if use and code == 0 else "")
 
 
+def test_one_that_did_not_answer_is_not_used(installs, ollama, monkeypatch, tmp_path):  # noqa: F811
+    """It is here, but Netgen AI goes on with the one that answers."""
+    monkeypatch.setattr(installs.srv._use_new_model, "__defaults__", (.01,))
+    log = tmp_path / "model.log"
+    log.write_text("[!] ...\nMODEL-RESULT ok reason=Ollama and x are installed, but it did not answer a question: no memory.\n")
+    state = installs.srv._job_states()["model"]
+    state.update(started_at="2026-12-31T10:00:00", finished_at="2026-12-31T10:05:00", return_code=0, log_path=str(log),
+                 model="x:latest", use_model="x:latest", process=None)
+    installs.srv._use_new_model()
+    assert state["use_model"] is None and ai.chosen_model() == ""
+
+
 def test_it_is_used_also_when_the_server_was_restarted_meanwhile(installs, ollama, monkeypatch):  # noqa: F811
     monkeypatch.setattr(installs.srv._use_new_model, "__defaults__", (.01,))
     state = installs.srv._job_states()["model"]
