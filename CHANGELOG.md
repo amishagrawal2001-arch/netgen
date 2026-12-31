@@ -2,7 +2,10 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
-## [Unreleased]
+## [0.5.441] - 2026-12-31
+
+Installs can be cancelled, and the server console shows and changes the
+language models of Netgen AI. Upgrade the client and the servers together.
 
 ### New
 
