@@ -92,19 +92,20 @@ drop_sent_file() {
         rm -f "${MODEL_FILE:?}"
     fi
 }
-# What the conversion of a folder made, and a converter that is not complete.
+# What this conversion of a folder made, and its converter when that is not complete.
 CONVERTER=/opt/netgen-convert
 CONVERTER_VERSION=f1abd29bce8675f9c57a8d970e8a520b37f87b2a      # v1.3.0 of llama.cpp
 CONVERTER_HERE="$CONVERTER/${CONVERTER_VERSION:0:12}"
 CONVERTER_SOURCE="https://github.com/ggml-org/llama.cpp/archive"
 ROOM=""
+CONVERTER_BEGUN=""      # by this one: other installs can run at the same time
 drop_converted() {
     if [[ "$ROOM" == /*/netgen-convert.?????? && "$ROOM" != *..* ]]; then
         rm -rf "${ROOM:?}"
         rm -f "$CONVERTER/room"
     fi
     ROOM=""
-    if [[ -d "$CONVERTER_HERE" && ! -f "$CONVERTER_HERE/ready" ]]; then rm -rf "${CONVERTER_HERE:?}"; fi
+    if [[ -n "$CONVERTER_BEGUN" && ! -f "$CONVERTER_HERE/ready" ]]; then rm -rf "${CONVERTER_HERE:?}"; fi
 }
 # The model that had this name before one's own took it. It comes back when the
 # new one can't run.
@@ -823,6 +824,7 @@ get_converter() {
     if ! download "$CONVERTER_SOURCE/$CONVERTER_VERSION.tar.gz" "$WORK/converter.tar.gz"; then
         fail "The converter could not be downloaded from github.com: $WHY. $NO_CONVERTER"
     fi
+    CONVERTER_BEGUN=1
     rm -rf "${CONVERTER_HERE:?}"
     mkdir -p "$CONVERTER_HERE"
     if ! tar -xzf "$WORK/converter.tar.gz" -C "$CONVERTER_HERE" --strip-components=1 --no-same-owner \

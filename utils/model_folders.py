@@ -291,7 +291,7 @@ def _folders(until: float) -> Iterator[Optional[Tuple[str, List[str]]]]:
             for name in folders if deep < DEEPEST else ():
                 path = os.path.join(folder, name)
                 hidden = name.startswith(".") and not (name == ".cache" and deep < 4)
-                if not (hidden or name in _SKIPPED or path in _NO_MODELS or path in elsewhere) and (
+                if not (hidden or name in _SKIPPED or name.startswith("netgen-convert.") or path in _NO_MODELS or path in elsewhere) and (
                         os.path.basename(folder) != ".cache" or name == "huggingface"):
                     after.append((path, deep + 1))
         row = after

@@ -197,6 +197,14 @@ def test_a_converter_that_does_not_come(trained, pip, why):
     assert not trained.home.exists() and left_over(trained) == []
 
 
+def test_another_install_leaves_the_converter_alone(trained):
+    """Docker can be installed while a language model comes."""
+    part = trained.write(f"opt/netgen-convert/{trained.home.name}/venv/half", "x")
+    trained.set("docker_runs")
+    trained.run("docker")
+    assert part.exists()
+
+
 def test_a_server_without_internet(trained):
     trained.set("no_github")
     run = convert(trained)

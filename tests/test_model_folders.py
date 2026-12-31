@@ -261,7 +261,7 @@ def test_the_models_that_are_here(disk):
     bert = model(disk.top / "opt/embed", kind="BertModel")
     (disk.top / "data/x.gguf").write_bytes(gguf(tensors=((1024, 1024),), data=b"\1" * 20_000_000))
     (disk.top / "data/small.gguf").write_bytes(b"GGUF")
-    for elsewhere in ("data/share/m", "usr/m", "root/.hidden/m", "root/.cache/other/m", "root/env/m",
+    for elsewhere in ("data/netgen-convert.a1B2c3", "data/share/m", "usr/m", "root/.hidden/m", "root/.cache/other/m", "root/env/m",
                       "opt/node_modules/m", "root/.cache/huggingface/hub/models--A--B/blobs/m"):
         model(disk.top / elsewhere)
     (disk.top / "root/env/pyvenv.cfg").write_text("")
