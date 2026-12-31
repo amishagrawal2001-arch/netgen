@@ -214,6 +214,22 @@ def test_the_line_that_says_nobody_answers(status, says, install, settings):
     assert says in out["text"] and out["install"] is install and out["settings"] == settings and out["who"] == ""
 
 
+def test_an_older_server_that_answers_is_said_to_know_little():
+    """A new client with a server that was not upgraded: the answers are general, and nothing said why"""
+    out = run('''
+    S.answers["/api/ai/status"] = (404, {"error": "Not Found"})
+    S.answers["/api/admin/deps"] = {"packages": [{"name": "Ollama", "installed": True}]}
+    a = open_for(w); wait(lambda: a.no_ai.isVisible()); old = a.no_ai.text.text()
+    buttons = [a.no_ai.install.isVisible(), a.no_ai.settings.isVisible()]
+    from utils import ai_server
+    there = ai_server.installed(a.server())
+    S.answers["/api/ai/status"] = READY; a.no_ai.look(); wait(lambda: not a.no_ai.isVisible())
+    say(old=old, buttons=buttons, there=there, after=a.no_ai.isVisible(), who=a.who.text())
+    ''')
+    assert "older than this client" in out["old"] and "Upgrade running server" in out["old"]
+    assert out["buttons"] == [False, False] and out["there"] is True and not out["after"] and out["who"]
+
+
 def test_the_install_starts_only_after_a_click_and_on_the_chosen_server():
     out = run('''
     from widgets.ai_install_dialog import AiInstallDialog

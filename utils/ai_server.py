@@ -7,7 +7,9 @@ from utils import telemetry_client as tc
 
 
 class Look(NamedTuple):
-    state: str      # "ready", "none", "no_model", "no_key", "older" (can't install it from here), "unknown"
+    # "ready", "old" (answers, but its netgen is older), "none", "no_model", "no_key",
+    # "older" (can't install it from here), "unknown"
+    state: str
     text: str       # for the user
 
 
@@ -29,7 +31,7 @@ def installed(server: str) -> bool:
     """Its own AI, whatever a cloud AI could do"""
     said = ai_client.status(server)
     if said.error or "local" not in said.data:
-        return _look_of_an_older_one(server).state == "ready"
+        return _look_of_an_older_one(server).state == "old"
     return bool(said.data["local"]["models"])
 
 
@@ -46,4 +48,6 @@ def _look_of_an_older_one(server: str) -> Look:
         return Look("none", "This server has no AI yet, so nobody answers here.")
     if row.get("install"):
         return Look("no_model", "The AI of this server has no language model yet, so it can't answer.")
-    return Look("ready", "")
+    return Look("old", "The netgen of this server is older than this client. Its AI answers mostly in general "
+                       "terms: it sees little of your devices, streams and ports. Upgrade it: Install → "
+                       "Install / Upgrade Server…, tab Upgrade running server.")

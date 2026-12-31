@@ -63,8 +63,8 @@ def install_ai(window, first: str = "", kind=AiInstallDialog, above=None) -> boo
 
 
 class NoAiLine(QFrame):
-    """In the window of Netgen AI: the server has nobody who answers, and what
-    to do about it"""
+    """In the window of Netgen AI: the server has nobody who answers, or only
+    general answers, and what to do about it"""
     looked = pyqtSignal(str)        # who answers, "" when nobody does or it is not known
 
     def __init__(self, client, server: Callable[[], str], open_settings, above):
@@ -100,12 +100,12 @@ class NoAiLine(QFrame):
                       lambda look, error: self._looked(look, error) if server == self._server() else None)
 
     def _looked(self, look, error) -> None:
-        """Shown only when it is known that nobody would answer"""
-        missing = not error and look.state in ("none", "no_model", "no_key", "older")
+        """Shown only when it is known that nobody would answer, or not well"""
+        missing = not error and look.state in ("none", "no_model", "no_key", "older", "old")
         if missing:
             self.text.setText(look.text)
             self.install.setVisible(look.state in ("none", "no_model"))
-            self.settings.setVisible(True)
+            self.settings.setVisible(look.state != "old")
             self.settings.setText("Settings…" if look.state == "no_key" else "Use a Cloud AI…")
         self.setVisible(missing)
         self.looked.emit(look.text if not error and look.state == "ready" else "")
