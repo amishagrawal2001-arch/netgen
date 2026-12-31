@@ -245,7 +245,7 @@ def _look_in_adapter(about: Dict[str, Any], inside: List[str], here: "_Here", sa
     for part, (rows, columns) in changes.items():
         if shapes.get(f"{part}.weight") != [rows, columns]:
             what = "has another size there" if f"{part}.weight" in shapes else "does not have that part"
-            raise Wrong(f"It is an adapter (LoRA) that does not fit to the model in {its['folder']}: it changes {part}, and "
+            raise Wrong(f"It is an adapter (LoRA) that does not fit the model in {its['folder']}: it changes {part}, and "
                         f"the model {what}. Is that the model that was trained?")
     if not _can_chat(folder, inside) and not _can_chat(its["folder"], os.listdir(its["folder"])):
         say("warn", _NO_CHAT)

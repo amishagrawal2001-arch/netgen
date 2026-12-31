@@ -334,7 +334,7 @@ def test_a_filter_for_many_models():
                + """const none = t.text('#oll-here'); t.$('#oll-offer').value = '@file'; t.$('#oll-offer').dispatch('change');
                return [at, first, one, chosen, none, t.$('#oll-find').hidden];""", **{HERE: {"json": {**MODELS, "models": many}}})
     assert out[:4] == [[True, False], 12, 1, "/runs/r17-v17/adapters"] and out[5] is True
-    assert out[4].startswith("No model here fits to the filter. Is yours not there?")
+    assert out[4].startswith("No model here matches the filter. Is yours not there?")
     few = card(PICK + "await t.settle(); return t.$('#oll-find').hidden;", **{HERE: {"json": MODELS}})
     assert few is True
 
