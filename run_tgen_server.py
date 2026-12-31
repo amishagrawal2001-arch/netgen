@@ -31299,9 +31299,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     $('btn-cancel-install').addEventListener('click', async () => {
       const kind = shownLog, f = follows[kind];
       if (!f || !f.canCancel) return;
-      const it = kind === 'model' ? 'download of the language model' : INSTALLS[kind].title;
+      const it = f.own ? `install of ${f.own}` : kind === 'model' ? 'download of the language model' : INSTALLS[kind].title;
       if (!await ask({ title: `Cancel the ${it}?`, ok: 'Cancel install', no: 'Let it go on', danger: true,
-        lines: ['What is there by then stays on the server, and the next install goes on with it.'] })) return;
+        lines: [f.own ? 'What was converted or copied by then is deleted. Your own file or folder on the server stays as it is.' : 'What is there by then stays on the server, and the next install goes on with it.'] })) return;
       if (follows[kind] !== f) return;      // it ended meanwhile
       f.canCancel = false; f.cancelling = true;
       showCancel();
@@ -31360,7 +31360,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         showPhase(kind, d, f);
         f.canCancel = !!d.can_cancel; f.cancelling = !!d.cancelling;
         showCancel();
-        if (kind === 'model') showModelDownload(d);
+        if (kind === 'model') { showModelDownload(d); f.own = d.own ? modelName(d.model) : ''; }
         if (d.cancelling) { setNote(kind, `${INSTALLS[kind].title} is being cancelled. ${d.cancel_text || ''}`.trim()); return; }
         if (d.running) { f.endedAt = 0; setNote(kind, `${INSTALLS[kind].title} is running.${d.started_at ? ` Started ${when(d.started_at)}.` : ''}`); return; }
         if (kind === 'upgrade') await judgeUpgrade(d, f);

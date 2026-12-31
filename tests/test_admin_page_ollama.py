@@ -360,6 +360,15 @@ def test_a_folder_is_converted_first():
     assert "to download" not in asked and "Until Ollama has" not in asked
 
 
+@pytest.mark.parametrize("own, says, no", [
+    (True, ["Cancel the install of my-model?", "Your own file or folder on the server stays as it is."], "goes on with it"),
+    (False, ["Cancel the download of the language model?", "the next install goes on with it."], "converted")])
+def test_what_cancel_does_to_ones_own_model(own, says, no):
+    out = card(PATH + "await t.click('#ask-ok'); await t.settle(); await t.click('#btn-cancel-install'); return t.question();", **{
+        AT: {"json": OWN}, **RUNS, LOG: {"json": {**RUNS[LOG]["json"], "own": own}}})
+    assert all(text in out for text in says) and no not in out
+
+
 @pytest.mark.parametrize("log, says", [
     ("═══ Part 1 of 3: Converter ═══\n[INFO] Downloading", "waits for the converter, which is being installed."),
     ("═══ Part 2 of 3: Conversion ═══\n[INFO]   95% of 8100 MB\n═══ Part 3 of 3: Ollama ═══\n[INFO] Giving",
