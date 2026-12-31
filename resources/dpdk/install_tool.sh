@@ -492,6 +492,24 @@ if answer.get("status") != "success":
 PY
 }
 
+# "yes" when the model is on this server. Ollama names only those that are complete.
+have_model() {
+    python3 - "$OLLAMA_ADDRESS" "$MODEL" <<'PY'
+import json
+import sys
+import urllib.request
+
+address, model = sys.argv[1:]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    with opener.open(address + "/api/tags", timeout=10) as said:
+        have = [one.get("name") for one in json.load(said)["models"]]
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    have = []
+print("yes" if model in have or model + ":latest" in have else "")
+PY
+}
+
 # "ok" when the model answers a question, else why it does not: a server
 # without enough memory can download a model and never load it.
 ask_model() {
@@ -583,11 +601,30 @@ install_ollama() {
 
 STANDS_STILL=90         # seconds without data
 install_model() {
-    local said try rc size=""
+    local said
     use_proxy
     if [[ -z "$(ollama_version)" ]]; then
         fail "Ollama does not run on this server, so it can't get a language model. Install Ollama first."
     fi
+    if [[ "$(have_model)" == yes ]]; then
+        log_success "$MODEL is on this server already. Nothing has to be downloaded."
+    else
+        download_model
+        log_success "$MODEL is here."
+    fi
+    log_info "Asking it a question. The first answer can take a minute..."
+    said="$(ask_model)"
+    if [[ "$said" != "ok" ]]; then
+        done_with "Ollama and $MODEL are installed, but it did not answer a question: $said Try it in the window of Netgen AI. If it doesn't answer there either, look on the server: journalctl -u ollama"
+    fi
+    log_success "It answers. Netgen AI can use it."
+    said="$(where_it_runs)"
+    if [[ -n "$said" ]]; then log_info "$said"; fi
+    done_with
+}
+
+download_model() {
+    local try rc size=""
     keep_ollama_on_ipv4
     WORK="$(mktemp -d /var/tmp/netgen-ollama.XXXXXX)"
     if [[ "$MODEL" == llama3.2 ]]; then size=" (2 GB)"; fi
@@ -610,16 +647,6 @@ install_model() {
     elif [[ $rc != 0 ]]; then
         fail "The language model $MODEL could not be downloaded: $(cat "$WORK/why"). What is here already is kept."
     fi
-    log_success "$MODEL is here."
-    log_info "Asking it a question. The first answer can take a minute..."
-    said="$(ask_model)"
-    if [[ "$said" != "ok" ]]; then
-        done_with "Ollama and $MODEL are installed, but it did not answer a question: $said Try it in the window of Netgen AI. If it doesn't answer there either, look on the server: journalctl -u ollama"
-    fi
-    log_success "It answers. Netgen AI can use it."
-    said="$(where_it_runs)"
-    if [[ -n "$said" ]]; then log_info "$said"; fi
-    done_with
 }
 
 # ---- Telemetry --------------------------------------------------------------
