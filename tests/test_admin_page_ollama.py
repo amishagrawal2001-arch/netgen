@@ -370,14 +370,22 @@ def test_what_cancel_does_to_ones_own_model(own, says, no):
 
 
 @pytest.mark.parametrize("log, says", [
+    ("", "is being prepared."), ("[INFO] Giving /data/m.gguf to Ollama", "is being given to Ollama."),
     ("═══ Part 1 of 3: Converter ═══\n[INFO] Downloading", "waits for the converter, which is being installed."),
-    ("═══ Part 2 of 3: Conversion ═══\n[INFO]   95% of 8100 MB\n═══ Part 3 of 3: Ollama ═══\n[INFO] Giving",
+    ("═══ Part 2 of 3: Conversion ═══\n[INFO]   95% of 8100 MB\n═══ Part 3 of 3: Ollama ═══\n[INFO] Giving the converted file",
      "is being given to Ollama."),
     ("═══ Part 3 of 3: Ollama ═══\n[INFO]   10% of 8100 MB", "is being given to Ollama: 10%.")])
 def test_where_a_folder_is_on_its_way(log, says):
     out = card(PATH + "await t.click('#ask-ok'); await t.settle(); return t.text('#oll-comes');", **{
         HERE: {"json": MODELS}, AT: {"json": OWN}, **RUNS, LOG: {"json": {**RUNS[LOG]["json"], "log": log}}})
     assert out.startswith(f"my-model {says}")
+
+
+@pytest.mark.parametrize("own, says", [(True, "Install of my-model finished"), (False, "Download of the language model finished")])
+def test_what_the_page_says_at_the_end(own, says):
+    out = card(PATH + "await t.click('#ask-ok'); await t.settle(); return t.text('#install-status');", **{
+        AT: {"json": OWN}, **RUNS, LOG: {"json": {**RUNS[LOG]["json"], "own": own, "running": False, "return_code": 0}}})
+    assert out.startswith(says)
 
 
 def test_a_name_of_another_kind_does_not_stay():

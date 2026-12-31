@@ -2427,6 +2427,8 @@ _JOB_OK_CODES = {"dpdk": (0, 75), "rdma": (0,), "docker": (0,),
 
 def _job_text(kind, code, state, reason=""):
     name = _JOB_NAMES[kind]
+    if kind == "model" and state.get("own_model") and state.get("model"):
+        name = f"install of {state['model'].removesuffix(':latest')}"
     name = name[0].upper() + name[1:]
     if kind == "upgrade":
         parts = str(state.get("wheel_name") or "").split("-")
@@ -28177,21 +28179,35 @@ def _use_model_when_there():
 
 def _use_new_model(poll=1.0):
     """Netgen AI asks the new language model once it is here."""
-    state = _job_states()["model"]
-    name, started = state.get("use_model"), state.get("started_at")
     try:
         while _install_result("model")[0]:
             time.sleep(poll)
-        if not name or state.get("started_at") != started:
-            return
-        # With a reason it is here, but did not answer a question.
-        if _install_result("model")[1] == 0 and not _install_reason("model", state):
-            from utils.ai.model import choose_model
-            choose_model(name)
-        state["use_model"] = None
-        _install_state_save()
     except Exception:
-        logging.exception(f"[INSTALL] {name} is here, but it is not used")
+        logging.exception("[INSTALL] the end of the model's install is not seen")
+    _switch_to_new_model()
+
+
+_NEW_MODEL_LOCK = threading.Lock()
+
+
+def _switch_to_new_model():
+    """After the end of its install. Who asks how that ended does it too, and
+    so never sees the model of before as the active one."""
+    state = _job_states()["model"]
+    with _NEW_MODEL_LOCK:
+        name = state.get("use_model")
+        try:
+            running, code = _install_result("model")
+            if not name or running:
+                return
+            # With a reason it is here, but did not answer a question.
+            if code == 0 and not _install_reason("model", state):
+                from utils.ai.model import choose_model
+                choose_model(name)
+            state["use_model"] = None
+            _install_state_save()
+        except Exception:
+            logging.exception(f"[INSTALL] {name} is here, but it is not used")
 
 
 def _model_progress():
@@ -28238,6 +28254,7 @@ def api_admin_install_tool_log(kind):
         log = ""
     about = {}
     if kind == "model":
+        _switch_to_new_model()
         about["model"] = state.get("model") or ""
         about["own"] = bool(state.get("own_model"))
         if cancel["cancelled"]:
@@ -30854,7 +30871,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     function showModelDownload(d) {
       const line = $('oll-comes'), log = String(d.log || ''), part = log.split('═══ Part ').pop(), percent = (part.match(/^\[INFO\]\s+\d+% of \d+ MB/gm) || ['']).pop().match(/\d+%/);
       line.hidden = !d.running;
-      if (d.running) setHtml(line, `${escapeHtml(modelName(d.model) || 'The language model')} ${d.cancelling ? 'is being cancelled' : /is here\./.test(log) ? 'is here and gets a first question' : /^1 of 3: Converter/.test(part) ? 'waits for the converter, which is being installed' : `is being ${/^2 of 3: Conversion/.test(part) ? 'converted' : d.own ? 'given to Ollama' : 'downloaded'}${percent ? `: ${percent[0]}` : ''}`}. <a href="#card-log">Show the log, or cancel it</a>`);
+      if (d.running) setHtml(line, `${escapeHtml(modelName(d.model) || 'The language model')} ${d.cancelling ? 'is being cancelled' : /is here\./.test(log) ? 'is here and gets a first question' : /^1 of 3: Converter/.test(part) ? 'waits for the converter, which is being installed' : `is being ${/^2 of 3: Conversion/.test(part) ? 'converted' : !d.own ? 'downloaded' : percent || /^\[INFO\] Giving /m.test(part) ? 'given to Ollama' : 'prepared'}${percent ? `: ${percent[0]}` : ''}`}. <a href="#card-log">Show the log, or cancel it</a>`);
     }
     $('oll-new').addEventListener('submit', (ev) => {
       ev.preventDefault();
@@ -31361,8 +31378,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         f.canCancel = !!d.can_cancel; f.cancelling = !!d.cancelling;
         showCancel();
         if (kind === 'model') { showModelDownload(d); f.own = d.own ? modelName(d.model) : ''; }
-        if (d.cancelling) { setNote(kind, `${INSTALLS[kind].title} is being cancelled. ${d.cancel_text || ''}`.trim()); return; }
-        if (d.running) { f.endedAt = 0; setNote(kind, `${INSTALLS[kind].title} is running.${d.started_at ? ` Started ${when(d.started_at)}.` : ''}`); return; }
+        if (d.cancelling) { setNote(kind, `${jobTitle(kind, d)} is being cancelled. ${d.cancel_text || ''}`.trim()); return; }
+        if (d.running) { f.endedAt = 0; setNote(kind, `${jobTitle(kind, d)} is running.${d.started_at ? ` Started ${when(d.started_at)}.` : ''}`); return; }
         if (kind === 'upgrade') await judgeUpgrade(d, f);
         else unfollow(kind, ...installResult(kind, d));
       } catch (e) {
@@ -31393,8 +31410,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (first) keepLog(kind, text); else if (text) keepLog(kind, logText[kind] + text);
       f.offset = size;
     }
+    // A model of one's own is not downloaded.
+    const jobTitle = (kind, d) => d.own ? `Install of ${modelName(d.model)}` : INSTALLS[kind].title;
     function installResult(kind, d) {
-      const t = INSTALLS[kind].title, took = d.elapsed_sec ? ` after ${duration(d.elapsed_sec)}` : '', rc = d.return_code;
+      const t = jobTitle(kind, d), took = d.elapsed_sec ? ` after ${duration(d.elapsed_sec)}` : '', rc = d.return_code;
       // The last line of the installer has a reason: why it failed, or what is still missing.
       const why = ((logText[kind] || '').match(new RegExp(`^${kind.toUpperCase()}-RESULT .*$`, 'gm')) || ['']).pop().replace(/^.*? reason=/, '').trim();
       if (d.cancelled) return [`${t} was cancelled${took}.`, false];
