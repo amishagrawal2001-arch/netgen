@@ -180,7 +180,8 @@ class AISettingsDialog(QDialog):
             self.model.addItem(f"{chosen} (not on this server)", chosen)
         self.model.setCurrentIndex(max(0, self.model.findData(chosen)))
         self.install.setVisible(not here["models"])
-        self.note.setText(f"{name} has {len(here['models'])} model{'s' if len(here['models']) != 1 else ''}."
+        runs = html.escape((here.get("runs_on") or {}).get("text") or "")
+        self.note.setText(f"{name} has {len(here['models'])} model{'s' if len(here['models']) != 1 else ''}. {runs}"
                           if here["models"] else
                           f"{name} has no language model yet." if here["running"] else f"{name} has no AI yet.")
         offered = said.data["cloud"]["models"]
@@ -192,7 +193,7 @@ class AISettingsDialog(QDialog):
 
     def _install(self) -> None:
         from widgets.ai_install_dialog import InstallFromAssistant, install_ai
-        install_ai(self._client, self.server_url, InstallFromAssistant, self)
+        install_ai(self._client, self.server_url, InstallFromAssistant, self, lambda: None)
         self._look()
 
     # ---------------------------------------------------------------- to save

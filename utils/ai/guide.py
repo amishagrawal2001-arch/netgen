@@ -47,13 +47,18 @@ _ITSELF = (
      "streams only if you ticked that in the same settings. A name that you type yourself is part of your question."),
     (r"\b(install|set ?up|get|add|remove|uninstall)\b.*\b(netgen'?s? ai|ollama|language model)\b",
      "Netgen AI is installed **on a netgen server**, not on your computer: menu **Install → Install Netgen AI…**, choose "
-     "the server, press Install. Every server that has to answer needs it once. About 4 GB are downloaded, which takes 5 "
-     "to 20 minutes. It is the program Ollama with the language model llama3.2.\n\n"
+     "the server, press Install. Every server that has to answer needs it once. It is the program Ollama, and then the "
+     "language model llama3.2, which comes in the background. About 4 GB are downloaded. You can go on working, and "
+     "the client tells you when it is ready.\n\n"
      "(**Install / Upgrade Server…** in the same menu is for netgen itself.)"),
     (r"\b(another|other|better|bigger|different|which|what|smarter|change|new)\b.*\b(language |ai )?models?\b(?! of\b).*"
      r"(\b(ai|you|use|answers?|ollama|pull)\b|\?$)|\bollama pull\b|\bllama",
      f"The model is chosen in {_SETTINGS}, under AI of the Server. More models come with this command on the server: "
      "`ollama pull NAME`. The names are on ollama.com. Bigger models answer better, but slower, and need more memory."),
+    (r"^(?!.*\b(rdma|gpudirect|dpdk)\b).*(\b(gpus?|cpu|graphics card|cuda)\b.*\b(you|ai|ollama|llama\S*|models?|answers?)\b|"
+     r"\b(you|ai|ollama|llama\S*|models?|answers?)\b.*\b(gpus?|cpu|graphics card|cuda)\b)",
+     "The AI of a server uses its NVIDIA GPU by itself, when there is one and its driver is installed, else the CPU. There "
+     "is nothing to set. The server decides it when it loads the model, which is with the first question."),
     (r"\b(openai|gpt\S*|groq|openrouter|azure|cloud ai|chatgpt)\b.*\b(key|use|instead|connect|set ?up|choose)\b|"
      r"\b(key|use|connect|set ?up|choose|enter)\b.*\b(openai|gpt\S*|groq|openrouter|azure|cloud ai|chatgpt)\b",
      f"To let a cloud AI answer: {_SETTINGS}, choose it under Who Answers, then the service and its API key, and Save. OpenAI, "

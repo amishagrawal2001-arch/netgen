@@ -7,7 +7,7 @@ from widgets.tool_install_dialog import ToolInstallDialog
 
 
 class TelemetryInstallDialog(ToolInstallDialog):
-    KIND, REASON, TITLE = "telemetry", "TELEMETRY", "Install Telemetry"
+    KIND, WHAT, TITLE = "telemetry", "Telemetry", "Install Telemetry"
     ABOUT = ("Two programs come onto this server: <b>Telegraf</b> collects from your switches, "
              "<b>Prometheus</b> stores the values and answers queries on port 9090, with a user and "
              "a password. One netgen server is enough, it can read the others as well. The data "
@@ -18,7 +18,16 @@ class TelemetryInstallDialog(ToolInstallDialog):
                    "(210 MB) and copy them there.")
     STARTS = "Installs telemetry…"
 
-    def done_text(self, log: str) -> str:
+    @classmethod
+    def open_for(cls, client, server: str) -> None:
+        client.telemetry_tab.install(server)
+
+    @classmethod
+    def ended_behind(cls, client, server: str, good: bool) -> None:
+        client.telemetry_tab.installed_behind(server, good)
+
+    @classmethod
+    def done_text(cls, log: str) -> str:
         if "Telegraf and Prometheus run again" in log:
             return "Telemetry is installed again and runs."
         return "Telemetry is installed. Add your switches in the Telemetry tab, and press Start there."

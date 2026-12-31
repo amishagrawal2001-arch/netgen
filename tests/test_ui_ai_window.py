@@ -36,6 +36,14 @@ def button(d, text):
 def install_menu():
     bar, = [a.menu() for a in w.menuBar().actions() if a.text().replace("&", "") == "Install"]
     return {a.text(): a for a in bar.actions() if a.text()}
+def install():
+    """The window of the install. It does not stop the client."""
+    assert wait(lambda: w.__dict__.get("_tool_installs")) and app.activeModalWidget() is None
+    return w._tool_installs["ollama"]
+def note():
+    """What the client says when it ended"""
+    box, = [b for b in w.findChildren(QMessageBox) if b.isVisible()]
+    return box
 def in_window():
     return [c for c in IN_WINDOW if "/api/ai/" in c]
 def click(b):
@@ -236,13 +244,12 @@ def test_the_install_starts_only_after_a_click_and_on_the_chosen_server():
     S.answers["/api/ai/status"] = {"answers": False, "text": "none", "local": {"running": False, "models": []}}
     seen = {}
     def look():
-        d = app.activeModalWidget()
+        d = install()
         wait(lambda: any("/install_checks/" in p for _m, p, _b in S.asked)); pump(.2)
         seen.update(title=d.windowTitle(), text=" ".join(l.text() for l in d.findChildren(QLabel)),
                     started=[p for m, p, _b in S.asked if m == "POST"])
         d.reject()
-    QTimer.singleShot(200, look)
-    install_menu()["Install Netgen AI..."].trigger()
+    install_menu()["Install Netgen AI..."].trigger(); look()
     say(**seen, boxes=BOXES)
     ''')
     assert out["title"] == "Install Netgen AI" and "on the netgen server" in out["text"]
@@ -263,13 +270,13 @@ def test_the_install_from_the_first_check_to_the_open_window():
     S.answers[TOOL] = begin
     seen = {}
     def go():
-        d = app.activeModalWidget()
+        d = install()
         wait(lambda: d.go.isEnabled()); seen["ready"] = [d.go.text(), d.checks.text().count("There is one.")]
         seen["before"] = sent(TOOL); d.go.click(); assert wait(lambda: "Downloads" in d.log.toPlainText())
         S.answers["/api/ai/status"] = READY
         S.answers[TOOL + "/log"] = {"running": False, "return_code": 0, "log": "[INFO] Downloads\\n[OK] It answers. Netgen AI can use it.\\nOLLAMA-RESULT ok reason=\\n"}
         wait(lambda: d.installed); seen["end"] = [d.go.text(), d.status.text()]; d.go.click()
-    QTimer.singleShot(200, go); install_menu()["Install Netgen AI..."].trigger()
+    install_menu()["Install Netgen AI..."].trigger(); go()
     wait(lambda: getattr(w, "_ai_window", None) and w._ai_window.who.text())
     say(**seen, started=len(sent(TOOL)), who=w._ai_window.who.text(), waited=in_window(), boxes=BOXES)
     ''')
@@ -282,12 +289,13 @@ def test_a_server_that_did_not_ask_the_model_is_not_said_to_answer():
     """netgen up to 0.5.438 installs it, but asks it nothing"""
     out = run('''
     from widgets.ai_install_dialog import AiInstallDialog
-    class D: REASON = "OLLAMA"
     f = AiInstallDialog.done_text
-    say(old=f(D, "[OK] Ollama 1 answers on this server.\\n[OK] llama3.2 is here.\\nOLLAMA-RESULT ok reason=\\n"),
-        new=f(D, "[OK] It answers. Netgen AI can use it.\\nOLLAMA-RESULT ok reason=\\n"))
+    say(old=f("[OK] Ollama 1 answers on this server.\\n[OK] llama3.2 is here.\\nOLLAMA-RESULT ok reason=\\n"),
+        new=f("[OK] It answers. Netgen AI can use it.\\nMODEL-RESULT ok reason=\\n"),
+        gpu=f("[OK] It answers. Netgen AI can use it.\\n[INFO] It runs on the GPU of this server.\\nMODEL-RESULT ok reason=\\n"))
     ''')
     assert out["old"] == "Netgen AI is installed." and out["new"] == "Netgen AI is installed and answers."
+    assert out["gpu"] == "Netgen AI is installed and answers. It runs on the GPU of this server."
 
 
 def test_an_install_whose_model_is_missing_does_not_say_that_it_answers():
@@ -300,13 +308,128 @@ def test_an_install_whose_model_is_missing_does_not_say_that_it_answers():
     S.answers[TOOL] = {"started": True}
     seen = {}
     def go():
-        d = app.activeModalWidget(); wait(lambda: d.go.isEnabled())
+        d = install(); wait(lambda: d.go.isEnabled())
         S.answers[TOOL + "/log"] = {"running": False, "return_code": 0, "log": f"OLLAMA-RESULT ok reason={why}\\n"}
         d.go.click(); wait(lambda: d.installed); seen["end"] = d.status.text(); d.go.click()
-    QTimer.singleShot(200, go); install_menu()["Install Netgen AI..."].trigger()
+    install_menu()["Install Netgen AI..."].trigger(); go()
     say(**seen, why=why, boxes=BOXES)
     ''')
     assert re.sub("<[^>]+>", "", out["end"]) == out["why"] and out["boxes"] == []
+
+
+BEHIND = '''
+from widgets.tool_install_dialog import InstallWatch
+InstallWatch.EVERY = 100
+NONE = {"answers": False, "text": "none", "local": {"running": False, "models": []}}
+S.answers["/api/ai/status"] = NONE
+S.answers["/api/admin/install_checks/ollama"] = {"can_start": True, "summary": "", "checks": []}
+TOOL, MODEL = "/api/admin/install_tool/ollama", "/api/admin/install_tool/model"
+S.answers[TOOL + "/log"] = {"running": False, "log": ""}
+def begin(_h):
+    S.answers[TOOL + "/log"] = {"running": True, "return_code": None, "log": "[INFO] Downloads\\n", "then": "model"}
+    return {"started": True}
+S.answers[TOOL] = begin
+def chips():
+    return [b.text() for b in w.statusBar().findChildren(QPushButton) if b.isVisible() and "Netgen AI" in b.text()]
+def program_is_there(percent=35):
+    S.answers[MODEL + "/log"] = {"running": True, "return_code": None, "log": f"[INFO]   {percent}% of 2019 MB\\n"}
+    S.answers[TOOL + "/log"] = {"running": False, "return_code": 0, "log": "OLLAMA-RESULT ok reason=\\n", "then": "model"}
+def model_ends(code, log):
+    S.answers[MODEL + "/log"] = {"running": False, "return_code": code, "log": log}
+'''
+
+
+def behind(snippet):
+    return run(BEHIND + textwrap.dedent(snippet))
+
+
+def test_the_model_comes_in_the_background_and_the_user_is_told():
+    """"otherwise the client is not usable": the window waited for 2 GB"""
+    out = behind('''
+    install_menu()["Install Netgen AI..."].trigger(); d = install()
+    wait(lambda: d.go.isEnabled()); d.go.click(); wait(lambda: "Downloads" in d.log.toPlainText())
+    says = d.status.text(); w.tab_widget.setCurrentIndex(1); usable = w.isEnabled() and app.activeModalWidget() is None
+    d.close_button.click(); wait(chips); first = chips()
+    program_is_there(); wait(lambda: "35" in "".join(chips())); then = chips()
+    model_ends(0, "[OK] It answers. Netgen AI can use it.\\n[INFO] It runs on the GPU of this server.\\nMODEL-RESULT ok reason=\\n")
+    S.answers["/api/ai/status"] = READY
+    wait(lambda: any(b.isVisible() for b in w.findChildren(QMessageBox))); box = note()
+    told, modal, left = box.text(), box.isModal(), chips()
+    names = [b.text() for b in box.buttons()]; button(box, "Open Netgen AI").click()
+    wait(lambda: getattr(w, "_ai_window", None) and w._ai_window.who.text())
+    say(says=says, usable=usable, first=first, then=then, told=told, modal=modal, left=left, names=names,
+        who=w._ai_window.who.text(), posts=[p for m, p, _b in S.asked if m == "POST" and "install" in p])
+    ''')
+    assert "You can go on working" in out["says"] and out["usable"]
+    assert out["first"][0].startswith("Installing Netgen AI on ") and out["then"][0].endswith(": 35 %")
+    assert out["told"].endswith(": Netgen AI is installed and answers. It runs on the GPU of this server.")
+    assert not out["modal"] and out["left"] == [] and out["who"]
+    assert out["posts"] == ["/api/admin/install_tool/ollama"], "the server goes on by itself"
+
+
+def test_a_model_that_does_not_come_is_told_too():
+    out = behind('''
+    install_menu()["Install Netgen AI..."].trigger(); d = install()
+    wait(lambda: d.go.isEnabled()); d.go.click(); wait(lambda: "Downloads" in d.log.toPlainText())
+    d.close_button.click(); program_is_there(0); wait(lambda: " 0 %" in "".join(chips()))
+    model_ends(1, "MODEL-RESULT failed reason=The download stands still.\\n")
+    S.answers[TOOL + "/log"]["then"] = ""
+    wait(lambda: any(b.isVisible() for b in w.findChildren(QMessageBox))); box = note(); told = box.text()
+    button(box, "Try Again").click(); d = install(); wait(lambda: d.go.isEnabled())
+    say(told=told, left=chips(), again=d.go.text())
+    ''')
+    assert out["told"].endswith(": The download stands still.") and out["left"] == [] and out["again"] == "Install"
+
+
+def test_the_open_window_goes_on_with_the_model():
+    out = behind('''
+    install_menu()["Install Netgen AI..."].trigger(); d = install()
+    wait(lambda: d.go.isEnabled()); d.go.click(); wait(lambda: "Downloads" in d.log.toPlainText())
+    program_is_there(); wait(lambda: d.progress.value() == 35); bar = [d.progress.maximum(), d.progress.value()]
+    install_menu()["Install Netgen AI..."].trigger(); same = install() is d
+    model_ends(0, "[OK] It answers. Netgen AI can use it.\\nMODEL-RESULT ok reason=\\n")
+    wait(lambda: d.installed)
+    say(bar=bar, same=same, end=d.status.text(), chips=chips(), log=d.log.toPlainText(),
+        boxes=[b.text() for b in w.findChildren(QMessageBox)])
+    ''')
+    assert out["bar"] == [100, 35] and out["same"] and "installed and answers" in out["end"]
+    assert out["chips"] == [] and out["boxes"] == [] and "Downloads" in out["log"] and "35%" in out["log"]
+
+
+def test_the_ai_window_sees_an_install_that_somebody_else_started():
+    out = behind('''
+    program_is_there(80); w.show_ai_assistant(); a = w._ai_window
+    wait(lambda: a.no_ai.isVisible() and chips()); line, name = a.no_ai.text.text(), a.no_ai.install.text()
+    wait(lambda: "80" in chips()[0]); chip = chips()
+    a.no_ai.install.click(); d = install(); wait(lambda: d.progress.value() == 80); while_open = chips()
+    d.close_button.click(); wait(chips); S.answers["/api/ai/status"] = READY
+    model_ends(0, "[OK] It answers. Netgen AI can use it.\\nMODEL-RESULT ok reason=\\n")
+    wait(lambda: not a.no_ai.isVisible())
+    say(line=line, name=name, chip=chip, while_open=while_open, after=a.no_ai.isVisible())
+    ''')
+    assert "language model is being downloaded in the background" in out["line"] and out["name"] == "Show"
+    assert out["chip"][0].endswith(": 80 %") and out["while_open"] == [] and not out["after"]
+
+
+def test_the_client_ends_while_an_install_runs():
+    out = behind('''
+    install_menu()["Install Netgen AI..."].trigger(); d = install()
+    wait(lambda: d.go.isEnabled()); d.go.click(); wait(lambda: "Downloads" in d.log.toPlainText())
+    w._quit_agreed = True; w.close(); pump(.5)
+    say(open=[x.windowTitle() for x in app.topLevelWidgets() if x.isVisible() and x.windowTitle() == "Install Netgen AI"],
+        timer=w._install_watch._timer.isActive())
+    ''')
+    assert out["open"] == [] and out["timer"] is False
+
+
+def test_the_answer_says_whether_the_gpu_did_it():
+    out = run('''
+    S.answers["/api/ai/chat"] = lambda _h: lines("Fine.", runs_on={"on": "gpu", "text": "x"})
+    w.show_ai_assistant(); a = w._ai_window; a.chat.input.setPlainText("Hi"); a.chat.button.click()
+    wait(lambda: "Fine." in a.chat.view.toPlainText() and " s" in a.chat.view.toPlainText().split("Fine.")[-1])
+    say(text=a.chat.view.toPlainText())
+    ''')
+    assert "(GPU)" in out["text"]
 
 
 # ---------------------------------------------------------------- the settings

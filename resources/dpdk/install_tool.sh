@@ -3,7 +3,7 @@
 # install_tool.sh — Docker, Ollama with its language model, telemetry, or one
 # package
 # =============================================================================
-#   sudo install_tool.sh docker|ollama|telemetry [--auto]
+#   sudo install_tool.sh docker|ollama|model|telemetry [--auto]
 #   sudo install_tool.sh package NAME
 #
 # docker: the package docker.io of Ubuntu and Debian. netgen runs every device
@@ -14,7 +14,10 @@
 # ollama: answers in Netgen AI without a cloud service. Its own install
 #   script also installs NVIDIA drivers, this one leaves the drivers alone. The
 #   program goes to /usr/local, runs as the user "ollama" and answers only on
-#   this server (127.0.0.1:11434). Its language model is 2 GB more.
+#   this server (127.0.0.1:11434).
+#
+# model: the language model for it, 2 GB. An install of its own: it takes long on
+#   a slow line, and nothing else has to wait for it.
 #
 # telemetry: Telegraf, which reads the switches, and Prometheus, which stores
 #   what comes and answers queries. The versions that netgen is tested with, from
@@ -26,11 +29,11 @@
 #
 # The last line of the output always says how it ended:
 #   DOCKER-RESULT ok|failed reason=<one sentence>
-#   (or OLLAMA-, TELEMETRY-, PACKAGE-)
+#   (or OLLAMA-, MODEL-, TELEMETRY-, PACKAGE-)
 # "ok" can have a reason too: something that is still missing. Exit code 0: ok.
 #
 # Invoked by the admin console (POST /api/admin/install_tool/docker|ollama|
-# telemetry, and /api/admin/deps/install for a package).
+# model|telemetry, and /api/admin/deps/install for a package).
 # install_checks.py says before if it can work.
 # =============================================================================
 
@@ -63,13 +66,13 @@ if [[ "${1:-}" == "package" && $# -eq 2 && "$2" =~ ^[a-z0-9][a-z0-9.+-]+$ ]]; th
 fi
 for arg in "$@"; do
     case "$arg" in
-        docker|ollama|telemetry) TOOL="$arg" ;;
+        docker|ollama|model|telemetry) TOOL="$arg" ;;
         --auto) ;;
         *) TOOL=""; break ;;
     esac
 done
 if [[ -z "$TOOL" ]]; then
-    echo "Usage: $0 docker|ollama|telemetry [--auto], or $0 package NAME"
+    echo "Usage: $0 docker|ollama|model|telemetry [--auto], or $0 package NAME"
     exit 2
 fi
 
@@ -353,20 +356,22 @@ keep_ollama_on_ipv4() {
     log_warning "Ollama did not start with IPv4 only, it runs as before."
 }
 
-# Prints one line for every tenth, and at the end why it did not work.
+# Prints how far it is, and at the end why it did not work. Ollama itself tries
+# for ever when no data comes, so this ends it: exit code 2, worth another try.
 get_model() {
-    python3 - "$OLLAMA_ADDRESS" "$MODEL" <<'PY'
+    python3 - "$OLLAMA_ADDRESS" "$MODEL" "$STANDS_STILL" <<'PY'
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 
-address, model = sys.argv[1:]
+address, model, still = sys.argv[1], sys.argv[2], float(sys.argv[3])
 ask = urllib.request.Request(
     address + "/api/pull", json.dumps({"model": model}).encode(),
     {"Content-Type": "application/json"})
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-said, answer = None, {}
+said, printed, last, moved, answer = -5, 0.0, None, time.monotonic(), {}
 try:
     with opener.open(ask, timeout=600) as lines:
         for line in lines:
@@ -374,11 +379,19 @@ try:
             if answer.get("error"):
                 break
             total, done = answer.get("total") or 0, answer.get("completed") or 0
+            now = time.monotonic()
+            if (total, done) != last or not total or done >= total:
+                last, moved = (total, done), now
+            elif now - moved > still:
+                print(f"[!] No data for {still:.0f} seconds, at "
+                      f"{done // 1000000} of {total // 1000000} MB.")
+                sys.exit(2)
             if total > 50e6:
-                tenth = int(done * 10 / total)
-                if tenth != said:
-                    said = tenth
-                    print(f"[INFO]   {tenth * 10}% of {total // 1000000} MB",
+                percent = int(done * 100 / total + .001)
+                # On a slow line a sign of life every 15 seconds.
+                if percent // 5 != said // 5 or percent != said and now - printed > 15:
+                    said, printed = percent, now
+                    print(f"[INFO]   {percent}% of {total // 1000000} MB",
                           flush=True)
 except urllib.error.HTTPError as exc:
     answer = {"error": exc.read().decode("utf-8", "replace")[:300]}
@@ -422,9 +435,23 @@ print("ok" if not why else " ".join(str(why).split())[:300].rstrip(".") + ".")
 PY
 }
 
+# "It runs on the GPU." or the CPU, "" when Ollama doesn't say. Right after a
+# question the model is loaded.
+where_it_runs() {
+    { curl -fsS --noproxy '*' -m 5 "$OLLAMA_ADDRESS/api/ps" 2>/dev/null || true; } | python3 -c '
+import json, sys
+try:
+    model = json.load(sys.stdin)["models"][0]
+    size, there = model["size"], model.get("size_vram") or 0
+    print("It runs on the CPU of this server." if not there else
+          "It runs on the GPU of this server." if there >= size else
+          f"{100 * there // size}% of it runs on the GPU of this server, the rest on the CPU.")
+except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError):
+    pass'
+}
+
 PROXY=""
-install_ollama() {
-    local said
+use_proxy() {
     # The one that the package system uses, when the server has one.
     PROXY="${https_proxy:-${HTTPS_PROXY:-}}"
     if [[ -z "$PROXY" ]]; then
@@ -434,13 +461,17 @@ install_ollama() {
         log_info "Using the proxy of this server."
         export https_proxy="$PROXY"
     fi
-    log_step "Part 1 of 3: Program"
+}
+
+install_ollama() {
+    use_proxy
+    log_step "Part 1 of 2: Program"
     if command -v ollama >/dev/null 2>&1; then
         log_info "Ollama is on this server already."
     else
         get_ollama
     fi
-    log_step "Part 2 of 3: Service"
+    log_step "Part 2 of 2: Service"
     if ! command -v curl >/dev/null 2>&1; then get_packages curl; fi
     if [[ -n "$(ollama_version)" ]]; then
         log_info "It runs already."
@@ -448,11 +479,28 @@ install_ollama() {
         start_ollama
     fi
     log_success "Ollama $(ollama_version) answers on this server."
-    log_step "Part 3 of 3: Language model"
+    done_with
+}
+
+STANDS_STILL=90         # seconds without data
+install_model() {
+    local said try rc
+    use_proxy
+    if [[ -z "$(ollama_version)" ]]; then
+        fail "Ollama does not run on this server, so it can't get a language model. Install Ollama first."
+    fi
     keep_ollama_on_ipv4
     log_info "Downloading $MODEL (2 GB)..."
-    if ! get_model; then
-        done_with "Ollama runs, but its language model $MODEL could not be downloaded. Until it is there Netgen AI can't use Ollama. Try again later, or run on the server: ollama pull $MODEL"
+    for try in 1 2 3; do
+        rc=0
+        get_model || rc=$?
+        if [[ $rc != 2 || $try == 3 ]]; then break; fi
+        log_info "Tries again, from where it stopped..."
+    done
+    if [[ $rc == 2 ]]; then
+        fail "The download of the language model $MODEL stands still: no data comes from registry.ollama.ai. Look whether the firewall of your network lets this server reach it, then try again. What is here already is kept."
+    elif [[ $rc != 0 ]]; then
+        fail "The language model $MODEL could not be downloaded. The line above says why. Try again later. What is here already is kept."
     fi
     log_success "$MODEL is here."
     log_info "Asking it a question. The first answer can take a minute..."
@@ -461,6 +509,8 @@ install_ollama() {
         done_with "Ollama and $MODEL are installed, but it did not answer a question: $said Try it in the window of Netgen AI. If it doesn't answer there either, look on the server: journalctl -u ollama"
     fi
     log_success "It answers. Netgen AI can use it."
+    said="$(where_it_runs)"
+    if [[ -n "$said" ]]; then log_info "$said"; fi
     done_with
 }
 

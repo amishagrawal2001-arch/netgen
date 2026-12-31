@@ -2,6 +2,18 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [Unreleased]
+
+### New
+
+- **The language model comes in the background.** Install Netgen AI… puts the program onto the server first, and the server then gets the language model (2 GB) as an install of its own. The client can be used meanwhile, also while the install window is open. When that window is closed, the status bar shows how far the server is, and a message says when Netgen AI is ready, or why it is not. The install of telemetry works the same way.
+- Other installs on the server (DPDK, Docker, telemetry, an upgrade) no longer wait for the language model.
+- **GPU or CPU**: the window of Netgen AI, its settings, each answer in the chat, the server console (Basic tools → Ollama) and `GET /api/ai/status` say what the language model runs on. A server with a GPU whose driver is missing says that, too.
+
+### Fixed
+
+- A download of the language model that stood still never ended, and the client waited for it. Now it is tried three times, and then it says why.
+
 ## [0.5.439] - 2026-12-30
 
 Netgen AI: one window for all of it, a button that is always there, and an

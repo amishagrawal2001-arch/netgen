@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -168,6 +169,8 @@ def installs(console, monkeypatch, tmp_path):  # noqa: F811
     monkeypatch.setattr(os.path, "isfile", lambda p: p == script or is_file(p))
     monkeypatch.setattr(srv, "_ensure_dpdk_tree_deployed", lambda: None)
     monkeypatch.setattr(srv, "_systemd_run_available", lambda: "systemd-run")
+    console.then = srv._model_after_ollama
+    monkeypatch.setattr(srv, "_model_after_ollama", srv._OLLAMA_THEN_MODEL.clear)
     yield console
     for state in srv._ADMIN_INSTALL_TOOL_STATES.values():
         if state["log_path"] and is_file(state["log_path"]):
@@ -206,6 +209,57 @@ def test_how_it_ended_is_still_known_after_a_restart(installs):
     srv._job_states()["ollama"].update(process=None, return_code=None)
     srv._install_state_load()
     assert srv._job_states()["ollama"]["return_code"] == 0
+
+
+def log_of(installs, kind):
+    return installs.client.get(f"/api/admin/install_tool/{kind}/log").get_json()
+
+
+def test_after_ollama_the_server_gets_the_model_by_itself(installs, monkeypatch):
+    """The user waited for both in one window, and nothing else could be installed."""
+    srv, seen = installs.srv, []
+    monkeypatch.setattr(srv, "_model_after_ollama", lambda: seen.append(srv._OLLAMA_THEN_MODEL.is_set()))
+    assert post(installs, "/api/admin/install_tool/ollama").status_code == 200
+    for _ in range(100):
+        if seen:
+            break
+        time.sleep(.01)
+    assert seen == [True]
+    # Who follows it, goes on with the model, also in the moment before it starts.
+    assert log_of(installs, "ollama")["then"] == "model" and log_of(installs, "model")["running"] is True
+    srv._job_states()["ollama"]["process"].poll = lambda: 0
+    installs.then()
+    assert installs.host.ran("install_tool.sh")[-1][-2:] == ["model", "--auto"]
+    assert not srv._OLLAMA_THEN_MODEL.is_set()
+    model = log_of(installs, "model")
+    assert model["running"] is True and log_of(installs, "ollama")["then"] == "model"
+    Path(model["log_path"]).write_text("[INFO]   35% of 2019 MB\n")
+    # Nothing waits for it, only another install of Ollama.
+    assert srv._busy()["kind"] == "" and srv._jobs_now()["model"] is True
+    monkeypatch.setattr(srv, "_local_ollama", lambda: {"version": "1", "models": 0})
+    monkeypatch.setattr(srv._host_packages, "where_from", lambda _deps: {})
+    row, = [r for r in installs.client.get("/api/admin/deps").get_json()["packages"] if r["name"] == "Ollama"]
+    assert "is being downloaded: 35 %. Nothing has to wait" in row["note"] and row["install"] == ""
+    assert post(installs, "/api/admin/install_tool/ollama").status_code == 409
+    assert post(installs, "/api/admin/install_tool/telemetry").status_code == 200
+
+
+@pytest.mark.parametrize("code, models", [(1, 0), (0, 1)])
+def test_no_model_after_a_failed_install_or_when_one_is_here(installs, monkeypatch, code, models):
+    srv = installs.srv
+    post(installs, "/api/admin/install_tool/ollama")
+    srv._job_states()["ollama"]["process"].poll = lambda: code
+    monkeypatch.setattr(srv, "_local_ollama", lambda: {"version": "1", "models": models})
+    srv._OLLAMA_THEN_MODEL.set()
+    installs.then()
+    assert installs.host.ran("install_tool.sh")[-1][-2:] == ["ollama", "--auto"]
+    assert not srv._OLLAMA_THEN_MODEL.is_set() and log_of(installs, "ollama")["then"] == ""
+
+
+def test_the_model_can_come_beside_another_install(installs):
+    install_running(installs, "rdma")
+    assert post(installs, "/api/admin/install_tool/model").status_code == 200
+    assert installs.srv._busy()["kind"] == "rdma"
 
 
 def test_other_installs_come_first(installs):
@@ -298,7 +352,7 @@ def test_every_missing_tool_has_a_button():
     """, tool_row("Docker", "docker", criticality="critical"),
         tool_row("FRR image", "image"), tool_row("DPDK", "dpdk"),
         tool_row("RDMA tools", "rdma"), tool_row("lldpd", "package"),
-        tool_row("Ollama", "ollama", installed=True),
+        tool_row("Ollama", "model", installed=True),
         tool_row("ethtool", "", installed=True))
     assert out[2] == ["Install", "Make it now", "Install", "Install", "Install",
                       "Get its language model"]

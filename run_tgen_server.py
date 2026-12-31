@@ -1893,12 +1893,22 @@ _JOB_NAMES = {
     "rdma": "RDMA install",
     "docker": "Docker install",
     "ollama": "Ollama install",
+    "model": "download of the language model",
     "telemetry": "telemetry install",
     "package": "package install",
     "upgrade": "netgen upgrade",
 }
 # Those with a script in resources/dpdk, a check before it and a log.
-_INSTALL_KINDS = ("dpdk", "rdma", "docker", "ollama", "telemetry")
+_INSTALL_KINDS = ("dpdk", "rdma", "docker", "ollama", "model", "telemetry")
+
+
+def _not_beside(kind):
+    """The other jobs that this one can't run beside. The language model is
+    2 GB and needs no package system: only the install of Ollama is in its way."""
+    if kind == "model":
+        return ["ollama"]
+    return [k for k in _JOB_NAMES if k != kind and (k != "model" or kind == "ollama")]
+
 
 # systemd-run answers before the unit of an upgrade can be asked about.
 # For this many seconds an unknown unit means "just started".
@@ -1908,9 +1918,10 @@ _UPGRADE_START_SECONDS = 10
 def _busy(*kinds):
     """The install or upgrade that runs now: {"kind", "text", "since"}.
 
-    All three are "" when nothing runs. `kinds` limits what is looked at.
+    All three are "" when nothing runs. `kinds` limits what is looked at;
+    without them the language model does not count, nothing waits for it.
     """
-    for kind in kinds or _JOB_NAMES:
+    for kind in kinds or [k for k in _JOB_NAMES if k != "model"]:
         state = _job_states()[kind]
         if _job_result(kind)[0]:
             return {"kind": kind,
@@ -2095,7 +2106,7 @@ def api_admin_install_checks(kind):
             try:
                 from resources.dpdk import install_checks
                 answer = install_checks.check(
-                    kind, rebuild=rebuild, no_dpdk_drivers=_NO_PMD_DRIVERS)
+                    "ollama" if kind == "model" else kind, rebuild=rebuild, no_dpdk_drivers=_NO_PMD_DRIVERS)
             except Exception as exc:
                 logging.exception("[INSTALL CHECKS] failed")
                 return jsonify({
@@ -2108,7 +2119,7 @@ def _with_what_runs(kind, answer):
     """The answer of a check while netgen installs something else. An install
     waits for the apt-get of others, but one of netgen is refused then. Seen
     on a new server, where netgen first gets the small tools it misses."""
-    busy = _busy(*(k for k in _JOB_NAMES if k != kind))
+    busy = _busy(*_not_beside(kind))
     if not busy["kind"]:
         return answer
     from resources.dpdk import install_checks
@@ -2162,8 +2173,7 @@ def _install_refusal(kind, force):
     kind is never pushed aside: both wait for the same package lock.
     The caller holds _ADMIN_INSTALL_LOCK.
     """
-    others = [k for k in _JOB_NAMES if k != kind]
-    refusal = _busy_refusal(*others, can_force=False)
+    refusal = _busy_refusal(*_not_beside(kind), can_force=False)
     if refusal:
         # Released clients read the other install's log from this field.
         other = refusal["busy"]["kind"]
@@ -2255,7 +2265,8 @@ def _install_reason(kind, state):
 
 # install_dpdk.sh ends with 75 when it worked but needs a reboot.
 _JOB_OK_CODES = {"dpdk": (0, 75), "rdma": (0,), "docker": (0,),
-                 "ollama": (0,), "telemetry": (0,), "upgrade": (0,)}
+                 "ollama": (0,), "model": (0,), "telemetry": (0,),
+                 "upgrade": (0,)}
 
 
 def _job_text(kind, code, state, reason=""):
@@ -25252,7 +25263,8 @@ _DEPS_INSTALLED_ELSEWHERE = {
     "Docker": "Docker has an install of its own: /api/admin/install_tool/docker.",
     "DPDK": "Use the Install DPDK button on this page.",
     "RDMA tools": "Use the Install RDMA tools button on this page.",
-    "Ollama": "Ollama has an install of its own: /api/admin/install_tool/ollama.",
+    "Ollama": "Ollama has an install of its own: /api/admin/install_tool/ollama, "
+              "and its language model: /api/admin/install_tool/model.",
     "Telemetry": "Telemetry has an install of its own: /api/admin/install_tool/telemetry.",
 }
 
@@ -25268,9 +25280,16 @@ def _local_ollama():
             return json.load(r)
     try:
         version = str(ask("version").get("version") or "")
-        return {"version": version, "models": len(ask("tags")["models"] or [])}
+        found = {"version": version, "models": len(ask("tags")["models"] or [])}
     except Exception:
         return {}
+    try:
+        from utils.ai.model import runs_on
+        if found["models"]:
+            found["runs_on"] = runs_on("http://127.0.0.1:11434", wait=.5)["text"]
+    except Exception:
+        logging.exception("[OLLAMA] not known where it runs")
+    return found
 
 
 def _big_deps():
@@ -25297,6 +25316,7 @@ def _big_deps():
     ollama = found["ollama"] or {}
     ollama_here = bool(ollama or shutil.which("ollama"))
     no_model = bool(ollama) and not ollama["models"]
+    comes = _OLLAMA_THEN_MODEL.is_set() or _job_result("model")[0]
     return [
         ("Docker", "critical",
          "Runs the devices. Each device that uses BGP, OSPF, IS-IS or DHCP "
@@ -25326,9 +25346,13 @@ def _big_deps():
         ("Ollama", "optional",
          "Answers in Netgen AI without a cloud service.",
          ollama_here, ollama.get("version", ""),
+         "Its language model is being downloaded"
+         f"{': ' + _model_progress() if _model_progress() else ''}. Nothing has "
+         "to wait for it." if no_model and comes else
          "It runs, but it has no language model yet, so it can't answer."
-         if no_model else "",
-         "ollama" if no_model or not ollama_here else ""),
+         if no_model else ollama.get("runs_on", ""),
+         "" if no_model and comes else "model" if no_model
+         else "" if ollama_here else "ollama"),
         ("Telemetry", "optional",
          "Reads the switches under test and stores what they say. One netgen "
          "server does it for all.",
@@ -26242,7 +26266,7 @@ def api_admin_health():
     if out["install_running"]:
         issues.append("install/build in progress")
     for kind in _INSTALL_KINDS[1:]:
-        if out.get(f"{kind}_install_running"):
+        if kind != "model" and out.get(f"{kind}_install_running"):
             issues.append(f"{_JOB_NAMES[kind]} in progress")
     if out.get("upgrade_running"):
         issues.append("wheel upgrade in progress")
@@ -27627,7 +27651,7 @@ _ADMIN_INSTALL_RDMA_STATE = {
 
 _ADMIN_INSTALL_TOOL_STATES = {
     kind: dict.fromkeys(_ADMIN_INSTALL_RDMA_STATE)
-    for kind in ("docker", "ollama", "telemetry")}
+    for kind in ("docker", "ollama", "model", "telemetry")}
 
 
 # All install states exist from here on; bring back the last results.
@@ -27811,12 +27835,18 @@ _FOR_THE_TOOL_SCRIPT = ("NETGEN_PYTHON", "NETGEN_HOME", "NETGEN_SERVER_PORT")
 @app.route("/api/admin/install_tool/<kind>", methods=["POST"])
 @require_role("admin")
 def api_admin_install_tool(kind):
-    """Start install_tool.sh for Docker, Ollama or telemetry. Answers at once; the log
-    is at /api/admin/install_tool/<kind>/log. {"force": true} stops a running
-    install of the same kind first."""
+    """Start install_tool.sh for Docker, Ollama, its language model or
+    telemetry. Answers at once; the log is at
+    /api/admin/install_tool/<kind>/log. {"force": true} stops a running
+    install of the same kind first. After Ollama the server gets the language
+    model by itself, as an install of its own that nothing has to wait for."""
     if kind not in _ADMIN_INSTALL_TOOL_STATES:
         return jsonify({"error": f"There is no install for {kind!r}."}), 404
-    force = (request.get_json(silent=True) or {}).get("force") is True
+    return _start_install_tool(
+        kind, (request.get_json(silent=True) or {}).get("force") is True)
+
+
+def _start_install_tool(kind, force=False):
     with _ADMIN_INSTALL_LOCK:
         refused = _install_refusal(kind, force)
         if refused:
@@ -27855,12 +27885,51 @@ def api_admin_install_tool(kind):
                     cmd, stdout=log, stderr=subprocess.STDOUT, env=env,
                     stdin=subprocess.DEVNULL, start_new_session=True)
             _install_started(kind, proc, log_path, unit, exit_code_path, force)
+            if kind == "ollama":
+                _OLLAMA_THEN_MODEL.set()
+                threading.Thread(target=_model_after_ollama, daemon=True,
+                                 name="model-after-ollama").start()
     except Exception as exc:
         _admin_audit(f"install_{kind}", rc="fail", force=force)
         return jsonify({"error": f"The {_JOB_NAMES[kind]} could not be "
                                  f"started: {exc}"}), 500
     return jsonify({"started": True, "pid": proc.pid, "log_path": log_path,
                     "started_at": _job_states()[kind]["started_at"]})
+
+
+# Set from the start of an Ollama install until its language model is on its
+# way, or can't come.
+_OLLAMA_THEN_MODEL = threading.Event()
+
+
+def _model_after_ollama(poll=1.0):
+    try:
+        while _install_result("ollama")[0]:
+            time.sleep(poll)
+        if _install_result("ollama")[1] != 0:
+            return
+        if (_local_ollama() or {}).get("models"):
+            return
+        with app.app_context():
+            answer = _start_install_tool("model")
+        if isinstance(answer, tuple):
+            logging.warning(f"[INSTALL] the language model was not started: "
+                            f"{answer[0].get_json()}")
+    except Exception:
+        logging.exception("[INSTALL] the language model was not started")
+    finally:
+        _OLLAMA_THEN_MODEL.clear()
+
+
+def _model_progress():
+    """How far the language model is, "35 %"; "" when that is not known."""
+    try:
+        with open(_job_states()["model"]["log_path"], encoding="utf-8",
+                  errors="replace") as f:
+            found = re.findall(r"^\[INFO\]\s+(\d+)% of \d+ MB", f.read(), re.M)
+    except (OSError, TypeError):
+        return ""
+    return f"{found[-1]} %" if found else ""
 
 
 @app.route("/api/admin/install_tool/<kind>/log", methods=["GET"])
@@ -27871,13 +27940,20 @@ def api_admin_install_tool_log(kind):
         return jsonify({"error": f"There is no install for {kind!r}."}), 404
     state = _job_states()[kind]
     running, code = _install_result(kind)
+    # "then": what the server does after this one, for who follows it.
+    then = ""
+    if kind == "ollama" and (_OLLAMA_THEN_MODEL.is_set() or (
+            _job_states()["model"]["started_at"] or "") > (state["started_at"] or "~")):
+        then = "model"
+    elif kind == "model" and _OLLAMA_THEN_MODEL.is_set():
+        running, code = True, None      # it starts in a moment
     try:
         with open(state["log_path"], "rb") as f:
             log = f.read().decode("utf-8", errors="replace")
     except (OSError, TypeError):
         log = ""
     return jsonify({
-        "running": running, "return_code": code, "log": log,
+        "running": running, "return_code": code, "log": log, "then": then,
         "log_size": len(log), "log_path": state["log_path"],
         "started_at": state["started_at"],
         "finished_at": state["finished_at"]})
@@ -28634,6 +28710,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
             <button type="button" class="secondary log-tab" data-source="rdma" aria-pressed="false">RDMA</button>
             <button type="button" class="secondary log-tab" data-source="docker" aria-pressed="false" hidden>Docker</button>
             <button type="button" class="secondary log-tab" data-source="ollama" aria-pressed="false" hidden>Ollama</button>
+            <button type="button" class="secondary log-tab" data-source="model" aria-pressed="false" hidden>Language model</button>
             <button type="button" class="secondary log-tab" data-source="telemetry" aria-pressed="false" hidden>Telemetry</button>
             <button type="button" class="secondary log-tab" data-source="upgrade" aria-pressed="false">Upgrade</button>
           </span>
@@ -29160,6 +29237,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       rdma: { title: 'RDMA install', log: '/api/admin/install_rdma/log', flag: 'rdma_install_running' },
       docker: { title: 'Docker install', log: '/api/admin/install_tool/docker/log', flag: 'docker_install_running' },
       ollama: { title: 'Ollama install', log: '/api/admin/install_tool/ollama/log', flag: 'ollama_install_running' },
+      // Runs beside everything else: no button waits for it.
+      model: { title: 'Download of the language model', log: '/api/admin/install_tool/model/log', flag: 'model_install_running', beside: true },
       telemetry: { title: 'Telemetry install', log: '/api/admin/install_tool/telemetry/log', flag: 'telemetry_install_running' },
       upgrade: { title: 'Upgrade', log: '/api/admin/upgrade_wheel/log', flag: 'upgrade_running' },
     };
@@ -29171,7 +29250,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     function busyText(d) {
       const b = (d || {}).busy || {};
       if (b.kind) return String(b.text || `${(INSTALLS[b.kind] || { title: 'An install' }).title} is running`).replace(/\.$/, '');
-      const kinds = runningInstalls(d);
+      const kinds = runningInstalls(d).filter(k => !INSTALLS[k].beside);
       return kinds.length ? `${kinds.map(k => INSTALLS[k].title).join(' and ')} is running` : '';
     }
 
@@ -30193,11 +30272,13 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
          'Starts it now and at every start of the server. Docker adds its own firewall rules.'],
         'Nothing is replaced or removed. netgen uses it at once and needs no restart.']],
       ollama: ['Install Ollama on this server?', [
-        'It answers in Netgen AI without a cloud service. That takes 5 to 20 minutes, depends on the internet line, and changes these things for everyone on this server:',
+        'It answers in Netgen AI without a cloud service. That takes some minutes, depends on the internet line, and changes these things for everyone on this server:',
         ['Downloads Ollama from GitHub (1.8 GB) and puts it into /usr/local.',
-         'Downloads the language model llama3.2 (2 GB).',
-         'Starts it now and at every start of the server. It answers only programs on this server.'],
-        'Drivers stay as they are.']],
+         'Starts it now and at every start of the server. It answers only programs on this server.',
+         'Then downloads the language model llama3.2 (2 GB) in the background. Other installs do not wait for it.'],
+        'Drivers stay as they are. A GPU is used when its driver is here.']],
+      model: ['Download the language model on this server?', [
+        'Ollama needs it to answer in Netgen AI. It is llama3.2, 2 GB. It comes in the background, other installs do not wait for it.']],
       telemetry: ['Install telemetry on this server?', [
         'It reads the switches under test and stores what they say, together with the numbers of netgen. One server does it for all. That takes about 2 minutes and changes these things for everyone on this server:',
         ['Puts Telegraf and Prometheus into /opt/netgen-telemetry (210 MB to download). They run as a user of their own.',
@@ -30394,7 +30475,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       iface_flash: 'Blink light', iface_details: 'Read card details', caches_flush: 'Read cards again',
       bind: 'Bind to DPDK', unbind: 'Give back to Linux', address_add: 'Add address', address_remove: 'Remove address',
       hugepages: 'Set memory aside', iommu: 'Change IOMMU', install_dpdk: 'Install DPDK', install_rdma: 'Install RDMA tools',
-      install_docker: 'Install Docker', install_ollama: 'Install Ollama', install_telemetry: 'Install telemetry',
+      install_docker: 'Install Docker', install_ollama: 'Install Ollama', install_model: 'Download the language model', install_telemetry: 'Install telemetry',
       telemetry_start: 'Start telemetry', telemetry_stop: 'Stop telemetry', telemetry_delete_data: 'Delete stored telemetry',
       telemetry_storage: 'Set how long telemetry is kept', telemetry_new_password: 'New password for telemetry',
       telemetry_add_switch: 'Add switch to telemetry', telemetry_edit_switch: 'Change switch of telemetry',

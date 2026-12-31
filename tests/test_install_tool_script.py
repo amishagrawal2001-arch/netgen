@@ -12,6 +12,7 @@ import shutil
 import sys
 import tarfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -29,6 +30,7 @@ class Model(BaseHTTPRequestHandler):
     lines: list = []
     answer = (200, {"response": "Ready"})
     asked: list = []
+    still = 0           # after its lines: so many seconds of the last one again
 
     def do_POST(self):
         self.asked.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
@@ -41,6 +43,14 @@ class Model(BaseHTTPRequestHandler):
         self.end_headers()
         for line in self.lines:
             self.wfile.write(json.dumps(line).encode() + b"\n")
+        end = time.monotonic() + self.still
+        while time.monotonic() < end:       # Ollama goes on to say how far it is
+            try:
+                self.wfile.write(json.dumps(self.lines[-1]).encode() + b"\n")
+                self.wfile.flush()
+            except OSError:
+                return
+            time.sleep(.02)
 
     def log_message(self, *_):
         pass
@@ -54,7 +64,7 @@ def ollama():
     Model.lines = [{"status": "pulling manifest"}, *(
         {"status": "pulling", "total": size, "completed": size * n // 20}
         for n in range(21)), {"status": "success"}]
-    Model.answer, Model.asked = (200, {"response": "Ready"}), []
+    Model.answer, Model.asked, Model.still = (200, {"response": "Ready"}), [], 0
     yield web.server_address[1]
     web.shutdown()
     web.server_close()
@@ -64,7 +74,7 @@ def ollama():
 def tool(server, ollama):  # noqa: F811
     server.script = server._copy_script("install_tool.sh")
     server.script.write_text(server.script.read_text().replace(
-        "127.0.0.1:11434", f"127.0.0.1:{ollama}"))
+        "127.0.0.1:11434", f"127.0.0.1:{ollama}").replace("STANDS_STILL=90", "STANDS_STILL=0.3"))
     for name in ("seq", "tar", "mv"):
         (server.bin / name).symlink_to(shutil.which(name, path="/usr/bin:/bin"))
     for path in ("usr/local/bin", "var/tmp", "etc/systemd/system"):
@@ -76,6 +86,7 @@ def tool(server, ollama):  # noqa: F811
 file=""; for a; do [ "$prev" = -o ] && file="$a"; prev="$a"; done
 case "$*" in
   *api/version*) [ -e "$STATE/runs" ] || exit 7; echo '{"version":"0.40.26"}';;
+  *api/ps*) cat "$STATE/ps" 2>/dev/null || exit 7;;
   *registry.ollama.ai*) case "$1" in
      -6) exit "$(cat "$STATE/ipv6" 2>/dev/null || echo 0)";;
      -4) [ ! -e "$STATE/no_ipv4" ] || exit 28;; esac;;
@@ -105,7 +116,7 @@ esac''',
         "getent": '[ "$2" = video ]',
         "useradd": "", "usermod": "",
         "python3": f'''
-case "$1" in -) exec {sys.executable} "$@";; esac
+case "$1" in -|-c) exec {sys.executable} "$@";; esac
 case "$*" in *proxy) cat "$STATE/proxy" 2>/dev/null;;
   *docker-packages) cat "$STATE/docker_packages" 2>/dev/null;; esac''',
     }.items():
@@ -148,13 +159,50 @@ def test_ollama_on_a_fresh_server(tool):
     assert run.called("usermod") == ["usermod -a -G video ollama"]
     # The version for the program and for its checksum is the same.
     assert len([c for c in run.called("curl") if "/download/v0.40.26/" in c]) == 3
-    assert "50% of 1763 MB" in run.out and "50% of 2019 MB" in run.out
-    assert run.out.count("% of 2019 MB") == 11
+    assert "50% of 1763 MB" in run.out
     assert not run.called("apt-get") and left_over(tool) == []
     assert "nvidia" not in "\n".join(run.calls).lower()
+    # The model is an install of its own, that nothing has to wait for.
+    assert Model.asked == [] and "2019 MB" not in run.out
+
+
+def test_the_language_model(tool):
+    tool.set("runs")
+    tool.set("ps", json.dumps({"models": [{"name": "llama3.2:latest", "size": 100, "size_vram": 100}]}))
+    run = tool.run("model", "--auto")
+    assert run.rc == 0 and run.last == "MODEL-RESULT ok reason=", run
+    assert "50% of 2019 MB" in run.out and run.out.count("% of 2019 MB") == 21
     # At the end the model is asked something, so "installed" also means "answers".
     assert Model.asked[-1]["model"] == "llama3.2" and Model.asked[-1]["prompt"]
     assert "It answers. Netgen AI can use it." in run.out
+    assert "[INFO] It runs on the GPU of this server.\n" in run.out
+
+
+@pytest.mark.parametrize("there, words", [
+    (0, "It runs on the CPU of this server."), (40, "40% of it runs on the GPU of this server, the rest on the CPU."),
+    (None, "")])
+def test_the_log_says_what_the_model_runs_on(tool, there, words):
+    tool.set("runs")
+    if there is not None:
+        tool.set("ps", json.dumps({"models": [{"size": 100, "size_vram": there}]}))
+    run = tool.run("model")
+    assert run.rc == 0 and ("PU of this server" in run.out) is bool(words) and words in run.out, run
+
+
+def test_a_download_that_stands_still_ends_with_a_reason(tool):
+    """Seen on a lab server: 0 % for ever, and the client waited for it"""
+    tool.set("runs")
+    Model.lines, Model.still = [{"status": "pulling", "total": 2_019_377_376, "completed": 0}], 20
+    run = tool.run("model")
+    assert run.rc == 1 and run.last.startswith("MODEL-RESULT failed reason=The download of the language model "
+                                               "llama3.2 stands still: no data comes from"), run
+    assert run.out.count("at 0 of 2019 MB.") == 3 and run.out.count("Tries again") == 2
+    assert [a.get("prompt") for a in Model.asked] == [None] * 3
+
+
+def test_a_model_without_ollama(tool):
+    run = tool.run("model")
+    assert run.rc == 1 and "Install Ollama first." in run.last, run
 
 
 def test_a_server_with_an_nvidia_gpu_gets_its_files(tool):
@@ -182,7 +230,7 @@ def test_the_tools_for_the_download_come_first(tool):
     assert "--no-remove" in install[0]
 
 
-def test_only_the_language_model_is_missing(tool):
+def test_ollama_that_is_here_stays_as_it_is(tool):
     tool._tool(tool.root / "usr/local/bin/ollama", "")
     tool.set("runs")
     run = tool.run("ollama")
@@ -201,17 +249,20 @@ def test_ollama_uses_ipv4_where_ipv6_leads_nowhere(tool, rc, here):
     if here:            # also for an Ollama that a failed install left
         tool._tool(tool.root / "usr/local/bin/ollama", "")
         tool.set("runs")
-    run = tool.run("ollama")
-    assert run.rc == 0 and run.last == "OLLAMA-RESULT ok reason=", run
+    else:
+        assert tool.run("ollama").rc == 0
+    before = len(tool.run("package", "nothing").called("systemctl"))
+    run = tool.run("model")
+    assert run.rc == 0 and run.last == "MODEL-RESULT ok reason=", run
     assert "\nRestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK\n" in tool.read(IPV4)
     assert "no way out over IPv6. Ollama will use IPv4 only" in run.out
-    calls = run.called("systemctl")
+    calls = run.called("systemctl")[before:]
     assert calls.index("systemctl daemon-reload") < calls.index(
         "systemctl restart ollama.service")
     # The next time everything is as it should be.
-    again = tool.run("ollama")
+    again = tool.run("model")
     assert again.rc == 0 and "systemctl restart ollama.service" not in (
-        again.called("systemctl")[len(calls):] or [])
+        again.called("systemctl")[before + len(calls):] or [])
 
 
 @pytest.mark.parametrize("change", [
@@ -223,7 +274,8 @@ def test_ollama_uses_ipv4_where_ipv6_leads_nowhere(tool, rc, here):
 ])
 def test_otherwise_ollama_keeps_ipv6(tool, change):
     change(tool)
-    run = tool.run("ollama")
+    assert tool.run("ollama").rc == 0
+    run = tool.run("model")
     assert run.rc == 0, run
     assert not (tool.root / IPV4).exists()
     assert "systemctl restart ollama.service" not in run.called("systemctl")
@@ -232,8 +284,9 @@ def test_otherwise_ollama_keeps_ipv6(tool, change):
 def test_an_ollama_that_needs_ipv6_runs_as_before(tool, monkeypatch):
     tool.set("ipv6", "28")
     tool.set("needs_ipv6")
-    run = tool.run("ollama")
-    assert run.rc == 0 and run.last == "OLLAMA-RESULT ok reason=", run
+    assert tool.run("ollama").rc == 0
+    run = tool.run("model")
+    assert run.rc == 0 and run.last == "MODEL-RESULT ok reason=", run
     assert not (tool.root / IPV4).exists() and "it runs as before" in run.out
 
 
@@ -266,9 +319,10 @@ def test_ollama_says_why_it_failed(tool, break_it, why):
 ])
 def test_a_model_that_does_not_answer_is_told(tool, answer, why):
     Model.answer = answer
-    run = tool.run("ollama")
+    tool.set("runs")
+    run = tool.run("model")
     assert run.rc == 0 and "It answers." not in run.out, run
-    assert run.last.startswith("OLLAMA-RESULT ok reason=Ollama and llama3.2 are installed, but it did not "
+    assert run.last.startswith("MODEL-RESULT ok reason=Ollama and llama3.2 are installed, but it did not "
                                f"answer a question: {why}. Try it in"), run
 
 
@@ -276,12 +330,12 @@ def test_a_model_that_does_not_answer_is_told(tool, answer, why):
     ([{"error": "pull model manifest: no route"}], "no route"),
     ([{"status": "pulling", "total": 10, "completed": 5}], "stopped early"),
 ])
-def test_ollama_without_its_model_is_half_the_way(tool, lines, why):
+def test_a_model_that_does_not_come_says_why(tool, lines, why):
     Model.lines = lines
-    run = tool.run("ollama")
-    assert run.rc == 0 and why in run.out, run
-    assert run.last.startswith("OLLAMA-RESULT ok reason=Ollama runs, but its "
-                               "language model llama3.2 could not"), run
+    tool.set("runs")
+    run = tool.run("model")
+    assert run.rc == 1 and why in run.out, run
+    assert run.last.startswith("MODEL-RESULT failed reason=The language model llama3.2 could not"), run
 
 
 def test_docker_on_a_fresh_server(tool):

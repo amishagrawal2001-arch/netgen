@@ -3,63 +3,86 @@ server, so that Netgen AI has somebody who answers. And the line in its window
 that says when the server has none."""
 from __future__ import annotations
 
-from typing import Callable
+import re
+from typing import Callable, Optional
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton
 
 from utils import ai_server
 from utils.devices_tab_background import in_background
-from utils.dpdk_orchestrator import install_reason
 from widgets.ai_worker import NO_SERVER, server_of
-from widgets.tool_install_dialog import ToolInstallDialog
+from widgets.tool_install_dialog import ToolInstallDialog, open_install, watch_of
 
 TITLE = "Install Netgen AI"
 
 
 class AiInstallDialog(ToolInstallDialog):
-    KIND, REASON, TITLE = "ollama", "OLLAMA", TITLE
+    KIND, THEN, WHAT, TITLE = "ollama", "model", "Netgen AI", TITLE
     ABOUT = ("Netgen AI answers questions about your devices and streams, writes test plans, pytest and "
              "other code. It runs <b>on the netgen server</b> you choose, not on this computer: Ollama "
              "with the language model llama3.2. It needs no cloud service and no key, and what you ask "
              "stays on that server. Install it on the server you "
              "work with. About 4 GB are downloaded.")
-    READY = ("Ready to install. It takes 5 to 20 minutes, depending on the internet line. You can close this "
-             "window meanwhile: the server goes on, and this window shows it again.")
+    READY = ("Ready to install. First comes the program, then the language model in the background. It takes 1 to "
+             "20 minutes, depending on the internet line. You can go on working meanwhile.")
     STARTS = "Installs Netgen AI…"
     DONE = "Open Netgen AI"
 
     def already_there(self, server: str) -> str:
         return "Netgen AI is on this server already." if ai_server.installed(server) else ""
 
-    def done_text(self, log: str) -> str:
+    @classmethod
+    def done_text(cls, log: str) -> str:
         # The script asked it a question. With a reason it has no answer to that.
-        if install_reason(log, self.REASON):
+        if re.search(r"^(OLLAMA|MODEL)-RESULT \S+ reason=\S", log, re.M):
             return ""
         # A server with an older netgen doesn't ask.
-        return "Netgen AI is installed and answers." if "It answers. " in log else "Netgen AI is installed."
+        if "It answers. " not in log:
+            return "Netgen AI is installed."
+        runs = re.search(r"^\[INFO\] (.* on the [GC]PU of this server.*)$", log, re.M)
+        return f"Netgen AI is installed and answers. {runs[1] if runs else ''}".strip()
+
+    @classmethod
+    def open_for(cls, client, server: str) -> None:
+        install_ai(client, server)
+
+    @classmethod
+    def ended_behind(cls, client, server: str, good: bool) -> None:
+        window = getattr(client, "_ai_window", None)
+        if window is not None:
+            window.no_ai.look()
+
+    @classmethod
+    def after(cls, client, server: str) -> None:
+        from widgets.ai_window import open_for
+        open_for(client, server=server)
 
 
 class InstallFromAssistant(AiInstallDialog):
     DONE = "Done"       # the window of Netgen AI is open behind it
 
 
-def install_ai(window, first: str = "", kind=AiInstallDialog, above=None) -> bool:
-    """For one of the servers that are online. window: the client. above: the
-    window that it belongs to, else the client. True when the last button was
-    pressed: Netgen AI is there."""
+def install_ai(window, first: str = "", kind=AiInstallDialog, above=None,
+               closed: Optional[Callable[[], None]] = None) -> None:
+    """For one of the servers that are online. window: the client. above: a
+    window that waits for it. closed: afterwards, instead of opening Netgen AI."""
     from widgets.l2_emulation_tab import server_name
     servers = [s for s in getattr(window, "server_interfaces", None) or () if s.get("address")]
     online = [s["address"].rstrip("/") for s in servers if s.get("online", True)]
     if not online:
         QMessageBox.information(above or window, TITLE, "No server is online." if servers else
                                 "There is no server yet. Add one: Server → Add TGEN Chassis…")
-        return False
+        return
     first = (first or server_of(window)).rstrip("/")
-    dialog = kind(above or window, online, {s: server_name(window, s) for s in online},
-                  first if first in online else online[0])
-    dialog.setAttribute(Qt.WA_DeleteOnClose)
-    return dialog.exec_() == dialog.Accepted
+
+    def over(dialog, agreed: bool) -> None:
+        if closed:
+            closed()
+        elif agreed:
+            kind.after(window, dialog.server)
+    open_install(window, kind, online, {s: server_name(window, s) for s in online},
+                 first if first in online else online[0], over, above)
 
 
 class NoAiLine(QFrame):
@@ -67,9 +90,9 @@ class NoAiLine(QFrame):
     general answers, and what to do about it"""
     looked = pyqtSignal(str)        # who answers, "" when nobody does or it is not known
 
-    def __init__(self, client, server: Callable[[], str], open_settings, above):
+    def __init__(self, client, server: Callable[[], str], open_settings):
         super().__init__()
-        self._client, self._server, self._above = client, server, above
+        self._client, self._server = client, server
         self.setObjectName("noAi")
         self.setStyleSheet("QFrame#noAi {background: #fffbeb; border: 1px solid #f59e0b; border-radius: 6px;}")
         self.text = QLabel()
@@ -101,15 +124,19 @@ class NoAiLine(QFrame):
 
     def _looked(self, look, error) -> None:
         """Shown only when it is known that nobody would answer, or not well"""
-        missing = not error and look.state in ("none", "no_model", "no_key", "older", "old")
+        missing = not error and look.state in ("none", "no_model", "no_key", "older", "old", "comes")
         if missing:
             self.text.setText(look.text)
-            self.install.setVisible(look.state in ("none", "no_model"))
+            self.install.setVisible(look.state in ("none", "no_model", "comes"))
+            self.install.setText("Show" if look.state == "comes" else "Install Netgen AI…")
             self.settings.setVisible(look.state != "old")
+            if look.state == "comes" and "ollama" not in self._client.__dict__.get("_tool_installs", {}):
+                from widgets.l2_emulation_tab import server_name
+                server = self._server()     # so that the user hears of its end
+                watch_of(self._client).follow(AiInstallDialog, server, look.kind, server_name(self._client, server))
             self.settings.setText("Settings…" if look.state == "no_key" else "Use a Cloud AI…")
         self.setVisible(missing)
         self.looked.emit(look.text if not error and look.state == "ready" else "")
 
     def _install(self) -> None:
-        install_ai(self._client, self._server(), InstallFromAssistant, self._above)
-        self.look()
+        install_ai(self._client, self._server(), InstallFromAssistant, closed=self.look)

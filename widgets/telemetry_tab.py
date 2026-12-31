@@ -526,9 +526,10 @@ class TelemetryTab(QWidget):
             self.refresh()
         in_background(self, work, answered)
 
-    def install(self) -> None:
+    def install(self, server: str = "") -> None:
         """Also again, to repair it or for newer programs."""
         from widgets.telemetry_install_dialog import TelemetryInstallDialog
+        from widgets.tool_install_dialog import open_install
         looks, online = self.looks(), self._online()
         if online and not set(online) & set(looks):     # the menu came before the first look
             self._install_next = True
@@ -538,12 +539,16 @@ class TelemetryTab(QWidget):
         if not can:
             QMessageBox.information(self, "Install Telemetry", self._nothing())
             return
-        first = self.collector() or chosen_server(self.main_window)
-        window = TelemetryInstallDialog(self.main_window, can, {s: self.title_of(s) for s in can},
-                                        first if first in can else can[0])
-        window.exec_()
-        if window.installed:
-            self._chosen_collector = window.server
+        first = server or self.collector() or chosen_server(self.main_window)
+        open_install(self.main_window, TelemetryInstallDialog, can, {s: self.title_of(s) for s in can},
+                     first if first in can else can[0], self._install_closed)
+
+    def _install_closed(self, window, _agreed: bool) -> None:
+        self.installed_behind(window.server, window.installed)
+
+    def installed_behind(self, server: str, good: bool) -> None:
+        if good:
+            self._chosen_collector = server
             self._choose_next = ["collector"]
         self.refresh()
 

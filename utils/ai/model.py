@@ -3,6 +3,7 @@ with the interface of OpenAI. Who asks gets the text, or a NoAnswer that says
 in plain words why there is none and what helps."""
 from __future__ import annotations
 
+import glob
 import json
 import logging
 import os
@@ -107,6 +108,65 @@ def ollama(url: str) -> Optional[Dict[str, Any]]:
             "completion" in (m.get("capabilities") or ["completion"]) and "embed" not in m["name"]]
     return {"version": version,
             "models": [m["name"] for m in sorted(able, key=lambda m: m.get("size") or 0)]}
+
+
+def gpus() -> List[str]:
+    """The NVIDIA GPUs of this server whose driver is loaded, each name once"""
+    names = []
+    for path in sorted(glob.glob("/proc/driver/nvidia/gpus/*/information")):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as file:
+                name = re.search(r"^Model:\s*(\S.*?)\s*$", file.read(), re.M)
+        except OSError:
+            continue
+        if name and name[1] not in names:
+            names.append(name[1])
+    return names
+
+
+def gpu_without_driver() -> bool:
+    for path in glob.glob("/sys/bus/pci/devices/*/vendor"):
+        try:
+            with open(path, encoding="ascii") as vendor, open(f"{path[:-6]}class", encoding="ascii") as kind:
+                if vendor.read().strip() == "0x10de" and kind.read().startswith("0x03"):
+                    return not gpus()
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def runs_on(url: str, name: str = "", wait: float = 2) -> Dict[str, Any]:
+    """Where the model does its work: {on: "gpu", "cpu", "both" or "", gpu_percent,
+    gpus, text}. Ollama decides that when it loads the model, so before the
+    first question, and half an hour after the last one, it is not known ("").
+    name: "" is whichever is loaded."""
+    here = bool(re.match(r"https?://(localhost|127\.|\[::1\])", url)) and os.path.isdir("/sys/bus/pci")
+    cards = gpus() if here else []
+    size = used = 0
+    try:
+        with _session(url) as session:
+            for m in session.get(f"{url}/api/ps", timeout=wait).json().get("models") or []:
+                if m.get("name") == name or not (name or size):
+                    size, used = int(m.get("size") or 0), int(m.get("size_vram") or 0)
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        pass
+    called = f" ({', '.join(cards)})" if cards else ""
+    idle = here and not cards and gpu_without_driver()
+    if not size:
+        text = (f"This server has a GPU{called}. Whether it is used shows after a question." if cards else
+                "This server has an NVIDIA GPU without a driver, so the CPU does the work." if idle else
+                "This server has no NVIDIA GPU, so the CPU does the work." if here else "")
+        return {"on": "", "gpu_percent": None, "gpus": cards, "text": text}
+    percent = min(100, round(100 * used / size))
+    if used >= size:
+        on, text = "gpu", f"It runs on the GPU{called}."
+    elif used:
+        on, text = "both", f"{percent} % of it runs on the GPU{called}, the rest on the CPU."
+    else:
+        on, text = "cpu", (f"It runs on the CPU, although this server has a GPU{called}." if cards else
+                           "It runs on the CPU: the NVIDIA GPU of this server has no driver." if idle else
+                           "It runs on the CPU.")
+    return {"on": on, "gpu_percent": percent, "gpus": cards, "text": text}
 
 
 def _of(models: List[str], wanted: str, first) -> str:
@@ -326,8 +386,9 @@ def state(chosen: Settings) -> Dict[str, Any]:
     from_cloud = cloud and chosen.mode != "local"
     from_here = bool(models) and chosen.mode != "cloud"
     offered = cloud_models(chosen) if cloud else []
+    mine = _of(models, chosen.ollama_model, LOCAL_FIRST)
     return {"answers": from_cloud or from_here,
             "local": {"running": here is not None, "version": here["version"] if here else "",
-                      "models": models, "model": _of(models, chosen.ollama_model, LOCAL_FIRST)},
+                      "models": models, "model": mine, "runs_on": runs_on(chosen.ollama_url, mine)},
             "cloud": {"key": cloud, "address": chosen.base or OPENAI, "models": offered,
                       "model": chosen.cloud_model or _of(offered, "", CLOUD_FIRST)}}

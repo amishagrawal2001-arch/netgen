@@ -295,9 +295,10 @@ def test_all_that_is_missing_can_be_installed(server, tools, monkeypatch):
     assert install() == {"ethtool": "package", "DPDK": "dpdk",
                          "Ollama": "ollama", "Telemetry": "telemetry"}
     # It runs, but without a model it can't answer.
-    assert install(version="0.40", models=0)["Ollama"] == "ollama"
+    assert install(version="0.40", models=0)["Ollama"] == "model"
     assert "no language model" in table(server)["Ollama"]["note"]
-    assert "Ollama" not in install(version="0.40", models=2)
+    assert "Ollama" not in install(version="0.40", models=2, runs_on="It runs on the GPU (NVIDIA L40S).")
+    assert table(server)["Ollama"]["note"] == "It runs on the GPU (NVIDIA L40S)."
     # Only Docker can make the image.
     monkeypatch.setattr(admin_status, "_docker_client", DockerEngine)
     monkeypatch.setattr(DockerEngine, "images_there", {})

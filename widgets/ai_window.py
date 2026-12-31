@@ -51,7 +51,7 @@ class AiWindow(QWidget):
         top.addWidget(self.who, 1)
         top.addWidget(self.settings_button)
 
-        self.no_ai = NoAiLine(client, self.server, self.open_settings, self)
+        self.no_ai = NoAiLine(client, self.server, self.open_settings)
         self.no_ai.looked.connect(self.who.setText)
         self.chat = ChatTab(self.server, self.server_box.currentText)
         self.diagnosis = DiagnosisTab(self.server)

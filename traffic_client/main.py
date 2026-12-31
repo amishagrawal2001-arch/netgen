@@ -942,6 +942,11 @@ class TrafficGeneratorClient(
             return
         if getattr(self, "_about_window", None):
             self._about_window.stop(3000)
+        # An install on a server goes on there.
+        for window in list(getattr(self, "_tool_installs", {}).values()):
+            window.reject()
+        if getattr(self, "_install_watch", None):
+            self._install_watch.stop()
         if getattr(self, "_ai_window", None):       # it has no parent either
             self._ai_window.shutdown()
 
@@ -2053,8 +2058,7 @@ class TrafficGeneratorClient(
 
     def show_install_ai(self):
         from widgets.ai_install_dialog import install_ai
-        if install_ai(self):
-            self.show_ai_assistant()
+        install_ai(self)
 
     def show_about_dialog(self):
         """The version of this client, and its update (Install menu)."""

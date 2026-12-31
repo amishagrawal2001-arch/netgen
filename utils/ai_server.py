@@ -8,13 +8,26 @@ from utils import telemetry_client as tc
 
 class Look(NamedTuple):
     # "ready", "old" (answers, but its netgen is older), "none", "no_model", "no_key",
-    # "older" (can't install it from here), "unknown"
+    # "older" (can't install it from here), "comes" (is being installed), "unknown"
     state: str
     text: str       # for the user
+    kind: str = ""  # "comes": what is installed now, "ollama" or "model"
 
 
 def look(server: str) -> Look:
     """Asks the server. Not in the window's thread. Never raises."""
+    found = _look(server)
+    if found.state not in ("none", "no_model"):
+        return found
+    for kind, what in (("model", "Its language model is being downloaded"), ("ollama", "It is being installed")):
+        now = tc.ask(server, f"/api/admin/install_tool/{kind}/log")
+        if not now.error and isinstance(now.data, dict) and now.data.get("running"):
+            return Look("comes", f"This server can't answer yet. {what} in the background: you are told when it is "
+                                 "ready.", kind)
+    return found
+
+
+def _look(server: str) -> Look:
     said = ai_client.status(server)
     if said.error or "answers" not in said.data:
         return _look_of_an_older_one(server)
