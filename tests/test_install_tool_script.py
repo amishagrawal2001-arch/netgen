@@ -80,7 +80,8 @@ def ollama():
 def tool(server, ollama):  # noqa: F811
     server.script = server._copy_script("install_tool.sh")
     server.script.write_text(server.script.read_text().replace(
-        "127.0.0.1:11434", f"127.0.0.1:{ollama}").replace("STANDS_STILL=90", "STANDS_STILL=0.3"))
+        "127.0.0.1:11434", f"127.0.0.1:{ollama}").replace("STANDS_STILL=90", "STANDS_STILL=0.3")
+        .replace("sleep 10;", "sleep 0.1;"))
     for name in ("seq", "tar", "mv"):
         (server.bin / name).symlink_to(shutil.which(name, path="/usr/bin:/bin"))
     for path in ("usr/local/bin", "var/tmp", "etc/systemd/system"):
@@ -92,7 +93,6 @@ def tool(server, ollama):  # noqa: F811
 file=""; for a; do [ "$prev" = -o ] && file="$a"; prev="$a"; done
 case "$*" in
   *api/version*) [ -e "$STATE/runs" ] || exit 7; echo '{"version":"0.40.26"}';;
-  *api/ps*) cat "$STATE/ps" 2>/dev/null || exit 7;;
   *registry.ollama.ai*) case "$1" in
      -6) exit "$(cat "$STATE/ipv6" 2>/dev/null || echo 0)";;
      -4) [ ! -e "$STATE/no_ipv4" ] || exit 28;; esac;;
@@ -174,25 +174,24 @@ def test_ollama_on_a_fresh_server(tool):
 
 def test_the_language_model(tool):
     tool.set("runs")
-    tool.set("ps", json.dumps({"models": [{"name": "llama3.2:latest", "size": 100, "size_vram": 100}]}))
     run = tool.run("model", "--auto")
     assert run.rc == 0 and run.last == "MODEL-RESULT ok reason=", run
     assert "50% of 2019 MB" in run.out and run.out.count("% of 2019 MB") == 21
     # At the end the model is asked something, so "installed" also means "answers".
     assert Model.asked[-1]["model"] == "llama3.2" and Model.asked[-1]["prompt"]
     assert "It answers. Netgen AI can use it." in run.out
-    assert "[INFO] It runs on the GPU of this server.\n" in run.out
+    assert left_over(tool) == []
 
 
-@pytest.mark.parametrize("there, words", [
-    (0, "It runs on the CPU of this server."), (40, "40% of it runs on the GPU of this server, the rest on the CPU."),
-    (None, "")])
-def test_the_log_says_what_the_model_runs_on(tool, there, words):
+@pytest.mark.parametrize("says", ["It runs on the CPU.", "It runs on the GPU (NVIDIA L40S).", ""])
+def test_the_log_says_what_the_model_runs_on(tool, says):
+    """The same part of netgen says it as in the client and on the console"""
     tool.set("runs")
-    if there is not None:
-        tool.set("ps", json.dumps({"models": [{"size": 100, "size_vram": there}]}))
-    run = tool.run("model")
-    assert run.rc == 0 and ("PU of this server" in run.out) is bool(words) and words in run.out, run
+    tool._tool(tool.bin / "netgen-python", f'''
+case "$*" in "-m utils.ai.model http://127.0.0.1:"*) echo "{says}";; *) exit 9;; esac''')
+    run = tool.run("model", env={"NETGEN_PYTHON": str(tool.bin / "netgen-python"), "NETGEN_HOME": str(tool.root)})
+    assert run.rc == 0 and run.last == "MODEL-RESULT ok reason=", run
+    assert (f"[INFO] {says}\n" in run.out) if says else "[INFO] \n" not in run.out
 
 
 @pytest.mark.parametrize("lines, silent, mb", [
@@ -219,6 +218,25 @@ def test_a_model_that_is_checked_for_a_long_time_is_not_a_download_that_stands_s
                                 {"status": "verifying sha256 digest"}], 1.5
     run = tool.run("model")
     assert run.rc == 1 and "No data for" not in run.out and "The download stopped early." in run.out, run
+
+
+@pytest.mark.parametrize("error, says, tries, firewall", [
+    ('pull model manifest: Get "https://registry.ollama.ai/v2/library/llama3.2/manifests/latest": dial tcp '
+     '192.0.2.17:443: i/o timeout',
+     "pull model manifest: Get registry.ollama.ai: dial tcp 192.0.2.17:443: i/o timeout", 3, True),
+    ('max retries exceeded: Get "https://x1.r2.cloudflarestorage.com/a/data?X-Amz-Signature=27\n2c": EOF',
+     "max retries exceeded: Get x1.r2.cloudflarestorage.com 2c\": EOF", 3, True),
+    ("write /usr/share/ollama/.ollama/models/blobs/x: no space left on device.",
+     "write /usr/share/ollama/.ollama/models/blobs/x: no space left on device", 1, False)])
+def test_the_message_has_the_reason_of_ollama(tool, error, says, tries, firewall):
+    """The user reads it in a message box, where no line stands above"""
+    tool.set("runs")
+    Model.lines = [{"status": "pulling manifest"}, {"error": error}]
+    run = tool.run("model")
+    assert run.rc == 1 and run.last.startswith(
+        f"MODEL-RESULT failed reason=The language model llama3.2 could not be downloaded: {says}. "), run
+    assert len(Model.asked) == tries and ("firewall" in run.last) is firewall and "Amz" not in run.out
+    assert "above" not in run.last and left_over(tool) == []
 
 
 def test_a_model_without_ollama(tool):
@@ -313,7 +331,7 @@ def test_an_ollama_that_needs_ipv6_runs_as_before(tool, monkeypatch):
 
 @pytest.mark.parametrize("break_it, why", [
     (lambda t: t.set("no_github"), "GitHub does not say"),
-    (lambda t: t.set("breaks"), "could not be downloaded from github.com"),
+    (lambda t: t.set("breaks"), "could not be downloaded from github.com: Recv failure."),
     (lambda t: t.set("sums"), "The checksum of Ollama could not be"),
     (lambda t: _archive(t, {"bin/ollama": "x"}, good_sum=False),
      "is damaged: its checksum is wrong"),

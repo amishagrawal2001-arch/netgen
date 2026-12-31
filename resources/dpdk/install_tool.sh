@@ -193,12 +193,13 @@ ollama_version() {
 }
 
 # Follows a download, so that the log does not stand still.
+WHY=""      # why the last download did not work, for the message at the end
 download() {
-    local url="$1" file="$2" total size last=-1 pid tenth
+    local url="$1" file="$2" total size last=-1 pid tenth rc=0
     total="$({ curl -fsSIL -m 60 "$url" || true; } | tr -d '\r' | \
         awk 'tolower($1) == "content-length:" {n = $2} END {print n + 0}')"
     curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 \
-        --speed-limit 1000 --speed-time 120 -C - -o "$file" "$url" &
+        --speed-limit 1000 --speed-time 120 -C - -o "$file" "$url" 2>"$file.why" &
     pid=$!
     while kill -0 "$pid" 2>/dev/null; do
         sleep 2
@@ -211,7 +212,15 @@ download() {
             fi
         fi
     done
-    wait "$pid"
+    wait "$pid" || rc=$?
+    if [[ $rc != 0 ]]; then
+        cat "$file.why"
+        WHY="$(sed -n '$s/^curl: ([0-9]*) //p' "$file.why")"
+        WHY="${WHY:-curl ended with code $rc}"
+        WHY="${WHY%.}"
+    fi
+    rm -f "$file.why"
+    return $rc
 }
 
 get_ollama() {
@@ -238,7 +247,7 @@ get_ollama() {
     WORK="$(mktemp -d /var/tmp/netgen-ollama.XXXXXX)"
     log_info "Downloading Ollama $tag ($name)..."
     if ! download "$OLLAMA_RELEASES/download/$tag/$name" "$WORK/$name"; then
-        fail "Ollama could not be downloaded from github.com. The line above says why."
+        fail "Ollama could not be downloaded from github.com: $WHY."
     fi
     sum="$({ curl -fsSL -m 60 "$OLLAMA_RELEASES/download/$tag/sha256sum.txt" || true; } | \
         awk -v f="./$name" '$2 == f {print $1}')"
@@ -357,11 +366,13 @@ keep_ollama_on_ipv4() {
 }
 
 # Prints how far it is, and at the end why it did not work. Ollama itself needs
-# 20 minutes to give up when no data comes, so this ends it: exit code 2, worth another try.
+# 20 minutes to give up when no data comes, so this ends it: exit code 2. 3 is
+# another trouble of the network, its words are in $WORK/why. Both are worth another try.
 get_model() {
-    python3 - "$OLLAMA_ADDRESS" "$MODEL" "$STANDS_STILL" <<'PY'
+    python3 - "$OLLAMA_ADDRESS" "$MODEL" "$STANDS_STILL" "$WORK/why" <<'PY'
 import json
 import queue
+import re
 import sys
 import threading
 import time
@@ -426,8 +437,14 @@ while True:
             print(f"[INFO]   {percent}% of {total // 1000000} MB",
                   flush=True)
 if answer.get("status") != "success":
-    print("[✗] " + str(answer.get("error") or "The download stopped early."))
-    sys.exit(1)
+    why = " ".join(str(answer.get("error") or "The download stopped early.").split())
+    # Without the long signed addresses.
+    why = re.sub(r'"?https?://([^/"\s]+)[^"\s]*"?', r"\1", why).rstrip(".")
+    print(f"[✗] {why}.")
+    with open(sys.argv[4], "w", encoding="utf-8") as file:
+        file.write(why[:250])
+    sys.exit(3 if re.search(r"time.?out|deadline|no such host|lookup|refused|unreachable|reset by|EOF|max retries",
+                            why, re.I) else 1)
 PY
 }
 
@@ -463,19 +480,13 @@ print("ok" if not why else " ".join(str(why).split())[:300].rstrip(".") + ".")
 PY
 }
 
-# "It runs on the GPU." or the CPU, "" when Ollama doesn't say. Right after a
+# "It runs on the CPU.", or on the GPU with its name, "" when it is not known.
+# The part of netgen that shows it everywhere else says it. Right after a
 # question the model is loaded.
 where_it_runs() {
-    { curl -fsS --noproxy '*' -m 5 "$OLLAMA_ADDRESS/api/ps" 2>/dev/null || true; } | python3 -c '
-import json, sys
-try:
-    model = json.load(sys.stdin)["models"][0]
-    size, there = model["size"], model.get("size_vram") or 0
-    print("It runs on the CPU of this server." if not there else
-          "It runs on the GPU of this server." if there >= size else
-          f"{100 * there // size}% of it runs on the GPU of this server, the rest on the CPU.")
-except (ValueError, KeyError, IndexError, TypeError, ZeroDivisionError):
-    pass'
+    local python="${NETGEN_PYTHON:-/opt/netgen-server/netgen-venv/bin/python}"
+    if [[ ! -x "$python" ]]; then return 0; fi
+    (cd "${NETGEN_HOME:-/}" && "$python" -m utils.ai.model "$OLLAMA_ADDRESS" 2>/dev/null) || true
 }
 
 PROXY=""
@@ -518,17 +529,21 @@ install_model() {
         fail "Ollama does not run on this server, so it can't get a language model. Install Ollama first."
     fi
     keep_ollama_on_ipv4
+    WORK="$(mktemp -d /var/tmp/netgen-ollama.XXXXXX)"
     log_info "Downloading $MODEL (2 GB)..."
     for try in 1 2 3; do
         rc=0
         get_model || rc=$?
-        if [[ $rc != 2 || $try == 3 ]]; then break; fi
-        log_info "Tries again, from where it stopped..."
+        if [[ $rc != [23] || $try == 3 ]]; then break; fi
+        if [[ $rc == 3 ]]; then sleep 10; fi
+        log_info "Tries again, with what is here already..."
     done
     if [[ $rc == 2 ]]; then
         fail "The download of the language model $MODEL stands still: no data comes from registry.ollama.ai, or from r2.cloudflarestorage.com, where its files are. Look whether the firewall of your network lets this server reach both, then try again. What is here already is kept."
+    elif [[ $rc == 3 ]]; then
+        fail "The language model $MODEL could not be downloaded: $(cat "$WORK/why"). Look whether the firewall of your network lets this server reach registry.ollama.ai and r2.cloudflarestorage.com, then try again. What is here already is kept."
     elif [[ $rc != 0 ]]; then
-        fail "The language model $MODEL could not be downloaded. The line above says why. Try again later. What is here already is kept."
+        fail "The language model $MODEL could not be downloaded: $(cat "$WORK/why"). What is here already is kept."
     fi
     log_success "$MODEL is here."
     log_info "Asking it a question. The first answer can take a minute..."
@@ -566,7 +581,7 @@ get_program() {
     else
         log_info "Downloading $file from ${url#https://}..."
         if ! download "$url" "$from"; then
-            fail "$file could not be downloaded. The line above says why. Without internet on this server, install telemetry from the client: it copies the files over."
+            fail "$file could not be downloaded: $WHY. Without internet on this server, install telemetry from the client: it copies the files over."
         fi
     fi
     if [[ "$(sha256sum "$from" | cut -d' ' -f1)" != "$sum" ]]; then

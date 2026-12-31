@@ -4,6 +4,7 @@ cloud AI no name and no address unless the user allows it."""
 import ast
 import json
 import os
+import subprocess
 import sys
 
 import flask
@@ -70,7 +71,7 @@ def test_the_status_says_who_answers_and_what_is_missing(ai):
 
 @pytest.mark.parametrize("cards, idle, loaded, on, words", [
     (["NVIDIA L40S"], False, 100, "gpu", "It runs on the GPU (NVIDIA L40S)."),
-    (["NVIDIA L40S"], False, 40, "both", "40 % of it runs on the GPU (NVIDIA L40S), the rest on the CPU."),
+    (["NVIDIA L40S"], False, 40, "both", "A part of it runs on the GPU (NVIDIA L40S), the rest on the CPU."),
     (["NVIDIA L40S"], False, 0, "cpu", "It runs on the CPU, although this server has a GPU (NVIDIA L40S)."),
     (["NVIDIA L40S"], False, None, "", "This server has a GPU (NVIDIA L40S). Whether it is used shows after a question."),
     ([], False, 0, "cpu", "It runs on the CPU."),
@@ -82,6 +83,7 @@ def test_it_says_whether_the_gpu_or_the_cpu_does_it(ai, monkeypatch, cards, idle
     monkeypatch.setattr(os.path, "isdir", lambda p: p == "/sys/bus/pci" or real(p))
     monkeypatch.setattr(model, "gpus", lambda: cards)
     monkeypatch.setattr(model, "gpu_without_driver", lambda: idle)
+    monkeypatch.setattr(model, "_ollama_on_nvidia", lambda: True)
     if loaded is not None:
         ai.llm.loaded = [{"name": "other:7b", "size": 9, "size_vram": 9},
                          {"name": "llama3.2:latest", "size": 100, "size_vram": loaded}]
@@ -91,6 +93,46 @@ def test_it_says_whether_the_gpu_or_the_cpu_does_it(ai, monkeypatch, cards, idle
     said = ai.post("chat", {"message": "What is BGP good for in a fabric?"}).get_json()
     assert said["runs_on"]["on"] == on
     assert words in ai.post("chat", {"message": "Do you use the GPU or the CPU?"}).get_json()["response"]
+
+
+@pytest.mark.parametrize("cards, idle, files, users, on", [
+    ([], False, [], None, "cpu"),                           # it has none
+    ([], True, ["/dev/dri/renderD128"], None, "cpu"),       # it has one without NVIDIA's driver
+    ([], False, ["/dev/dri/renderD128"], None, "both"),     # one of another maker
+    ([], False, ["/dev/kfd"], None, "both"),
+    (["NVIDIA L40S"], False, [], "", "cpu"),                # nobody uses it
+    (["NVIDIA L40S"], False, [], "71\n", "cpu"),            # somebody else uses it
+    (["NVIDIA L40S"], False, [], "71\n72\n", "both"),
+    (["NVIDIA L40S"], False, [], None, "both")])            # it can't be asked
+def test_memory_for_amx_is_not_a_gpu(monkeypatch, tmp_path, cards, idle, files, users, on):
+    """Seen on Intel processors with AMX: Ollama says that 70 % of the model is in
+    the memory of a GPU, on a server without one"""
+    ps = {"models": [{"name": "llama3.2:latest", "size": 2_928_871_996, "size_vram": 2_048_686_817}]}
+
+    class Session:
+        def __enter__(self): return self
+        def __exit__(self, *_a): return None
+        def get(self, *_a, **_k): return type("A", (), {"json": staticmethod(lambda: ps)})
+
+    def ask(cmd, **_k):
+        if users is None:
+            raise FileNotFoundError(cmd[0])
+        return subprocess.CompletedProcess(cmd, 0, users, "")
+    lines = {"/proc/71/cmdline": b"python3\0train.py", "/proc/72/cmdline": b"/usr/local/lib/ollama/llama-server\0-m"}
+    for path, line in lines.items():
+        (tmp_path / path.split("/")[2]).write_bytes(line)
+    real, folder = open, os.path.isdir
+    monkeypatch.setattr("builtins.open", lambda p, *a, **k: real(
+        tmp_path / p.split("/")[2] if p in lines else p, *a, **k))
+    monkeypatch.setattr(os.path, "isdir", lambda p: p == "/sys/bus/pci" or folder(p))
+    monkeypatch.setattr(model, "_session", lambda _url: Session())
+    monkeypatch.setattr(model, "gpus", lambda: cards)
+    monkeypatch.setattr(model, "gpu_without_driver", lambda: idle)
+    monkeypatch.setattr(model.glob, "glob", lambda p: [f for f in files if f.startswith(p.rstrip("*"))])
+    monkeypatch.setattr(model.subprocess, "run", ask)
+    said = model.runs_on("http://127.0.0.1:11434")
+    assert said["on"] == on and said["gpus"] == cards
+    assert ("CPU" in said["text"]) and ("A part of it" in said["text"]) is (on == "both")
 
 
 def test_the_names_of_the_gpus_come_from_their_driver(tmp_path, monkeypatch):

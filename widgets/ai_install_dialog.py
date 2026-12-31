@@ -41,7 +41,7 @@ class AiInstallDialog(ToolInstallDialog):
         # A server with an older netgen doesn't ask.
         if "It answers. " not in log:
             return "Netgen AI is installed."
-        runs = re.search(r"^\[INFO\] (.* on the [GC]PU of this server.*)$", log, re.M)
+        runs = re.search(r"^\[INFO\] (.* on the [GC]PU\b.*)$", log, re.M)
         return f"Netgen AI is installed and answers. {runs[1] if runs else ''}".strip()
 
     @classmethod

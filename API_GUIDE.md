@@ -1128,7 +1128,7 @@ Fields that every call with a language model takes: `ai_mode_preference` (`local
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/ai/status` | Who would answer: `answers`, `text`, and the models of this server (`local`) and of the cloud AI (`cloud`). `local.runs_on` has what the model runs on: `on` (`gpu`, `cpu`, `both`, or empty when it is not loaded), `gpu_percent`, `gpus`, `text`. |
+| GET | `/api/ai/status` | Who would answer: `answers`, `text`, and the models of this server (`local`) and of the cloud AI (`cloud`). `local.runs_on` has what the model runs on: `on` (`gpu`, `cpu`, `both`, or empty when it is not loaded), `gpus`, `text`. |
 | GET | `/api/ai/settings` | Whether a key for a cloud AI is set. The key itself is not shown. |
 | POST | `/api/ai/settings` | Set the cloud AI: `openai_api_key`, `openai_api_base` (OpenAI, Azure OpenAI, OpenRouter, Groq, or a program on this server). An empty key removes it. |
 | POST | `/api/ai/chat` | Ask: `message`, optionally `history`, `devices` (names or ids), `stream`. With `"stream": true` the answer comes in lines of JSON: `{"text": …}` for each piece, then the whole answer with `"done": true`. |

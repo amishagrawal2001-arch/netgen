@@ -292,10 +292,10 @@ def test_a_server_that_did_not_ask_the_model_is_not_said_to_answer():
     f = AiInstallDialog.done_text
     say(old=f("[OK] Ollama 1 answers on this server.\\n[OK] llama3.2 is here.\\nOLLAMA-RESULT ok reason=\\n"),
         new=f("[OK] It answers. Netgen AI can use it.\\nMODEL-RESULT ok reason=\\n"),
-        gpu=f("[OK] It answers. Netgen AI can use it.\\n[INFO] It runs on the GPU of this server.\\nMODEL-RESULT ok reason=\\n"))
+        gpu=f("[OK] It answers. Netgen AI can use it.\\n[INFO] It runs on the GPU (NVIDIA L40S).\\nMODEL-RESULT ok reason=\\n"))
     ''')
     assert out["old"] == "Netgen AI is installed." and out["new"] == "Netgen AI is installed and answers."
-    assert out["gpu"] == "Netgen AI is installed and answers. It runs on the GPU of this server."
+    assert out["gpu"] == "Netgen AI is installed and answers. It runs on the GPU (NVIDIA L40S)."
 
 
 def test_an_install_whose_model_is_missing_does_not_say_that_it_answers():
@@ -351,7 +351,7 @@ def test_the_model_comes_in_the_background_and_the_user_is_told():
     says = d.status.text(); w.tab_widget.setCurrentIndex(1); usable = w.isEnabled() and app.activeModalWidget() is None
     d.close_button.click(); wait(chips); first = chips()
     program_is_there(); wait(lambda: "35" in "".join(chips())); then = chips()
-    model_ends(0, "[OK] It answers. Netgen AI can use it.\\n[INFO] It runs on the GPU of this server.\\nMODEL-RESULT ok reason=\\n")
+    model_ends(0, "[OK] It answers. Netgen AI can use it.\\n[INFO] It runs on the GPU (NVIDIA L40S).\\nMODEL-RESULT ok reason=\\n")
     S.answers["/api/ai/status"] = READY
     wait(lambda: any(b.isVisible() for b in w.findChildren(QMessageBox))); box = note()
     told, modal, left = box.text(), box.isModal(), chips()
@@ -362,7 +362,7 @@ def test_the_model_comes_in_the_background_and_the_user_is_told():
     ''')
     assert "You can go on working" in out["says"] and out["usable"]
     assert out["first"][0].startswith("Installing Netgen AI on ") and out["then"][0].endswith(": language model 35 %")
-    assert out["told"].endswith(": Netgen AI is installed and answers. It runs on the GPU of this server.")
+    assert out["told"].endswith(": Netgen AI is installed and answers. It runs on the GPU (NVIDIA L40S).")
     assert not out["modal"] and out["left"] == [] and out["who"]
     assert out["posts"] == ["/api/admin/install_tool/ollama"], "the server goes on by itself"
 

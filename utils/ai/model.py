@@ -8,6 +8,8 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import time
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
@@ -135,10 +137,34 @@ def gpu_without_driver() -> bool:
     return False
 
 
+def _other_gpu() -> bool:
+    """Of another maker, with its driver: one that only draws the screen of a server has no such file"""
+    return bool(glob.glob("/dev/kfd") or glob.glob("/dev/dri/renderD*"))
+
+
+def _ollama_on_nvidia() -> bool:
+    """Whether one of the programs that NVIDIA's driver names is Ollama's. True when it can't be asked."""
+    try:
+        said = subprocess.run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+                              capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if said.returncode:
+        return True
+    for pid in re.findall(r"^\d+", said.stdout, re.M):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as file:
+                if b"ollama" in file.read():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
 def runs_on(url: str, name: str = "", wait: float = 2) -> Dict[str, Any]:
-    """Where the model does its work: {on: "gpu", "cpu", "both" or "", gpu_percent,
-    gpus, text}. Ollama decides that when it loads the model, so before the
-    first question, and half an hour after the last one, it is not known ("").
+    """Where the model does its work: {on: "gpu", "cpu", "both" or "", gpus,
+    text}. Ollama decides that when it loads the model, so before the first
+    question, and half an hour after the last one, it is not known ("").
     name: "" is whichever is loaded."""
     here = bool(re.match(r"https?://(localhost|127\.|\[::1\])", url)) and os.path.isdir("/sys/bus/pci")
     cards = gpus() if here else []
@@ -152,21 +178,26 @@ def runs_on(url: str, name: str = "", wait: float = 2) -> Dict[str, Any]:
         pass
     called = f" ({', '.join(cards)})" if cards else ""
     idle = here and not cards and gpu_without_driver()
+    other = here and not cards and not idle and _other_gpu()
+    # On an Intel processor with AMX, Ollama counts most of the model as memory of
+    # a GPU, also on a server that has none.
+    if used and here and not (_ollama_on_nvidia() if cards else other):
+        used = 0
     if not size:
         text = (f"This server has a GPU{called}. Whether it is used shows after a question." if cards else
                 "This server has an NVIDIA GPU without a driver, so the CPU does the work." if idle else
+                "Whether the GPU of this server is used shows after a question." if other else
                 "This server has no NVIDIA GPU, so the CPU does the work." if here else "")
-        return {"on": "", "gpu_percent": None, "gpus": cards, "text": text}
-    percent = min(100, round(100 * used / size))
+        return {"on": "", "gpus": cards, "text": text}
     if used >= size:
         on, text = "gpu", f"It runs on the GPU{called}."
     elif used:
-        on, text = "both", f"{percent} % of it runs on the GPU{called}, the rest on the CPU."
+        on, text = "both", f"A part of it runs on the GPU{called}, the rest on the CPU."
     else:
         on, text = "cpu", (f"It runs on the CPU, although this server has a GPU{called}." if cards else
                            "It runs on the CPU: the NVIDIA GPU of this server has no driver." if idle else
                            "It runs on the CPU.")
-    return {"on": on, "gpu_percent": percent, "gpus": cards, "text": text}
+    return {"on": on, "gpus": cards, "text": text}
 
 
 def _of(models: List[str], wanted: str, first) -> str:
@@ -392,3 +423,8 @@ def state(chosen: Settings) -> Dict[str, Any]:
                       "models": models, "model": mine, "runs_on": runs_on(chosen.ollama_url, mine)},
             "cloud": {"key": cloud, "address": chosen.base or OPENAI, "models": offered,
                       "model": chosen.cloud_model or _of(offered, "", CLOUD_FIRST)}}
+
+
+if __name__ == "__main__":      # for install_tool.sh, right after a question
+    where = runs_on(sys.argv[1], wait=5)
+    print(where["text"] if where["on"] else "")
