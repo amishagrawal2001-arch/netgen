@@ -32,7 +32,8 @@ DEEPEST = 9
 _LOCAL = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs"}
 _NO_MODELS = {"/proc", "/sys", "/dev", "/run", "/boot", "/snap", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64",
               "/libx32", "/etc", "/var", "/lost+found", "/cdrom"}
-_SKIPPED = {"node_modules", "site-packages", "dist-packages", "__pycache__", "blobs", "netgen-uploads", "lost+found"}
+_SKIPPED = {"node_modules", "site-packages", "dist-packages", "__pycache__", "blobs", "netgen-uploads", "lost+found",
+            ".git", ".ollama", ".locks", ".no_exist", "Trash"}
 _CHATS = ("ForCausalLM", "ForConditionalGeneration", "LMHeadModel", "ForCausalLMV", "ModelLM", "ChatGLMModel")
 _TOKENIZERS = ("tokenizer.json", "tokenizer.model", "vocab.json", "tekken.json", "spiece.model", "vocab.txt")
 
@@ -133,7 +134,7 @@ def look_in(path: str) -> Dict[str, Any]:
                              "size": 0, "problems": problems}
     adapter = _json(os.path.join(folder, "adapter_config.json"))
     if "config.json" not in inside and adapter:
-        base = os.path.basename(str(adapter.get("base_model_name_or_path") or "").rstrip("/"))
+        base = str(adapter.get("base_model_name_or_path") or "")
         about["architecture"] = "adapter"
         say("stop", f"It is only an adapter (LoRA), not a whole model. Merge it with its model"
                     f"{f' {base}' if base else ''} first, for example with merge_and_unload() of peft, and save both as "
@@ -290,9 +291,7 @@ def _folders(until: float) -> Iterator[Optional[Tuple[str, List[str]]]]:
             yield folder, files
             for name in folders if deep < DEEPEST else ():
                 path = os.path.join(folder, name)
-                hidden = name.startswith(".") and not (name == ".cache" and deep < 4)
-                if not (hidden or name in _SKIPPED or name.startswith("netgen-convert.") or path in _NO_MODELS or path in elsewhere) and (
-                        os.path.basename(folder) != ".cache" or name == "huggingface"):
+                if not (name in _SKIPPED or name.startswith("netgen-convert.") or path in _NO_MODELS or path in elsewhere):
                     after.append((path, deep + 1))
         row = after
 

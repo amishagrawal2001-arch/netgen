@@ -30771,12 +30771,13 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     function showHere() {
       const box = $('oll-here'), d = ollHere, all = d.models || [];
       if (d.looking) { setText(box, 'Looking for models on the disks of this server…'); return; }
-      const shown = d.all ? all : all.slice(0, 8);
+      // A server where models are trained has hundreds of folders that are only a part of one.
+      const good = all.filter(m => !m.reason), shown = d.all ? all : good.length ? good.slice(0, 12) : all.slice(0, 5), others = all.length - good.length;
       setHtml(box, `${all.length ? `<table class="stack"><thead><tr><th>On this server</th><th>Size</th><th></th></tr></thead><tbody>${shown.map((m, i) => `<tr>
           <td><b>${escapeHtml(ownName(m.path))}</b> <span class="small">${escapeHtml(m.about)}</span><div class="small mono">${escapeHtml(m.path)}</div>${m.reason ? `<div class="small">${escapeHtml(m.reason)}</div>` : ''}</td>
           <td data-label="Size">${m.whole ? gb(m.whole) : ''}${m.whole && !m.file && !m.reason ? `<div class="small">${gb(m.size)} in Ollama</div>` : ''}</td>
           <td>${m.reason ? '<span class="small">Not usable</span>' : `<button type="button" class="secondary" data-here="${i}" aria-label="Choose ${escapeHtml(m.path)}">Choose</button>`}</td></tr>`).join('')}</tbody></table>` : ''}
-        <p class="note">${shown.length < all.length ? `<button type="button" class="link" data-here="all">Show all ${all.length} models</button> ` : ''}${escapeHtml(d.error || `${all.length ? '' : 'No model was found on the disks of this server. '}${d.complete === false ? 'There was no time to look everywhere. ' : ''}${all.length && d.complete !== false ? 'Is yours not there? Write its path above.' : 'Write the path above if you know where yours is.'}`)} <button type="button" class="link" data-here="again">Search again</button></p>`);
+        <p class="note">${shown.length < all.length ? `<button type="button" class="link" data-here="all">Show all ${all.length}${others && good.length ? `, also ${others} that can't be used as they are` : ''}</button> ` : ''}${escapeHtml(d.error || `${all.length ? '' : 'No model was found on the disks of this server. '}${d.complete === false ? 'There was no time to look everywhere. ' : ''}${all.length && d.complete !== false ? 'Is yours not there? Write its path above.' : 'Write the path above if you know where yours is.'}`)} <button type="button" class="link" data-here="again">Search again</button></p>`);
     }
     $('oll-here').addEventListener('click', (ev) => {
       const btn = ev.target.closest && ev.target.closest('button[data-here]');
@@ -30793,7 +30794,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       const parts = String(path || '').split(/[\\/]+/).filter(p => p && !/\.(json|safetensors)$/i.test(p)), store = parts.map(p => p.match(/^models--.+--(.+)$/)).filter(Boolean).pop();
       if (store && !/\.gguf$/i.test(path)) return store[1];
       let name = parts.pop() || '', step = '';
-      while (parts.length && /^(merged|final|best|latest|last|model|output|hf|weights|checkpoint-\d+)$/i.test(name)) {
+      while (parts.length && /^(merged|final|best|latest|last|(base[-_]?)?model|output|hf|weights|adapters?|checkpoint-\d+)$/i.test(name)) {
         step = step || (name.match(/-\d+$/) || [''])[0];
         name = parts.pop();
       }

@@ -293,6 +293,8 @@ CHOOSE = """await t.click(t.all('#oll-here button[data-here]')[0]);"""
 def test_the_models_of_the_server_can_be_chosen():
     """Nobody should have to know the path of a model that a training left."""
     out = card(PICK + """const looks = t.text('#oll-here'); await t.settle();
+        const first = [t.all('#oll-here tbody tr').length, t.text('#oll-here button[data-here="all"]')];
+        await t.click('#oll-here button[data-here="all"]');
         const rows = t.all('#oll-here tbody tr').map(r => r.textContent.replace(/\\s+/g, ' ').trim());
         const buttons = t.all('#oll-here button[data-here]').length, bold = t.all('#oll-here td b').length;""" + CHOOSE + """
         const chosen = [t.$('#oll-path').value, t.$('#oll-name').value];
@@ -300,14 +302,15 @@ def test_the_models_of_the_server_can_be_chosen():
         t.$('#oll-offer').value = '@path'; t.$('#oll-offer').dispatch('change'); await t.settle();
         const asked = () => t.calls.filter(c => c.path.endsWith('on_this_server')).length, once = asked();
         await t.click('#oll-here button[data-here="again"]'); await t.settle();
-        return [looks, rows, buttons, bold, chosen, hidden, once, asked()];""", **{HERE: {"json": MODELS}})
+        return [looks, rows, buttons, bold, chosen, hidden, once, asked(), first];""", **{HERE: {"json": MODELS}})
     assert out[0].startswith("Looking for models")
     assert out[1][0].startswith("First Try-200 qwen2, 7.6B parameters") and "/root/runs/First Try/checkpoint-200/merged" in out[1][0]
     assert "15 GB" in out[1][0] and "8.1 GB in Ollama" in out[1][0] and "in Ollama" not in out[1][1]
     assert "It is only an adapter." in out[1][2] and "Not usable" in out[1][2] and "/data/<b>lora" in out[1][2]
     assert out[2:4] == [3, 3], "two to choose, and one to search again"
     assert out[4] == ["/root/runs/First Try/checkpoint-200/merged", "first-try-200"]
-    assert out[5:] == [True, 1, 2], "it is not looked for again by itself"
+    assert out[5:8] == [True, 1, 2], "it is not looked for again by itself"
+    assert out[8] == [2, "Show all 3, also 1 that can't be used as they are"], "the usable ones first"
 
 
 def test_many_models_are_not_all_shown_at_once():
@@ -316,6 +319,9 @@ def test_many_models_are_not_all_shown_at_once():
                          return [first, rows(), t.all('#oll-here button[data-here="all"]').length];""",
                **{HERE: {"json": {**MODELS, "models": MODELS["models"] * 4}}})
     assert out == [8, 12, 0]
+    out = card(PICK + """await t.settle(); return [t.all('#oll-here tbody tr').length, t.text('#oll-here')];""",
+               **{HERE: {"json": {**MODELS, "models": MODELS["models"][2:] * 9}}})
+    assert out[0] == 5 and "Show all 9" in out[1] and "It is only an adapter." in out[1], "the reason is to be seen"
 
 
 @pytest.mark.parametrize("answer, says", [
@@ -329,7 +335,7 @@ def test_a_search_that_finds_little(answer, says):
 @pytest.mark.parametrize("path, name", [
     ("/data/My Model/merged/", "my-model"), ("/data/m/config.json", "m"), ("/data/m/model-00001-of-00002.safetensors", "m"),
     ("/root/.cache/huggingface/hub/models--Maker--Model-8B/snapshots/0a1b", "model-8b"), ("/x/final.gguf", "final"),
-    ("/runs/a/checkpoint-9", "a-9"), ("/merged", "merged")])
+    ("/runs/a/checkpoint-9", "a-9"), ("/runs/a7/adapters", "a7"), ("/x/y/base_model", "y"), ("/merged", "merged")])
 def test_the_name_of_a_folder(path, name):
     assert card(PICK + f"t.$('#oll-path').value = {path!r}; t.$('#oll-path').dispatch('change');"
                 "return t.$('#oll-name').value;", **{HERE: {"json": MODELS}}) == name

@@ -113,7 +113,7 @@ def test_an_adapter_is_not_a_whole_model(tmp_path):
     (folder / "adapter_config.json").write_text('{"base_model_name_or_path": "/models/Base-7B/"}')
     tensors(folder / "adapter_model.safetensors")
     said = stops(mf.look_in(str(folder)))
-    assert "only an adapter (LoRA)" in said and "Merge it with its model Base-7B first" in said
+    assert "only an adapter (LoRA)" in said and "Merge it with its model /models/Base-7B/ first" in said
 
 
 def test_a_folder_without_a_model(tmp_path):
@@ -258,10 +258,11 @@ def test_the_models_that_are_here(disk):
     model(disk.top / "root/runs/first/merged")
     model(disk.top / "data/base", chat=False)
     model(disk.top / "root/.cache/huggingface/hub/models--A--B/snapshots/123")
+    model(disk.top / "data/.hf-cache/models--C--D/snapshots/456")
     bert = model(disk.top / "opt/embed", kind="BertModel")
     (disk.top / "data/x.gguf").write_bytes(gguf(tensors=((1024, 1024),), data=b"\1" * 20_000_000))
     (disk.top / "data/small.gguf").write_bytes(b"GGUF")
-    for elsewhere in ("data/netgen-convert.a1B2c3", "data/share/m", "usr/m", "root/.hidden/m", "root/.cache/other/m", "root/env/m",
+    for elsewhere in ("data/netgen-convert.a1B2c3", "data/share/m", "usr/m", "root/.ollama/m", "root/.local/share/Trash/m", "root/env/m",
                       "opt/node_modules/m", "root/.cache/huggingface/hub/models--A--B/blobs/m"):
         model(disk.top / elsewhere)
     (disk.top / "root/env/pyvenv.cfg").write_text("")
@@ -269,7 +270,7 @@ def test_the_models_that_are_here(disk):
     os.utime(bert, (9e9, 9e9))
     said = mf.on_this_server()
     found = {m["path"]: m for m in said["models"]}
-    assert set(found) == {"/root/runs/first/merged", "/data/base", "/opt/embed", "/data/x.gguf",
+    assert set(found) == {"/data/.hf-cache/models--C--D/snapshots/456", "/root/runs/first/merged", "/data/base", "/opt/embed", "/data/x.gguf",
                           "/root/.cache/huggingface/hub/models--A--B/snapshots/123"}
     assert said["complete"] is True and "/data/share" not in disk.looked, "another server can be gone"
     assert [m["path"] for m in said["models"]][-2:] == ["/data/base", "/opt/embed"], "the usable ones first, new before old"
