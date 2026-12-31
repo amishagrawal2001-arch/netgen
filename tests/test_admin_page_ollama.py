@@ -237,7 +237,15 @@ def test_no_and_cancel_delete_what_was_sent():
                                t.posts('/api/admin/install_tool/model').length];""", **{
         PIECE: [{"json": {"at": 16}}, {"json": {"at": 32}, "delay": 3000}, {"json": {}}]})
     assert "Looking into" in out[0] or "is being sent" in out[0]
-    assert out[1:4] == [2, 1, True] and "Cancelled" in out[4] and out[5] == 0
+    assert out[1:4] == [2, 1, True] and "Cancelled. The server has deleted what was sent." in out[4] and out[5] == 0
+
+
+def test_cancel_does_not_wait_for_the_piece():
+    """16 MB can take a minute on a slow line."""
+    out = own_file(f"""await t.click('#ask-ok'); await t.settle(); await t.click('#btn-oll-stop'); await t.settle();
+                       return [{DROPPED}, t.$('#oll-sends').hidden, t.toasts().join(' ')];""", **{
+        PIECE: [{"json": {"at": 16}}, "hang", {"json": {}}]})
+    assert out[:2] == [1, True] and "Cancelled. The server has deleted what was sent." in out[2]
 
 
 def test_a_piece_that_gets_lost_comes_again():

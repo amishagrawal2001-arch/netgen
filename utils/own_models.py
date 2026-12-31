@@ -259,7 +259,8 @@ def add(key: str, at: int, stream, length: int) -> int:
         if length <= 0 or have + length > it["size"]:
             raise Wrong("The file became longer while it was sent. Send it again.")
         try:
-            with open(it["path"], "ab") as file:
+            with open(it["path"], "r+b") as file:      # not a new one when it was cancelled right now
+                file.seek(have)
                 left = length
                 while left:
                     part = stream.read(min(left, 1 << 20))
@@ -271,7 +272,7 @@ def add(key: str, at: int, stream, length: int) -> int:
             drop(key)
             raise Wrong(f"The file can't be stored on this server: {exc.strerror}.") from None
         it["last"] = time.time()
-        return os.path.getsize(it["path"])
+        return os.path.getsize(_of(key)["path"])
 
 
 def sent(key: Any) -> Dict[str, Any]:

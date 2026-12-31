@@ -280,7 +280,7 @@ def test_a_script_that_is_stopped_cleans_up_and_says_so(tmp_path, script, times)
     work = Path(tempfile.mkdtemp(prefix="netgen-ollama.", dir="/var/tmp"))
     code, inner = tmp_path / "code", tmp_path / "inner.sh"
     # "rm" takes a moment here, and the last command before the end was fine.
-    inner.write_text("set -euo pipefail\nTOOL=ollama\n" + text[begin:end] + f"""
+    inner.write_text("set -euo pipefail\nTOOL=ollama\nMODEL_FILE=\n" + text[begin:end] + f"""
 SAY_RESULT=1
 WORK={work}
 APT_PART={tmp_path}/apt-said

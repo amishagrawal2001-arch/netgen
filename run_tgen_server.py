@@ -28180,7 +28180,8 @@ def _use_new_model(poll=1.0):
             time.sleep(poll)
         if not name or state.get("started_at") != started:
             return
-        if _install_result("model")[1] == 0:
+        # With a reason it is here, but did not answer a question.
+        if _install_result("model")[1] == 0 and not _install_reason("model", state):
             from utils.ai.model import choose_model
             choose_model(name)
         state["use_model"] = None
@@ -29302,10 +29303,11 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       '/api/admin/deps/install': 240, '/api/admin/upgrade_wheel': 1200,
     };
     // Reads the whole answer inside the limit: a server can also stop in the middle of one.
-    async function send(path, { limit, file, ...opts } = {}) {
+    async function send(path, { limit, file, until, ...opts } = {}) {
       const change = !!opts.method && opts.method !== 'GET';
       const secs = limit || LIMITS[path.split('?')[0]] || (change ? CHANGE_LIMIT : READ_LIMIT);
       const stop = new AbortController(), timer = setTimeout(() => stop.abort(), secs * 1000);
+      if (until) until.addEventListener('abort', () => stop.abort());
       try {
         const r = await fetch(path, { ...opts, cache: 'no-store', signal: stop.signal });
         return { ok: r.ok, status: r.status, headers: r.headers, body: r.ok && file ? await r.blob() : await r.text() };
@@ -29337,7 +29339,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (sent) headers.Authorization = 'Bearer ' + sent;
       let body = opts.body;
       if (opts.json !== undefined) { headers['Content-Type'] = 'application/json'; body = JSON.stringify(opts.json); }
-      const r = await send(path, { method: opts.method || 'GET', headers, body, limit: opts.limit, file: opts.file });
+      const r = await send(path, { method: opts.method || 'GET', headers, body, limit: opts.limit, file: opts.file, until: opts.until });
       if (r.status === 401) {
         // A late answer to a call made before signing in must not sign the user out again.
         if (sent === token) showSignIn(!!sent);
@@ -30763,19 +30765,20 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     $('oll-path').addEventListener('change', () => { if (/\.gguf$/i.test($('oll-path').value.trim())) nameOwn($('oll-path').value.trim()); });
 
     // A file of this computer goes to the server in pieces, so that one that gets lost is sent again.
-    let ollSending = null;  // { id, size, stopped }
+    let ollSending = null;  // { id, piece, stopped, stop }
     window.addEventListener('beforeunload', (ev) => { if (ollSending) { ev.preventDefault(); ev.returnValue = ''; } });
-    $('btn-oll-stop').addEventListener('click', () => { if (ollSending) { ollSending.stopped = true; $('btn-oll-stop').hidden = true; setText($('oll-sent'), 'Is being cancelled…'); } });
-    const dropSent = (id) => api(`/api/ai/ollama/upload/${id}`, { method: 'POST', json: { cancel: true } }).catch(() => {});
+    $('btn-oll-stop').addEventListener('click', () => { if (ollSending) { ollSending.stopped = true; $('btn-oll-stop').hidden = true; setText($('oll-sent'), 'Is being cancelled…'); ollSending.stop.abort(); } });
+    const dropSent = (id) => api(`/api/ai/ollama/upload/${id}`, { method: 'POST', json: { cancel: true } }).then(r => r.ok, () => false);
     // Sends it from byte `at` to byte `end`. Says where the next piece starts; that is before `end` when the user stopped it.
     async function sendPieces(file, it, at, end) {
       const began = Date.now(), first = at;
       for (let lost = 0; at < end && !it.stopped;) {
         let r;
         try {
-          r = await api(`/api/ai/ollama/upload/${it.id}?at=${at}`, { method: 'POST', limit: 300, headers: { 'Content-Type': 'application/octet-stream' }, body: file.slice(at, Math.min(at + it.piece, end)) });
+          r = await api(`/api/ai/ollama/upload/${it.id}?at=${at}`, { method: 'POST', limit: 300, until: it.stop.signal, headers: { 'Content-Type': 'application/octet-stream' }, body: file.slice(at, Math.min(at + it.piece, end)) });
         } catch (e) {
           if (e instanceof SignInNeeded) throw e;
+          if (it.stopped) break;
           try { await file.slice(at, at + 1).arrayBuffer(); } catch (_) { throw new Error(`${file.name} can't be read any more. Was it changed or moved?`); }
           if (++lost > 5) throw e;
           setText($('oll-sent'), 'The server does not answer. Trying again…');
@@ -30839,7 +30842,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
           if (await file.slice(0, 4).text() !== 'GGUF') { toast(`${file.name} is no GGUF file. Ollama takes a language model as a GGUF file.`, true); return; }
           const begun = await change('/api/ai/ollama/upload', { model: name, size: file.size });
           if (!begun.done) { report(begun); return; }
-          ollSending = { id: begun.data.id, piece: begun.data.piece, stopped: false };
+          ollSending = { id: begun.data.id, piece: begun.data.piece, stopped: false, stop: new AbortController() };
           setText($('oll-sent'), `Looking into ${file.name}…`);
           $('btn-oll-stop').hidden = $('oll-sends').hidden = false;
         }
@@ -30856,7 +30859,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
           d.here ? `There is a model ${its} on this server already. This one takes its place.` : '',
           send ? 'It is sent to the server first. Keep this page open until it is there.' : 'Ollama makes its own copy in the background. The file stays as it is.',
           ...ollLines(d, use)].filter(Boolean) })) return;
-        if (send && await sendPieces(file, it, at, file.size) < file.size) { toast('Cancelled. The server has deleted what was sent.'); return; }
+        if (send && await sendPieces(file, it, at, file.size) < file.size) return;
         $('btn-oll-stop').hidden = true;
         taken = await startModel({ ...from, model: d.name, use }, `${its} is being installed.`) || taken;
         if (taken) { $('oll-file').value = $('oll-path').value = $('oll-name').value = ollNamed = ''; }
@@ -30867,7 +30870,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         const it = ollSending;
         ollSending = null;
         $('oll-sends').hidden = true;
-        if (it && !taken) await dropSent(it.id);
+        if (it && !taken) {
+          const gone = await dropSent(it.id);
+          if (it.stopped) toast(`Cancelled. The server ${gone ? 'has deleted what was sent' : 'deletes what was sent in the next hours'}.`);
+        }
       }
     }
     $('oll-models').addEventListener('click', (ev) => {

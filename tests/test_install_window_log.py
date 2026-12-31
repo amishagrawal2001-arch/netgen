@@ -368,7 +368,7 @@ window, view = popout(dlg)
 dlg._append_log('[ERROR] d\ninstaller exit rc=0\ne\n')
 assert colours(view) == colours(dlg.log_view)
 assert len({c for _, c in colours(view)}) == 4
-dlg._clear_log()
+dlg.log_view.clear()
 assert view.toPlainText() == dlg.log_view.toPlainText() == ''
 dlg._append_log('fresh\n')
 assert view.toPlainText() == 'fresh' and view.blockCount() == 1

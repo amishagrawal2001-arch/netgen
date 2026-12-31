@@ -37,6 +37,7 @@ class Model(BaseHTTPRequestHandler):
     here: list = []     # the models that it has
     blobs: dict = {}    # {digest: the file}
     blob_code = 201
+    changed: list = []  # the models that it copied and deleted
 
     def do_HEAD(self):
         self.send_response(200 if self.path.removeprefix("/api/blobs/") in self.blobs else 404)
@@ -46,6 +47,13 @@ class Model(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps({"models": [{"name": name} for name in self.here]}).encode())
+
+    def do_DELETE(self):
+        name = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["model"]
+        self.changed.append(["delete", name])
+        self.here[:] = [one for one in self.here if one != name]
+        self.send_response(200)
+        self.end_headers()
 
     def look_at_turn(self, what):
         if self.turn:
@@ -63,6 +71,14 @@ class Model(BaseHTTPRequestHandler):
             self.wfile.write(b'{"error": "no space left"}')
             return
         self.asked.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        if self.path == "/api/copy":
+            self.changed.append(["copy", *self.asked.pop().values()])
+            self.here.append(self.changed[-1][2])
+            self.send_response(200)
+            self.end_headers()
+            return
+        if self.path == "/api/create" and not any("error" in line for line in self.lines):
+            self.here.append(self.asked[-1]["model"])
         if self.path == "/api/generate":
             self.look_at_turn("answer")
         if self.path == "/api/generate":
@@ -104,7 +120,7 @@ def ollama():
         for n in range(21)), {"status": "success"}]
     Model.answer, Model.asked, Model.still, Model.silent = (200, {"response": "Ready"}), [], 0, 0
     Model.turn, Model.turns, Model.here = None, [], []
-    Model.blobs, Model.blob_code = {}, 201
+    Model.blobs, Model.blob_code, Model.changed = {}, 201, []
     yield web.server_address[1]
     web.shutdown()
     web.server_close()
@@ -284,6 +300,55 @@ def test_a_file_that_ollama_does_not_take(tool, where):
     Model.blobs = {"sha256:" + copy.name[7:]: b""}
     file.write_bytes(b"GGUF and so on")
     assert tool.run("model", env=env).rc != 0 and copy.exists()
+
+
+SAID = ("llama-server process has terminated: exit status 1: error loading model: unknown model architecture: 'odd' "
+        "error loading model: unknown model architecture: 'odd'")
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_a_model_that_ollama_can_not_run(tool, before):
+    """It was "installed", Netgen AI asked it, and the one that had its name was gone."""
+    file, env = own_model(tool)
+    env["NETGEN_OLLAMA_MODEL"] = "my-model:latest"
+    Model.here = ["my-model:latest"] if before else []
+    Model.answer = (500, {"error": SAID})
+    run = tool.run("model", env=env)
+    assert run.rc != 0 and run.last == (
+        "MODEL-RESULT failed reason=Ollama 0.40.26 can't run this model: unknown model architecture: 'odd'. A newer "
+        "version of Ollama may be able to. Its copy is deleted" + (
+            ", and the my-model:latest that was here before is back." if before else ".")), run
+    assert Model.here == (["my-model:latest"] if before else []) and file.exists()
+    assert Model.changed == ([["copy", "my-model:latest", "my-model:latest-before"], ["delete", "my-model:latest"],
+                              ["copy", "my-model:latest-before", "my-model:latest"],
+                              ["delete", "my-model:latest-before"]] if before else [["delete", "my-model:latest"]])
+
+
+@pytest.mark.parametrize("says", [
+    "model requires more system memory (5.6 GiB) than is available (3.1 GiB)", "timed out",
+    "error loading model: unable to allocate CUDA0 buffer"])
+def test_one_that_may_answer_the_next_time_stays(tool, says):
+    file, env = own_model(tool)
+    Model.here, Model.answer = ["my-model"], (500, {"error": says})
+    run = tool.run("model", env=env)
+    assert run.rc == 0 and f"did not answer a question: {says}." in run.last, run
+    assert Model.changed == [["copy", "my-model", "my-model-before"], ["delete", "my-model-before"]]
+
+
+def test_a_downloaded_one_that_ollama_can_not_run_is_kept(tool):
+    """A newer Ollama may run it, and it was many gigabytes."""
+    tool.set("runs")
+    Model.answer = (500, {"error": SAID})
+    run = tool.run("model", env={"NETGEN_OLLAMA_MODEL": "hf.co/a/b-GGUF:latest"})
+    assert run.rc != 0 and "can't run hf.co/a/b-GGUF:latest: unknown model architecture: 'odd'." in run.last, run
+    assert "stays on the disk" in run.last and Model.changed == []
+
+
+def test_a_refused_file_leaves_the_model_of_that_name(tool):
+    file, env = own_model(tool)
+    Model.here, Model.lines = ["my-model"], [{"error": "unknown architecture"}]
+    assert tool.run("model", env=env).rc != 0
+    assert Model.here == ["my-model"] and Model.changed[-1] == ["delete", "my-model-before"]
 
 
 def test_a_file_that_is_gone_or_an_ollama_that_ends(tool):
