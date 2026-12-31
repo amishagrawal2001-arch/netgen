@@ -13,7 +13,7 @@ import sys
 import tarfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -31,6 +31,7 @@ class Model(BaseHTTPRequestHandler):
     answer = (200, {"response": "Ready"})
     asked: list = []
     still = 0           # after its lines: so many seconds of the last one again
+    silent = 0          # before its lines: so many seconds without a word
 
     def do_POST(self):
         self.asked.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
@@ -41,8 +42,12 @@ class Model(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.end_headers()
+        time.sleep(self.silent)
         for line in self.lines:
-            self.wfile.write(json.dumps(line).encode() + b"\n")
+            try:
+                self.wfile.write(json.dumps(line).encode() + b"\n")
+            except OSError:
+                return
         end = time.monotonic() + self.still
         while time.monotonic() < end:       # Ollama goes on to say how far it is
             try:
@@ -58,13 +63,14 @@ class Model(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def ollama():
-    web = HTTPServer(("127.0.0.1", 0), Model)
+    web = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    web.daemon_threads = True
     threading.Thread(target=web.serve_forever, daemon=True).start()
     size = 2_019_377_376
     Model.lines = [{"status": "pulling manifest"}, *(
         {"status": "pulling", "total": size, "completed": size * n // 20}
         for n in range(21)), {"status": "success"}]
-    Model.answer, Model.asked, Model.still = (200, {"response": "Ready"}), [], 0
+    Model.answer, Model.asked, Model.still, Model.silent = (200, {"response": "Ready"}), [], 0, 0
     yield web.server_address[1]
     web.shutdown()
     web.server_close()
@@ -189,15 +195,30 @@ def test_the_log_says_what_the_model_runs_on(tool, there, words):
     assert run.rc == 0 and ("PU of this server" in run.out) is bool(words) and words in run.out, run
 
 
-def test_a_download_that_stands_still_ends_with_a_reason(tool):
-    """Seen on a lab server: 0 % for 20 minutes, and the client waited for it"""
+@pytest.mark.parametrize("lines, silent, mb", [
+    ([{"status": "pulling manifest"}, {"status": "pulling", "total": 2_019_377_376, "completed": 0}], 0, "0 of 2019"),
+    ([{"status": "pulling manifest"}], 0, "0 of 0"),
+    ([{"status": "pulling manifest"}], 20, "0 of 0"),
+    ([{"status": "pulling", "total": 2_019_377_376, "completed": 2_019_377_376}], 0, "2019 of 2019")])
+def test_a_download_that_stands_still_ends_with_a_reason(tool, lines, silent, mb):
+    """Seen on a lab server: 0 % for 20 minutes, and the client waited for it.
+    Ollama says the same again and again, or nothing."""
     tool.set("runs")
-    Model.lines, Model.still = [{"status": "pulling", "total": 2_019_377_376, "completed": 0}], 20
+    Model.lines, Model.silent, Model.still = lines, silent, 20
     run = tool.run("model")
     assert run.rc == 1 and run.last.startswith("MODEL-RESULT failed reason=The download of the language model "
                                                "llama3.2 stands still: no data comes from"), run
-    assert run.out.count("at 0 of 2019 MB.") == 3 and run.out.count("Tries again") == 2
+    assert run.out.count(f"at {mb} MB.") == 3 and run.out.count("Tries again") == 2
     assert [a.get("prompt") for a in Model.asked] == [None] * 3
+
+
+def test_a_model_that_is_checked_for_a_long_time_is_not_a_download_that_stands_still(tool):
+    tool.set("runs")
+    size = 2_019_377_376
+    Model.lines, Model.still = [{"status": "pulling", "total": size, "completed": size},
+                                {"status": "verifying sha256 digest"}], 1.5
+    run = tool.run("model")
+    assert run.rc == 1 and "No data for" not in run.out and "The download stopped early." in run.out, run
 
 
 def test_a_model_without_ollama(tool):

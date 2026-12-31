@@ -361,7 +361,9 @@ keep_ollama_on_ipv4() {
 get_model() {
     python3 - "$OLLAMA_ADDRESS" "$MODEL" "$STANDS_STILL" <<'PY'
 import json
+import queue
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -371,32 +373,58 @@ ask = urllib.request.Request(
     address + "/api/pull", json.dumps({"model": model}).encode(),
     {"Content-Type": "application/json"})
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-said, printed, last, moved, answer = -5, 0.0, None, time.monotonic(), {}
-try:
-    with opener.open(ask, timeout=600) as lines:
-        for line in lines:
-            answer = json.loads(line)
-            if answer.get("error"):
-                break
-            total, done = answer.get("total") or 0, answer.get("completed") or 0
-            now = time.monotonic()
-            if (total, done) != last or not total or done >= total:
-                last, moved = (total, done), now
-            elif now - moved > still:
-                print(f"[!] No data for {still:.0f} seconds, at "
-                      f"{done // 1000000} of {total // 1000000} MB.")
-                sys.exit(2)
-            if total > 50e6:
-                percent = int(done * 100 / total + .001)
-                # On a slow line a sign of life every 15 seconds.
-                if percent // 5 != said // 5 or percent != said and now - printed > 15:
-                    said, printed = percent, now
-                    print(f"[INFO]   {percent}% of {total // 1000000} MB",
-                          flush=True)
-except urllib.error.HTTPError as exc:
-    answer = {"error": exc.read().decode("utf-8", "replace")[:300]}
-except (OSError, ValueError) as exc:
-    answer = {"error": str(exc)}
+answers = queue.Queue()
+
+
+def read():
+    try:
+        with opener.open(ask, timeout=600) as lines:
+            for line in lines:
+                answers.put(json.loads(line))
+        answers.put(None)
+    except urllib.error.HTTPError as exc:
+        answers.put({"error": exc.read().decode("utf-8", "replace")[:300]})
+    except (OSError, ValueError) as exc:
+        answers.put({"error": str(exc)})
+
+
+def stands_still():
+    print(f"[!] No data for {limit:.0f} seconds, at "
+          f"{done // 1000000} of {total // 1000000} MB.")
+    sys.exit(2)
+
+
+# Beside it, because Ollama can say nothing for a long time.
+threading.Thread(target=read, daemon=True).start()
+said, printed, last, moved, answer = -5, 0.0, (0, 0), time.monotonic(), {}
+total = done = 0
+limit = still
+while True:
+    try:
+        new = answers.get(timeout=max(.01, moved + limit - time.monotonic()))
+    except queue.Empty:
+        stands_still()
+    if new is None:
+        break
+    answer, now = new, time.monotonic()
+    if answer.get("error") or answer.get("status") == "success":
+        break
+    if "total" in answer:
+        total, done = answer["total"] or 0, answer.get("completed") or 0
+    # Only data counts, not the name of the next file. When all is here, Ollama
+    # checks it, which takes minutes on a slow disk.
+    limit = still if str(answer.get("status")).startswith("pulling") else 600
+    if done and (total, done) != last:
+        last, moved = (total, done), now
+    elif now - moved >= limit:
+        stands_still()
+    if total > 50e6:
+        percent = int(done * 100 / total + .001)
+        # On a slow line a sign of life every 15 seconds.
+        if percent // 5 != said // 5 or percent != said and now - printed > 15:
+            said, printed = percent, now
+            print(f"[INFO]   {percent}% of {total // 1000000} MB",
+                  flush=True)
 if answer.get("status") != "success":
     print("[✗] " + str(answer.get("error") or "The download stopped early."))
     sys.exit(1)
@@ -498,7 +526,7 @@ install_model() {
         log_info "Tries again, from where it stopped..."
     done
     if [[ $rc == 2 ]]; then
-        fail "The download of the language model $MODEL stands still: no data comes from registry.ollama.ai. Look whether the firewall of your network lets this server reach it, then try again. What is here already is kept."
+        fail "The download of the language model $MODEL stands still: no data comes from registry.ollama.ai, or from r2.cloudflarestorage.com, where its files are. Look whether the firewall of your network lets this server reach both, then try again. What is here already is kept."
     elif [[ $rc != 0 ]]; then
         fail "The language model $MODEL could not be downloaded. The line above says why. Try again later. What is here already is kept."
     fi
