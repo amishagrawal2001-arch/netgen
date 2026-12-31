@@ -12,6 +12,30 @@
 APT_WAITED=0
 APT_LOCKED=0          # 1 when the last apt command gave up waiting
 
+# A running install can be cancelled in the client. The server ends it at any
+# moment, but not while packages are set up, which it sees by itself, and not
+# after hold_cancel: from there on new files take the place of old ones. Whoever
+# makes the file $NETGEN_INSTALL_TURN first goes on (utils/install_cancel.py).
+CANCEL_HELD=0
+hold_cancel() {
+    local turn="${NETGEN_INSTALL_TURN:-}" _
+    if [[ -z "$turn" ]]; then return 0; fi
+    if (set -o noclobber; printf held > "$turn") 2>/dev/null; then
+        CANCEL_HELD=1
+        return 0
+    fi
+    # held: by the script that started this one. No file: it can't be written.
+    for _ in $(seq 1 120); do
+        if [[ ! -e "$turn" || "$(cat "$turn" 2>/dev/null)" == held ]]; then return 0; fi
+        sleep 1         # the server ends this install right now
+    done
+    exit 1
+}
+allow_cancel() {
+    if [[ $CANCEL_HELD -eq 1 ]]; then rm -f "${NETGEN_INSTALL_TURN:?}"; fi
+    CANCEL_HELD=0
+}
+
 apt_show() {
     if [[ "${APT_QUIET:-0}" == "1" ]]; then cat >/dev/null; else cat; fi
 }

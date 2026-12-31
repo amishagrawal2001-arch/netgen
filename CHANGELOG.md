@@ -2,6 +2,16 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [Unreleased]
+
+### New
+
+- **Cancel Install:** every install that netgen starts on a server can be cancelled: Netgen AI and its language model, Docker, telemetry, DPDK and the RDMA tools. The button is in the install window of the client and beside the log in the server console. A download or a build ends at once. Packages that are being set up, and files that take the place of others, are finished first, so that nothing is left half done. What is there by then stays, and the next install goes on with it. In the API: `POST /api/admin/install/<kind>/cancel`. An upgrade of netgen itself can't be cancelled.
+
+### Fixed
+
+- A server that was restarted or upgraded while Ollama was installed did not get the language model afterwards.
+
 ## [0.5.440] - 2026-12-31
 
 The language model of Netgen AI comes in the background, and netgen says

@@ -316,6 +316,26 @@ print('OK')
 """)
 
 
+def test_the_upgrade_can_be_cancelled_during_the_download():
+    _run(_GITHUB + r"""
+said = []
+def ask(title, text, buttons, default, stay):
+    said.append(text); return 'cancel'
+OLD_AND_LATE.clear()
+dlg = InstallServerDialog(default_server_url='http://127.0.0.1:%d' % srv.server_port); dlg._ask = ask; dlg.show()
+assert not dlg.cancel_btn.isVisible()
+dlg.up_btn.click()
+assert spin(lambda: fetched and dlg.cancel_btn.isVisible() and dlg.cancel_btn.isEnabled(), 20), dlg.log_view.toPlainText()
+assert dlg.cancel_btn.text() == 'Cancel Upgrade'
+dlg.cancel_btn.click()
+assert 'Cancel the upgrade?' in said[0] and dlg.status_lbl.text() == 'Cancelled. Nothing was changed.'
+assert not dlg.cancel_btn.isVisible() and dlg.up_btn.isEnabled() and dlg.isVisible()
+spin(lambda: False, .5)
+assert boxes == [] and state['got'] == [] and dlg.status_lbl.text() == 'Cancelled. Nothing was changed.'
+print('OK')
+""")
+
+
 def test_a_file_that_is_picked_is_what_gets_installed():
     _run(_GITHUB + r"""
 dlg = window()

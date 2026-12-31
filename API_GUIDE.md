@@ -1411,7 +1411,8 @@ This is what the admin console (`/admin`) uses. The calls that change something 
 | POST | `/api/admin/install_rdma` | Install the RDMA tools. Answers at once. |
 | GET | `/api/admin/install_rdma/log` | How far that is. |
 | POST | `/api/admin/install_tool/<kind>` | Install `docker`, `ollama`, `model` (the language model for Ollama) or `telemetry`. Answers at once. After `ollama` the server gets the model by itself, and other installs do not wait for it. |
-| GET | `/api/admin/install_tool/<kind>/log` | How far that is, and how it ended: `running`, `return_code`, `log`, and in `then` what the server installs next by itself. |
+| GET | `/api/admin/install_tool/<kind>/log` | How far that is, and how it ended: `running`, `return_code`, `log`, and in `then` what the server installs next by itself. `cancelled` is true when somebody cancelled it. |
+| POST | `/api/admin/install/<kind>/cancel` | Cancel a running install: `dpdk`, `rdma`, `docker`, `ollama`, `model` or `telemetry`. Answers at once. A download or a build ends right away; packages that are being set up, and files that take the place of others, are finished first (`cancelling` and `cancel_text` in the log answer). What is there by then stays, and the next install goes on with it. 409 with `"code": "NOT_RUNNING"` when none runs. |
 | POST | `/api/admin/upgrade_wheel` | Upgrade netgen: the wheel as the form field `wheel`. The server restarts. |
 | GET | `/api/admin/upgrade_wheel/log` | How far the upgrade is. |
 | POST | `/api/system/restart_service` | Restart netgen. A script is not asked first: running streams end and do not start again. |

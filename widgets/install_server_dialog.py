@@ -2386,6 +2386,12 @@ class InstallServerDialog(QDialog):
             Qt.TextSelectableByMouse,
         )
         log_header.addWidget(self.status_lbl, 1)
+        self.cancel_btn = QPushButton("Cancel Install")
+        self.cancel_btn.setAutoDefault(False)
+        self.cancel_btn.setMaximumHeight(28)
+        self.cancel_btn.clicked.connect(self._cancel_work)
+        self.cancel_btn.hide()
+        log_header.addWidget(self.cancel_btn)
         self.unfollow_btn = QPushButton("Stop following")
         self.unfollow_btn.setToolTip(
             "The install goes on on the server. To follow it again, click Install.")
@@ -3131,6 +3137,7 @@ class InstallServerDialog(QDialog):
         self._worker.finished_ok.connect(self._upgrade_finished)
         _keep_thread(self._worker)
         self._worker.start()
+        self._show_following()
 
     def _on_http_endpoint_broken(self, reason: str) -> None:
         """WheelUploadWorker says the HTTP endpoint can't be used (5xx
@@ -3143,6 +3150,7 @@ class InstallServerDialog(QDialog):
     def _upgrade_finished(self, ok: bool) -> None:
         if not self._is_current(self.sender()):
             return  # stopped by the user, who knows
+        self.cancel_btn.hide()
         if ok:
             # Clean success — clear fallback state and report.
             self._told_worker = self._worker
@@ -3299,6 +3307,7 @@ class InstallServerDialog(QDialog):
         self._worker.finished_ok.connect(self._upgrade_finished)
         _keep_thread(self._worker)
         self._worker.start()
+        self._show_following()
 
     # -- Tab 2: SSH fresh install -------------------------------------------
 
@@ -4054,6 +4063,7 @@ class InstallServerDialog(QDialog):
         self._worker.start()
         self.install_state.emit(
             f"Installing {'DPDK' if dpdk_only else 'netgen'} on {host}...")
+        self._show_following()
 
     def _start_ssh_test(self) -> None:
         """Test Connection: log in and show what is on the server and what
@@ -4322,6 +4332,64 @@ class InstallServerDialog(QDialog):
 
     def _show_following(self) -> None:
         self.unfollow_btn.setVisible(self._is_following())
+        worker = self._busy_worker()
+        self.cancel_btn.setVisible(worker is not None)
+        if worker is None:
+            return
+        install = isinstance(worker, SshInstallWorker)
+        self.cancel_btn.setText("Cancel Install" if install else "Cancel Upgrade")
+        early = bool(getattr(worker, "fetching", False))
+        self.cancel_btn.setEnabled(early)
+        self.cancel_btn.setToolTip("" if early else (
+            "The installer works on the server now. It is not cut off, so that the server isn't left "
+            "half installed. You can close this window meanwhile." if install else
+            "The server gets the new version now. That is not cut off, so that it isn't left "
+            "without a working netgen."))
+
+    def _cancel_work(self) -> None:
+        """Only while this has not begun to change the server."""
+        worker = self._busy_worker()
+        if worker is None or not worker.fetching:
+            self._show_following()
+            return
+        install = isinstance(worker, SshInstallWorker)
+        what = "install" if install else "upgrade"
+        answer = self._ask(
+            f"Cancel {what.capitalize()}",
+            (self._not_started_text(worker) if install else
+             "The new version is still being downloaded to this computer.")
+            + f" Cancel the {what}?\n\nNothing is changed on the server.",
+            (("cancel", f"Cancel {what.capitalize()}", QMessageBox.DestructiveRole),
+             ("stay", "Let It Go On", QMessageBox.RejectRole)),
+            default="stay", stay="stay")
+        if answer != "cancel" or worker is not self._busy_worker():
+            return      # or it ended while the question was open
+        if not worker.fetching:
+            self._show_following()
+            self._set_status(f"The {what} works on the server now and can't be cancelled any more.")
+            return
+        self._stop_worker(worker, install)
+        self._stopping = None       # nothing waits for it
+        self._append_log(f"[client] [warn] {what} cancelled.\n")
+        self._set_status(f"Cancels the {what}…" if install else "Cancelled. Nothing was changed.")
+        if install:
+            worker.finished.connect(lambda: self._cancelled_install(worker))
+            if not worker.isRunning():
+                self._cancelled_install(worker)
+
+    def _cancelled_install(self, worker) -> None:
+        if worker is self._stopped_worker and self._worker is None:
+            if worker.spawned or worker.starting:
+                self._just_started()
+            else:
+                self._set_status("Cancelled. Nothing was installed.")
+
+    def _just_started(self) -> None:
+        """It was stopped in the moment in which the installer began."""
+        self._append_log(
+            "[client] [warn] The install had just started and goes on. "
+            "To follow it, click Install again.\n")
+        self._set_status("The install had just started and goes on. To follow it, click Install again.")
 
     def _stop_following(self) -> None:
         """Leave the install alone and be ready for something else. The only
@@ -4455,10 +4523,7 @@ class InstallServerDialog(QDialog):
         except Exception:
             pass
         if fetching and (worker.spawned or worker.starting):
-            self._append_log(
-                "[client] [warn] The install had just started and goes on. "
-                "To follow it, click Install again.\n")
-            self._set_status("The install had just started and goes on.")
+            self._just_started()
             QMessageBox.information(
                 self._box_parent(), "Install already started",
                 "The download had just finished, so the install has started "

@@ -105,6 +105,7 @@ _netgen_dpdk_on_exit() {
     trap - EXIT ERR INT TERM
     set +eE
     if [[ -n "${SOURCES_DIR:-}" ]]; then rm -rf "$SOURCES_DIR"; fi
+    if declare -F allow_cancel >/dev/null; then allow_cancel; fi
     [[ $INSTALLING -eq 1 ]] || exit "$rc"
     if [[ $rc -eq 0 || $rc -eq 75 ]]; then
         RESULT_STATE="ok"
@@ -1265,6 +1266,9 @@ step_build_dpdk() {
             rm -f "/usr/local/lib/$MULTIARCH/pkgconfig/$f"
         fi
     done
+    # To the end of this script: its files, and then the programs for them,
+    # take the place of older ones. That takes about a minute.
+    hold_cancel
     if ! ninja -C build install; then
         _netgen_dpdk_set dpdk_built built_not_installed
         fail failed "DPDK was built but could not be installed to $prefix."
@@ -1315,6 +1319,8 @@ build_worker() {
         return 1
     fi
     # A build folder from another DPDK version would be used again as it is.
+    # The program in it may be the one that runs until now.
+    hold_cancel
     rm -rf "$src/build"
     # The library folder is written into the program (as DT_RPATH, which goes
     # before LD_LIBRARY_PATH), so that it finds this DPDK and no other one.
@@ -2312,6 +2318,7 @@ main() {
             log_info "It is left as it is, and netgen gets a DPDK of its own."
             DPDK_PC=""
             RX_WORKER_DONE=0
+            allow_cancel        # the long part comes now
             check_rdma_before_build
             step_detect_dpdk_source
             step_install_dependencies

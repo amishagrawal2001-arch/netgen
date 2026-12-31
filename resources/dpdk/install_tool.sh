@@ -272,6 +272,7 @@ get_ollama() {
     if [[ ! -x "$WORK/new/bin/ollama" || ! -d "$WORK/new/lib/ollama" ]]; then
         fail "The download of Ollama has other files than this script expects."
     fi
+    hold_cancel
     # Files of an earlier Ollama without its program: a new one brings its own.
     mkdir -p /usr/local/bin /usr/local/lib
     rm -rf /usr/local/lib/ollama
@@ -281,12 +282,14 @@ get_ollama() {
         rm -f /usr/local/bin/ollama
         fail "Ollama could not be copied to /usr/local. Is there enough disk space?"
     fi
+    allow_cancel
     log_success "Ollama $tag is in /usr/local."
 }
 
 start_ollama() {
     local unit=/etc/systemd/system/ollama.service group _
     if ! systemctl cat ollama.service >/dev/null 2>&1; then
+        hold_cancel
         if ! id ollama >/dev/null 2>&1; then
             useradd -r -s /bin/false -U -m -d /usr/share/ollama ollama
         fi
@@ -315,6 +318,7 @@ start_ollama() {
             echo "WantedBy=multi-user.target"
         } > "$unit"
         systemctl daemon-reload
+        allow_cancel
         log_success "Wrote $unit. Ollama starts with the server."
     fi
     systemctl enable --now ollama.service 2>&1 | tail -3 || true
@@ -346,6 +350,7 @@ keep_ollama_on_ipv4() {
         return 0
     fi
     log_info "This server has no way out over IPv6. Ollama will use IPv4 only."
+    hold_cancel         # Ollama starts again with it, or it is taken away
     mkdir -p "${extra%/*}"
     {
         echo "# From netgen: IPv6 leads nowhere on this server, downloads would hang."
@@ -355,13 +360,14 @@ keep_ollama_on_ipv4() {
     systemctl daemon-reload
     systemctl restart ollama.service 2>&1 | tail -3 || true
     for _ in $(seq 1 60); do
-        if [[ -n "$(ollama_version)" ]]; then return 0; fi
+        if [[ -n "$(ollama_version)" ]]; then allow_cancel; return 0; fi
         sleep 1
     done
     # It must not be worse than before.
     rm -f "$extra"
     systemctl daemon-reload
     systemctl restart ollama.service 2>&1 | tail -3 || true
+    allow_cancel
     log_warning "Ollama did not start with IPv4 only, it runs as before."
 }
 
@@ -628,6 +634,7 @@ install_telemetry() {
         versions="$versions${versions:+, }\"$program\": \"$version\""
         log_success "$program $version runs here."
     done <<< "$list"
+    hold_cancel         # to the end, that takes some seconds
     mkdir -p "$TELEMETRY/bin"
     for program in "$WORK/bin/"*; do
         # A running program can't be written over, but its name can be given

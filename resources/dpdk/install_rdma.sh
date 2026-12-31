@@ -83,6 +83,7 @@ WORK=""
 on_exit() {
     local rc=$?
     if [[ -n "$WORK" ]]; then rm -rf "$WORK"; fi
+    if declare -F allow_cancel >/dev/null; then allow_cancel; fi    # install_dpdk.sh can go on
     if [[ $SAY_RESULT -eq 1 ]]; then
         echo "RDMA-RESULT $RESULT_STATE reason=$(printf '%s' "$RESULT_REASON" | tr '\r\n\t' '   ')"
     fi
@@ -304,6 +305,7 @@ if [[ ! -f /usr/include/infiniband/mlx5dv.h ]] && \
     fi
 fi
 
+hold_cancel     # the rest takes some seconds
 # Step 2: load kernel modules
 log_step "RDMA, part 2 of 4: Kernel modules"
 

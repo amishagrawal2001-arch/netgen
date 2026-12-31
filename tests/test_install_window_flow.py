@@ -607,6 +607,44 @@ print('OK')
 # ────────────────────── following an install that runs on the server
 
 
+def test_cancel_install():
+    """"why there no cancel install option in the client": it was only behind
+    the question when the window was closed."""
+    _run(_MAIN + r"""
+said, reply = [], ['stay']
+def ask(title, text, buttons, default, stay):
+    said.append((text, [b[1] for b in buttons], default)); return reply[0]
+dlg = open_from_menu(); dlg._ask = ask
+assert not dlg.cancel_btn.isVisible()
+click_install(dlg).install_btn.click()
+w = workers.pop(); w.fetching, w.spawned, w.starting = True, False, False
+w.status.emit('Copying the package to the server: 3 of 196 MB')
+assert dlg.cancel_btn.isVisible() and dlg.cancel_btn.isEnabled() and dlg.cancel_btn.text() == 'Cancel Install'
+dlg.cancel_btn.click()
+assert not w.stopped and 'lab-1 is still being downloaded or copied. Cancel the install?' in said[0][0], said
+assert said[0][1] == ['Cancel Install', 'Let It Go On'] and said[0][2] == 'stay'
+reply[0] = 'cancel'
+dlg.cancel_btn.click()
+assert w.stopped and chip() == '' and not dlg.cancel_btn.isVisible() and dlg.ssh_btn.isEnabled()
+assert dlg.isVisible() and dlg.status_lbl.text().startswith('Cancels the install')
+w.end(False)
+assert dlg.status_lbl.text() == 'Cancelled. Nothing was installed.' and boxes == []
+# In the moment in which it began: say that it goes on.
+click_install(dlg).install_btn.click()
+w = workers.pop(); w.fetching, w.spawned, w.starting = True, False, False
+w.status.emit('Starting'); dlg.cancel_btn.click(); w.starting = True; w.end(False)
+assert 'just started and goes on' in dlg.status_lbl.text() and boxes == []
+# Once the installer works on the server it is not cut off.
+click_install(dlg).install_btn.click()
+w = workers.pop(); w.fetching, w.following, count = False, True, len(said)
+w.status.emit('Install running')
+assert dlg.cancel_btn.isVisible() and not dlg.cancel_btn.isEnabled()
+assert 'half installed' in dlg.cancel_btn.toolTip() and dlg.unfollow_btn.isVisible() and len(said) == count
+w.end(True, results=[]); assert not dlg.cancel_btn.isVisible()
+print('OK')
+""")
+
+
 def test_stop_following():
     """The window is one for all. While it followed an install whose server
     could not be reached any more, nothing else could be done with it."""

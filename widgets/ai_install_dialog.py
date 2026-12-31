@@ -45,6 +45,13 @@ class AiInstallDialog(ToolInstallDialog):
         return f"Netgen AI is installed and answers. {runs[1] if runs else ''}".strip()
 
     @classmethod
+    def cancelled_text(cls, kind: str) -> str:
+        if kind == cls.THEN:
+            return ("Cancelled. The program Ollama is installed, its language model is not, so Netgen AI can't "
+                    "answer yet. The next install only gets what is missing.")
+        return super().cancelled_text(kind)
+
+    @classmethod
     def open_for(cls, client, server: str) -> None:
         install_ai(client, server)
 

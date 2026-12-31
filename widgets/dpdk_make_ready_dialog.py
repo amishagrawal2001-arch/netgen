@@ -377,10 +377,19 @@ class MakeDpdkReadyDialog(QDialog):
         # because the focus goes to the next button then.
         self._unbind_btn.setAutoDefault(False)
         self._reboot_btn.setAutoDefault(False)
+        # While the installer runs. Not in the box: that shows a hidden button
+        # again whenever it is laid out.
+        from widgets.tool_install_dialog import CancelButton
+        self._cancel_btn = CancelButton("DPDK", lambda: (self._server_url, "dpdk", host_of(self._server_url)),
+                                        self._poll_install_dpdk_log)
+        self._cancel_btn.says.connect(self._on_cancel_says)
         self._close_btn = QPushButton("Close")
         self._close_btn.clicked.connect(self.reject)
         btns.addButton(self._close_btn, QDialogButtonBox.RejectRole)
-        outer.addWidget(btns)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self._cancel_btn)
+        bottom.addWidget(btns, 1)
+        outer.addLayout(bottom)
         # The wrapped text at the top needs more than the default height; the
         # buttons covered the end of the detail pane. On a small screen the
         # list and the detail pane get lower.
@@ -884,9 +893,13 @@ class MakeDpdkReadyDialog(QDialog):
         self._install_poll_timer.setInterval(5000)
         self._install_poll_timer.timeout.connect(self._poll_install_dpdk_log)
         self._install_poll_timer.start()
+        self._cancel_btn.begin()
         # Fire once immediately too — no need to wait 5 s for the
         # first phase update.
         self._poll_install_dpdk_log()
+
+    def _on_cancel_says(self, text: str, kind: str) -> None:
+        self._detail.setText(colored(kind, html.escape(text), self))
 
     def _poll_install_dpdk_log(self) -> None:
         """Fire one GET against /api/admin/install_dpdk/log via the
@@ -988,7 +1001,19 @@ class MakeDpdkReadyDialog(QDialog):
             self._install_poll_log_offset = int(data.get("log_size") or 0)
 
         # Still running? Keep polling.
+        cancels = self._cancel_btn.look(data)
+        if cancels:
+            self._on_cancel_says(cancels, "note")
         if data.get("running"):
+            return
+        if data.get("cancelled"):
+            self._stop_install_dpdk_poll()
+            row.set_state("skip", "cancelled")
+            self._on_cancel_says(
+                "Cancelled. The steps after it did not run either. What is there by now "
+                "stays: Run Again goes on with it.", "note")
+            self._run_btn.setText("Run Again")
+            self._run_btn.setEnabled(True)
             return
 
         rc = data.get("return_code")
@@ -1075,6 +1100,7 @@ class MakeDpdkReadyDialog(QDialog):
             pass
         self._install_poll_action = None
         self._install_poll_row = None
+        self._cancel_btn.over()
 
     # ─────────────────────────────── bind step (special: NIC picker)
 

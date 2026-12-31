@@ -2004,6 +2004,9 @@ def _install_result(kind):
     """Like _job_result for an install with a log; notes its end once."""
     state = _job_states()[kind]
     running, code = _job_result(kind)
+    if not running and state.get("cancel_asked") and \
+            code not in _JOB_OK_CODES[kind]:
+        code = _CANCELLED
     if state.get("started_at") and not running and \
             not state.get("finished_at"):
         state["finished_at"] = (_log_end_time(state.get("log_path"))
@@ -2066,11 +2069,27 @@ def _install_state_load():
         pass
 
 
-def _install_started(kind, proc, log_path, unit, exit_code_path, force=False):
+def _install_state_go_on():
+    """What this server had in mind when it was restarted during an install"""
+    for kind in _INSTALL_KINDS:
+        state = _job_states()[kind]
+        if not state["started_at"] or state["finished_at"] or \
+                not _job_result(kind)[0]:
+            continue
+        if state["cancel_asked"]:
+            _start_cancel(kind)
+        elif kind == "ollama" and not state["no_model"]:
+            _let_model_follow()
+
+
+def _install_started(kind, proc, log_path, unit, exit_code_path, force=False,
+                     turn=None):
     """Record a new install; the caller holds _ADMIN_INSTALL_LOCK."""
+    _delete_turn(_job_states()[kind])
     _job_states()[kind].update({
         "process": proc, "log_path": log_path, "systemd_unit": unit,
-        "exit_code_path": exit_code_path,
+        "exit_code_path": exit_code_path, "turn_path": turn,
+        "cancel_asked": None, "cancel_waits": None, "no_model": None,
         "started_at": datetime.now().isoformat(),
         "finished_at": None, "return_code": None,
     })
@@ -2130,14 +2149,137 @@ def _with_what_runs(kind, answer):
         "fix": "Wait until it has finished, then check again."}])}
 
 
-def _stop_install(kind):
+# The result of an install that the user cancelled.
+_CANCELLED = 130
+
+
+def _new_turn(kind):
+    """Path of the file with which an install and its cancel take turns
+    (utils/install_cancel.py), or None if there can't be one."""
+    folder = os.path.dirname(_ADMIN_INSTALL_STATE_FILE)
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        return None
+    return os.path.join(folder,
+                        f"install-{kind}-{_transient_unit_suffix()}.turn")
+
+
+def _delete_turn(state):
+    try:
+        os.unlink(state.get("turn_path"))
+    except (OSError, TypeError):
+        pass
+
+
+def _cancel_state(kind, running, code):
+    """For the answers with a log: whether it can be cancelled, whether that
+    goes on, and whether it ended that way."""
+    state = _job_states()[kind]
+    asked = bool(state.get("cancel_asked"))
+    return {"can_cancel": running and not asked,
+            "cancelling": running and asked,
+            "cancel_text": (state.get("cancel_waits") or "")
+            if running and asked else "",
+            "cancelled": not running and (
+                code == _CANCELLED if asked else False)}
+
+
+def _ask_cancel(kind):
+    """Cancel a running install; the caller holds _ADMIN_INSTALL_LOCK."""
+    state = _job_states()[kind]
+    if state.get("cancel_asked"):
+        return
+    state["cancel_asked"] = datetime.now().isoformat()
+    state["cancel_waits"] = None
+    _install_state_save()
+    _admin_audit("cancel_install", kind, rc="ok")
+    _start_cancel(kind)
+
+
+def _start_cancel(kind):
+    threading.Thread(target=_cancel_install, daemon=True,
+                     args=(kind, _job_states()[kind].get("started_at")),
+                     name=f"cancel-{kind}").start()
+
+
+def _cancel_install(kind, started_at, poll=0.5, end_seconds=100):
+    """Ends it at the next moment that does no harm."""
+    from utils import install_cancel
+    state = _job_states()[kind]
+
+    def runs():
+        return state.get("started_at") == started_at and _job_result(kind)[0]
+
+    def pids():
+        unit, proc = state.get("systemd_unit"), state.get("process")
+        found = install_cancel.in_unit(unit) if unit else \
+            install_cancel.in_group(proc.pid) if proc is not None else []
+        # Not known which are its own: then no package work at all may run.
+        return found or install_cancel.everyone()
+
+    def end():
+        _stop_install(kind, seconds=end_seconds)
+    try:
+        while runs():
+            waits = install_cancel.end_when_harmless(
+                pids, state.get("turn_path"), end)
+            state["cancel_waits"] = waits
+            if not waits:
+                break
+            time.sleep(poll)
+        until = time.monotonic() + 10
+        while runs() and time.monotonic() < until:
+            time.sleep(poll)
+        if runs():
+            raise RuntimeError("it still runs")
+    except Exception:
+        logging.exception(f"[INSTALL] {_JOB_NAMES[kind]} not cancelled")
+        if state.get("started_at") == started_at:
+            state["cancel_asked"] = None    # it can be asked again
+            _install_state_save()
+        return
+    if state.get("started_at") == started_at:
+        _install_result(kind)
+        _delete_turn(state)
+        _INSTALL_CHECKS.clear()
+
+
+@app.route("/api/admin/install/<kind>/cancel", methods=["POST"])
+@require_role("admin")
+def api_admin_install_cancel(kind):
+    """Cancel a running install: dpdk, rdma, docker, ollama, model (its
+    language model) or telemetry. Answers at once; the log of the install says
+    how it goes on ("cancelling", "cancel_text") and that it was cancelled
+    ("cancelled"). A download or a build ends right away. Packages that are
+    being set up, and files that take the place of others, are finished first.
+    What is there by then stays, the next install goes on with it. An upgrade
+    of netgen can't be cancelled."""
+    if kind not in _INSTALL_KINDS:
+        return jsonify({"error": f"There is no install {kind!r}, only "
+                                 f"{', '.join(_INSTALL_KINDS)}."}), 404
+    with _ADMIN_INSTALL_LOCK:
+        running = [k for k in ((kind, "model") if kind == "ollama" else (kind,))
+                   if _install_result(k)[0]]
+        coming = kind in ("ollama", "model") and _OLLAMA_THEN_MODEL.is_set()
+        if not running and not coming:
+            return jsonify({"error": f"No {_JOB_NAMES[kind]} is running.",
+                            "code": "NOT_RUNNING"}), 409
+        if coming:      # so that the model is not started after it
+            _job_states()["ollama"]["no_model"] = True
+        for k in running:
+            _ask_cancel(k)
+    return jsonify({"cancelling": running or ["model"]})
+
+
+def _stop_install(kind, seconds=30):
     """End a running install. Ending systemd-run alone leaves the unit,
     and with it the install, running."""
     state = _job_states()[kind]
     if state.get("systemd_unit"):
         try:
             subprocess.run(["systemctl", "stop", state["systemd_unit"]],
-                           capture_output=True, timeout=30)
+                           capture_output=True, timeout=seconds)
         except Exception as exc:
             logging.warning(f"[INSTALL] unit not stopped: {exc}")
     proc = state.get("process")
@@ -2154,6 +2296,7 @@ def _stop_process_group(proc, wait=5.0):
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)
+            os.killpg(proc.pid, signal.SIGCONT)     # one can stand still
         except OSError:
             return      # nobody is left
         until = time.monotonic() + wait
@@ -2234,12 +2377,16 @@ def _ended_installs():
             continue
         ended = state.get("finished_at") or _log_end_time(
             state.get("log_path")) or state["started_at"]
-        reason = _install_reason(kind, state)
+        cancelled = kind != "upgrade" and \
+            _cancel_state(kind, False, code)["cancelled"]
+        reason = "" if cancelled else _install_reason(kind, state)
         done[kind] = {
             "kind": kind,
+            "cancelled": cancelled,
             "started": _with_timezone(state["started_at"]),
             "ended": _with_timezone(ended),
-            "ok": None if code is None else code in _JOB_OK_CODES[kind],
+            "ok": None if code is None or cancelled
+            else code in _JOB_OK_CODES[kind],
             "text": _job_text(kind, code, state, reason),
             "reason": reason,
             "log_path": state.get("log_path"),
@@ -2276,6 +2423,8 @@ def _job_text(kind, code, state, reason=""):
         parts = str(state.get("wheel_name") or "").split("-")
         if len(parts) > 1:
             name += f" to {parts[1]}"
+    if code == _CANCELLED and state.get("cancel_asked"):
+        return f"{name} was cancelled."
     if code is None:
         return f"{name} ended, but its result is not known. See the log."
     if code == 75 and kind == "dpdk":
@@ -24447,6 +24596,10 @@ _ADMIN_INSTALL_STATE = {
     "process": None,     # subprocess.Popen of the running install (None when idle)
     "systemd_unit": None,    # the install's own unit; outlives this process
     "exit_code_path": None,  # file the install leaves its exit code in
+    "turn_path": None,       # utils/install_cancel.py
+    "cancel_asked": None,    # when the user cancelled it
+    "cancel_waits": None,    # why it still runs after that
+    "no_model": None,        # Ollama: the language model shall not follow
     "log_path": None,    # path to the captured install log
     "started_at": None,  # ISO timestamp
     "finished_at": None,
@@ -27016,6 +27169,8 @@ def api_admin_install_dpdk():
         cmd = ["bash", script, "--auto", "--with-rdma"]
         unit_name = None
         exit_code_path = _exit_code_path("dpdk")
+        turn = _new_turn("dpdk")
+        env["NETGEN_INSTALL_TURN"] = turn or ""
         if exit_code_path:
             cmd = _keep_exit_code(cmd, exit_code_path)
         systemd_run = _systemd_run_available()
@@ -27032,6 +27187,7 @@ def api_admin_install_dpdk():
                 f"--unit={unit_name}",
                 "--description=netgen install_dpdk.sh (cgroup-escape)",
                 "--setenv=HOME=/root",
+                f"--setenv=NETGEN_INSTALL_TURN={turn or ''}",
                 "--setenv=AUTO_MODE=1",
                 "--setenv=TERM=xterm",
                 "--setenv=DEBIAN_FRONTEND=noninteractive",
@@ -27058,7 +27214,7 @@ def api_admin_install_dpdk():
                 env=env, start_new_session=True,
             )
             _install_started("dpdk", new_proc, log_path, unit_name,
-                             exit_code_path, force)
+                             exit_code_path, force, turn)
     except Exception as e:
         _admin_audit("install_dpdk", rc="fail", force=force)
         return jsonify({"error": f"Failed to launch install: {e}"}), 500
@@ -27310,6 +27466,7 @@ def api_admin_install_dpdk_log():
     phase_data = _parse_install_phase(phase_text) if running else None
 
     response = {
+        **_cancel_state("dpdk", running, return_code),
         "running": running,
         "return_code": return_code,
         # v0.5.71 (audit M2): surface install_dpdk.sh's
@@ -27642,6 +27799,10 @@ _ADMIN_INSTALL_RDMA_STATE = {
     "process": None,
     "systemd_unit": None,
     "exit_code_path": None,
+    "turn_path": None,
+    "cancel_asked": None,
+    "cancel_waits": None,
+    "no_model": None,
     "log_path": None,
     "started_at": None,
     "finished_at": None,
@@ -27732,6 +27893,8 @@ def api_admin_install_rdma():
             cmd.append("--reinstall")
         unit_name = None
         exit_code_path = _exit_code_path("rdma")
+        turn = _new_turn("rdma")
+        env["NETGEN_INSTALL_TURN"] = turn or ""
         if exit_code_path:
             cmd = _keep_exit_code(cmd, exit_code_path)
         systemd_run = _systemd_run_available()
@@ -27747,6 +27910,7 @@ def api_admin_install_rdma():
                 f"--unit={unit_name}",
                 "--description=netgen install_rdma.sh (cgroup-escape)",
                 "--setenv=HOME=/root",
+                f"--setenv=NETGEN_INSTALL_TURN={turn or ''}",
                 "--setenv=AUTO_MODE=1",
                 "--setenv=TERM=xterm",
                 "--setenv=DEBIAN_FRONTEND=noninteractive",
@@ -27774,7 +27938,7 @@ def api_admin_install_rdma():
                 env=env, start_new_session=True,
             )
             _install_started("rdma", new_proc, log_path, unit_name,
-                             exit_code_path, force)
+                             exit_code_path, force, turn)
     except Exception as e:
         _admin_audit("install_rdma", rc="fail", force=force)
         return jsonify({"error": f"Failed to launch RDMA install: {e}"}), 500
@@ -27818,6 +27982,7 @@ def api_admin_install_rdma_log():
         data = f"[error reading log: {e}]"
 
     return jsonify({
+        **_cancel_state("rdma", running, return_code),
         "running": running,
         "return_code": return_code,
         "log_path": log_path,
@@ -27829,7 +27994,8 @@ def api_admin_install_rdma_log():
 
 
 # How the script finds the Python and the modules of this server.
-_FOR_THE_TOOL_SCRIPT = ("NETGEN_PYTHON", "NETGEN_HOME", "NETGEN_SERVER_PORT")
+_FOR_THE_TOOL_SCRIPT = ("NETGEN_PYTHON", "NETGEN_HOME", "NETGEN_SERVER_PORT",
+                        "NETGEN_INSTALL_TURN")
 
 
 @app.route("/api/admin/install_tool/<kind>", methods=["POST"])
@@ -27857,7 +28023,9 @@ def _start_install_tool(kind, force=False):
         return jsonify({"error": f"{script} is not on this server and could "
                                  f"not be put there."}), 500
     log_path = f"/tmp/netgen_install_{kind}_{datetime.now():%Y%m%d_%H%M%S}.log"
+    turn = _new_turn(kind)
     env = {**os.environ, "HOME": "/root", "TERM": "xterm",
+           "NETGEN_INSTALL_TURN": turn or "",
            "NETGEN_PYTHON": sys.executable, "NETGEN_SERVER_PORT": str(_SELF_PORT),
            "NETGEN_HOME": os.path.dirname(os.path.abspath(__file__))}
     try:
@@ -27884,11 +28052,10 @@ def _start_install_tool(kind, force=False):
                 proc = subprocess.Popen(
                     cmd, stdout=log, stderr=subprocess.STDOUT, env=env,
                     stdin=subprocess.DEVNULL, start_new_session=True)
-            _install_started(kind, proc, log_path, unit, exit_code_path, force)
+            _install_started(kind, proc, log_path, unit, exit_code_path,
+                             force, turn)
             if kind == "ollama":
-                _OLLAMA_THEN_MODEL.set()
-                threading.Thread(target=_model_after_ollama, daemon=True,
-                                 name="model-after-ollama").start()
+                _let_model_follow()
     except Exception as exc:
         _admin_audit(f"install_{kind}", rc="fail", force=force)
         return jsonify({"error": f"The {_JOB_NAMES[kind]} could not be "
@@ -27902,16 +28069,26 @@ def _start_install_tool(kind, force=False):
 _OLLAMA_THEN_MODEL = threading.Event()
 
 
+def _let_model_follow():
+    _OLLAMA_THEN_MODEL.set()
+    threading.Thread(target=_model_after_ollama, daemon=True,
+                     name="model-after-ollama").start()
+
+
 def _model_after_ollama(poll=1.0):
+    state = _job_states()["ollama"]
     try:
         while _install_result("ollama")[0]:
             time.sleep(poll)
-        if _install_result("ollama")[1] != 0:
+        if _install_result("ollama")[1] != 0 or state.get("no_model"):
             return
         if (_local_ollama() or {}).get("models"):
             return
         with app.app_context():
             answer = _start_install_tool("model")
+        with _ADMIN_INSTALL_LOCK:
+            if state.get("no_model") and _install_result("model")[0]:
+                _ask_cancel("model")    # it was cancelled in that moment
         if isinstance(answer, tuple):
             logging.warning(f"[INSTALL] the language model was not started: "
                             f"{answer[0].get_json()}")
@@ -27940,21 +28117,31 @@ def api_admin_install_tool_log(kind):
         return jsonify({"error": f"There is no install for {kind!r}."}), 404
     state = _job_states()[kind]
     running, code = _install_result(kind)
+    ollama = _job_states()["ollama"]
+    # Cancelled before the model was started.
+    no_model = bool(ollama.get("no_model")) and not running and \
+        (_job_states()["model"]["started_at"] or "") < (ollama["started_at"] or "")
     # "then": what the server does after this one, for who follows it.
     then = ""
     if kind == "ollama" and (_OLLAMA_THEN_MODEL.is_set() or (
             _job_states()["model"]["started_at"] or "") > (state["started_at"] or "~")):
         then = "model"
-    starts = kind == "model" and not running and \
+    if no_model:
+        then = ""
+    starts = kind == "model" and not running and not no_model and \
         _OLLAMA_THEN_MODEL.is_set() and not _job_result("ollama")[0]
     if starts:      # in a moment; the log is still the one of the last time
         running, code = True, None
+    cancel = _cancel_state(kind, running, code)
+    if kind in ("ollama", "model") and no_model:
+        cancel["cancelled"], code = True, _CANCELLED
     try:
         with open(state["log_path"], "rb") as f:
             log = "" if starts else f.read().decode("utf-8", errors="replace")
     except (OSError, TypeError):
         log = ""
     return jsonify({
+        **cancel,
         "running": running, "return_code": code, "log": log, "then": then,
         "log_size": len(log), "log_path": state["log_path"],
         "started_at": state["started_at"],
@@ -28721,6 +28908,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       </div>
       <p class="note" id="last-install" hidden></p>
       <p id="install-status" role="status"></p>
+      <div class="actions" id="cancel-row" hidden><button type="button" id="btn-cancel-install" class="secondary">Cancel install</button></div>
       <div id="phase-wrap" hidden>
         <div class="card-head" style="margin: 0;">
           <span><b id="phase-step"></b> <span id="phase-name" class="small"></span></span>
@@ -29074,7 +29262,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     // question that takes the place of another one: a second click must not answer it unread.
     // checks: { kind, rebuild } asks the server whether this install can work. The button
     // to start stays off until the answer is there, and while something is in the way.
-    function ask({ title, lines = [], ok = 'OK', danger = false, type = '', wait = false, checks = null }) {
+    function ask({ title, lines = [], ok = 'OK', no = 'Cancel', danger = false, type = '', wait = false, checks = null }) {
       const d = $('ask');
       if (!d.showModal) {   // very old browser
         const text = [title, ...lines].join('\n\n');
@@ -29089,6 +29277,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       setText($('ask-word'), type);
       $('ask-input').value = '';
       setText($('ask-ok'), ok);
+      setText($('ask-cancel'), no);
       $('ask-ok').className = danger ? 'danger solid' : '';
       let ready = !checks;
       const allow = () => { $('ask-ok').disabled = wait || !ready || (!!type && $('ask-input').value.trim() !== type); };
@@ -29591,7 +29780,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       return all ? all[kind] || null : last.kind === kind ? last : null;
     }
     const lastText = (l) => l.text || `${(INSTALLS[l.kind] || { title: l.kind }).title} ${l.ok === true ? 'finished' : l.ok === false ? 'failed' : 'ended, but its result is not known'}.`;
-    const lastPill = (l) => l.ok === false ? pillHtml('bad', 'Failed') : l.ok ? pillHtml('ok', 'Finished') : pillHtml('', 'Ended');
+    const lastPill = (l) => l.cancelled ? pillHtml('', 'Cancelled') : l.ok === false ? pillHtml('bad', 'Failed') : l.ok ? pillHtml('ok', 'Finished') : pillHtml('', 'Ended');
     const lastFailed = (l, kind) => `${escapeHtml(lastText(l))} <span class="small">${escapeHtml(when(l.ended || l.started))}</span> <button type="button" class="link" data-show-log="${kind}">Show its log</button>`;
     // The line above the log is about the log that is shown.
     function renderLastInstall(d) {
@@ -30666,7 +30855,29 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       pre.scrollTop = pre.scrollHeight;
       $('phase-wrap').hidden = !(follows[kind] && follows[kind].phase);
       setText($('install-status'), note[kind] || (follows[kind] ? `${INSTALLS[kind].title} is running.` : ''));
+      showCancel();
     }
+    // An older server and an upgrade can't cancel: they don't say can_cancel.
+    function showCancel() {
+      const f = follows[shownLog] || {}, b = $('btn-cancel-install');
+      $('cancel-row').hidden = !f.canCancel && !f.cancelling;
+      b.disabled = !!f.cancelling;
+      setText(b, f.cancelling ? 'Cancelling…' : 'Cancel install');
+    }
+    $('btn-cancel-install').addEventListener('click', async () => {
+      const kind = shownLog, f = follows[kind];
+      if (!f || !f.canCancel) return;
+      const it = kind === 'model' ? 'download of the language model' : INSTALLS[kind].title;
+      if (!await ask({ title: `Cancel the ${it}?`, ok: 'Cancel install', no: 'Let it go on', danger: true,
+        lines: ['What is there by then stays on the server, and the next install goes on with it.'] })) return;
+      if (follows[kind] !== f) return;      // it ended meanwhile
+      f.canCancel = false; f.cancelling = true;
+      showCancel();
+      const res = await change(`/api/admin/install/${kind}/cancel`, {});
+      if (!res.done && follows[kind] === f) { f.cancelling = false; f.canCancel = true; showCancel(); }
+      if (!res.done && res.data.code !== 'NOT_RUNNING') { report(res); return; }
+      pollInstall(kind);
+    });
     const note = {};   // last status line of each install
     function setNote(kind, text) {
       note[kind] = text;
@@ -30694,7 +30905,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       pausedUntil[kind] = Date.now() + pauseMs;
       if (kind === 'upgrade') { restarting = false; store.set(UPGRADE_KEY, ''); }
       if (text) { setNote(kind, text); toast(text, failed); }
-      if (shownLog === kind) $('phase-wrap').hidden = true;
+      if (shownLog === kind) { $('phase-wrap').hidden = true; showCancel(); }
       // The last health answer still says "running"; a new one follows at once.
       if (health) { health[INSTALLS[kind].flag] = false; if ((health.busy || {}).kind === kind) health.busy = null; renderTop(health); }
       refreshButtons();
@@ -30715,6 +30926,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         if (kind === 'upgrade') restarting = false;
         takeLog(kind, d, f);
         showPhase(kind, d, f);
+        f.canCancel = !!d.can_cancel; f.cancelling = !!d.cancelling;
+        showCancel();
+        if (d.cancelling) { setNote(kind, `${INSTALLS[kind].title} is being cancelled. ${d.cancel_text || ''}`.trim()); return; }
         if (d.running) { f.endedAt = 0; setNote(kind, `${INSTALLS[kind].title} is running.${d.started_at ? ` Started ${when(d.started_at)}.` : ''}`); return; }
         if (kind === 'upgrade') await judgeUpgrade(d, f);
         else unfollow(kind, ...installResult(kind, d));
@@ -30750,6 +30964,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       const t = INSTALLS[kind].title, took = d.elapsed_sec ? ` after ${duration(d.elapsed_sec)}` : '', rc = d.return_code;
       // The last line of the installer has a reason: why it failed, or what is still missing.
       const why = ((logText[kind] || '').match(new RegExp(`^${kind.toUpperCase()}-RESULT .*$`, 'gm')) || ['']).pop().replace(/^.*? reason=/, '').trim();
+      if (d.cancelled) return [`${t} was cancelled${took}.`, false];
       if (d.reboot_required || rc === 75) return [`${t} finished${took}. The server needs a reboot before DPDK works.`, false];
       if (d.success === true || rc === 0) return [`${t} finished${took}.${why && ' ' + why}`, false];
       if (rc == null) return [`${t} has ended, but the server did not keep the result. Read the end of the log.`, true];
@@ -35589,6 +35804,10 @@ def main(argv=None):
             logging.error(f"[AI MODEL VERSIONS] Error: {e}")
             return jsonify({"error": str(e)}), 500
     
+    try:
+        _install_state_go_on()
+    except Exception:
+        logging.exception("[INSTALL] what ran before the restart")
     app.run(host=args.host, port=args.port)
 
 

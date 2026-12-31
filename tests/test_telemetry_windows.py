@@ -713,6 +713,29 @@ def test_a_server_without_internet_gets_the_files(window, servers, monkeypatch):
     assert brought == [B]
 
 
+def test_the_download_through_this_computer_can_be_cancelled(window, servers, monkeypatch):
+    def bring(_server, _say, _progress, stop):
+        if not made.again:
+            until(stop)
+            raise telemetry_bring.DownloadStopped()
+    monkeypatch.setattr(telemetry_bring, "bring", bring)
+    made = install_window(window, monkeypatch, servers, NO_INTERNET)
+    made.again = False
+    assert made.stop_button.isHidden()
+    made.go.click()
+    until(made.stop_button.isVisible)
+    made.stop_button.click()
+    until(lambda: "Cancelled. Nothing was installed." in made.status.text())
+    assert made.stop_button.isHidden() and not servers.sent("POST")
+    # It is not cancelled at once the next time.
+    made.again = True
+    servers.set(B, "/api/admin/install_tool/telemetry", {"started": True})
+    finish(servers, "TELEMETRY-RESULT ok reason=\n", 0)
+    assert made.go.text() == "Download and Install"
+    made.go.click()
+    until(lambda: made.go.text() == "Done")
+
+
 def test_a_failed_download_can_be_tried_again(window, servers, monkeypatch):
     def bring(*_a):
         raise telemetry_bring.NotBrought("This computer can't reach dl.example.")

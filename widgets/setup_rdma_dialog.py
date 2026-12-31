@@ -31,6 +31,7 @@ from utils.dpdk_orchestrator import (
 )
 from utils.server_errors import body_reason, response_reason
 from widgets.dpdk_cards import checks_html
+from widgets.tool_install_dialog import CancelButton
 
 
 class _InstallRdmaWorker(QThread):
@@ -146,6 +147,10 @@ class SetupRdmaDialog(QDialog):
         v.addWidget(self.log_view, stretch=1)
 
         btns = QHBoxLayout()
+        self.cancel_btn = CancelButton("the RDMA tools", lambda: (self.server_url, "rdma", self._short_host()),
+                                       self._poll_log)
+        self.cancel_btn.says.connect(self._on_cancel_says)
+        btns.addWidget(self.cancel_btn)
         btns.addStretch(1)
         self.install_btn = QPushButton("Install")
         self.install_btn.setDefault(True)
@@ -232,6 +237,7 @@ class SetupRdmaDialog(QDialog):
             )
         self.status_label.setText(self._following)
         self._log_errors = 0
+        self.cancel_btn.begin()
         # Start polling /api/admin/install_rdma/log every 2 s.
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(2000)
@@ -246,6 +252,11 @@ class SetupRdmaDialog(QDialog):
         self.status_label.setText(f"Install failed to start: {err}")
         QMessageBox.warning(self if self.isVisible() else self.parent(),
                             "Setup RDMA", f"Failed to start install:\n\n{err}")
+
+    def _on_cancel_says(self, text: str, kind: str) -> None:
+        if kind == "warn":
+            self._following = text
+        self.status_label.setText(text)
 
     def _poll_log(self) -> None:
         """Ask for the log in a thread, one request at a time."""
@@ -270,7 +281,7 @@ class SetupRdmaDialog(QDialog):
                     f"{(error or 'the answer is no log').rstrip('.')}. The "
                     f"install may still be running there. Asking again...")
             return
-        self.status_label.setText(self._following)
+        self.status_label.setText(self.cancel_btn.look(body) or self._following)
         self._log_errors = 0
 
         log_text = body.get("log", "")
@@ -289,9 +300,15 @@ class SetupRdmaDialog(QDialog):
             if self._poll_timer:
                 self._poll_timer.stop()
             self.progress.setVisible(False)
+            self.cancel_btn.over()
             rc = body.get("return_code")
             reason = install_reason(log_text, "RDMA")
-            if rc == 0:
+            if body.get("cancelled"):
+                self.status_label.setText(
+                    "Cancelled. The packages that were already installed stay. "
+                    "Install goes on from there.")
+                self.install_btn.setEnabled(True)
+            elif rc == 0:
                 self.status_label.setText(
                     f"✓ RDMA install complete. {reason}" if reason else
                     "✓ RDMA install complete. Review the ibv_devices output above."
