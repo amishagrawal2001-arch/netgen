@@ -2,7 +2,11 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
-## [Unreleased]
+## [0.5.440] - 2026-12-31
+
+The language model of Netgen AI comes in the background, and netgen says
+whether it runs on a GPU or the CPU. Upgrade the client and the servers
+together.
 
 ### New
 
