@@ -356,8 +356,8 @@ keep_ollama_on_ipv4() {
     log_warning "Ollama did not start with IPv4 only, it runs as before."
 }
 
-# Prints how far it is, and at the end why it did not work. Ollama itself tries
-# for ever when no data comes, so this ends it: exit code 2, worth another try.
+# Prints how far it is, and at the end why it did not work. Ollama itself needs
+# 20 minutes to give up when no data comes, so this ends it: exit code 2, worth another try.
 get_model() {
     python3 - "$OLLAMA_ADDRESS" "$MODEL" "$STANDS_STILL" <<'PY'
 import json

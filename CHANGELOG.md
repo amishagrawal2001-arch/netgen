@@ -12,7 +12,7 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ### Fixed
 
-- A download of the language model that stood still never ended, and the client waited for it. Now it is tried three times, and then it says why.
+- A download of the language model that stood still took 20 minutes to give up, without a reason that helps, and the client could not be used until then. Now it is tried three times within five minutes, and then it says why.
 
 ## [0.5.439] - 2026-12-30
 

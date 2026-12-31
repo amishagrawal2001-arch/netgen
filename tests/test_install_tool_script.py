@@ -190,7 +190,7 @@ def test_the_log_says_what_the_model_runs_on(tool, there, words):
 
 
 def test_a_download_that_stands_still_ends_with_a_reason(tool):
-    """Seen on a lab server: 0 % for ever, and the client waited for it"""
+    """Seen on a lab server: 0 % for 20 minutes, and the client waited for it"""
     tool.set("runs")
     Model.lines, Model.still = [{"status": "pulling", "total": 2_019_377_376, "completed": 0}], 20
     run = tool.run("model")
