@@ -10,9 +10,11 @@ from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton
 
 from utils import ai_server
+from utils import telemetry_client as tc
 from utils.devices_tab_background import in_background
+from utils.server_probe import is_older
 from widgets.ai_worker import NO_SERVER, server_of
-from widgets.tool_install_dialog import ToolInstallDialog, open_install, watch_of
+from widgets.tool_install_dialog import Stand, ToolInstallDialog, open_install, watch_of
 
 TITLE = "Install Netgen AI"
 
@@ -23,15 +25,37 @@ class AiInstallDialog(ToolInstallDialog):
     ABOUT = ("Netgen AI answers questions about your devices and streams, writes test plans, pytest and "
              "other code. It runs <b>on the netgen server</b> you choose, not on this computer: Ollama "
              "with the language model llama3.2. It needs no cloud service and no key, and what you ask "
-             "stays on that server. Install it on the server you "
-             "work with. About 4 GB are downloaded. Other models can be added in the admin console of the server.")
+             "stays on that server. Install it on each server you "
+             "work with. About 4 GB are downloaded, but nothing that a server has already. Other models can be added "
+             "in the admin console of the server.")
     READY = ("Ready to install. First comes the program, then the language model in the background. It takes 1 to "
              "20 minutes, depending on the internet line. You can go on working meanwhile.")
     STARTS = "Installs Netgen AI…"
     DONE = "Open Netgen AI"
 
-    def already_there(self, server: str) -> str:
-        return "Netgen AI is on this server already." if ai_server.installed(server) else ""
+    def stands(self, server: str) -> Stand:
+        own = ai_server.own(server)
+        if own.installed:
+            models = " and ".join(filter(None, (", ".join(own.models[:-1]), *own.models[-1:])))
+            short = ", ".join(own.models[:2]) + (f" and {len(own.models) - 2} more" if len(own.models) > 2 else "")
+            return Stand(True, f"Installed: {short}" if short else "Installed", "Netgen AI is on this server already" + (
+                f", with the language model{'s' if len(own.models) > 1 else ''} {models}" if models else "") +
+                ". There is nothing to install.")
+        if own.ollama:
+            return Stand(False, "Its language model is missing", (
+                "Ollama is on this server already. Only its language model is missing (2 GB): it comes in the "
+                "background, and you can go on working meanwhile."))
+        return Stand(False)
+
+    def too_old(self, server: str) -> str:
+        """Before 0.5.435 Ollama could wait for an IPv6 address for half an
+        hour, where IPv6 leads nowhere."""
+        said = tc.ask(server, "/api/health").data
+        runs = str(said.get("running_version") or "") if isinstance(said, dict) else ""
+        if not is_older(runs, "0.5.435"):
+            return ""
+        return (f"This server runs netgen {runs}. There the download of the language model can stand still for a long "
+                "time, and it can't be cancelled. Upgrade the server first, then install Netgen AI here.")
 
     @classmethod
     def done_text(cls, log: str) -> str:

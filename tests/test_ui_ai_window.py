@@ -230,7 +230,7 @@ def test_an_older_server_that_answers_is_said_to_know_little():
     a = open_for(w); wait(lambda: a.no_ai.isVisible()); old = a.no_ai.text.text()
     buttons = [a.no_ai.install.isVisible(), a.no_ai.settings.isVisible()]
     from utils import ai_server
-    there = ai_server.installed(a.server())
+    there = ai_server.own(a.server()).installed
     S.answers["/api/ai/status"] = READY; a.no_ai.look(); wait(lambda: not a.no_ai.isVisible())
     say(old=old, buttons=buttons, there=there, after=a.no_ai.isVisible(), who=a.who.text())
     ''')

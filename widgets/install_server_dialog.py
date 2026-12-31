@@ -4437,6 +4437,12 @@ class InstallServerDialog(QDialog):
         self.raise_()
         self.activateWindow()
 
+    def choose_upgrade(self, servers: str) -> None:
+        """Another window wants these upgraded. Not while something runs."""
+        if self._busy_worker() is None:
+            self.tabs.setCurrentIndex(0)
+            self.up_server.setEditText(servers)
+
     def update_defaults(self, server_url: str) -> None:
         """Before it is shown again: servers added meanwhile, and the one
         selected now, unless the user typed another one."""

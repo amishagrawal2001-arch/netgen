@@ -665,7 +665,7 @@ def test_install_starts_nothing(window, servers, monkeypatch):
     made.go.click()
     until(lambda: made.log.isVisible())
     finish(servers, "[INFO] Downloads Telegraf\nTELEMETRY-RESULT ok reason=\n", 0)
-    made._ask_log()
+    made.page._ask_log()
     until(lambda: made.installed and made.go.text() == "Done")
     assert not read and "press Start" in made.status.text()
     assert [p for _s, p, _b in servers.sent("POST")] == ["/api/admin/install_tool/telemetry"]
@@ -691,7 +691,7 @@ def test_an_install_that_runs_already_is_followed(window, servers):
     assert not made.go.isEnabled() and not servers.sent("POST")
     finish(servers, "[INFO] Step 1\n[✓] Telegraf and Prometheus run again.\n"
            "TELEMETRY-RESULT ok reason=\n", 0)
-    made._ask_log()
+    made.page._ask_log()
     until(lambda: made.go.text() == "Done")
     assert "installed again and runs" in made.status.text()
 

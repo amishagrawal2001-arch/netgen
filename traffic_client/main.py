@@ -1975,10 +1975,13 @@ class TrafficGeneratorClient(
             from PyQt5.QtWidgets import QMessageBox
             QMessageBox.warning(self, "Help unavailable", f"Could not open guide: {e}")
 
-    def show_install_server_dialog(self):
+    def show_install_server_dialog(self, upgrade=""):
         """Open the Install / Upgrade Server window (Install menu), or bring
         it forward. There is one, and it does not block this window: an
         install goes on while it is closed, and is there again here.
+
+        upgrade: the server to upgrade, for a window that knows which one
+        (a menu sends False).
 
         Pre-fills the Server URL field from the currently-connected server;
         the window finds the login for it. So the common 'upgrade the server
@@ -2020,6 +2023,8 @@ class TrafficGeneratorClient(
             self._install_window = window
         else:
             window.update_defaults(default_url)
+        if isinstance(upgrade, str) and upgrade:
+            window.choose_upgrade(upgrade)
         window.bring_forward()
 
     def show_test_report(self, stream=""):

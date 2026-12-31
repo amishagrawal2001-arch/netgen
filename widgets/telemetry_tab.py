@@ -544,7 +544,8 @@ class TelemetryTab(QWidget):
                      first if first in can else can[0], self._install_closed)
 
     def _install_closed(self, window, _agreed: bool) -> None:
-        self.installed_behind(window.server, window.installed)
+        done = [page.server for page in window.pages if page.installed]
+        self.installed_behind(done[0] if done else window.server, bool(done))
 
     def installed_behind(self, server: str, good: bool) -> None:
         if good:
