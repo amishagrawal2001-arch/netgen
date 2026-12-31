@@ -15,6 +15,7 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 - The console could go on showing the model of before as the active one when a new one had just been installed.
 - A model of your own was called a download in the messages of the console, and the question of Cancel said that a part of it stays. What was converted or copied by then is deleted.
+- An install that was cancelled in the moment when it failed by itself could leave its temporary files, and no reason in its log.
 
 ## [0.5.442] - 2026-12-31
 

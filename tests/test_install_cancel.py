@@ -270,13 +270,36 @@ def test_a_stopped_unit_is_no_success(running, monkeypatch, left):
 
 
 @pytest.mark.parametrize("script", ["install_tool.sh", "install_rdma.sh"])
+def test_a_stop_while_the_script_ends_by_itself(tmp_path, script):
+    """It came right when a command had failed, and what was to be deleted
+    stayed: with a language model that can be many GB."""
+    text = (SCRIPTS / script).read_text()
+    end = "trap 'on_exit 130' INT\n"
+    work = Path(tempfile.mkdtemp(prefix="netgen-ollama.", dir="/var/tmp"))
+    inner = tmp_path / "inner.sh"
+    inner.write_text("set -euo pipefail\nTOOL=ollama\nMODEL_FILE=\n" + text[text.index(
+        "# Whatever happens, the last line says how it ended."):text.index(end) + len(end)] + f"""
+SAY_RESULT=1
+WORK={work}
+set -o functrace
+trap 'if [[ "${{FUNCNAME[0]:-}}" == on_exit && -z "${{SENT:-}}" ]]; then SENT=1; kill -TERM $$; fi' DEBUG
+false
+""")
+    run = subprocess.run(["bash", str(inner)], capture_output=True, text=True, timeout=20)
+    there = work.exists()
+    if there:
+        work.rmdir()
+    assert run.returncode == 143 and run.stdout.count("-RESULT failed reason=") == 1 and not there, run
+
+
+@pytest.mark.parametrize("script", ["install_tool.sh", "install_rdma.sh"])
 @pytest.mark.parametrize("times", [1, 2])
 def test_a_script_that_is_stopped_cleans_up_and_says_so(tmp_path, script, times):
     """All of its processes are told to end, as systemd does it, also twice"""
     import run_tgen_server as srv
     text = (SCRIPTS / script).read_text()
     begin = text.index("# Whatever happens, the last line says how it ended.")
-    end = text.index("trap 'exit 130' INT\n") + len("trap 'exit 130' INT\n")
+    end = text.index("trap 'on_exit 130' INT\n") + len("trap 'on_exit 130' INT\n")
     work = Path(tempfile.mkdtemp(prefix="netgen-ollama.", dir="/var/tmp"))
     code, inner = tmp_path / "code", tmp_path / "inner.sh"
     # "rm" takes a moment here, and the last command before the end was fine.
@@ -286,7 +309,7 @@ WORK={work}
 APT_PART={tmp_path}/apt-said
 touch "$APT_PART"
 rm() {{ sleep .6; command rm "$@"; }}
-true; echo begins; sleep 20 || true; echo goes on
+true; echo begins; sleep 20 || true; sleep .5; echo goes on
 """)
     p = subprocess.Popen(srv._keep_exit_code(["bash", str(inner)], str(code)),
                          start_new_session=True, stdout=subprocess.PIPE, text=True)

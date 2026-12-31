@@ -118,8 +118,10 @@ settle_old_model() {
     OLD_MODEL=""
 }
 on_exit() {
-    local rc=$?
-    trap '' TERM INT        # this is to be finished
+    local rc="${1:-$?}"
+    trap '' TERM INT        # this is to be finished, also when a part of it fails
+    trap - EXIT
+    set +e
     if [[ -n "${APT_PART:-}" ]]; then rm -f "$APT_PART"; fi
     if [[ "$WORK" == /var/tmp/netgen-ollama.* || "$WORK" == /var/tmp/netgen-telemetry.* ]]; then
         rm -rf "${WORK:?}"
@@ -131,9 +133,10 @@ on_exit() {
     exit "$rc"
 }
 trap on_exit EXIT
-# Without these, on_exit has the code of the last command, which can be 0.
-trap 'exit 143' TERM
-trap 'exit 130' INT
+# The code of the last command can be 0. Not "exit 143": when the script was
+# ending by itself in that moment, that would leave out the rest of on_exit.
+trap 'on_exit 143' TERM
+trap 'on_exit 130' INT
 
 fail() {
     RESULT_REASON="$1"
