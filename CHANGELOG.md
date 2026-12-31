@@ -13,6 +13,8 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 ### Fixed
 
 - A server that was restarted or upgraded while Ollama was installed did not get the language model afterwards.
+- Docker did not start when it had been removed from the server before (Ubuntu 22.04 and 24.04 leave its old socket open). The install opens a new one then, and a Docker that still does not start says why in the message.
+- An install that was stopped from outside, for example with systemctl, was shown as finished. It says that it was stopped, and its temporary files are removed.
 
 ## [0.5.440] - 2026-12-31
 

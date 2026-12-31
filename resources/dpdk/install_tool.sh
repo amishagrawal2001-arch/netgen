@@ -83,6 +83,7 @@ WORK=""
 on_exit() {
     local rc=$?
     trap '' TERM INT        # this is to be finished
+    if [[ -n "${APT_PART:-}" ]]; then rm -f "$APT_PART"; fi
     if [[ "$WORK" == /var/tmp/netgen-ollama.* || "$WORK" == /var/tmp/netgen-telemetry.* ]]; then
         rm -rf "${WORK:?}"
     fi
@@ -161,6 +162,18 @@ docker_version() {
     timeout 20 docker version --format '{{.Server.Version}}' 2>/dev/null
 }
 
+DOCKER=""           # its version, when it answers
+docker_answers() {
+    local _
+    for _ in $(seq 1 30); do
+        DOCKER="$(docker_version || true)"
+        if [[ -n "$DOCKER" ]]; then return 0; fi
+        if systemctl is-failed --quiet docker.service 2>/dev/null; then return 1; fi
+        sleep 1
+    done
+    return 1
+}
+
 install_docker() {
     log_step "Part 1 of 2: Package"
     if command -v docker >/dev/null 2>&1; then
@@ -175,17 +188,24 @@ install_docker() {
     log_step "Part 2 of 2: Start"
     systemctl enable --now docker.service 2>&1 | tail -3 || \
         log_warning "The service of Docker did not start at once."
-    local version="" _
-    for _ in $(seq 1 30); do
-        version="$(docker_version || true)"
-        if [[ -n "$version" ]]; then break; fi
-        sleep 1
-    done
-    if [[ -z "$version" ]]; then
-        { journalctl -u docker.service -n 15 --no-pager 2>/dev/null || true; } | cut -c1-300
-        fail "Docker is installed, but it does not answer. The lines above say why."
+    local why=""
+    if ! docker_answers && ! systemctl is-active --quiet docker.service 2>/dev/null; then
+        # When Docker was removed from this server before, its old socket can
+        # still be open, and then the new Docker does not start (Ubuntu 24.04).
+        log_info "Docker did not start. It is tried once more with a new socket..."
+        systemctl stop docker.service docker.socket 2>/dev/null || true
+        systemctl reset-failed docker.service docker.socket 2>/dev/null || true
+        systemctl start docker.socket 2>/dev/null || true
+        systemctl enable --now docker.service 2>&1 | tail -3 || true
+        docker_answers || true
     fi
-    log_success "Docker $version answers."
+    if [[ -z "$DOCKER" ]]; then
+        { journalctl -u docker.service -n 15 --no-pager 2>/dev/null || true; } | cut -c1-300
+        why="$({ journalctl -u docker.service -t dockerd -n 30 -o cat --no-pager 2>/dev/null || true; } | \
+            { grep -iE 'fail|error' || true; } | tail -1 | sed -E 's/^time=.* msg=//; s/"//g; s/\.$//' | cut -c1-250)"
+        fail "Docker is installed, but it does not answer${why:+: $why}. More is in its log: journalctl -u docker.service"
+    fi
+    log_success "Docker $DOCKER answers."
     done_with
 }
 

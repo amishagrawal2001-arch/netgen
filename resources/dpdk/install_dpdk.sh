@@ -105,6 +105,7 @@ _netgen_dpdk_on_exit() {
     trap - EXIT ERR INT TERM
     set +eE
     if [[ -n "${SOURCES_DIR:-}" ]]; then rm -rf "$SOURCES_DIR"; fi
+    if [[ -n "${APT_PART:-}" ]]; then rm -f "$APT_PART"; fi
     if declare -F allow_cancel >/dev/null; then allow_cancel; fi
     [[ $INSTALLING -eq 1 ]] || exit "$rc"
     if [[ $rc -eq 0 || $rc -eq 75 ]]; then

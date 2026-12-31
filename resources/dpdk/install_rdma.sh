@@ -83,6 +83,7 @@ WORK=""
 on_exit() {
     local rc=$?
     trap '' TERM INT        # this is to be finished
+    if [[ -n "${APT_PART:-}" ]]; then rm -f "$APT_PART"; fi
     if [[ -n "$WORK" ]]; then rm -rf "$WORK"; fi
     if declare -F allow_cancel >/dev/null; then allow_cancel; fi    # install_dpdk.sh can go on
     if [[ $SAY_RESULT -eq 1 ]]; then

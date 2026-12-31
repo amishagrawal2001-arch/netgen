@@ -283,6 +283,8 @@ def test_a_script_that_is_stopped_cleans_up_and_says_so(tmp_path, script, times)
     inner.write_text("set -euo pipefail\nTOOL=ollama\n" + text[begin:end] + f"""
 SAY_RESULT=1
 WORK={work}
+APT_PART={tmp_path}/apt-said
+touch "$APT_PART"
 rm() {{ sleep .6; command rm "$@"; }}
 true; echo begins; sleep 20 || true; echo goes on
 """)
@@ -297,7 +299,7 @@ true; echo begins; sleep 20 || true; echo goes on
         said = p.communicate(timeout=15)[0]
         assert p.returncode == 143 and code.read_text().strip() == "143", said
         assert "goes on" not in said and "-RESULT failed reason=" in said and "stopped before its end" in said
-        assert not work.exists()
+        assert not work.exists() and not (tmp_path / "apt-said").exists()
     finally:
         if p.poll() is None:
             os.killpg(p.pid, signal.SIGKILL)
