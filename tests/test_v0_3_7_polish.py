@@ -99,7 +99,7 @@ def test_v0_3_7_browse_wheel_warns_on_non_whl(install_src):
         "operators can still silently pick a non-wheel file"
     )
     # And the check should be lowercased so .WHL also matches.
-    assert ".lower()" in text and 'endswith(".whl")' in text
+    assert '.lower().endswith((".whl"' in text
 
 
 # ─────────────────────────────────── Ctrl+Return shortcut
