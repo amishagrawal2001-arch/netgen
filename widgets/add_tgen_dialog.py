@@ -39,8 +39,8 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-from PyQt5.QtCore import Qt, QThread, QUrl, pyqtSignal
-from PyQt5.QtGui import QColor, QDesktopServices, QFont
+from PyQt5.QtCore import Qt, QThread, pyqtSignal
+from PyQt5.QtGui import QColor, QFont
 from PyQt5.QtWidgets import (
     QCheckBox, QDialog, QDialogButtonBox, QGridLayout, QGroupBox,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
@@ -52,6 +52,7 @@ from traffic_client.dpdk_menu_actions import _DpdkApiWorker, short_error
 from utils import server_login
 from utils.server_errors import body_reason
 from utils.wide_form import WideForm
+from widgets import server_console
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +305,7 @@ class AddTGenDialog(QDialog):
         # (or the chassis currently in the connection form). Auth-exempt
         # endpoint, so it works against any reachable netgen-server
         # without needing a token. Opens in the user's default browser.
-        self.open_admin_btn = QPushButton("Open Admin Console")
+        self.open_admin_btn = QPushButton(server_console.TITLE)
         self.open_admin_btn.setToolTip(
             "Open http://<chassis>:<port>/admin in your default browser. "
             "Uses the highlighted row, or the chassis in the form below "
@@ -548,16 +549,9 @@ class AddTGenDialog(QDialog):
                 )
                 return
 
-        admin_url = f"{url}/admin"
-        ok = QDesktopServices.openUrl(QUrl(admin_url))
-        if ok:
+        admin_url = server_console.console_url(url)
+        if server_console.open_console(self, url):
             self.status_lbl.setText(f"Opened {admin_url} in your default browser.")
-        else:
-            QMessageBox.warning(
-                self, "Could not open browser",
-                f"QDesktopServices.openUrl returned false for {admin_url}.\n\n"
-                "Copy the URL manually:"
-            )
 
     def _selected_entry(self) -> Optional[dict]:
         """Read the selected row's entry from self._entries. Returns

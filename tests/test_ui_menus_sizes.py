@@ -141,7 +141,7 @@ d = shown(add(), 760, 600)
 cut = [(b.text(), b.width()) for b in d.findChildren(QPushButton)
        if b.isVisible() and b.width() < b.sizeHint().width()]
 assert not cut, cut
-for text in ("Connect Selected", "Open Admin Console", "Remove from history",
+for text in ("Connect Selected", "Open Server Console", "Remove from history",
              "Test all", "Restart TGEN Service", "Reboot Physical Server"):
     assert seen(button(d, text)), text
 """)

@@ -25,6 +25,7 @@ from utils.stream_hints import duration_of, rate_of
 from utils.stream_ports import rx_of, why_no_loss
 from utils.table_filter_bar import make_filter_line
 from utils.table_look import ROW_HEIGHT, add_line, set_table_look
+from widgets import server_console
 
 
 class _ServerTree(QTreeWidget):
@@ -286,11 +287,8 @@ class TrafficGenClientServerSection():
         self._selection_update_timer.timeout.connect(self._on_server_selection_changed_combined)
         self.server_tree.itemSelectionChanged.connect(self._debounced_selection_changed)
 
-        # v0.5.4: right-click context menu on interface (child) items.
-        # Offers Set Online / Set Offline → POST to the v0.5.4
-        # /api/interfaces/<iface>/admin endpoint. Tree-level (no-
-        # selection / right-click on a server item) shows nothing
-        # — keeps the existing left-click flows untouched.
+        # Right-click: a port goes online or offline or gets another MTU, a
+        # server opens its console. Nothing on empty space.
         self.server_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.server_tree.customContextMenuRequested.connect(
             self._on_server_tree_context_menu,
@@ -369,6 +367,10 @@ class TrafficGenClientServerSection():
             self.refresh_selected_server_interfaces,
         )
         action_button_layout.addWidget(refresh_interface_button)
+
+        self.server_console_button = _tgen_btn(
+            "console.png", server_console.TITLE, self.open_server_console)
+        action_button_layout.addWidget(self.server_console_button)
 
         # Stretch to align left (buttons stay on left, space on right)
         action_button_layout.addStretch(1)
@@ -453,26 +455,33 @@ class TrafficGenClientServerSection():
         self._selection_update_timer.stop()
         self._selection_update_timer.start(0)  # 0ms = next event loop cycle - instant but non-blocking
     
+    def open_server_console(self):
+        """The console of the server that is selected on the left, also by one
+        of its ports, in the browser. Several servers: one page for each."""
+        servers = self._get_selected_servers()
+        if not servers:
+            self._one_selected_server(server_console.TITLE)     # says what to do
+        for server in servers:
+            if not server_console.open_console(self, server["address"]):
+                break
+
     def _on_server_tree_context_menu(self, pos):
         """v0.5.4: right-click context menu on server-tree
         interface items. Provides Set Online / Set Offline so the
         operator can bring an interface up or down via
         POST /api/interfaces/<name>/admin — no SSH needed.
 
-        Only shows the menu for INTERFACE items (children of a
-        server item). Right-clicking a server-level row (or empty
-        space) does nothing — keeps the existing left-click flows
-        on the parent rows untouched."""
+        On a server it has the console of that server."""
         item = self.server_tree.itemAt(pos)
         if item is None:
             return
         parent = item.parent()
         if parent is None:
-            # Right-clicked on a server (top-level) item or empty
-            # space — no actions apply. Future: could add a
-            # "Reboot Physical Server" entry here too, but that
-            # action already lives in the AddTGenDialog (v0.5.3)
-            # and we don't want to duplicate it.
+            address = item.text(1)
+            menu = QMenu(self.server_tree)
+            menu.addAction(server_console.TITLE,
+                           lambda: server_console.open_console(self, address))
+            menu.exec_(self.server_tree.viewport().mapToGlobal(pos))
             return
         # Extract interface name. The display label is "Port:
         # <name>" or just "<name>" depending on the format the
