@@ -4,6 +4,8 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+## [0.5.446] - 2027-01-01
+
 Is the telemetry of a switch right? netgen knows what it has sent and received,
 so it can check that. Update the client, and upgrade the server with telemetry
 and the servers with devices.
