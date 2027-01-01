@@ -4,6 +4,11 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+## [0.5.444] - 2026-12-31
+
+Trained models as they are: an adapter (LoRA) is added to its model, and what
+transformers 5 saved can be converted. Upgrade the servers.
+
 ### New
 
 - **An adapter (LoRA) can be installed as a model of your own**, which is what most trainings leave. netgen finds the model that was trained on the server, checks that both fit, and adds the adapter while it converts. Both folders stay as they are, and no merged copy is needed on the disk. When the model isn't on the server, or the adapter does more than a plain LoRA (DoRA, own embeddings, PiSSA), the console says so before anything starts.
