@@ -3253,6 +3253,8 @@ one server. Install → Install Telemetry… puts Telegraf and Prometheus there.
   <tr><td class="method">GET</td> <td><code>/api/telemetry/switches/&lt;id&gt;/history</code></td>
       <td>Values over time: <code>minutes</code>, <code>names</code>,
           <code>where</code>, <code>points</code>.</td></tr>
+  <tr><td class="method">POST</td><td><code>/api/telemetry/switches/&lt;id&gt;/check</code></td>
+      <td>Is what it reported of a test right? GET gives the last results.</td></tr>
   <tr><td class="method">GET</td> <td><code>/api/telemetry/login</code></td>
       <td>User, password and port of the database, for Grafana and others.</td></tr>
   <tr><td class="method">GET</td> <td><code>/metrics</code></td>

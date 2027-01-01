@@ -174,7 +174,7 @@ def test_how_late_the_values_come(named):
     def came(now, at, part="counts"):
         named.clock[0] = now
         found = named("port", {"name": "p1", "netgen_part": part}, {"in_pkts": 1}, at, seen=True)
-        return {k.split("{")[0][12:-8]: round(v, 1) for k, v in found.items()}
+        return {k.split("{")[0][12:-8]: round(v, 1) for k, v in found.items() if "part=" in k}
     assert came(1000, 980) == {"time": 1000, "late": 0}
     assert came(1010.5, 988.5) == {"time": 1010.5, "late": 0}, "the best of some seconds counts"
     late = [came(1000 + n, 980 + n * 2 / 3)["late"] for n in range(12, 301, 12)]
@@ -186,6 +186,23 @@ def test_how_late_the_values_come(named):
     assert came(1303, 1283)["late"] == 0
     assert came(1400, 1370, "rest")["late"] == 0, "each connection by itself"
     assert came(1500, 0)["late"] == 0, "no time in it"
+
+
+def test_every_value_of_a_port_is_counted(named):
+    def came(now, at, fields, port="p1"):
+        named.clock[0] = now
+        found = named("port", {"name": port}, fields, at, seen=True)
+        return [found.get(f"switch_seen_{key}{{port={port}}}") for key in ("updates_total",
+                                                                            "updated_time_seconds")]
+    assert came(1000.2, 1000, {"in_pkts": 1, "out_pkts": 1}) == [1, 1000.2]
+    assert came(1010.2, 1010, {"in_pkts": 2}) == [2, 1010.2]
+    assert came(1010.3, 1010.001, {"out_pkts": 2}) == [2, 1010.2], "one by one, of the same moment"
+    assert came(1020.2, 1020, {"in_errors": 0}) == [None, None], "not the packets"
+    assert came(1095, 1020, {"in_pkts": 3}) == [3, 1095], "late, and one after the other"
+    assert came(1095, 1030, {"in_pkts": 4}) == [4, 1095]
+    assert came(1100, 1030, {"in_pkts": 4}, "p2") == [1, 1100]
+    assert came(1101, 0, {"in_pkts": 1}, "p3") == [1, 1101], "without a time"
+    assert came(1111, 0, {"in_pkts": 2}, "p3") == [2, 1111]
 
 
 @pytest.mark.parametrize("ahead, set_to, still", [

@@ -545,6 +545,7 @@ ONLY_READ = {
     "/api/device/arp/check", "/api/device/arp/check/batch",
     "/api/device/check", "/api/bgp/status/batch",
     "/api/rdma/test_ifaces/validate", "/api/telemetry/report",
+    "/api/telemetry/switches/<switch_id>/check",        # keeps nothing for a viewer
 }
 
 
@@ -604,6 +605,18 @@ def test_a_viewer_can_change_nothing(locked):
             refused += 1
     assert refused > 90
     assert not locked.host.commands
+
+
+@pytest.mark.parametrize("who, kept", [("VIEWER", False), ("OPERATOR", True)])
+def test_the_telemetry_check_of_a_viewer_is_not_kept(locked, monkeypatch, who, kept):
+    from server import telemetry_routes
+    from utils import telemetry_check
+    asked = []
+    monkeypatch.setattr(telemetry_routes, "_installed", lambda: None)
+    monkeypatch.setattr(telemetry_routes.telemetry, "switch_of", lambda _id: {"id": "s1"})
+    monkeypatch.setattr(telemetry_check, "check", lambda *args, keep: asked.append(keep) or {})
+    r = locked.client.post("/api/telemetry/switches/s1/check", json={}, **as_(globals()[who]))
+    assert (r.status_code, asked) == (200, [kept])
 
 
 # What the desktop client sends in normal work: add and edit devices,

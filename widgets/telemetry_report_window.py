@@ -128,14 +128,17 @@ class WayView(QWidget):
                                      QPointF(x + length - 7, y + 5)]))
 
 
-class ReportWindow(QDialog):
-    """`tab`: the Telemetry tab, which knows the collector. `stream`: the id of
-    a stream to begin with, else the newest test."""
+class TestWindow(QDialog):
+    """Chooses a test of the last 24 hours, and shows what the collector says
+    of it. `tab`: the Telemetry tab, which knows the collector. `stream`: the
+    id of a stream to begin with, else the newest test."""
+    TITLE, WIDE, HIGH = "", 920, 500
+    COPIED = "Copied."
 
     def __init__(self, window, tab, stream: str = ""):
         super().__init__(window)
         self.setAttribute(Qt.WA_DeleteOnClose)
-        self.setWindowTitle("Test Report")
+        self.setWindowTitle(self.TITLE)
         self._tab, self._stream = tab, stream
         self._answers: Dict[str, Any] = {}
         self._tests: List[tc.Test] = []
@@ -143,17 +146,11 @@ class ReportWindow(QDialog):
         self._asking = False
         self._turn = 0
 
-        self.test_box = QComboBox()
-        self.test_box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.test_box.setMinimumContentsLength(30)
-        # The list of macOS would show all tests, as wide as the longest name.
-        self.test_box.setStyleSheet("QComboBox { combobox-popup: 0; }")
-        self.test_box.setMaxVisibleItems(16)
-        self.test_box.activated.connect(lambda _index: self._ask_report())
+        self.test_box = tests_box()
+        self.test_box.activated.connect(lambda _index: self._ask_collector())
         self.again = self._button("Refresh", self.look, "Look for new tests, and count again.")
-        self.copy_button = self._button("Copy", self.copy, "The report as text")
-        self.save_button = self._button("Save Report…", self.save, "One file with the counts, the "
-                                        "times and the settings of the streams.")
+        self.copy_button = self._button("Copy", self.copy, "All of it as text")
+        self.save_button = self._button("Save…", self.save)
         top = QHBoxLayout()
         top.addWidget(QLabel("Test:"))
         top.addWidget(self.test_box, 1)
@@ -164,7 +161,6 @@ class ReportWindow(QDialog):
         self.verdict.setWordWrap(True)
         self.verdict.setTextFormat(Qt.PlainText)
         self.verdict.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.way = WayView()
         self.facts = QLabel()
         self.facts.setWordWrap(True)
         self.facts.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -173,26 +169,63 @@ class ReportWindow(QDialog):
         page.setContentsMargins(0, 6, 0, 0)
         page.setSpacing(12)
         page.addWidget(self.verdict)
-        page.addWidget(self.way)
+        self._fill(page)
         page.addWidget(self.facts)
         page.addStretch(1)
         self.status = StatusLine()
         close = self._button("Close", self.reject)
-        bottom = QHBoxLayout()
-        bottom.addWidget(self.status, 1)
-        bottom.addWidget(close)
+        self.bottom = QHBoxLayout()
+        self.bottom.addWidget(self.status, 1)
+        self.bottom.addWidget(close)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.addLayout(top)
         layout.addWidget(in_scroll_area(body), 1)
-        layout.addLayout(bottom)
+        layout.addLayout(self.bottom)
         screen = window.screen().availableGeometry()
-        self.resize(min(920, screen.width() - 40), min(500, screen.height() - 80))
+        self.resize(min(self.WIDE, screen.width() - 40), min(self.HIGH, screen.height() - 80))
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.look)
         self._say_only("Looks for tests…")
         self.look()
+
+    # What is different in each window
+
+    def _fill(self, page: QVBoxLayout) -> None:
+        """What is between the verdict and the facts"""
+        raise NotImplementedError
+
+    def _ask_also(self) -> Any:
+        """Beside the tests of the servers. In a thread."""
+
+    def _looked_also(self, answer: Any) -> List[str]:
+        """More entries for the list, after the tests"""
+        return []
+
+    def _first(self) -> int:
+        """The test to begin with"""
+        return 0
+
+    def _question(self, test: tc.Test, body: Dict[str, Any]) -> tuple:
+        """(server, path, body) of what is asked about a test"""
+        raise NotImplementedError
+
+    def _why(self, answer: tc.Answer) -> str:
+        return tc.sentence(answer.error) if answer.error else ""
+
+    def _show(self, said: Dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    def _hide(self) -> None:
+        """There is only a sentence to show."""
+
+    def _text(self) -> str:
+        raise NotImplementedError
+
+    def _file(self, made: str) -> tuple:
+        """(its name, what is in it)"""
+        raise NotImplementedError
 
     @staticmethod
     def _button(name, what, tip="") -> QPushButton:
@@ -213,36 +246,42 @@ class ReportWindow(QDialog):
         servers = self._tab._online()
 
         def one(server):
+            if server is None:
+                return self._ask_also()
             said = tc.ask(server, "/api/telemetry/tests", seconds=15)
             return time.monotonic(), said
-        in_background(self, lambda: side_by_side(one, servers),
-                      lambda answers, error: self._looked(servers, answers or [], error))
+        in_background(self, lambda: side_by_side(one, [None, *servers]),
+                      lambda answers, error: self._looked(servers, answers or [None], error))
 
     def _looked(self, servers, answers, error) -> None:
         self._asking = False
         known, faults = {}, []
         names = self._tab.names()
-        for server, (at, said) in zip(servers, answers):
+        for server, (at, said) in zip(servers, answers[1:]):
             if said.error:
                 faults.append(f"{names.get(server, server)} "
                               + (tc.OLDER if said.older else f"did not answer: {said.error}"))
             else:
                 known[server] = (at, said.data)
         self._answers = known
-        chosen = self.chosen()
+        chosen, place = self.chosen(), self.test_box.currentIndex() - len(self._tests)
         self._tests = tc.tests_of(known)
-        keep = self._place_of(chosen)
+        more = self._looked_also(answers[0])
+        keep = self._place_of(chosen) if chosen or not 0 <= place < len(more) else \
+            len(self._tests) + place
         self.test_box.clear()
         for test in self._tests:
             self.test_box.addItem(f"{tc.test_title(test)}, {tc.ended_text(test)}")
+        self.test_box.addItems(more)
         self.status.setText(" · ".join(faults) if faults else "" if error is None else str(error))
-        if not self._tests:
+        if not self.test_box.count():
             self._say_only("No test in the last 24 hours." if known else
                            "No server that is online can tell about its tests." if servers else
                            "No server is online.")
+            self._timer.start(10000)    # one can begin while the window is open
             return
         self.test_box.setCurrentIndex(keep)
-        self._ask_report()
+        self._ask_collector()
 
     def chosen(self) -> Optional[tc.Test]:
         index = self.test_box.currentIndex()
@@ -250,34 +289,31 @@ class ReportWindow(QDialog):
 
     def _place_of(self, before: Optional[tc.Test]) -> int:
         """The same test in the new list, else the stream asked for, else the
-        newest one"""
+        first one of this window"""
         ids = {s.get("id") for s in before.streams} if before else {self._stream}
         for number, test in enumerate(self._tests):
             if ids & {s.get("id") for s in test.streams} and (
                     not before or before.server == test.server):
                 return number
-        return 0
+        return self._first()
 
-    # --------------------------------------------------------------- the report
-
-    def _ask_report(self) -> None:
+    def _ask_collector(self) -> None:
         test = self.chosen()
         if test is None:
             return
         self._turn += 1
         turn = self._turn
         body = tc.report_body(test, self._answers, self._tab.names(), self._tests)
-        # Without a collector the sending server tells what it knows itself.
-        server = self._tab.collector() or test.server
-        in_background(self, lambda: tc.ask(server, "/api/telemetry/report", body, seconds=30),
+        server, path, body = self._question(test, body)
+        in_background(self, lambda: tc.ask(server, path, body, seconds=30),
                       lambda answer, error: self._answered(turn, test, body, answer, error))
 
     def _answered(self, turn, test, body, answer, error) -> None:
         if turn != self._turn or sip.isdeleted(self):
             return
-        why = str(error) if error else answer.error
+        why = str(error) if error else self._why(answer)
         if why:
-            self._say_only(tc.sentence(why), "bad")
+            self._say_only(why, "bad")
             return
         said = answer.data
         if said.get("state") == "waiting":
@@ -288,6 +324,7 @@ class ReportWindow(QDialog):
         self._shown = {"report": said, "body": body, "test": test, "title": tc.test_title(test),
                        "when": self._when(test)}
         self._show(said)
+        self._show_buttons()
         if said.get("runs"):
             self._timer.start(5000)
 
@@ -310,9 +347,65 @@ class ReportWindow(QDialog):
     def _say_only(self, text: str, level: str = "") -> None:
         self._shown = None
         self._paint_verdict(text, level)
-        self.way.hide()
+        self._hide()
         self.facts.clear()
         self._show_buttons()
+
+    def _show_buttons(self) -> None:
+        self.copy_button.setEnabled(bool(self._shown))
+        self.save_button.setEnabled(bool(self._shown))
+
+    # --------------------------------------------------------- to take it along
+
+    def copy(self) -> None:
+        if self._shown:
+            QApplication.clipboard().setText(self._text())
+            self.status.setText(self.COPIED)
+
+    def save(self) -> None:
+        if not self._shown:
+            return
+        name, text = self._file(f"Made by netgen, {time.strftime('%Y-%m-%d %H:%M')}")
+        path, _kind = QFileDialog.getSaveFileName(
+            self, "Save", os.path.join(os.path.expanduser("~/Downloads"), name), "Web page (*.html)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        except OSError as exc:
+            QMessageBox.warning(self, self.TITLE, f"It could not be saved: {exc.strerror or exc}")
+            return
+        self.status.setText(f"Saved: {path}")
+
+
+def tests_box() -> QComboBox:
+    box = QComboBox()
+    box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+    box.setMinimumContentsLength(30)
+    # The list of macOS would show all tests, as wide as the longest name.
+    box.setStyleSheet("QComboBox { combobox-popup: 0; }")
+    box.setMaxVisibleItems(16)
+    return box
+
+
+class ReportWindow(TestWindow):
+    TITLE = "Test Report"
+    COPIED = "The report is copied."
+
+    def _fill(self, page) -> None:
+        self.save_button.setText("Save Report…")
+        self.save_button.setToolTip("One file with the counts, the times and the settings of the "
+                                    "streams.")
+        self.way = WayView()
+        page.addWidget(self.way)
+
+    def _question(self, test, body) -> tuple:
+        # Without a collector the sending server tells what it knows itself.
+        return self._tab.collector() or test.server, "/api/telemetry/report", body
+
+    def _hide(self) -> None:
+        self.way.hide()
 
     def _show(self, said: Dict[str, Any]) -> None:
         self._paint_verdict(said.get("verdict") or "", said.get("level") or "")
@@ -327,36 +420,11 @@ class ReportWindow(QDialog):
         lines += [f"<span style='color:{color('note', self)}'>{html.escape(str(note))}</span>"
                   for note in said.get("notes") or ()]
         self.facts.setText("<br>".join(lines))
-        self._show_buttons()
 
-    def _show_buttons(self) -> None:
-        self.copy_button.setEnabled(bool(self._shown))
-        self.save_button.setEnabled(bool(self._shown))
+    def _text(self) -> str:
+        return tc.report_text(self._shown["title"], self._shown["when"], self._shown["report"])
 
-    # --------------------------------------------------------- to take it along
-
-    def copy(self) -> None:
-        if self._shown:
-            QApplication.clipboard().setText(tc.report_text(
-                self._shown["title"], self._shown["when"], self._shown["report"]))
-            self.status.setText("The report is copied.")
-
-    def save(self) -> None:
+    def _file(self, made: str) -> tuple:
         shown = self._shown
-        if not shown:
-            return
-        path, _kind = QFileDialog.getSaveFileName(
-            self, "Save Report", os.path.join(os.path.expanduser("~/Downloads"),
-                                              tc.file_name(shown["test"])), "Web page (*.html)")
-        if not path:
-            return
-        made = f"Made by netgen, {time.strftime('%Y-%m-%d %H:%M')}"
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(tc.report_file(shown["title"], shown["when"], shown["report"],
-                                       shown["body"], shown["test"].streams, made))
-        except OSError as exc:
-            QMessageBox.warning(self, "Save Report",
-                                f"The report could not be saved: {exc.strerror or exc}")
-            return
-        self.status.setText(f"Saved: {path}")
+        return tc.file_name(shown["test"]), tc.report_file(
+            shown["title"], shown["when"], shown["report"], shown["body"], shown["test"].streams, made)

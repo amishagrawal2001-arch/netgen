@@ -13,13 +13,13 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from utils.telemetry_client import is_switch
 from utils.telemetry_gnmi import Wrong
 from utils.telemetry_metrics import seconds_of
 
-BEFORE = 3.0        # seconds before the start: the first packets must not be missed
+BEFORE = 1.0        # seconds before the start: the first packets must not be missed
 AFTER = 2.0         # more than a counter needs to get into the database
 LATEST = 900.0      # so long for a switch that sends its values late
 _MANAGEMENT = re.compile(r"^(re\d+:|em\d|fxp\d|me\d|mgmt|management|ma\d|eth0$)", re.I)
@@ -77,6 +77,13 @@ def settings_of(config: Any, before: str = "") -> Dict[str, Any]:
     return out
 
 
+def _same_size(config: Dict[str, Any]) -> bool:
+    """Whether all its frames have one size. Else frame_size is their mean."""
+    chosen = config.get("protocol_selection")
+    kind = (chosen if isinstance(chosen, dict) else {}).get("frame_type") or config.get("frame_type")
+    return str(kind or "Fixed") == "Fixed"
+
+
 def facts_of(rows: List[Tuple[Dict[str, Any], Any]], now: Optional[float] = None
              ) -> List[Dict[str, Any]]:
     """The streams as the client needs them for a report, the newest first.
@@ -105,6 +112,7 @@ def facts_of(rows: List[Tuple[Dict[str, Any], Any]], now: Optional[float] = None
             # These came to the receiver, which had no time for them.
             "too_slow": None if rdma else row.get("rx_left_out"),
             "unit": "messages" if rdma else "packets", "frame_size": row.get("frame_size"),
+            "same_size": _same_size(config),
             "began_ago": round(max(0.0, now - began), 2),
             "ended_ago": None if runs else round(max(0.0, now - (ended or began)), 2),
             "settings": settings_of(config)})
@@ -216,6 +224,7 @@ class Counters:
     def __init__(self, telemetry, ports: Dict[str, set], times: Dict[str, Tuple[float, float]]):
         self.rose: Dict[Tuple[str, str, str, str], float] = {}
         self.cleared: set = set()
+        self.nothing_before: set = set()        # switches whose values began during the test
         for switch, names in ports.items():
             start, end = times[switch]
             window = f"{max(10, int(end - start) + 1)}s"
@@ -226,6 +235,8 @@ class Counters:
                 f"last_over_time({which}[1d])", start)}
             last = {self._key(la): v for la, v in telemetry.query(
                 f"last_over_time({which}[{window}])", end)}
+            if last and not first:
+                self.nothing_before.add(switch)
             for way in ("in", "out"):
                 for labels, value in telemetry.query(
                         f"resets(switch_port_{way}_packets_total{{switch={_quoted(switch)}, "
@@ -284,16 +295,27 @@ def _checked(body: Dict[str, Any]) -> List[Dict[str, Any]]:
     return streams
 
 
-def _arrived(telemetry, switch: str, moment: float, now: float) -> Tuple[float, float]:
-    """(when what the switch had at this moment was in the database, 0), or
-    (now, how many seconds of its values are still to come)."""
+def _seen(telemetry, switch: str, start: float, end: float) -> List[Tuple[float, float]]:
+    """[(a time, from when the newest counts are that the database had then)]"""
     rows = telemetry.query_range(f"switch_seen_time_seconds{{switch={_quoted(switch)}}}",
-                                 moment, min(now, moment + LATEST), telemetry.SCRAPE) \
-        if now > moment else []
+                                 start, end, telemetry.SCRAPE) if end > start else []
     rows = [values for labels, values in rows if labels.get("part") == "counts"] or \
         [values for _labels, values in rows]
     rows = [values for values in rows if values]
-    values = max(rows, key=lambda v: v[-1][1]) if rows else []
+    return max(rows, key=lambda v: v[-1][1]) if rows else []
+
+
+def _from_before(telemetry, switch: str, moment: float, now: float) -> float:
+    """When the database had the newest counts from before this moment, and no
+    newer ones: packets of the test would be in them."""
+    values = _seen(telemetry, switch, moment, min(now, moment + LATEST))
+    return next((at for at, newest in reversed(values) if newest <= moment), moment)
+
+
+def _arrived(telemetry, switch: str, moment: float, now: float) -> Tuple[float, float]:
+    """(when what the switch had at this moment was in the database, 0), or
+    (now, how many seconds of its values are still to come)."""
+    values = _seen(telemetry, switch, moment, min(now, moment + LATEST))
     for at, newest in values:
         if newest >= moment:
             return at, 0.0
@@ -308,6 +330,13 @@ def report(body: Dict[str, Any], telemetry, now: Optional[float] = None) -> Dict
     same, "beside": [names of other streams on these ports]}. The streams have
     the same ends and are counted together: a switch can't tell them apart.
     """
+    made = measured(body, telemetry, now)
+    return made if isinstance(made, dict) else made.answer()
+
+
+def measured(body: Dict[str, Any], telemetry, now: Optional[float] = None
+             ) -> Union["Report", Dict[str, Any]]:
+    """The counts of a test, or an answer that says for how long to wait."""
     streams = _checked(body)
     now = time.time() if now is None else now
     runs = any(_number(s.get("ended_ago")) is None for s in streams)
@@ -325,10 +354,11 @@ def report(body: Dict[str, Any], telemetry, now: Optional[float] = None) -> Dict
     # Each switch has times of its own: what it sends can be late.
     times = {}
     for node in [n for layer in way["layers"] or () for n in layer if n.switch]:
-        start, _wait = _arrived(telemetry, node.name, began - BEFORE, now)
+        every = node.switch.get("every") or 10
+        start = _from_before(telemetry, node.name, began - BEFORE, now)
         end = now
         if not runs:
-            last = ended + (node.switch.get("every") or 10) + AFTER
+            last = ended + every + AFTER
             end, wait = _arrived(telemetry, node.name, last, now)
             if wait:
                 return {"state": "waiting", "seconds": int(wait) + telemetry.SCRAPE,
@@ -336,8 +366,7 @@ def report(body: Dict[str, Any], telemetry, now: Optional[float] = None) -> Dict
                                 f"values {_span(wait + now - last)} late."}
             end = min(now, max(end, ended + settled))
         times[node.name] = (min(start, end), end)
-    made = _Report(telemetry, body, streams, way, times, began, ended, runs)
-    return made.answer()
+    return Report(telemetry, body, streams, way, times, began, ended, runs)
 
 
 def _way(telemetry, body: Dict[str, Any], switches: List[Dict[str, Any]], at: float
@@ -396,7 +425,7 @@ def _direct(end: Dict[str, Any], other: Dict[str, Any]) -> bool:
         for one in end.get("neighbors") or ())
 
 
-class _Report:
+class Report:
     def __init__(self, telemetry, body, streams, way, times, began, ended, runs):
         self.telemetry, self.body, self.streams, self.way = telemetry, body, streams, way
         self.times, self.began, self.ended, self.runs = times, began, ended, runs
@@ -766,7 +795,9 @@ class _Report:
         for node in self.nodes:
             if node.switch and not any(k[1] == node.name for k in self.counters.rose) \
                     and not any(c[0] == node.name for c in self.counters.cleared):
-                add(f"No values of {node.shown} are stored for this time."
+                add(f"No values of {node.shown} from before the test are stored, so it can't be "
+                    "compared." if node.name in self.counters.nothing_before else
+                    f"No values of {node.shown} are stored for this time."
                     if node.into or node.out else
                     f"Which ports of {node.shown} the packets used is not known.")
         for switch, port in sorted(self.counters.cleared):

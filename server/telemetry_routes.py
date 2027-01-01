@@ -6,6 +6,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import time
 from functools import wraps
 from typing import Callable, Optional
 
@@ -22,13 +23,19 @@ _neighbors: Callable[[], dict] = dict
 _streams: Callable[[], list] = list
 _audit: Callable[..., None] = lambda *a, **k: None
 _reached_at: Callable[[], Optional[str]] = lambda: None
+_may: Callable[[str], bool] = lambda role: True
+_devices: Callable[[], list] = list
+_bgp_of: Callable[[str], tuple] = lambda device_id: (None, "")
 
 
 def configure(*, check_role, lldp_neighbors=dict, streams=list,
-              audit=lambda *a, **k: None, reached_at=lambda: None) -> None:
-    global _require_role, _neighbors, _streams, _audit, _reached_at
+              audit=lambda *a, **k: None, reached_at=lambda: None, may=lambda role: True,
+              devices=list, bgp_of=lambda device_id: (None, "")) -> None:
+    """`may(role)`: whether the caller has this role. `bgp_of(device id)`: (its
+    container, its VRF)."""
+    global _require_role, _neighbors, _streams, _audit, _reached_at, _may, _devices, _bgp_of
     _require_role, _neighbors, _streams, _audit = check_role, lldp_neighbors, streams, audit
-    _reached_at = reached_at
+    _reached_at, _may, _devices, _bgp_of = reached_at, may, devices, bgp_of
 
 
 def require_role(role: str):
@@ -50,7 +57,9 @@ def _answer(fn):
         except Wrong as exc:
             return jsonify({"error": str(exc)}), 400
         except KeyError:
-            what = "telemetry server" if "/destinations" in request.path else "switch"
+            what = "telemetry server" if "/destinations" in request.path else \
+                "test" if "/watches/" in request.path else \
+                "device" if "/sessions" in request.path else "switch"
             return jsonify({"error": f"This {what} is not in the list any more."}), 404
         except telemetry.NotThere as exc:
             return jsonify({"error": str(exc), "code": "NOT_THERE"}), 503
@@ -336,3 +345,91 @@ def tests():
 def report():
     from utils import telemetry_report
     return jsonify(telemetry_report.report(_body(), telemetry))
+
+
+# ─── is the telemetry of a switch right? ─────────────────────────────────────
+
+@telemetry_bp.route("/api/telemetry/switches/<switch_id>/check", methods=["GET"])
+@require_role("viewer")
+def checks(switch_id):
+    """The results of before, and the BGP neighbours that the switch has."""
+    from utils import telemetry_check
+    _installed()
+    return jsonify(telemetry_check.kept(telemetry, telemetry.switch_of(switch_id)))
+
+
+@telemetry_bp.route("/api/telemetry/switches/<switch_id>/check", methods=["POST"])
+@require_role("viewer")
+def check(switch_id):
+    """What the switch reported of a test, against what netgen knows of it.
+    The result is kept, unless the caller may only look."""
+    from utils import telemetry_check
+    _installed()
+    return jsonify(telemetry_check.check(_body(), telemetry.switch_of(switch_id), telemetry,
+                                         keep=_may("operator")))
+
+
+@telemetry_bp.route("/api/telemetry/clock", methods=["GET"])
+@require_role("viewer")
+def clock():
+    """The client compares the clocks of two servers with it."""
+    return jsonify({"now": time.time()})
+
+
+@telemetry_bp.route("/api/telemetry/sessions", methods=["GET"])
+@require_role("viewer")
+def sessions():
+    """The BGP sessions of the devices of this server."""
+    from utils import telemetry_speed
+    return jsonify({"sessions": telemetry_speed.sessions_of(_devices())})
+
+
+@telemetry_bp.route("/api/telemetry/sessions/break", methods=["POST"])
+@require_role("operator")
+def break_session():
+    """{"device_id", "neighbor", "seconds"}: this BGP session goes down for so
+    long, and comes back. Answers when it may come back."""
+    from utils import telemetry_speed
+    said = _body()
+    container, vrf = _bgp_of(str(said.get("device_id") or ""))
+    _audit("telemetry_break_session", f"{said.get('device_id')}, {said.get('neighbor')}", rc="ok")
+    return jsonify(telemetry_speed.break_session(
+        str(said["device_id"]), container, vrf, said.get("neighbor"),
+        said.get("seconds") or telemetry_speed.DOWN))
+
+
+@telemetry_bp.route("/api/telemetry/switches/<switch_id>/watches", methods=["POST"])
+@require_role("operator")
+def watch(switch_id):
+    """{"neighbor"}: listen to what the switch says of this BGP neighbour."""
+    from utils import telemetry_speed
+    _installed()
+    return jsonify(telemetry_speed.watch(
+        telemetry, telemetry.switch_of(switch_id), _body().get("neighbor")))
+
+
+@telemetry_bp.route("/api/telemetry/watches/<called>", methods=["GET"])
+@require_role("viewer")
+def watched(called):
+    from utils import telemetry_speed
+    return jsonify(telemetry_speed.watched(called).said())
+
+
+@telemetry_bp.route("/api/telemetry/watches/<called>", methods=["DELETE"])
+@require_role("operator")
+def end_watch(called):
+    from utils import telemetry_speed
+    telemetry_speed.watched(called).stop()
+    return jsonify({"ok": True})
+
+
+@telemetry_bp.route("/api/telemetry/watches/<called>/result", methods=["POST"])
+@require_role("operator")
+def speed(called):
+    """When the session went down, by the clock of this server: {"from", "to",
+    "exact", "limit"}. Keeps how fast the switch reported it."""
+    from utils import telemetry_check, telemetry_speed
+    one = telemetry_speed.watched(called)
+    result = telemetry_speed.judged(one, _body())
+    telemetry_check.keep_speed(telemetry, one.switch["id"], result)
+    return jsonify(result)

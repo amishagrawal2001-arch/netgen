@@ -61,7 +61,8 @@ class Servers:
         if "/history?" in path:
             path, _mark, query = path.partition("?")
             body = {k: v[0] for k, v in parse_qs(query).items()}
-        answer = self.answers.get((server, method, path)) or self.answers.get((server, "", path))
+        answer = self.answers.get((server, method or ("GET" if body is None else "POST"), path)) \
+            or self.answers.get((server, "", path))
         if callable(answer):
             return answer(body)
         return answer or tc.Answer(None, f"nothing here for {path}", 500)
@@ -869,6 +870,7 @@ def test_no_test_and_a_fault(tab, servers):
     made = report(tab, servers, ())
     until(lambda: "No test in the last 24 hours" in made.verdict.text())
     assert not made.copy_button.isEnabled()
+    assert made._timer.isActive(), "a test that begins now is found without a click"
     servers.set(A, "/api/telemetry/tests", None, "timed out", 0)
     made.look()
     until(lambda: "timed out" in made.status.text())

@@ -15731,6 +15731,8 @@ def stop_bgp():
         # client's Local AS may be edited but not applied. See the helpers
         # in utils/bgp.py for the checks behind the 200.
         from utils.bgp import BgpFrrError, apply_bgp_lines, bgp_instance_in_frr, split_bgp_neighbors
+        from utils.telemetry_speed import wait_until_over
+        wait_until_over(device_id)
         pending = bool(_BGP_BEING_APPLIED.get(device_id))   # before FRR is read
         try:
             instance = bgp_instance_in_frr(container, vrf_name)
@@ -18914,6 +18916,9 @@ try:
         lldp_neighbors=lambda: _lldp_neighbors_by_port(),
         streams=lambda: _streams_of_a_day(),
         reached_at=_address_called,
+        may=lambda role: _ROLE_RANK.get(_role_for_request() or "", -1) >= _ROLE_RANK[role],
+        devices=lambda: device_db.get_all_devices(),
+        bgp_of=lambda device_id: _bgp_to_test(device_id),
         audit=lambda *args, **fields: _admin_audit(*args, **fields))
     app.register_blueprint(telemetry_bp)
 except Exception as _bp_err:
@@ -18948,6 +18953,20 @@ try:
     app.register_blueprint(disk_bp)
 except Exception as _bp_err:
     logging.error(f"[DISKS] Blueprint registration failed: {_bp_err}")
+
+
+def _bgp_to_test(device_id):
+    """(container, VRF) of a device, to take a BGP session of it down for a
+    moment. KeyError when there is no such device."""
+    device = device_db.get_device(device_id)
+    if not device:
+        raise KeyError(device_id)
+    if _BGP_BEING_APPLIED.get(device_id):
+        raise RuntimeError("BGP of this device is being applied. Try again in some seconds.")
+    container, vrf_name, err = _bgp_device_container(device_id, device)
+    if err is not None:
+        raise RuntimeError(err[0]["error"])
+    return container, vrf_name
 
 
 def _streams_of_a_day():

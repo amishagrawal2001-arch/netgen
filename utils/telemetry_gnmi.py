@@ -41,6 +41,7 @@ ARRIVES = ('count by (switch, __name__, protocol) ({switch!="", __name__=~"'
 DEFAULT_KINDS = ("ports", "drops", "queues", "sessions")
 
 _PROTOCOL = "/network-instances/network-instance/protocols/protocol"
+BGP_STATE = _PROTOCOL + "/bgp/neighbors/neighbor/state/session-state"
 _QUEUES = ("queue", "/qos/interfaces/interface/output/queues/queue/state")
 # {kind: [(what it is, path)]}. All of them are asked for in the test; what the
 # switch does not have is left out afterwards.
@@ -61,7 +62,7 @@ PATHS: Dict[str, List[Tuple[str, str]]] = {
         ("pfc", "/qos/interfaces/interface/input/priority-group/state"),
     ],
     "sessions": [
-        ("session", _PROTOCOL + "/bgp/neighbors/neighbor/state/session-state"),
+        ("session", BGP_STATE),
         ("session", _PROTOCOL + "/ospfv2/areas/area/interfaces/interface/neighbors"
                                 "/neighbor/state/adjacency-state"),
         ("session", _PROTOCOL + "/isis/interfaces/interface/levels/level/adjacencies"
@@ -203,6 +204,19 @@ def kept(key, fields):
     return dict(known)
 
 
+def came(metric, tags):
+    """How many values have come for a port so far, and when the last one did:
+    it shows what is missing. Some switches send the counters of a port one by
+    one, so those of the same moment are one value."""
+    now = time.now().unix_nano
+    of = metric.time if metric.time > 0 else now
+    one = state.setdefault("%s|%s|came" % (tags["switch"], tags["port"]), {"of": 0, "count": 0})
+    if of - one["of"] > 400000000 or of - one["of"] < -400000000:
+        one["of"], one["count"], one["at"] = of, one["count"] + 1, now / 1000000000.0
+    return made("switch_seen", tags, {"updates_total": one["count"],
+                                      "updated_time_seconds": one["at"]}, metric.time)
+
+
 def port(metric, switch):
     name = first(metric.tags, ["name", "interface_id", "interface_name"])
     tags = {"switch": switch, "port": name}
@@ -232,9 +246,12 @@ def port(metric, switch):
             fields[way + "_packets_total"] = total
     counts = {key: value for key, value in fields.items() if key.endswith("_total")}
     known = kept("%s|%s" % (switch, name), counts) if counts else {}
-    if "in_packets_total" in fields or "out_packets_total" in fields:
+    counted = "in_packets_total" in fields or "out_packets_total" in fields
+    if counted:
         fields.update(known)
     out = made("switch_port", tags, fields, metric.time)
+    if counted:
+        out += came(metric, tags)
     if queues:
         out += queue_of(metric, switch, queues)
     return out
@@ -604,8 +621,9 @@ def alias_of(switch: Dict[str, Any], part: str) -> str:
 
 
 def input_for(switch: Dict[str, Any], paths: Iterable[Tuple[str, str]], every: int = 0,
-              alias: str = "", part: str = "") -> str:
-    """One gNMI connection. `every`: for all paths, else each has its pace."""
+              alias: str = "", part: str = "", on_change: bool = False) -> str:
+    """One gNMI connection. `every`: for all paths, else each has its pace.
+    `on_change`: the switch sends a value when it changes."""
     lines = [
         "[[inputs.gnmi]]",
         f"  alias = {quoted(alias or alias_of(switch, part))}",
@@ -629,8 +647,9 @@ def input_for(switch: Dict[str, Any], paths: Iterable[Tuple[str, str]], every: i
         origin, path = split_origin(path)
         lines += ["  [[inputs.gnmi.subscription]]", f'    name = "{what}"',
                   *([f"    origin = {quoted(origin)}"] if origin else []),
-                  f"    path = {quoted(path)}", '    subscription_mode = "sample"',
-                  f'    sample_interval = "{pace}s"']
+                  f"    path = {quoted(path)}",
+                  *(['    subscription_mode = "on_change"'] if on_change else
+                    ['    subscription_mode = "sample"', f'    sample_interval = "{pace}s"'])]
     return "\n".join(lines) + "\n"
 
 
