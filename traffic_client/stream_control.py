@@ -17,6 +17,7 @@ import uuid
 from widgets.l2_emulation_tab import no_server_text
 from widgets.port_picker import PastePortDialog, known_ports, show_port_too
 from widgets.stream_dialog import AddStreamDialog
+from utils.devices_tab_background import tell
 from utils.devices_tab_icons import menu_icon
 from utils.qicon_loader import qicon, r_icon
 from utils.stream_ports import (
@@ -1111,6 +1112,8 @@ class TrafficGenClientStreamControl:
                 delattr(self, "copied_stream")
 
         logger.info(f"[COPY] Prepared {len(self.copied_streams)} stream(s) for paste.")
+        tell(self, "1 stream copied. Paste asks for the ports." if len(copied) == 1
+             else f"{len(copied)} streams copied. Paste asks for the ports.")
 
     def paste_stream_to_interface(self):
         # Accept legacy single-copy clipboard if multi-copy is not present

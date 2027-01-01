@@ -5830,6 +5830,7 @@ class DevicesTab(QWidget):
         of_server = {}      # two servers: each knows its own devices only
         for device in devices:
             of_server.setdefault(self._server_of(device), []).append(device)
+        count = "1 device" if len(devices) == 1 else f"{len(devices)} devices"
 
         def check(item):
             """In a thread: ({device: its state}, why there was no fresh check)."""
@@ -5878,9 +5879,10 @@ class DevicesTab(QWidget):
                 logger.warning(f"[REFRESH ARP] force-check failed: {problems}")
                 tell(self, f"No fresh ARP check for {'; '.join(problems)}."
                            + (f" Shown for {', '.join(known)} is the last known state." if known else ""), 15000)
+            else:
+                tell(self, f"ARP of {count} checked.")
 
         self.arp_button.setEnabled(False)
-        count = "1 device" if len(devices) == 1 else f"{len(devices)} devices"
         in_background(self, lambda: side_by_side(check, list(of_server.items())), show,
                       doing=f"Checking ARP of {count}…")
 

@@ -400,10 +400,10 @@ def test_refresh_arp_without_a_selection_is_for_all():
     out = run_devices(TABS + """
 for s in SERVERS: s.answers[("POST", "/api/arp/monitor/force-check")] = {}
 show("Devices"); nothing(d.devices_table); [s.asked.clear() for s in SERVERS]; d.arp_button.click(); wait(d.arp_button.isEnabled)
-say(boxes=BOXES, asked=[sum("arp/monitor/force-check" in p for _, p, _ in s.asked) for s in SERVERS])
+say(boxes=BOXES, asked=[sum("arp/monitor/force-check" in p for _, p, _ in s.asked) for s in SERVERS], bar=w.statusBar().currentMessage())
 d.devices_table.setRowCount(0); d.arp_button.click(); say(empty=[list(b[:3]) for b in BOXES])
 """, EVERY)
-    assert out["boxes"] == [] and out["asked"] == [1, 1]
+    assert out["boxes"] == [] and out["asked"] == [1, 1] and out["bar"] == "ARP of 3 devices checked."
     assert "no device in this table" in out["empty"][0][2]
 
 
@@ -419,3 +419,32 @@ del BOXES[:]; d.dhcp_table.selectRow(0); say(one=said(d.dhcp_detach_button)); wa
 """, EVERY)
     assert out["none"][0][1] == "Select Device" and out["one"][0][1] == "Detach DHCP Pools"
     assert out["told"] == [["DHCP Detach Failed", "Detach failed for device a3", ["❌ a3: dnsmasq is missing"]]]
+
+
+def test_refresh_of_dhcp_says_how_it_went():
+    """A server that did not look itself was in the log only."""
+    out = run_devices(TABS + """
+show("DHCP"); wait(lambda: d.dhcp_table.rowCount()); bar = w.statusBar(); said_ = []
+icon = [b for b in TAB.currentWidget().findChildren(QPushButton) if b.text().strip() == "Refresh"][0]
+for answer in ({}, (500, {"error": "the monitor is off"})):
+    SERVERS[0].answers["/api/dhcp/monitor/force-check"] = answer
+    wait(lambda: not d.dhcp_handler._dhcp_refresh_in_flight); bar.clearMessage()
+    icon.click(); wait(lambda: "DHCP status" in bar.currentMessage()); said_.append(bar.currentMessage())
+say(said=said_)
+""", EVERY)
+    assert out["said"] == ["DHCP status of 1 device checked.",
+                           "No fresh DHCP status from TG 0: the monitor is off. The table shows the last known state."]
+
+
+def test_copy_of_streams_says_what_it_did():
+    from tests.ui_streams import run
+    out = run("""
+said_ = []
+for rows in (1, 2):
+    T.clearSelection(); T.selectRow(0)
+    if rows == 2: T.selectAll()
+    w.copy_selected_stream(); said_.append(w.statusBar().currentMessage())
+say(said=said_, rows=T.rowCount())
+""")
+    assert out["said"] == ["1 stream copied. Paste asks for the ports.",
+                           f"{out['rows']} streams copied. Paste asks for the ports."]

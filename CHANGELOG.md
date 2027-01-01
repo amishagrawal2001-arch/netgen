@@ -15,7 +15,7 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 ### Fixed
 
 - **Refresh Interface List keeps what is selected**, asks all the selected servers instead of the first one, and says below the window what came: the number of ports, new ones and those that are gone. When a server doesn't answer, the client says why and its ports stay in the list; they disappeared without a word.
-- **Refresh of BGP, OSPF and IS-IS asks each server that has a device in the table**, or in the selected rows. It asked one server only, and when that failed the table looked as if it was fresh. The line below the window says how many devices were checked, or which server did not answer and why. Refresh ARP is for all devices when none is selected.
+- **Refresh of BGP, OSPF and IS-IS asks each server that has a device in the table**, or in the selected rows. It asked one server only, and when that failed the table looked as if it was fresh. The line below the window says how many devices were checked, or which server did not answer and why. Refresh ARP is for all devices when none is selected. ARP, DHCP and VXLAN say how the refresh went too, and Copy says how many streams it took.
 - **Refresh in the VXLAN tab works again.** It ended with an error that only the log had.
 - **Stop ALL turns back into Start All when the streams end by themselves.** The icon still showed Stop, and a click on it started all streams.
 - **Icons that did nothing visible** say what is missing or what they did: Apply of the devices without a selection, Apply of the streams when nothing was edited, Add Ports when no port was deleted. Attach and Detach Route Pools go on with all rows when none is selected; the first click only selected them.

@@ -34,7 +34,7 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.devices_tab_background import in_background, tell
-from utils.devices_tab_icons import delete_key, same_on_right_click
+from utils.devices_tab_icons import delete_key, same_on_right_click, server_names
 from utils.local_time import local_time
 from utils.qt_later import later
 from utils.qthread_keepalive import keep
@@ -1326,6 +1326,7 @@ class DHCPHandler:
                 super().__init__()
                 self.urls = urls
                 self._should_stop = False
+                self.not_fresh = []     # the servers that did not look, and why
 
             def stop(self):
                 self._should_stop = True
@@ -1359,11 +1360,13 @@ class DHCPHandler:
                         logging.warning(
                             f"[DHCP UI] force-check returned HTTP {fc.status_code}"
                         )
+                        self.not_fresh.append((url, response_reason(fc)))
                 except Exception as fc_exc:
                     logging.warning(
                         f"[DHCP UI] force-check failed "
                         f"(will show cached state): {fc_exc}"
                     )
+                    self.not_fresh.append((url, request_error_reason(fc_exc)))
 
                 if self._should_stop:
                     return [], "cancelled"
@@ -1452,6 +1455,15 @@ class DHCPHandler:
                 for url in server_urls}
             devices = [dict(entry, asked_server=url)
                        for url, rows in self._dhcp_answers.items() for entry in rows]
+            if user_initiated and not err:
+                names = server_names(self.parent)
+                problems = [f"{names.get(url, url)}: {why}" for url, why in worker.not_fresh]
+                if problems:
+                    tell(self.parent, f"No fresh DHCP status from {'; '.join(problems)}. "
+                                      f"The table shows the last known state.", 15000)
+                else:
+                    tell(self.parent, f"DHCP status of {len(devices)} device"
+                                      f"{'' if len(devices) == 1 else 's'} checked.")
 
             # v0.5.219 (audit fix C5): defer the table populate to
             # the next event-loop tick so it runs AFTER the QThread's
