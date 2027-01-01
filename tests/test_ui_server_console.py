@@ -43,7 +43,7 @@ select(server(0).child(1)); say(port=press())
 select(server(0), server(1), server(1).child(0)); say(both=press())
 select(); tree.itemWidget(server(1), 2).setChecked(True); pump(.3); say(ticked=press())
 """, UNTICKED)
-    assert out["tip"] == "Open Server Console" and out["icon"] and out["row"]
+    assert out["tip"] == "Open Server Console in your browser" and out["icon"] and out["row"]
     assert out["nothing"] == [
         [], "Open Server Console needs a server. Click one in the list on the left."]
     assert out["server"] == [[1], ""]

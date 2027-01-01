@@ -94,11 +94,11 @@ say(hidden=hidden, built=built, ticked=ticked, states=states, new=new, more=more
 
 
 def test_refresh_and_a_retry_keep_the_filter():
-    """The ports are asked for again: the server stays meanwhile."""
+    """The ports are asked for again: the list and the selection stay."""
     out = run(HELP + '''
 left("TG 1 - ens2f0np0"); typed("ens2"); seen = []
 w.refresh_selected_server_interfaces(); seen.append(sorted(shown()))
-wait(lambda: tree.topLevelItem(1).childCount()); pump(.3)
+wait(w.refresh_interface_button.isEnabled); pump(.3)
 refreshed, now = shown(), picked()
 w.retry_server_connection(w.server_interfaces[0]); pump(1)
 say(seen=seen, refreshed=refreshed, now=now, retried=shown())
@@ -106,7 +106,7 @@ say(seen=seen, refreshed=refreshed, now=now, retried=shown())
     want = {f"TG {n}": [True, ["ens2f0np0"]] for n in (0, 1)}
     assert out["seen"] == [["TG 0", "TG 1"]]
     assert out["refreshed"] == out["retried"] == want
-    assert out["now"] == ["TG 1"]           # as without a filter
+    assert out["now"] == ["TG 1 - ens2f0np0"]
 
 
 def test_a_port_that_a_dialog_selects_is_shown():

@@ -9,7 +9,8 @@ from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 import logging
 from utils import server_login, session_file as session_files
 from utils.qt_later import later
-from utils.server_errors import body_reason, response_reason
+from utils.server_errors import (
+    body_reason, login_problem, request_error_reason, response_reason)
 from utils.stream_ports import stream_key
 
 logger = logging.getLogger(__name__)
@@ -2431,8 +2432,10 @@ class TrafficGenClientMenuAction():
         if repaired:
             logger.info(f"[STREAM-ID] Repaired/created {repaired} stream_id(s) during load.")
 
-    def _fetch_interfaces_async(self, address, server):
-        """Fetch interfaces from server in a real background thread.
+    def _fetch_interfaces_async(self, address, server, told=None):
+        """Fetch interfaces from server in a real background thread. With
+        ``told`` it is called at the end, with "" or why there is no answer, and
+        then a server that fails stays as it is.
 
         Previously this name was misleading — the function was called
         from QTimer.singleShot which runs on the Qt event loop (the UI
@@ -2474,9 +2477,12 @@ class TrafficGenClientMenuAction():
                         except Exception as fexc:
                             self.done.emit(False, r.status_code, [], f"parse: {fexc}")
                             return
-                    self.done.emit(False, r.status_code, [], "")
+                    why = response_reason(r)
+                    if r.status_code in (401, 403):
+                        why = login_problem(r.status_code, why)
+                    self.done.emit(False, r.status_code, [], why)
                 except Exception as exc:
-                    self.done.emit(False, 0, [], str(exc))
+                    self.done.emit(False, 0, [], request_error_reason(exc))
 
         conn_mgr = getattr(self, "connection_manager", None)
         worker = _MenuFetchWorker(address, conn_mgr)
@@ -2495,7 +2501,12 @@ class TrafficGenClientMenuAction():
                     # Only now its streams can be shown.
                     QTimer.singleShot(0, self.update_stream_table)
                 logger.info(f"Fetched {len(ifaces)} interfaces from {addr} (async)")
+                if told:
+                    told("")
                 self._tell_missing_ports(srv)
+            elif told:
+                logger.warning(f"No ports from {addr}: {err}")
+                told(err)
             else:
                 srv["online"] = False
                 if hasattr(self, "failed_servers"):
