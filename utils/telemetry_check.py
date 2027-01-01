@@ -245,7 +245,10 @@ class _Check:
         if not worst.missing:
             return row("complete", name, expected, _n(worst.count), "All came")
         times = [_span(at - self.since) for at in worst.missing]
-        when = f"at {_and(times)}" if len(times) <= 3 else f"between {times[0]} and {times[-1]}"
+        # Of several values in one round of the database, the times are a guess.
+        about = "about " if every < self.made.telemetry.SCRAPE else ""
+        when = f"at {about}{_and(times)}" if len(times) <= 3 else \
+            f"between {about}{times[0]} and {times[-1]}"
         note = f"Counted for port {port}."
         if len(times) > 3 and len(times) > worst.count / 4:
             pace = (self.until - self.since) / max(1, worst.count)

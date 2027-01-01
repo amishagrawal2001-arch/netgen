@@ -184,6 +184,15 @@ def test_the_rounds_of_the_database_do_not_matter(db, every):
                 [s for s in gaps if s < at - BEGAN]), "the newest is not missing"
 
 
+def test_the_time_of_a_missing_value_can_be_a_guess(db):
+    for every, word in ((2, "1 missing, at about "), (5, "1 missing, at 5")):
+        made = db()
+        made.switches[0]["every"] = every
+        for port in ("p1", "p2"):
+            values(made, "switch-a", port, skip=(51,), every=every)
+        assert one(look(made), "Complete")["result"].startswith(word)
+
+
 def test_a_switch_that_sends_half_as_often_as_it_is_asked(db):
     made = db()
     for port in ("p1", "p2"):
