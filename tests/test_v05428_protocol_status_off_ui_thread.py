@@ -157,14 +157,27 @@ def test_invalidate_mid_fetch_discards_that_result_and_refetches(qapp):
 
 
 def test_manual_refresh_probes_rerender_from_a_post_probe_fetch():
-    for rel, call in (("utils/devices_tab_bgp.py", 'refresh_after_write("bgp", self.parent.update_bgp_table)'),
-                      ("utils/devices_tab_ospf.py", 'refresh_after_write("ospf", self.update_ospf_table)'),
-                      ("utils/devices_tab_isis.py", 'refresh_after_write("isis", self.update_isis_table)')):
-        src = (REPO / rel).read_text(encoding="utf-8")
-        i = src.index("def _after_probe():")
-        body = src[i:src.index("_w.finished_probe.connect(_after_probe)", i)]
-        assert call in body, rel
-        assert "_table()" not in body, rel                  # no paint from the pre-probe cache
+    """After the probe the rows are fetched anew, and only then painted."""
+    from tests.devices_window import run_devices
+    out = run_devices("""
+found = {}
+for slug in ("bgp", "ospf", "isis"):
+    handler, steps = getattr(d, slug + "_handler"), []
+    SERVERS[0].answers[("POST", f"/api/{slug}/monitor/force-check")] = lambda request, steps=steps: (steps.append("probe"), {})[1]
+    rows = SERVERS[0].answers[DEVICES]
+    SERVERS[0].answers[DEVICES] = lambda request, steps=steps, rows=rows: (steps.append("rows"), rows)[1]
+    table = getattr(d, slug + "_table"); wait(lambda: table.rowCount()); wait(lambda: not d.device_db_snapshot.is_fetching()); pump(.6)
+    steps.clear(); table.model().rowsInserted.connect(lambda *a, steps=steps: steps.append("paint"))
+    getattr(handler, f"refresh_{slug}_status")(); wait(lambda: "probe" in steps and "paint" in steps[steps.index("probe"):]); found[slug] = steps
+    SERVERS[0].answers[DEVICES] = rows
+say(found=found)
+""", '''
+has(SERVERS[0], row("a1", bgp_config=BGP, ospf_config=OSPF, isis_config=ISIS, protocols=["BGP", "OSPF", "ISIS"]))
+''')
+    for slug, steps in out["found"].items():
+        # OSPF and IS-IS show what is known first; that is before the probe
+        after = list(dict.fromkeys(steps[steps.index("probe"):]))
+        assert after == ["probe", "rows", "paint"], (slug, steps)
 
 
 def test_no_server_drops_callbacks_and_starts_nothing(qapp):
