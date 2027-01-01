@@ -2,6 +2,17 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [Unreleased]
+
+### New
+
+- **An adapter (LoRA) can be installed as a model of your own**, which is what most trainings leave. netgen finds the model that was trained on the server, checks that both fit, and adds the adapter while it converts. Both folders stay as they are, and no merged copy is needed on the disk. When the model isn't on the server, or the adapter does more than a plain LoRA (DoRA, own embeddings, PiSSA), the console says so before anything starts.
+- The list of the models on a server has a filter when there are more than 12, and what a training left in the middle (`checkpoints`) comes after its end.
+
+### Fixed
+
+- **A model that was saved with transformers 5 can be converted.** It ended with `'list' object has no attribute 'keys'` or `Tokenizer class TokenizersBackend does not exist`.
+
 ## [0.5.443] - 2026-12-31
 
 The server console turns a model folder of Hugging Face into a model that

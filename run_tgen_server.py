@@ -28026,7 +28026,7 @@ def api_admin_install_rdma_log():
 _FOR_THE_TOOL_SCRIPT = ("NETGEN_PYTHON", "NETGEN_HOME", "NETGEN_SERVER_PORT",
                         "NETGEN_INSTALL_TURN", "NETGEN_OLLAMA_MODEL",
                         "NETGEN_OLLAMA_AGAIN", "NETGEN_OLLAMA_FILE",
-                        "NETGEN_OLLAMA_ROOM")
+                        "NETGEN_OLLAMA_ROOM", "NETGEN_OLLAMA_BASE")
 
 
 @app.route("/api/admin/install_tool/<kind>", methods=["POST"])
@@ -28040,13 +28040,14 @@ def api_admin_install_tool(kind):
     For kind "model", {"model": "llama3.1:8b", "use": true} gets another one, and
     with "use" it answers in Netgen AI when it is there. With {"file": "/data/x.gguf"}
     or {"upload": id} it is one's own, which gets that name. "file" can be a folder in
-    the format of Hugging Face too, which is converted first. For kind "ollama",
+    the format of Hugging Face too, which is converted first, an adapter (LoRA)
+    together with its model. For kind "ollama",
     {"again": true} replaces an Ollama that is here by the newest one."""
     if kind not in _ADMIN_INSTALL_TOOL_STATES:
         return jsonify({"error": f"There is no install for {kind!r}."}), 404
     said = request.get_json(silent=True)
     said = said if isinstance(said, dict) else {}
-    name = own = room = ""
+    name = own = room = base = ""
     if kind == "model" and (said.get("model") or said.get("file") or said.get("upload")):
         from utils import ollama_models, own_models
         try:
@@ -28055,7 +28056,7 @@ def api_admin_install_tool(kind):
             if said.get("file") or said.get("upload"):
                 from server.ollama_routes import own_model
                 found = own_model(said)
-                own, room = found["file"], found.get("room", "")
+                own, room, base = (found.get(k, "") for k in ("file", "room", "base"))
             else:
                 found = ollama_models.look_up(said["model"])
         except ollama_models.Wrong as exc:
@@ -28067,11 +28068,11 @@ def api_admin_install_tool(kind):
         name = found["name"]
     return _start_install_tool(
         kind, said.get("force") is True, name, said.get("use") is True,
-        kind == "ollama" and said.get("again") is True, own, room)
+        kind == "ollama" and said.get("again") is True, own, room, base)
 
 
 def _start_install_tool(kind, force=False, model="", use=False, again=False,
-                        own="", room=""):
+                        own="", room="", base=""):
     with _ADMIN_INSTALL_LOCK:
         refused = _install_refusal(kind, force)
         if refused:
@@ -28093,6 +28094,8 @@ def _start_install_tool(kind, force=False, model="", use=False, again=False,
         env["NETGEN_OLLAMA_FILE"] = own
     if room:
         env["NETGEN_OLLAMA_ROOM"] = room
+    if base:
+        env["NETGEN_OLLAMA_BASE"] = base
     if again:
         env["NETGEN_OLLAMA_AGAIN"] = "1"
     try:
@@ -28787,6 +28790,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
     .empty { padding: 10px 0; color: var(--muted); }
     .mgmt { background: #fffbeb; }
+    #oll-find { margin-top: 10px; }
     #oll-here table { margin-top: 10px; }
     #oll-here .mono { overflow-wrap: anywhere; }
     #oll-here td + td { white-space: nowrap; }
@@ -28999,6 +29003,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
           <button type="submit" id="btn-oll-install" data-change>Install model…</button>
         </form>
         <p class="note" id="oll-how" hidden></p>
+        <input type="search" id="oll-find" hidden autocomplete="off" autocapitalize="off" spellcheck="false" size="36" placeholder="Filter: a part of the name or path" aria-label="Filter the models on this server">
         <div id="oll-here" role="status" hidden></div>
         <p id="oll-sends" role="status" hidden><span id="oll-sent"></span> <button type="button" class="link" id="btn-oll-stop">Cancel</button></p>
         <p class="note">A client can choose another one of these models for itself: Tools → Netgen AI → Settings.</p>
@@ -30762,15 +30767,15 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     const OWN = {
       '?': { text: 'Another model of ollama.com or Hugging Face…', field: 'oll-name', name: 'llama3.1:8b, or hf.co/user/model-GGUF', how: 'The name as the site shows it, or the address of its page. From Hugging Face it has to be a model with GGUF files that asks for no login.' },
       '@file': { text: 'My own model: a file on this computer…', field: 'oll-file', name: 'A name for it, such as my-model', how: 'A GGUF file, for example one that llama.cpp made of a model that you trained. It is sent to the server; keep this page open until it is there.' },
-      '@path': { text: 'My own model: a file or folder on the server…', field: 'oll-path', name: 'A name for it, such as my-model', how: 'A GGUF file, or a folder in the format of Hugging Face (config.json and safetensors files), as a training leaves it. netgen converts a folder for Ollama. What is there stays as it is.' },
+      '@path': { text: 'My own model: a file or folder on the server…', field: 'oll-path', name: 'A name for it, such as my-model', how: 'A GGUF file, or a folder in the format of Hugging Face (config.json and safetensors files), as a training leaves it. An adapter (LoRA) works too when its model is on this server. netgen converts a folder for Ollama. What is there stays as it is.' },
     };
     function showOwn() {
       const own = OWN[$('oll-offer').value];
       for (const id of ['oll-file', 'oll-path']) $(id).hidden = !own || own.field !== id;
       $('oll-name').hidden = $('oll-how').hidden = !own;
       if (own) { $('oll-name').placeholder = own.name; setText($('oll-how'), own.how); }
-      $('oll-here').hidden = !own || own.field !== 'oll-path';
-      if (!$('oll-here').hidden && !ollHere) lookHere();
+      $('oll-here').hidden = $('oll-find').hidden = !own || own.field !== 'oll-path';
+      if (!$('oll-here').hidden) { if (ollHere) showHere(); else lookHere(); }
     }
     // The models that are on the disks of the server, so that nobody has to know their path.
     let ollHere = null;     // { looking } or { models, complete, all: whether all are shown } or { error }
@@ -30786,16 +30791,20 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       showHere();
     }
     function showHere() {
-      const box = $('oll-here'), d = ollHere, all = d.models || [];
+      const box = $('oll-here'), d = ollHere, every = d.models || [];
+      $('oll-find').hidden = every.length <= 12;
       if (d.looking) { setText(box, 'Looking for models on the disks of this server…'); return; }
-      // A server where models are trained has hundreds of folders that are only a part of one.
+      // A server where models are trained has hundreds of them.
+      const words = every.length > 12 ? $('oll-find').value.toLowerCase().split(/\s+/).filter(Boolean) : [];
+      const all = every.filter(m => words.every(w => `${m.path} ${m.about}`.toLowerCase().includes(w)));
       const good = all.filter(m => !m.reason), shown = d.all ? all : good.length ? good.slice(0, 12) : all.slice(0, 5), others = all.length - good.length;
-      setHtml(box, `${all.length ? `<table class="stack"><thead><tr><th>On this server</th><th>Size</th><th></th></tr></thead><tbody>${shown.map((m, i) => `<tr>
+      setHtml(box, `${all.length ? `<table class="stack"><thead><tr><th>On this server</th><th>Size</th><th></th></tr></thead><tbody>${shown.map(m => `<tr>
           <td><b>${escapeHtml(ownName(m.path))}</b> <span class="small">${escapeHtml(m.about)}</span><div class="small mono">${escapeHtml(m.path)}</div>${m.reason ? `<div class="small">${escapeHtml(m.reason)}</div>` : ''}</td>
           <td data-label="Size">${m.whole ? gb(m.whole) : ''}${m.whole && !m.file && !m.reason ? `<div class="small">${gb(m.size)} in Ollama</div>` : ''}</td>
-          <td>${m.reason ? '<span class="small">Not usable</span>' : `<button type="button" class="secondary" data-here="${i}" aria-label="Choose ${escapeHtml(m.path)}">Choose</button>`}</td></tr>`).join('')}</tbody></table>` : ''}
-        <p class="note">${shown.length < all.length ? `<button type="button" class="link" data-here="all">Show all ${all.length}${others && good.length ? `, also ${others} that can't be used as they are` : ''}</button> ` : ''}${escapeHtml(d.error || `${all.length ? '' : 'No model was found on the disks of this server. '}${d.complete === false ? 'There was no time to look everywhere. ' : ''}${all.length && d.complete !== false ? 'Is yours not there? Write its path above.' : 'Write the path above if you know where yours is.'}`)} <button type="button" class="link" data-here="again">Search again</button></p>`);
+          <td>${m.reason ? '<span class="small">Not usable</span>' : `<button type="button" class="secondary" data-here="${every.indexOf(m)}" aria-label="Choose ${escapeHtml(m.path)}">Choose</button>`}</td></tr>`).join('')}</tbody></table>` : ''}
+        <p class="note">${shown.length < all.length ? `<button type="button" class="link" data-here="all">Show all ${all.length}${others && good.length ? `, also ${others} that can't be used as they are` : ''}</button> ` : ''}${words.length && !all.length ? 'No model here matches the filter. ' : ''}${escapeHtml(d.error || `${every.length ? '' : 'No model was found on the disks of this server. '}${d.complete === false ? 'There was no time to look everywhere. ' : ''}${every.length && d.complete !== false ? 'Is yours not there? Write its path above.' : 'Write the path above if you know where yours is.'}`)} <button type="button" class="link" data-here="again">Search again</button></p>`);
     }
+    $('oll-find').addEventListener('input', () => { ollHere.all = false; showHere(); });
     $('oll-here').addEventListener('click', (ev) => {
       const btn = ev.target.closest && ev.target.closest('button[data-here]');
       if (!btn) return;
@@ -30929,7 +30938,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         if (!await ask({ title: `Install your model as ${its}?`, ok: d.here ? 'Replace it' : 'Install', danger: d.here, lines: [
           `${send ? file.name : d.file}: ${gb(folder ? d.whole : d.size)}${kind ? ` (${kind})` : ''}.`,
           d.here ? `There is a model ${its} on this server already. This one takes its place.` : '',
-          folder ? `netgen converts it for Ollama, with 8 bits for each number: about ${gb(d.size)}. That goes on in the background, and you can cancel it. The folder stays as it is.` : '',
+          d.base ? `It is an adapter: what the training added to its model. netgen adds it to the model in ${d.base}.` : '',
+          folder ? `netgen converts ${d.base ? 'both' : 'it'} for Ollama, with 8 bits for each number: about ${gb(d.size)}. That goes on in the background, and you can cancel it. ${d.base ? 'Both folders stay as they are' : 'The folder stays as it is'}.` : '',
           folder && !d.converter ? 'The converter of llama.cpp is installed first: 300 MB to download, 1.2 GB on the disk. It stays there for the next model.' : '',
           folder && d.room !== '/var/tmp' ? `Until Ollama has its copy, the converted file is in ${d.room}.` : '',
           folder ? '' : send ? 'It is sent to the server first. Keep this page open until it is there.' : 'Ollama makes its own copy in the background. The file stays as it is.',

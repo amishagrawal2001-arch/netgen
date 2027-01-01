@@ -324,6 +324,21 @@ def test_many_models_are_not_all_shown_at_once():
     assert out[0] == 5 and "Show all 9" in out[1] and "It is only an adapter." in out[1], "the reason is to be seen"
 
 
+def test_a_filter_for_many_models():
+    """The versions of a training are called much the same."""
+    many = [{**MODELS["models"][0], "path": f"/runs/r{n}-v{n}/adapters", "about": "adapter for Model-4B"} for n in range(20)]
+    find = "t.$('#oll-find').value = {!r}; t.$('#oll-find').dispatch('input');"
+    out = card(PICK + "const at = [t.$('#oll-find').hidden]; await t.settle(); at.push(t.$('#oll-find').hidden);"
+               "const rows = () => t.all('#oll-here tbody tr').length, first = rows();" + find.format("V17 adapter")
+               + "const one = rows();" + CHOOSE + "const chosen = t.$('#oll-path').value;" + find.format("v99")
+               + """const none = t.text('#oll-here'); t.$('#oll-offer').value = '@file'; t.$('#oll-offer').dispatch('change');
+               return [at, first, one, chosen, none, t.$('#oll-find').hidden];""", **{HERE: {"json": {**MODELS, "models": many}}})
+    assert out[:4] == [[True, False], 12, 1, "/runs/r17-v17/adapters"] and out[5] is True
+    assert out[4].startswith("No model here matches the filter. Is yours not there?")
+    few = card(PICK + "await t.settle(); return t.$('#oll-find').hidden;", **{HERE: {"json": MODELS}})
+    assert few is True
+
+
 @pytest.mark.parametrize("answer, says", [
     ({"json": {"models": [], "complete": True}}, "No model was found on the disks of this server. Write the path above"),
     ({"json": {**MODELS, "complete": False}}, "There was no time to look everywhere."),
@@ -357,7 +372,12 @@ def test_a_folder_is_converted_first():
     assert out[2].startswith("first-try-200 is being converted: 35%.")
     asked = card(ask + "return t.question();", **{HERE: {"json": MODELS}, AT: {
         "json": {**folder, "converter": True, "room": "/var/tmp"}}})
-    assert "to download" not in asked and "Until Ollama has" not in asked
+    assert "to download" not in asked and "Until Ollama has" not in asked and "adapter" not in asked
+    asked = card(ask + "return t.question();", **{HERE: {"json": MODELS}, AT: {
+        "json": {**folder, "base": "/hub/<b>base", "whole": 59e6}}})
+    for word in ("It is an adapter: what the training added to its model. netgen adds it to the model in /hub/<b>base.",
+                 "netgen converts both for Ollama", "Both folders stay as they are."):
+        assert word in asked, word
 
 
 @pytest.mark.parametrize("own, says, no", [
