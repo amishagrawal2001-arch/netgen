@@ -2840,9 +2840,12 @@ class TrafficGenClientServerSection():
                 server["address"], server,
                 lambda problem, server=server: answered(server, problem))
 
-    @staticmethod
-    def _port_names(server):
-        return [port.get("name") for port in server.get("interfaces") or []]
+    def _port_names(self, server):
+        """The ports that the list shows, without those that were deleted."""
+        names = [port if isinstance(port, str) else port.get("name")
+                 for port in server.get("interfaces") or []]
+        return [name for name in names
+                if f"TG {server.get('tg_id', '0')} - {name}" not in self.removed_interfaces]
 
     @staticmethod
     def _what_changed(name, before, now):

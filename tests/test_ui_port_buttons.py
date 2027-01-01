@@ -57,6 +57,8 @@ say(during=during, boxes=boxes, ports=names(1), picked=picked(), open=server(1).
 gives(1, *PORTS); pump(1)       # no slow answer is under way any more
 gives(1, "ens1f0np0", "ens2f0np0")
 press(w.refresh_interface_button); say(gone=[names(1), note()])
+select(server(1).child(1)); press(w.remove_interface_button); select(server(1)); press(w.refresh_interface_button)
+say(deleted=[names(1), note()])
 """, UNTICKED)
     first = ["ens1f0np0", "ens2f0np0", "ens3f0np0"]
     assert out["during"] == [[first, False, "Asking TG 1 for the ports…"]]
@@ -66,6 +68,7 @@ press(w.refresh_interface_button); say(gone=[names(1), note()])
     assert out["note"].startswith("TG 1: 4 ports")
     assert out["gone"] == [["ens1f0np0", "ens2f0np0"],
                            "TG 1: 2 ports, gone: ens3f0np0, ens9f9"]
+    assert out["deleted"] == [["ens1f0np0"], "TG 1: 1 port"]
 
 
 def test_refresh_says_what_is_new_and_gone():
