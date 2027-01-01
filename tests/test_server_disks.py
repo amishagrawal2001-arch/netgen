@@ -731,6 +731,33 @@ def test_the_end_is_told(end, says):
     assert "it has 500 GB so far" in during and says in toasts[-1] and "337 GB belongs" in text
 
 
+LAST = {"running": False, "error": "", "ended_at": "x", "before_mb": 102400, "after_mb": 204800}
+
+
+@pytest.mark.parametrize("answer, says", [
+    ({"json": {"running": True, "error": ""}}, "is getting bigger"),
+    ({"status": 400, "json": {"error": "It is not empty any more."}}, "before it had 100 GB"),
+    ({"status": 401, "json": {"error": "Sign in."}}, "before it had 100 GB")])
+def test_the_last_end_does_not_stand_there_while_the_next_one_starts(answer, says):
+    out = console("""await t.click('#btn-disk-grow'); const last = t.text('#disk-grow');
+        await t.click('#disk-grow button'); t.$('#ask-input').value = 'sdb'; t.$('#ask-input').oninput(); await t.click('#ask-ok');
+        const starts = t.text('#disk-grow'); await t.advance(3100); return [last, starts, t.text('#disk-grow')];""",
+                  **{"GET /api/admin/disks/growth": {"json": {**GROWTH, "now": LAST}}, "GET /api/admin/disks/grow": {"json": {"running": True}},
+                     "POST /api/admin/disks/grow": {**answer, "delay": 3000}})
+    assert "before it had 100 GB" in out[0]
+    assert "is getting bigger" in out[1] and "100 GB" not in out[1] and "/dev/sdb" not in out[1]
+    assert says in out[2]
+
+
+def test_a_new_look_says_so():
+    """Reading the start files of a server can take 20 seconds."""
+    out = console("""await t.click('#btn-disk-grow'); await t.advance(3100); const first = t.text('#disk-grow');
+        await t.click('#btn-disk-grow'); const looks = t.text('#disk-grow'); await t.advance(3100); return [first, looks, t.text('#disk-grow')];""",
+                  **{"GET /api/admin/disks/growth": {"json": GROWTH, "delay": 3000}})
+    assert "/dev/sdb" in out[0] and out[0] == out[2]
+    assert "Looking at the drives" in out[1] and "/dev/sdb" not in out[1]
+
+
 @pytest.mark.parametrize("typed, sent, says", [
     ("337", {}, "about 774 GB then"), ("100", {"size_mb": 102400}, "about 537 GB then"),
     ("338", None, ""), ("0", None, ""), ("1.5", None, ""), ("", None, "")])

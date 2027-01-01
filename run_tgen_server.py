@@ -29923,10 +29923,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 
     // ---------- a bigger main disk ----------
     let growth = null, growSoon = 0;
-    async function refreshGrowth() {
+    async function refreshGrowth(asked) {
       const box = $('disk-grow');
       box.hidden = false;
-      if (!growth) setHtml(box, '<h3>Bigger main disk</h3><p>Looking at the drives of this server…</p>');
+      if (!growth || asked) setHtml(box, '<h3>Bigger main disk</h3><p>Looking at the drives of this server…</p>');
       try {
         const r = await api('/api/admin/disks/growth', { limit: 120 }), d = await readJson(r);
         if (!r.ok) throw new Error(reason(d, r.status));
@@ -29972,7 +29972,18 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
           `This is for good: it can't get smaller again.${all ? ' Take less if you want to keep space for snapshots or other volumes.' : ''}`],
       });
       if (!yes) return;
-      const res = await change('/api/admin/disks/grow', x ? { drive: x.id, confirm: x.name } : all ? {} : { size_mb: gb * 1024 }, { limit: 120 });
+      // The server looks at the drives once more first. The end of the last change must not stand there meanwhile.
+      const before = growth.now;
+      growth.now = { running: true };
+      showGrowth();
+      let res;
+      try {
+        res = await change('/api/admin/disks/grow', x ? { drive: x.id, confirm: x.name } : all ? {} : { size_mb: gb * 1024 }, { limit: 120 });
+      } catch (e) {
+        growth.now = before;
+        showGrowth();
+        throw e;
+      }
       if (!res.done) { report(res); return refreshGrowth(); }
       growth.now = res.data;
       showGrowth();
@@ -29989,7 +30000,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         refreshGrowth();
       }, 2000);
     }
-    $('btn-disk-grow').addEventListener('click', () => busyWhile($('btn-disk-grow'), refreshGrowth));
+    $('btn-disk-grow').addEventListener('click', () => busyWhile($('btn-disk-grow'), () => refreshGrowth(true)));
     $('disk-grow').addEventListener('click', (ev) => {
       const btn = ev.target.closest('button[data-drive]');
       if (btn) busyWhile(btn, () => growMainDisk(btn.dataset.drive));
