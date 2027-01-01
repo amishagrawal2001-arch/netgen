@@ -626,9 +626,34 @@ def console(test, answer=LOW, **extra):
 def test_every_disk_is_on_the_card():
     text, rows, options = console("""return [t.text('#disk-rows'), t.all('#disk-rows .meter').length,
                                             t.all('#disk-pick option').map(o => o.textContent)];""")
-    assert rows == 4 and "/data1: 1.6 TB free of 1.8 TB, 89%" in text and "/boot: 1 GB free" in text
+    assert rows == 4 and "/data1: 1.6 TB free of 1.8 TB (89% free)" in text and "/boot: 1 GB free" in text
     assert "There is room on /data1 (1.6 TB free) and /data2 (875 GB free): large folders can go there." in text
     assert options == ["Main disk (/)", "/data1", "/data2", "/boot"]
+
+
+def test_the_card_says_what_a_percentage_is_and_what_a_bar(tmp_path):
+    """11% beside a bar that is almost full, and 94% beside an empty one."""
+    tmp = {"name": "Temporary files", "path": "/tmp", "free_mb": 138 * 1024, "total_mb": 147 * 1024, "free_percent": 94.0,
+           "level": "ok", "file": "/data2/<tmp>.img"}
+    text, widths = console("""return [t.text('#disk-rows'), t.all('#disk-rows .meter div').map(x => x.attr('style'))];""",
+                           health(disks=[FULL, tmp], disk={"mounts": [mount("/iso", 1, 2, "/dev/loop7", file="/data1/iso.img")]}))
+    assert text.startswith("The filled part of a bar is taken. The percentage is what is free.")
+    assert "Main disk (/): 30 GB free of 437 GB (7% free)" in text and widths == ["width: 93.1%;", "width: 6.0%;", "width: 50.0%;"]
+    # A /tmp of its own takes nothing from the main disk.
+    assert "Temporary files (/tmp): 138 GB free of 147 GB (94% free) a disk of its own, in the file /data2/<tmp>.img" in text
+    assert "/iso: 1 GB free of 2 GB (50% free) a disk of its own, in the file /data1/iso.img" in text
+
+
+def test_the_file_behind_a_disk(monkeypatch, tmp_path):
+    from utils import admin_status
+    real, asked = open, []
+    (tmp_path / "backing_file").write_text("/data2/tmp-150g.img\n")
+    monkeypatch.setattr(admin_status.os, "stat", lambda _p: types.SimpleNamespace(st_dev=os.makedev(7, 0)))
+    monkeypatch.setattr("builtins.open", lambda path, *a, **k: asked.append(path) or real(tmp_path / "backing_file", *a, **k))
+    assert admin_status.file_behind("/tmp") == "/data2/tmp-150g.img"
+    assert asked == [f"/sys/dev/block/{os.major(os.makedev(7, 0))}:{os.minor(os.makedev(7, 0))}/loop/backing_file"]
+    monkeypatch.undo()
+    assert admin_status.file_behind(str(tmp_path)) is None and admin_status.file_behind("/is/not/there") is None
 
 
 def test_no_hint_without_need_or_room():

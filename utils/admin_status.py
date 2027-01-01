@@ -226,6 +226,17 @@ def _disk_level(free_mb, free_percent):
     return "warn" if free_percent < DISK_WARN_PERCENT else "ok"
 
 
+def file_behind(path):
+    """The file that holds the disk of `path`, for example a /tmp of its own
+    in /data2/tmp.img. None for a disk that is no file."""
+    try:
+        dev = os.stat(path).st_dev
+        with open(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}/loop/backing_file") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
 def disks(places):
     """One entry for each disk that has one of `places`, [(what is there,
     path), ...]."""
@@ -260,6 +271,9 @@ def disks(places):
             "free_percent": percent,
             "level": _disk_level(free_mb, percent),
         })
+        file = file_behind(entry["path"])
+        if file:
+            out[-1]["file"] = file
     return out
 
 

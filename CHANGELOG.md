@@ -4,6 +4,11 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+### Changed
+
+- **The Disks card of the server console says what its numbers mean.** A percentage is what is free ("11% free"), a bar shows what is taken. Only the bare number stood beside the bar, so the two seemed to contradict each other.
+- A disk that is kept in a file, for example a `/tmp` of its own, says so and names the file: what is in it takes nothing from the main disk.
+
 ## [0.5.447] - 2027-01-01
 
 Telemetry Check and Test Report work for streams that no port receives, and a
