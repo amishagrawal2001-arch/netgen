@@ -132,7 +132,10 @@ class _Check:
                        "warn" if lost else "bad",
                        (f"They did not arrive at {self.made.receiver} either, so they may be lost "
                         f"on the way into {self.node.shown}." if self.arrived is not None else
-                        "They may be lost on the way there: who received them did not count.")
+                        "They may be lost on the way there: " + (
+                            "who received them did not count."
+                            if self.made.body["to"].get("port") else
+                            "the stream has no port that receives."))
                        if lost else f"More packets went through {self.node.shown} than it counted.")
         return row(f"count_{way}", name, expected, reported, "Same" if low == high else "Fits")
 
@@ -379,6 +382,8 @@ def check(body: Dict[str, Any], switch: Dict[str, Any], telemetry, now: Optional
     beside = [str(b) for b in body.get("beside") or ()]
     notes = [f"Other streams used the same ports: {', '.join(beside[:8])}. The switch counts them "
              "too."] if beside else []
+    if made.way.get("open"):
+        notes.append(made.way["why"])
     answer = {"state": "ready", "runs": made.runs, "text": text, "level": level, "rows": rows,
               "software": software, "notes": notes, "ended": made.ended}
     if keep and not made.runs:

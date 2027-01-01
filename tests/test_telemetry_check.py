@@ -248,6 +248,38 @@ def test_a_test_that_went_elsewhere(db):
     assert not said["rows"] and said["elsewhere"]
 
 
+def test_a_stream_that_nobody_receives(db):
+    """The switch behind the port that sends counts it all the same."""
+    def look_at(made, switch):
+        body = asked(far="", received=None, stream={"frame_size": 1500, "same_size": True})
+        body["to"] = {"server": "", "port": "", "neighbors": []}
+        return check.check(body, next(s for s in made.switches if s["id"] == switch), made, NOW)
+    said = look_at(db(), "switch-a")
+    assert rows(said) == {
+        "Right count, in": ("10,000,000", "Same", "ok"),
+        "Right bytes": ("1,500 bytes a packet", "Same", "ok"),
+        "Complete": ("20", "All came", "ok"),
+        "In time": ("None was late", "In time", "ok")}
+    assert said["notes"] == ["The port that receives is not known. So only the way into switch-a "
+                             "is measured."]
+    said = look_at(db(in_a=SENT - 5000), "switch-a")
+    assert rows(said)["Right count, in"][1:] == ("5,000 fewer", "warn")
+    assert one(said, "Right count, in")["note"] == \
+        "They may be lost on the way there: the stream has no port that receives."
+    said = look_at(db(), "switch-b")
+    assert said["text"].startswith("It is not known whether this test went through switch-b. "
+                                   "The port that receives is not known.") and not said["rows"]
+
+
+def test_what_is_beside_the_receiver_is_not_known(db):
+    said = look(db(), far="", received=SENT - 5000)
+    assert set(rows(said)) == {"Right count, in", "Right bytes", "Complete", "In time"}
+    assert said["level"] == "ok" and "no LLDP comes in there" in said["notes"][0]
+    said = look(db(), "switch-b", near="")
+    assert rows(said)["Right count, out"][1:] == ("Same", "ok") and \
+        "Right count, in" not in rows(said)
+
+
 def test_messages_can_not_be_compared(db):
     said = look(db(), stream={"unit": "messages"})
     assert rows(said)["Right count, in"][1:] == ("Not comparable", "") and said["level"] == "ok"

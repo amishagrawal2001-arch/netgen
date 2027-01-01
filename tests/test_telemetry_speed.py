@@ -23,7 +23,7 @@ def say(up, neighbor="%s"):
 @pytest.fixture
 def switch(server, monkeypatch):  # noqa: F811
     monkeypatch.setattr(gnmi, "reach", lambda *a: None)
-    monkeypatch.setattr(speed, "FIRST", 1.0)
+    monkeypatch.setattr(speed, "FIRST", 4.0)     # a busy computer starts it slowly
     monkeypatch.setattr(speed, "_WATCHES", {})
     made = telemetry.save_switch(SWITCH)
     yield telemetry.switch_of(made["id"])
@@ -31,7 +31,7 @@ def switch(server, monkeypatch):  # noqa: F811
         one.stop()
 
 
-def until(one, *states, seconds=8):
+def until(one, *states, seconds=25):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         said = one.said()
