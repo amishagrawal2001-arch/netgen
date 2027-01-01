@@ -333,6 +333,20 @@ def test_a_receiver_that_was_killed_later_has_no_card(bound, api, monkeypatch, u
     assert bound("start", "ens3f0", named("back"))[0] == 200
 
 
+def test_a_receiver_that_only_closed_its_output_is_stopped(bound, api):     # noqa: F811
+    """It lives and has its card, so Stop must end it."""
+    bound("start", "ens1f0", named("one", flow_tracking_enabled=True, rx_port="ens3f0", rx_engine="dpdk"))
+    handle = manager.registry()._handles["one"]
+    handle.started_at -= 60
+    handle._reader = threading.Thread(target=int)       # one that has ended
+    handle._reader.start()
+    handle._reader.join()
+    assert handle.has_ended() and handle.is_running()
+    assert bound("start", "ens3f0", named("back"))[0] == 409
+    assert manager.registry().stop("one")["status"] == "stopped"
+    assert handle.proc.poll() is not None and not handle.is_running()
+
+
 def test_a_reset_does_not_hit_the_stream_of_another(lab):       # noqa: F811
     device = lab.card("ens1f0", "0000:01:00.0", "vfio-pci", "0x14e4")
     lab.noted(history={"0000:01:00.0": {"name": "ens1f0"}})

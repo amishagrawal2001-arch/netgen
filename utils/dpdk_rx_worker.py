@@ -249,10 +249,6 @@ class RxHandle:
                 # worker is still draining its final counters.
             except Exception:
                 pass
-        # Its output closes when it ends, also when it was killed. Without
-        # this, its last heartbeat kept its card "in use".
-        if self._reader is not None and self.has_ended():
-            return False
         # 2. Fresh heartbeat within the last 3 s means the worker
         # is still emitting → alive. Belt-and-braces for the case
         # where systemctl is missing or slow.
@@ -267,10 +263,14 @@ class RxHandle:
                     # Any heartbeat at all within recent memory is
                     # a positive signal — the reader thread only
                     # writes to _latest when the worker emits a line.
-                    # Without a scope the process is the worker itself.
+                    # That goes only for a worker in a scope, whose
+                    # wrapper has ended, and until its output closes:
+                    # its last heartbeat kept the card of a worker that
+                    # was killed "in use".
                     return self._final is None and (
                         self.proc.poll() is None
-                        or (bool(self.unit) and bool(self._latest))
+                        or (bool(self.unit) and bool(self._latest)
+                            and not self.has_ended())
                     )
             except Exception:
                 pass
