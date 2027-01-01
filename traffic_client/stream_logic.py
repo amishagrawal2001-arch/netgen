@@ -1502,8 +1502,9 @@ class TrafficGenClientStreamLogic:
 
 
     def _toggle_all_streams(self):
-        """Click handler for the single toggle button."""
-        if self._any_stream_running():
+        """Click handler for the single toggle button: what its icon shows, also
+        when a stream ended since."""
+        if self.all_streams_toggle_btn.property("stops"):
             # Will stop all
             self.stop_all_streams()
         else:
@@ -1755,9 +1756,12 @@ class TrafficGenClientStreamLogic:
                 return
 
             running = self._any_stream_running()
+            if btn.property("stops") == running:
+                return
+            btn.setProperty("stops", running)
 
             icon_file = "icons/stopallstream.png" if running else "icons/startallstream.png"
-            tip = "Stop ALL streams on all TGs / ports" if running else "Start all enabled streams in the table"
+            tip = "Stop ALL Streams on All Servers and Ports" if running else "Start All Enabled Streams in the Table"
             text_fallback = "Stop All" if running else "Start All"
 
             icon = QIcon(r_icon(icon_file))
@@ -2522,6 +2526,7 @@ class TrafficGenClientStreamLogic:
         # are no edits. It is enough that a stopped one has them here.
         edited = self._take_edits()
         not_sent = set()  # edited streams of the servers that are away
+        restarted_now = stopped_now = 0
         for server in getattr(self, "server_interfaces", []):
             server_addr = server.get("address")
             tg_id = server.get("tg_id")
@@ -2656,6 +2661,7 @@ class TrafficGenClientStreamLogic:
                         # site uses .ok.
                         if resp.ok:
                             logger.info(f"Stopped {len(streams_to_stop)} stream(s) that were disabled on {port_label}")
+                            stopped_now += len(streams_to_stop)
                             # v0.5.408 (audit stream-M11): parity
                             # with stop_stream — cancel any
                             # pending auto-stop QTimers for the
@@ -2746,6 +2752,7 @@ class TrafficGenClientStreamLogic:
                         # Same audit-MED #9 fix as the stop path above.
                         if resp.ok or refused:
                             logger.info(f"Applied updates and restarted {len(running_streams)} running stream(s) on {port_label}")
+                            restarted_now += len(running_streams)
                             restarted = _restarted_in(resp)
                             self._apply_notes.take(restarted, server_addr)
                             engines = {e.get("stream_id"): e.get("actual_engine") for e in restarted}
@@ -2847,7 +2854,25 @@ class TrafficGenClientStreamLogic:
                 + "\n\n".join(f"  • {_e}" for _e in _apply_errs),
             )
             self._apply_errors = []
+        else:
+            self._say_applied(restarted_now, stopped_now, len(edited))
         self._apply_notes.show()
+
+    def _say_applied(self, restarted, stopped, edited):
+        """In the status bar: a click on Apply that had nothing to send looked
+        as if it did not work."""
+        def streams(count):
+            return f"{count} stream{'' if count == 1 else 's'}"
+        done = [f"{streams(count)} {what}" for count, what in (
+            (restarted, "restarted"), (stopped, "stopped")) if count]
+        if done:
+            text = f"Applied: {' and '.join(done)}."
+        elif edited:
+            text = (f"The edits of {streams(edited)} are kept. None of them runs: "
+                    f"Start sends them to the server.")
+        else:
+            text = "Nothing to apply: no stream was edited and none runs."
+        self.statusBar().showMessage(text, 8000)
 
     def send_inline_update_to_server(self, port, stream):
         """Send updated stream configuration to the corresponding TG server.

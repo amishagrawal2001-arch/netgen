@@ -230,12 +230,12 @@ class TrafficGenClientStreamControl:
         # configuration trio. Semantic comes from the icons (▶ vs ⬛), not
         # from button colors.
         self.start_stream_button = _action_btn(
-            "start.png", "Start Selected streams", self.start_stream,
+            "start.png", "Start Selected Streams", self.start_stream,
         )
         button_layout.addWidget(self.start_stream_button)
 
         self.stop_stream_button = _action_btn(
-            "stop.png", "Stop Selected streams", self.stop_stream,
+            "stop.png", "Stop Selected Streams", self.stop_stream,
         )
         button_layout.addWidget(self.stop_stream_button)
 
@@ -245,7 +245,7 @@ class TrafficGenClientStreamControl:
         self.all_streams_toggle_btn.setIconSize(QSize(ICON_PX, ICON_PX))
         self.all_streams_toggle_btn.setFixedSize(BTN_W + 6, BTN_H)
         self.all_streams_toggle_btn.setCursor(Qt.PointingHandCursor)
-        self.all_streams_toggle_btn.setToolTip("Start all enabled streams in the table")
+        self.all_streams_toggle_btn.setToolTip("Start All Enabled Streams in the Table")
         self.all_streams_toggle_btn.setStyleSheet(BTN_BASE)
         self.all_streams_toggle_btn.clicked.connect(self._toggle_all_streams)
         # Both states use the same neutral style — kept as separate names
@@ -306,6 +306,8 @@ class TrafficGenClientStreamControl:
         servers that are not selected or offline count too: one that runs
         there must not go unnoticed."""
         self._stream_counts = running, total
+        # A stream that ended by itself: Start All is right again, not Stop All.
+        self.update_all_streams_toggle_ui()
         hidden = getattr(self, "_streams_of_other_servers", 0)
         chip = getattr(self, "_stream_count_chip", None)
         if chip is None:

@@ -230,8 +230,8 @@ class VXLANHandler:
         self.parent.delete_vxlan_button = _vxlan_btn("icons/Trash.png", "Delete Selected VXLAN Tunnel(s)")
 
         # Runtime group (right)
-        self.parent.apply_vxlan_button  = _vxlan_btn("icons/apply.png",   "Apply VXLAN configurations to server", style=BTN_APPLY)
-        refresh_button                  = _vxlan_btn("icons/refresh.png", "Refresh VXLAN status")
+        self.parent.apply_vxlan_button  = _vxlan_btn("icons/apply.png",   "Apply VXLAN Configuration to the Server (selected rows)", style=BTN_APPLY)
+        refresh_button                  = _vxlan_btn("icons/refresh.png", "Refresh VXLAN Status")
 
         # EVPN Type-2 bulk-inject (v0.2.63). Opens a small dialog that
         # POSTs to /api/evpn/type2/inject + lists active injections. The
@@ -239,7 +239,7 @@ class VXLANHandler:
         # plain-English explanation since this is a less-common power
         # user feature.
         evpn_inject_button = _vxlan_btn(
-            "icons/start.png",
+            "icons/advertise.png",
             "EVPN Type-2 bulk inject — manufacture N synthetic MAC/IP "
             "entries on a VXLAN iface so FRR/BGP advertises them as "
             "Type-2 routes. For scale-testing EVPN peers."
@@ -248,7 +248,7 @@ class VXLANHandler:
         self.parent.add_vxlan_button.clicked.connect(self.parent.prompt_add_vxlan)
         self.parent.delete_vxlan_button.clicked.connect(self.delete_selected_vxlan_tunnels)
         self.parent.apply_vxlan_button.clicked.connect(self.parent.apply_vxlan_configurations)
-        refresh_button.clicked.connect(self.refresh_vxlan_table)
+        refresh_button.clicked.connect(self.refresh_clicked)
         evpn_inject_button.clicked.connect(self._open_evpn_inject_dialog)
 
         for b in (self.parent.add_vxlan_button, self.parent.delete_vxlan_button):
@@ -363,6 +363,10 @@ class VXLANHandler:
         if self._monitoring_active:
             self._timer.stop()
             self._monitoring_active = False
+
+    def refresh_clicked(self):
+        """The Refresh icon: asks the servers also when the rows are fresh."""
+        self.parent.device_db_snapshot.refresh_after_write("vxlan", self.refresh_vxlan_table)
 
     @keeps_view("vxlan")
     def refresh_vxlan_table(self):

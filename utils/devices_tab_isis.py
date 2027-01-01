@@ -17,7 +17,8 @@ import time
 from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.devices_tab_bgp import agrees_to_all, delete_rows, selected_families, with_route_pools
 from utils.devices_tab_background import wait_for_turn
-from utils.devices_tab_rows import device_cell, device_key, keeps_view, neighbors_in_one_row
+from utils.devices_tab_rows import (
+    device_cell, device_key, keeps_view, neighbors_in_one_row, rows_or_all)
 from utils.isis_net import isis_net_area
 from utils.qthread_keepalive import keep
 from utils.server_errors import (
@@ -206,17 +207,17 @@ class ISISHandler:
 
         # Config group (left)
         self.parent.add_isis_button                = _isis_btn("add.png",    "Add IS-IS")
-        self.parent.edit_isis_button               = _isis_btn("edit.png",   "Edit ISIS Configuration")
-        self.parent.delete_isis_button             = _isis_btn("remove.png", "Delete ISIS Configuration")
+        self.parent.edit_isis_button               = _isis_btn("edit.png",   "Edit IS-IS Configuration")
+        self.parent.delete_isis_button             = _isis_btn("Trash.png",   "Delete IS-IS Configuration")
         # v0.5.213: Attach/Detach Route Pools — parity with OSPF UI.
-        self.parent.attach_isis_route_pools_button = _isis_btn("readd.png",  "Attach Route Pools to IS-IS Device")
-        self.parent.detach_isis_route_pools_button = _isis_btn("remove.png", "Detach Route Pools from IS-IS Device")
+        self.parent.attach_isis_route_pools_button = _isis_btn("link.png",    "Attach Route Pools (selected rows, or all devices when none is selected)")
+        self.parent.detach_isis_route_pools_button = _isis_btn("unlink.png",  "Detach Route Pools (selected rows, or all devices when none is selected)")
 
         # Runtime group (right)
-        self.parent.apply_isis_button   = _isis_btn("apply.png",   "Apply ISIS configurations to server", style=BTN_APPLY)
-        self.parent.isis_start_button   = _isis_btn("start.png",   "Start IS-IS")
-        self.parent.isis_stop_button    = _isis_btn("stop.png",    "Stop IS-IS")
-        self.parent.isis_refresh_button = _isis_btn("refresh.png", "Refresh ISIS Status")
+        self.parent.apply_isis_button   = _isis_btn("apply.png",   "Apply IS-IS Configuration to the Server (selected rows, or all devices when none is selected)", style=BTN_APPLY)
+        self.parent.isis_start_button   = _isis_btn("start.png",  "Start IS-IS (selected rows, or all devices when none is selected)")
+        self.parent.isis_stop_button    = _isis_btn("stop.png",   "Stop IS-IS (selected rows, or all devices when none is selected)")
+        self.parent.isis_refresh_button = _isis_btn("refresh.png", "Refresh IS-IS Status")
 
         # Wire signals
         self.parent.add_isis_button.clicked.connect(self.prompt_add_isis)
@@ -2317,19 +2318,8 @@ class ISISHandler:
         it at column 3). Also preserves the ISIS backward-compat mirror
         `is_is_config` on every write.
         """
-        # Get selection from ISIS table (not devices table)
-        selected_items = self.parent.isis_table.selectedItems()
-        if not selected_items:
-            # No rows selected - select all rows
-            total_rows = self.parent.isis_table.rowCount()
-            if total_rows > 0:
-                self.parent.isis_table.selectAll()
-                logger.info(f"[ISIS TABLE] All {total_rows} rows selected")
-                return
-            else:
-                QMessageBox.warning(self.parent, "No IS-IS Devices", "No IS-IS devices are configured. Please add IS-IS configuration first.")
-                return
-
+        if not rows_or_all(self.parent, self.parent.isis_table, "IS-IS"):
+            return
         with_route_pools(self.parent, self.parent.isis_table, self._attach_route_pools)
 
     def _attach_route_pools(self, available_pools):
@@ -2770,16 +2760,9 @@ class ISISHandler:
         ISIS column layout: Neighbor Type is column 2 (OSPF has it at
         column 3). Preserves the `is_is_config` legacy mirror.
         """
+        if not rows_or_all(self.parent, self.parent.isis_table, "IS-IS"):
+            return
         selected_items = self.parent.isis_table.selectedItems()
-        if not selected_items:
-            total_rows = self.parent.isis_table.rowCount()
-            if total_rows > 0:
-                self.parent.isis_table.selectAll()
-                logger.info(f"[ISIS TABLE] All {total_rows} rows selected")
-                return
-            else:
-                QMessageBox.warning(self.parent, "No IS-IS Devices", "No IS-IS devices are configured.")
-                return
 
         selected_devices = []
         processed_devices = set()
@@ -2949,7 +2932,7 @@ class ISISHandler:
         """Add IS-IS configuration to selected device."""
         selected_items = self.parent.devices_table.selectedItems()
         if not selected_items:
-            QMessageBox.warning(self.parent, "No Selection", "Please select a device to add IS-IS configuration.")
+            QMessageBox.warning(self.parent, "No Selection", "Click a device in the Devices tab first, then Add IS-IS here.")
             return
 
         row = selected_items[0].row()

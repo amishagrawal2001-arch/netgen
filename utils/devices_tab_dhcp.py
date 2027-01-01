@@ -1234,11 +1234,11 @@ class DHCPHandler:
         # into a serving DHCP box. "Manage" defines named pools;
         # "Attach" hangs them off the selected server device.
         self.parent.dhcp_manage_button  = _dhcp_btn(
-            "edit.png",  "Manage Pools",
+            "pools.png", "Manage Pools",
             "Create, edit, or delete named DHCP pools (reusable across devices).",
         )
         self.parent.dhcp_attach_button  = _dhcp_btn(
-            "readd.png", "Attach Pool",
+            "link.png",  "Attach Pool",
             "Attach one or more named DHCP pools to the selected server device. "
             "Use this when the device shows State='No Pool'.",
         )
@@ -1261,7 +1261,7 @@ class DHCPHandler:
         # button POSTs /api/device/dhcp/restart which calls
         # ensure_dhcp_services with force_client_restart=True.
         self.parent.dhcp_restart_button = _dhcp_btn(
-            "reload.png" if False else "refresh.png",  # icon fallback
+            "restart.png",
             "Restart DHCP",
             "Force-restart dnsmasq (server-mode) or dhclient (client-"
             "mode) on the selected device. Use this to kick a stuck "

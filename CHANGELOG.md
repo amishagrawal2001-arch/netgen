@@ -8,6 +8,18 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 - **The server console opens from the list of servers** in the client: with the new button below the list, for the server that is selected, or with a right-click on a server. The button in Add TGEN Chassis has the same name now, Open Server Console, and when no browser can be opened the client shows the address to copy.
 
+### Fixed
+
+- **Refresh Interface List keeps what is selected**, asks all the selected servers instead of the first one, and says below the window what came: the number of ports, new ones and those that are gone. When a server doesn't answer, the client says why and its ports stay in the list; they disappeared without a word.
+- **Refresh in the VXLAN tab works again.** It ended with an error that only the log had.
+- **Stop ALL turns back into Start All when the streams end by themselves.** The icon still showed Stop, and a click on it started all streams.
+- **Icons that did nothing visible** say what is missing or what they did: Apply of the devices without a selection, Apply of the streams when nothing was edited, Add Ports when no port was deleted. Attach and Detach Route Pools go on with all rows when none is selected; the first click only selected them.
+- Delete Port asks when there are streams on the port, because a saved session leaves them out when it is opened again. Add Ports shows the deleted ports at once; they were hidden in closed rows. Edit Device has the name of the device in its title, and says when it is the first of several that are selected.
+
+### Changed
+
+- **Each icon of a row below the tables looks different, and as what it does**: Stop is a square (it was the sign for pause), Start All a triangle, Stop All a red square, and Reset Interface, Attach and Detach Route Pools, Ping, Bulk-Edit, Manage Route Pools, Restart DHCP and EVPN inject have icons of their own. Delete is the bin everywhere. The tooltips say what happens when no row is selected.
+
 ## [0.5.444] - 2026-12-31
 
 Trained models as they are: an adapter (LoRA) is added to its model, and what

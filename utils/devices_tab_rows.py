@@ -6,8 +6,8 @@ the id of its device in Qt.UserRole; the name is only used without an id.
 """
 import functools
 
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QTableWidgetItem
+from PyQt5.QtCore import QItemSelectionModel, Qt
+from PyQt5.QtWidgets import QMessageBox, QTableWidgetItem
 
 
 def device_cell(device, text=None):
@@ -47,6 +47,22 @@ def device_key(table, row, column=0):
     if isinstance(device, dict):            # DHCP and VXLAN keep more there
         device = device.get("device_id") or device.get("device_name")
     return device or item.text().strip()
+
+
+def rows_or_all(tab, table, protocol):
+    """Attach and Detach Route Pools are for the selected rows, or for all that
+    are shown when none is. The dialog names them. False: there is no row."""
+    if not table.selectedItems():
+        for row in range(table.rowCount()):
+            if not table.isRowHidden(row):
+                table.selectionModel().select(
+                    table.model().index(row, 0),
+                    QItemSelectionModel.Select | QItemSelectionModel.Rows)
+    if table.selectedItems():
+        return True
+    QMessageBox.warning(tab, "Route Pools",
+                        f"No device in this table has {protocol}. Add {protocol} to one first.")
+    return False
 
 
 def keeps_view(key):

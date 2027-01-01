@@ -24,7 +24,8 @@ from utils.devices_tab_bgp import (
     store_protocol_config, with_route_pools)
 from utils.devices_tab_background import in_background, wait_for_turn
 from utils.devices_tab_rows import (
-    PARTLY_UP, device_cell, device_key, keeps_view, neighbors_in_one_row, select_again)
+    PARTLY_UP, device_cell, device_key, keeps_view, neighbors_in_one_row, rows_or_all,
+    select_again)
 from utils.local_time import clock_time
 from utils.pending_apply import edits, ospf_edited
 from utils.qthread_keepalive import keep
@@ -241,14 +242,14 @@ class OSPFHandler:
         # Config group (left)
         self.parent.add_ospf_button           = _ospf_btn("add.png",     "Add OSPF")
         self.parent.edit_ospf_button          = _ospf_btn("edit.png",    "Edit OSPF Configuration")
-        self.parent.delete_ospf_button        = _ospf_btn("remove.png",  "Delete OSPF Configuration")
-        self.parent.attach_ospf_route_pools_button = _ospf_btn("readd.png",   "Attach Route Pools to OSPF Device")
-        self.parent.detach_ospf_route_pools_button = _ospf_btn("remove.png",  "Detach Route Pools from OSPF Device")
+        self.parent.delete_ospf_button        = _ospf_btn("Trash.png",   "Delete OSPF Configuration")
+        self.parent.attach_ospf_route_pools_button = _ospf_btn("link.png",    "Attach Route Pools (selected rows, or all devices when none is selected)")
+        self.parent.detach_ospf_route_pools_button = _ospf_btn("unlink.png",  "Detach Route Pools (selected rows, or all devices when none is selected)")
 
         # Runtime group (right)
-        self.parent.apply_ospf_button   = _ospf_btn("apply.png",   "Apply OSPF Configurations to Server (selected rows, or all devices if none is selected)", style=BTN_APPLY)
-        self.parent.ospf_start_button   = _ospf_btn("start.png",   "Start OSPF")
-        self.parent.ospf_stop_button    = _ospf_btn("stop.png",    "Stop OSPF")
+        self.parent.apply_ospf_button   = _ospf_btn("apply.png",   "Apply OSPF Configuration to the Server (selected rows, or all devices when none is selected)", style=BTN_APPLY)
+        self.parent.ospf_start_button   = _ospf_btn("start.png",  "Start OSPF (selected rows, or all devices when none is selected)")
+        self.parent.ospf_stop_button    = _ospf_btn("stop.png",   "Stop OSPF (selected rows, or all devices when none is selected)")
         self.parent.ospf_refresh_button = _ospf_btn("refresh.png", "Refresh OSPF Status")
 
         # Wire signals
@@ -920,7 +921,7 @@ class OSPFHandler:
         """Add OSPF configuration to selected device."""
         selected_items = self.parent.devices_table.selectedItems()
         if not selected_items:
-            QMessageBox.warning(self.parent, "No Selection", "Please select a device to add OSPF configuration.")
+            QMessageBox.warning(self.parent, "No Selection", "Click a device in the Devices tab first, then Add OSPF here.")
             return
 
         row = selected_items[0].row()
@@ -1514,19 +1515,8 @@ class OSPFHandler:
     
     def prompt_attach_route_pools(self):
         """Open dialog to attach route pools to selected OSPF devices (Step 2: Attach to OSPF)."""
-        # Get selection from OSPF table (not devices table)
-        selected_items = self.parent.ospf_table.selectedItems()
-        if not selected_items:
-            # No rows selected - select all rows
-            total_rows = self.parent.ospf_table.rowCount()
-            if total_rows > 0:
-                self.parent.ospf_table.selectAll()
-                logger.info(f"[OSPF TABLE] All {total_rows} rows selected")
-                return
-            else:
-                QMessageBox.warning(self.parent, "No OSPF Devices", "No OSPF devices are configured. Please add OSPF configuration first.")
-                return
-        
+        if not rows_or_all(self.parent, self.parent.ospf_table, "OSPF"):
+            return
         with_route_pools(self.parent, self.parent.ospf_table, self._attach_route_pools)
 
     def _attach_route_pools(self, available_pools):
@@ -2021,19 +2011,10 @@ class OSPFHandler:
     
     def prompt_detach_route_pools(self):
         """Detach route pools from selected OSPF configurations."""
-        # Get selection from OSPF table (not devices table)
+        if not rows_or_all(self.parent, self.parent.ospf_table, "OSPF"):
+            return
         selected_items = self.parent.ospf_table.selectedItems()
-        if not selected_items:
-            # No rows selected - select all rows
-            total_rows = self.parent.ospf_table.rowCount()
-            if total_rows > 0:
-                self.parent.ospf_table.selectAll()
-                logger.info(f"[OSPF TABLE] All {total_rows} rows selected")
-                return
-            else:
-                QMessageBox.warning(self.parent, "No OSPF Devices", "No OSPF devices are configured.")
-                return
-        
+
         # Collect all selected OSPF devices with their address families
         selected_devices = []
         processed_devices = set()

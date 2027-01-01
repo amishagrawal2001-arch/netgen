@@ -16,7 +16,8 @@ import logging
 from utils.bgp import normalize_neighbor_ip
 from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.devices_tab_background import in_background, side_by_side, tell, wait_for_turn
-from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
+from utils.devices_tab_rows import (
+    device_cell, device_key, keeps_view, rows_or_all, select_again)
 from utils.pending_apply import applied as edits_applied, edited, edits
 from utils.qthread_keepalive import keep
 from utils.server_errors import (
@@ -725,9 +726,6 @@ class BGPHandler:
         self.parent.bgp_table.setEditTriggers(QTableWidget.DoubleClicked | QTableWidget.EditKeyPressed)
         self.parent.bgp_table.setSelectionBehavior(QTableWidget.SelectRows)
         
-        # Connect selection changed signal to update attach button state
-        self.parent.bgp_table.selectionModel().selectionChanged.connect(self.on_bgp_selection_changed)
-        
         # Connect cell changed signal for handling checkbox changes
         self.parent.bgp_table.cellChanged.connect(self.on_bgp_table_cell_changed)
         
@@ -874,13 +872,13 @@ class BGPHandler:
         # Config group (left)
         self.parent.add_bgp_button            = _bgp_btn("add.png",     "Add BGP")
         self.parent.edit_bgp_button           = _bgp_btn("edit.png",    "Edit BGP Configuration")
-        self.parent.delete_bgp_button         = _bgp_btn("remove.png",  "Delete BGP Configuration")
-        self.parent.attach_route_pools_button = _bgp_btn("readd.png",   "Attach Route Pools to BGP Neighbor")
+        self.parent.delete_bgp_button         = _bgp_btn("Trash.png",   "Delete BGP Configuration")
+        self.parent.attach_route_pools_button = _bgp_btn("link.png",    "Attach Route Pools (selected rows, or all devices when none is selected)")
 
         # Runtime group (right)
-        self.parent.apply_bgp_button   = _bgp_btn("apply.png",   "Apply BGP configurations to server", style=BTN_APPLY)
-        self.parent.bgp_start_button   = _bgp_btn("start.png",   "Start BGP")
-        self.parent.bgp_stop_button    = _bgp_btn("stop.png",    "Stop BGP")
+        self.parent.apply_bgp_button   = _bgp_btn("apply.png",   "Apply BGP Configuration to the Server (selected rows, or all devices when none is selected)", style=BTN_APPLY)
+        self.parent.bgp_start_button   = _bgp_btn("start.png",  "Start BGP (selected rows, or all devices when none is selected)")
+        self.parent.bgp_stop_button    = _bgp_btn("stop.png",   "Stop BGP (selected rows, or all devices when none is selected)")
         self.parent.bgp_refresh_button = _bgp_btn("refresh.png", "Refresh BGP Status")
 
         # Wire signals
@@ -1014,20 +1012,6 @@ class BGPHandler:
                 logger.info("[BGP REFRESH] BGP status refresh scheduled (fleet, async)")
         except Exception as e:
             logger.error(f"Error refreshing BGP status: {e}")
-
-
-    def on_bgp_selection_changed(self):
-        """Update attach button tooltip when selection changes."""
-        selection_model = self.parent.bgp_table.selectionModel()
-        total_rows = self.parent.bgp_table.rowCount()
-        selected_count = len(selection_model.selectedRows()) if selection_model else 0
-        
-        # Keep the same icon, just update tooltip
-        if selected_count == total_rows and total_rows > 0:
-            self.parent.attach_route_pools_button.setToolTip("Attach Route Pools to All BGP Neighbors")
-        else:
-            self.parent.attach_route_pools_button.setToolTip("Attach Route Pools to BGP Neighbor")
-
 
 
     def _routes_item(self, device_id, neighbor_ip, state):
@@ -1632,19 +1616,8 @@ class BGPHandler:
 
     def prompt_attach_route_pools(self):
         """Open dialog to attach route pools to selected BGP neighbors (Step 2: Attach to BGP)."""
-        # Get selection from BGP table (not devices table)
-        selected_items = self.parent.bgp_table.selectedItems()
-        if not selected_items:
-            # No rows selected - select all rows
-            total_rows = self.parent.bgp_table.rowCount()
-            if total_rows > 0:
-                self.parent.bgp_table.selectAll()
-                logger.info(f"[BGP TABLE] All {total_rows} rows selected")
-                return
-            else:
-                QMessageBox.warning(self.parent, "No BGP Neighbors", "No BGP neighbors are configured. Please add BGP neighbors first.")
-                return
-        
+        if not rows_or_all(self.parent, self.parent.bgp_table, "BGP"):
+            return
         with_route_pools(self.parent, self.parent.bgp_table, self._attach_route_pools)
 
     def _attach_route_pools(self, available_pools):
@@ -1889,7 +1862,7 @@ class BGPHandler:
         """Add BGP configuration to selected device."""
         selected_items = self.parent.devices_table.selectedItems()
         if not selected_items:
-            QMessageBox.warning(self.parent, "No Selection", "Please select a device to add BGP configuration.")
+            QMessageBox.warning(self.parent, "No Selection", "Click a device in the Devices tab first, then Add BGP here.")
             return
 
         row = selected_items[0].row()
