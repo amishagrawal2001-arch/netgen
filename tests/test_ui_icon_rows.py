@@ -451,3 +451,15 @@ say(said=said_, rows=T.rowCount())
 """)
     assert out["said"] == ["1 stream copied. Paste asks for the ports.",
                            f"{out['rows']} streams copied. Paste asks for the ports."]
+
+
+def test_stop_is_a_square_in_the_menus_too():
+    """Its white square was painted over: a menu showed a plain black circle."""
+    out = run_devices("""
+from PyQt5.QtWidgets import QMenu
+from utils.devices_tab_icons import menu_icon
+picture = menu_icon(QMenu(w), d.stop_device_button.icon()).pixmap(64, 64).toImage()
+say(middle=picture.pixelColor(picture.width() // 2, picture.height() // 2).alpha(),
+    rim=picture.pixelColor(picture.width() // 2, picture.height() // 8).alpha())
+""", "")
+    assert out["middle"] < 20 and out["rim"] > 200
