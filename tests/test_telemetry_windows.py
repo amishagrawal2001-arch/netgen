@@ -1070,8 +1070,9 @@ def lines(page):
 
 
 def test_the_values_by_port_and_neighbour(window, servers):
-    servers.set(A, "/api/telemetry/switches/s11/values", {"now": time.time(), "values": [
-        {**row, "time": time.time() - 3} for row in VALUES["values"]]})
+    now = time.time()
+    servers.set(A, "/api/telemetry/switches/s11/values", {"now": now, "values": [
+        {**row, "time": now - 3} for row in VALUES["values"]]})
     made = ValuesWindow(window, A, "s11", "switch-a", "The switch doesn't have: Queues.")
     made.show()
     until(lambda: made._now)
@@ -1081,7 +1082,7 @@ def test_the_values_by_port_and_neighbour(window, servers):
     assert list(lines(made.ports)) == ["e9", "e10"]
     assert lines(made.ports)["e10"] == [
         "● Up", "400G", "tgen-a, ens5", "40 Gbit/s · 10 %", "—", "1 M", "—", "7", "2",
-        tc.clock(time.time() - 3)]
+        tc.clock(now - 3)]
     assert lines(made.ports)["e9"][7] == "1,200  +300/s"
     made.all_ports.setChecked(True)
     assert list(lines(made.ports)) == ["e9", "e10", "e11", "lo0"]
