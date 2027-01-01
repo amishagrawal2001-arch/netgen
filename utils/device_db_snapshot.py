@@ -264,6 +264,11 @@ class DeviceDbSnapshot(QObject):
     def is_fetching(self) -> bool:
         return any(of.worker is not None for of in self._of.values())
 
+    def unanswered(self) -> list:
+        """The servers that did not answer the last time, or not yet."""
+        return [server for server in self._servers()
+                if server not in self._of or self._of[server].fail_streak or self._of[server].worker]
+
     def invalidate(self, forget_rows: bool = False) -> None:
         """Make the next render re-fetch. forget_rows: every device reads as
         MISSING until then (e.g. right after Clear All on the server)."""

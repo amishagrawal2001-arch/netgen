@@ -123,10 +123,13 @@ show("VXLAN"); pump(.5); SERVERS[0].asked.clear(); w.statusBar().clearMessage()
 icon, = [b for b in TAB.currentWidget().findChildren(QPushButton) if b.toolTip() == "Refresh VXLAN Status"]
 icon.click(); there = wait(lambda: any(path == DEVICES for _, path, _ in SERVERS[0].asked)); wait(lambda: w.statusBar().currentMessage())
 say(there=there, bar=w.statusBar().currentMessage(), rows=d.vxlan_table.rowCount())
+SERVERS[0].answers[DEVICES] = (500, {"error": "no database"}); w.statusBar().clearMessage()
+icon.click(); wait(lambda: w.statusBar().currentMessage()); say(away=w.statusBar().currentMessage())
 """, '''
 has(SERVERS[0], row("a1", vxlan_config=dict(enabled=True, vni="100", local_ip="10.0.1.1", remote_peers=["10.0.9.9"])))
 ''')
     assert out["there"] and out["bar"] == "1 VXLAN tunnel read from the servers."
+    assert out["away"] == "No answer from TG 0, so its VXLAN tunnels are not fresh."
     assert out["rows"] == 1
 
 
