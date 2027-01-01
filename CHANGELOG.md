@@ -4,6 +4,10 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+### New
+
+- **The server console opens from the list of servers** in the client: with the new button below the list, for the server that is selected, or with a right-click on a server. The button in Add TGEN Chassis has the same name now, Open Server Console, and when no browser can be opened the client shows the address to copy.
+
 ## [0.5.444] - 2026-12-31
 
 Trained models as they are: an adapter (LoRA) is added to its model, and what
