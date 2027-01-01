@@ -367,7 +367,7 @@ say(own=attach("isis"))
 
 
 @pytest.mark.parametrize("window, opens, title", [
-    ("widgets.add_bgp_route_dialog.ManageRoutePoolsDialog", "prompt_manage_route_pools", "Manage BGP Route Pools"),
+    ("widgets.add_bgp_route_dialog.ManageRoutePoolsDialog", "prompt_manage_route_pools", "Manage Route Pools"),
     ("utils.devices_tab_dhcp.ManageDHCPPoolsDialog", "dhcp_handler.manage_dhcp_pools", "Manage DHCP Pools")])
 def test_a_pools_window_says_of_which_server_they_are(window, opens, title):
     """With two servers selected it is about the first one, and did not say so."""

@@ -133,7 +133,7 @@ class ManageRoutePoolsDialog(QDialog):
     
     def __init__(self, parent=None, existing_pools=None, server_url=None):
         super().__init__(parent)
-        self.setWindowTitle("Manage BGP Route Pools")
+        self.setWindowTitle("Manage Route Pools")
         self.setFixedSize(900, 600)  # Increased width for better column visibility
         
         self.route_pools = existing_pools or []  # List of {name, subnet, count} dicts

@@ -17,12 +17,13 @@ from PyQt5.QtGui import QIcon, QPainter, QPixmap, QColor, QFont, QPolygonF
 from PyQt5.QtCore import QItemSelectionModel, QModelIndex, QPointF, QRectF, Qt, QSize, QTimer
 
 
+from utils.devices_tab_icons import add_button
 from utils.qicon_loader import qicon, r_icon
 from utils.server_errors import body_reason, response_reason
 from traffic_client import port_mtu
 from utils.pcap import settings_of
 from utils.stream_hints import duration_of, rate_of
-from utils.stream_ports import rx_of, why_no_loss
+from utils.stream_ports import rx_of, stream_key, why_no_loss
 from utils.table_filter_bar import make_filter_line
 from utils.table_look import ROW_HEIGHT, add_line, set_table_look
 from widgets import server_console
@@ -332,15 +333,9 @@ class TrafficGenClientServerSection():
         # less chrome-heavy under the tree.
         TGEN_BTN_W, TGEN_BTN_H, TGEN_ICON = 28, 24, 14
 
-        def _tgen_btn(icon_name, tooltip, slot, fallback_icon=None):
+        def _tgen_btn(icon_name, tooltip, slot):
             btn = QPushButton()
-            ipath = r_icon(f"icons/{icon_name}")
-            if ipath:
-                btn.setIcon(QIcon(ipath))
-            elif fallback_icon:
-                fpath = r_icon(f"icons/{fallback_icon}")
-                if fpath:
-                    btn.setIcon(QIcon(fpath))
+            btn.setIcon(QIcon(r_icon(f"icons/{icon_name}")))
             btn.setIconSize(QSize(TGEN_ICON, TGEN_ICON))
             btn.setFixedSize(TGEN_BTN_W, TGEN_BTN_H)
             btn.setCursor(Qt.PointingHandCursor)
@@ -349,28 +344,22 @@ class TrafficGenClientServerSection():
             btn.clicked.connect(slot)
             return btn
 
-        readd_port_button = _tgen_btn("readd.png", "Add Ports", self.readd_ports_dialog)
-        action_button_layout.addWidget(readd_port_button)
-
-        remove_interface_button = _tgen_btn("Trash.png", "Delete Port", self.remove_selected_interface)
-        action_button_layout.addWidget(remove_interface_button)
-
-        self.reset_interface_button = _tgen_btn(
-            "reset_btn.png", "Reset Interface",
-            self.reset_selected_interface,
-            fallback_icon="reset.png",
-        )
-        action_button_layout.addWidget(self.reset_interface_button)
-
-        refresh_interface_button = _tgen_btn(
-            "refresh.png", "Refresh Interface List",
-            self.refresh_selected_server_interfaces,
-        )
-        action_button_layout.addWidget(refresh_interface_button)
-
-        self.server_console_button = _tgen_btn(
-            "console.png", server_console.TITLE, self.open_server_console)
-        action_button_layout.addWidget(self.server_console_button)
+        for icon, tooltip, slot, name in (
+                ("add.png", "Add Ports that were deleted from this list",
+                 self.readd_ports_dialog, "readd_port_button"),
+                ("Trash.png", "Delete Port from this list. The server keeps it.",
+                 self.remove_selected_interface, "remove_interface_button"),
+                ("reset_btn.png", "Reset Interface: removes its addresses, VLANs and "
+                 "devices from the server", self.reset_selected_interface,
+                 "reset_interface_button"),
+                ("refresh.png", "Refresh Interface List: asks the server for its "
+                 "ports again", self.refresh_selected_server_interfaces,
+                 "refresh_interface_button"),
+                ("console.png", f"{server_console.TITLE} in your browser",
+                 self.open_server_console, "server_console_button")):
+            button = _tgen_btn(icon, tooltip, slot)
+            setattr(self, name, button)
+            action_button_layout.addWidget(button)
 
         # Stretch to align left (buttons stay on left, space on right)
         action_button_layout.addStretch(1)
@@ -471,16 +460,19 @@ class TrafficGenClientServerSection():
         operator can bring an interface up or down via
         POST /api/interfaces/<name>/admin — no SSH needed.
 
-        On a server it has the console of that server."""
+        Below them, and on a server, what the icons under the list do."""
         item = self.server_tree.itemAt(pos)
         if item is None:
             return
+        if not item.isSelected():
+            self.server_tree.setCurrentItem(item)       # the icons are for what is selected
         parent = item.parent()
         if parent is None:
-            address = item.text(1)
             menu = QMenu(self.server_tree)
-            menu.addAction(server_console.menu_icon(menu), server_console.TITLE,
-                           lambda: server_console.open_console(self, address))
+            menu.setToolTipsVisible(True)
+            add_button(menu, self.server_console_button, server_console.TITLE)
+            add_button(menu, self.refresh_interface_button)
+            add_button(menu, self.readd_port_button, "Add Deleted Ports...")
             menu.exec_(self.server_tree.viewport().mapToGlobal(pos))
             return
         # Extract interface name. The display label is "Port:
@@ -535,6 +527,9 @@ class TrafficGenClientServerSection():
         menu.addAction(down_action)
         menu.addSeparator()
         menu.addAction(mtu_action)
+        menu.addSeparator()
+        add_button(menu, self.reset_interface_button, "Reset Interface...")
+        add_button(menu, self.remove_interface_button, "Delete Port from List")
         menu.exec_(self.server_tree.viewport().mapToGlobal(pos))
 
     def _update_iface_icon_for_operstate(self, server_addr, iface, operstate):
@@ -2744,8 +2739,15 @@ class TrafficGenClientServerSection():
     def remove_selected_interface(self):
         """Remove the selected ports (interfaces) from the server tree."""
         selected_items = self.server_tree.selectedItems()
-        if not selected_items:
-            QMessageBox.warning(self, "No Selection", "Please select one or more ports to remove.")
+        if not any(item.parent() for item in selected_items):
+            QMessageBox.information(
+                self, "Delete Port",
+                "Click a port below its server first. Several are possible.\n\n"
+                "To remove a whole server: Server > Remove TGEN Chassis.")
+            return
+        if not self._delete_ports_with_streams(
+                [f"{item.parent().data(0, Qt.UserRole)} - {item.text(0)}"
+                 for item in selected_items if item.parent()]):
             return
 
         removed_ports = []  # Track removed ports for feedback
@@ -2786,137 +2788,81 @@ class TrafficGenClientServerSection():
                     parent_item.takeChild(index)
 
         self._filter_ports()
-        if removed_ports:
-            logger.info(f"Removed ports: {', '.join(removed_ports)}")
-            # Session save removed - only save on explicit user action (Save Session menu or Apply button)
-            """QMessageBox.information(
-                self,
-                "Ports Removed",
-                f"The following ports were removed:\n{', '.join(removed_ports)}"
-            )"""
-        else:
-            QMessageBox.warning(self, "No Ports Removed", "No valid ports were selected for removal.")
-    
+        logger.info(f"Removed ports: {', '.join(removed_ports)}")
+        # The session is only saved when the user saves it.
+
+    def _delete_ports_with_streams(self, ports):
+        """Ask before ports with streams go: a session leaves the streams of a
+        deleted port out when it is opened."""
+        streams = {port: len(self.streams.get(stream_key(port)) or []) for port in ports}
+        named = [f"  • {port}: {count} stream{'s' if count > 1 else ''}"
+                 for port, count in streams.items() if count]
+        if not named:
+            return True
+        return QMessageBox.question(
+            self, "Delete Port",
+            "There are streams on:\n\n" + "\n".join(named) + "\n\nThey stay in the "
+            "table for now. When you save the session and open it again, they are "
+            "left out. Add Ports brings a port back before that.\n\n"
+            "Delete from the list?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+
     def refresh_selected_server_interfaces(self):
-        """Refresh the interface list for the selected server."""
-        selected_items = self.server_tree.selectedItems()
-        if not selected_items:
-            from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.information(
-                self,
-                "No Selection",
-                "Please select a server (TG ID) to refresh its interface list."
-            )
+        """Ask the selected servers for their ports. The list and what is
+        selected stay as they are until the answers are there."""
+        servers = self._get_selected_servers()
+        if not servers:
+            self._one_selected_server("Refresh Interface List")     # says what to do
             return
-        
-        # OPTIMIZATION: Remember what was originally selected (TG or interface) to restore exact selection
-        original_selection = []
-        for item in selected_items:
-            parent = item.parent()
-            if parent:
-                # Interface (port) selected - remember both TG and interface name
-                server_address = parent.text(1)
-                interface_name = item.text(0).strip()
-                original_selection.append(("interface", server_address, interface_name))
+        names = {id(server): f"TG {server.get('tg_id', '0')}" for server in servers}
+        before = {id(server): self._port_names(server) for server in servers}
+        self.refresh_interface_button.setEnabled(False)
+        self.statusBar().showMessage(
+            f"Asking {' and '.join(names.values())} for the ports…")
+        waiting, good, bad = list(servers), [], []
+
+        def answered(server, problem):
+            name = names[id(server)]
+            if problem:
+                bad.append(f"{name} ({server['address'].split('://')[-1]}): {problem}")
+            elif server.get("kept_offline"):
+                good.append(f"{name} is marked offline, Server > Make Selected Servers "
+                            f"Online shows its ports")
             else:
-                # TG (server) selected
-                server_address = item.text(1)
-                original_selection.append(("server", server_address, None))
-        
-        # Get the selected server (parent item if a port is selected, or the item itself if server is selected)
-        selected_item = selected_items[0]
-        server_item = selected_item.parent() if selected_item.parent() else selected_item
-        
-        # Get server address from the selected server
-        server_address = server_item.text(1)
-        if not server_address:
-            from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.warning(
-                self,
-                "Invalid Selection",
-                "Could not determine server address from selection."
-            )
-            return
-        
-        # Normalize server address (ensure it has http:// prefix)
-        if not server_address.startswith(("http://", "https://")):
-            server_address = f"http://{server_address}"
-        
-        # Find the server in server_interfaces list and clear its cached interfaces
-        server_found = False
-        for server in self.server_interfaces:
-            if server["address"] == server_address or server["address"] == server_address.replace("http://", "").replace("https://", ""):
-                # Clear cached interfaces to force fresh fetch
-                if "interfaces" in server:
-                    del server["interfaces"]
-                server_found = True
-                logger.debug(f"[REFRESH INTERFACES] Cleared cached interfaces for server: {server_address}")
-                break
-        
-        if not server_found:
-            from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.warning(
-                self,
-                "Server Not Found",
-                f"Could not find server {server_address} in the server list."
-            )
-            return
-        
-        # Refresh the entire server tree (this will fetch fresh interfaces from all servers)
-        logger.info(f"[REFRESH INTERFACES] Refreshing interface list for server: {server_address}")
-        
-        # OPTIMIZATION: Tell update_server_tree to preserve selection (it will handle restoration)
-        self._preserve_selection = True
-        self.update_server_tree()
-        
-        # OPTIMIZATION: Restore exact original selection (TG or interface) instead of always selecting TG
-        # Block signals during selection restoration to prevent triggering selection change handlers
-        self.server_tree.blockSignals(True)
-        try:
-            for selection_type, sel_server_address, interface_name in original_selection:
-                # Normalize addresses for comparison
-                normalized_sel_address = sel_server_address
-                if not normalized_sel_address.startswith(("http://", "https://")):
-                    normalized_sel_address = f"http://{normalized_sel_address}"
-                
-                # Find the server item by address
-                for i in range(self.server_tree.topLevelItemCount()):
-                    top_item = self.server_tree.topLevelItem(i)
-                    item_address = top_item.text(1)
-                    normalized_item_address = item_address
-                    if not normalized_item_address.startswith(("http://", "https://")):
-                        normalized_item_address = f"http://{normalized_item_address}"
-                    
-                    if normalized_item_address == normalized_sel_address or normalized_item_address == normalized_sel_address.replace("http://", "").replace("https://", ""):
-                        # Expand the server item to show interfaces
-                        top_item.setExpanded(True)
-                        
-                        if selection_type == "interface" and interface_name:
-                            # Restore interface selection - find the specific interface
-                            for j in range(top_item.childCount()):
-                                child_item = top_item.child(j)
-                                child_text = child_item.text(0).strip()
-                                # Remove any icon/prefix from comparison
-                                if child_text == interface_name or child_text.endswith(interface_name):
-                                    child_item.setSelected(True)
-                                    self.server_tree.setCurrentItem(child_item)
-                                    logger.debug(f"[REFRESH INTERFACES] Restored selection to interface: {interface_name} on {item_address}")
-                                    break
-                            else:
-                                # Interface not found, fall back to server selection
-                                top_item.setSelected(True)
-                                self.server_tree.setCurrentItem(top_item)
-                                logger.debug(f"[REFRESH INTERFACES] Interface {interface_name} not found, restored selection to server: {item_address}")
-                        else:
-                            # Restore server (TG) selection
-                            top_item.setSelected(True)
-                            self.server_tree.setCurrentItem(top_item)
-                            logger.debug(f"[REFRESH INTERFACES] Restored selection to server: {item_address}")
-                        break
-        finally:
-            # Always restore signals after selection restoration
-            self.server_tree.blockSignals(False)
-        self._show_selected()
+                good.append(self._what_changed(name, before[id(server)],
+                                               self._port_names(server)))
+            waiting.remove(server)
+            if waiting:
+                return
+            self.refresh_interface_button.setEnabled(True)
+            self.statusBar().showMessage(". ".join(good), 10000)
+            if bad:
+                QMessageBox.warning(
+                    self, "Refresh Interface List",
+                    "No list of ports came from:\n\n" + "\n".join(bad)
+                    + "\n\nThe list on the left shows what was known before.")
+
+        for server in servers:
+            self._fetch_interfaces_async(
+                server["address"], server,
+                lambda problem, server=server: answered(server, problem))
+
+    def _port_names(self, server):
+        """The ports that the list shows, without those that were deleted."""
+        names = [port if isinstance(port, str) else port.get("name")
+                 for port in server.get("interfaces") or []]
+        return [name for name in names
+                if f"TG {server.get('tg_id', '0')} - {name}" not in self.removed_interfaces]
+
+    @staticmethod
+    def _what_changed(name, before, now):
+        new = [port for port in now if port not in before]
+        gone = [port for port in before if port not in now]
+        text = f"{name}: {len(now)} port{'' if len(now) == 1 else 's'}"
+        for what, ports in (("new", new), ("gone", gone)):
+            if ports:
+                text += f", {what}: {', '.join(ports[:5])}" + (", …" if ports[5:] else "")
+        return text
 
     def reset_selected_interface(self):
         """Reset the selected interface on the server - removes all IPs, VLANs, and devices."""
@@ -3076,114 +3022,55 @@ class TrafficGenClientServerSection():
             return None
     
     def readd_ports_dialog(self):
-        """Display a dialog to re-add removed ports with checkboxes."""
+        """Bring back ports that were deleted from the list."""
+        if not self.removed_interfaces:
+            QMessageBox.information(
+                self, "Add Ports",
+                "No port was deleted from this list, so there is none to add.\n\n"
+                "A port that is new on the server comes by itself after some "
+                "seconds, or at once with Refresh Interface List. A server is added "
+                "with Server > Add TGEN Chassis.")
+            return
         dialog = QDialog(self)
-        dialog.setWindowTitle("Re-add Ports")
-        dialog.setGeometry(300, 300, 400, 400)
+        dialog.setWindowTitle("Add Ports")
+        dialog.resize(400, 400)
 
         layout = QVBoxLayout(dialog)
-
-        # Tree widget to display available ports grouped by TG with checkboxes
         tree_widget = QTreeWidget()
-        tree_widget.setColumnCount(2)
-        tree_widget.setHeaderLabels(["TG ID", "Port Name"])
+        tree_widget.setHeaderLabels(["Deleted from the list"])
         layout.addWidget(tree_widget)
 
-        # Populate the tree widget with removed ports grouped by TG
-        tg_ports_map = {}
-        for port in sorted(self.removed_interfaces):  # Sort ports for better grouping
-            if " - " in port:
-                tg_id, port_name = port.split(" - ", 1)
-                tg_ports_map.setdefault(tg_id, []).append(port_name)
+        servers = {}
+        for port in sorted(self.removed_interfaces):
+            tg_id, _, port_name = port.partition(" - ")
+            if tg_id not in servers:
+                servers[tg_id] = QTreeWidgetItem(tree_widget, [tg_id])
+                # Its box ticks all of its ports.
+                servers[tg_id].setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable
+                                        | Qt.ItemIsAutoTristate)
+            port_item = QTreeWidgetItem(servers[tg_id], [port_name])
+            port_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+            port_item.setCheckState(0, Qt.Unchecked)
+            port_item.setData(0, Qt.UserRole, port)
+        tree_widget.expandAll()
 
-        for tg_id, ports in tg_ports_map.items():
-            tg_item = QTreeWidgetItem([tg_id, ""])
-            tg_item.setFlags(tg_item.flags() & ~Qt.ItemIsSelectable)  # Make TG ID unselectable
-            tree_widget.addTopLevelItem(tg_item)
-            for port_name in ports:
-                port_item = QTreeWidgetItem(["", port_name])
-                port_item.setFlags(port_item.flags() | Qt.ItemIsUserCheckable)  # Enable checkbox
-                port_item.setCheckState(0, Qt.Unchecked)
-                tg_item.addChild(port_item)
+        def ticked():
+            return {port.data(0, Qt.UserRole) for server in servers.values()
+                    for port in map(server.child, range(server.childCount()))
+                    if port.checkState(0) == Qt.Checked}
 
-        # Confirm and Cancel buttons
-        button_layout = QHBoxLayout()
-        confirm_button = QPushButton("Re-add Selected Ports")
-        confirm_button.clicked.connect(lambda: self.readd_ports_from_tree(tree_widget, dialog))
-        button_layout.addWidget(confirm_button)
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+        add_button = buttons.addButton("Add to the List", QDialogButtonBox.AcceptRole)
+        add_button.setEnabled(False)
+        add_button.setToolTip("Tick the ports first.")
+        tree_widget.itemChanged.connect(lambda *_: add_button.setEnabled(bool(ticked())))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.Accepted:
+            self.removed_interfaces -= ticked()
+            self.update_server_tree()
 
-        cancel_button = QPushButton("Cancel")
-        cancel_button.clicked.connect(dialog.reject)
-        button_layout.addWidget(cancel_button)
-
-        layout.addLayout(button_layout)
-        dialog.exec()
-    def readd_ports_from_tree(self, tree_widget, dialog):
-        """Re-add selected ports based on checkboxes in the tree widget."""
-        selected_ports = []
-
-        # Iterate through the tree widget to find checked items
-        for i in range(tree_widget.topLevelItemCount()):
-            tg_item = tree_widget.topLevelItem(i)
-            for j in range(tg_item.childCount()):
-                port_item = tg_item.child(j)
-                if port_item.checkState(0) == Qt.Checked:  # Check if the port is selected
-                    tg_id = tg_item.text(0)
-                    port_name = port_item.text(1)
-                    selected_ports.append(f"{tg_id} - {port_name}")
-
-        # Re-add the selected ports
-        for port in selected_ports:
-            if port in self.removed_interfaces:
-                self.removed_interfaces.remove(port)
-
-        # Update the server tree and close the dialog
-        self.update_server_tree()
-        dialog.accept()
-    def readd_ports(self, list_widget, dialog):
-        """Re-add the selected ports from the dialog."""
-        readded_ports = []
-        for i in range(list_widget.count()):
-            item = list_widget.item(i)
-            if item.checkState() == Qt.Checked:
-                port = item.text().strip()
-                if " - " in port:  # Ensure correct format
-                    tg_id, port_name = port.split(" - ", 1)
-
-                    # Ensure TG ID is properly matched
-                    tg_item = None
-                    for j in range(self.server_tree.topLevelItemCount()):
-                        top_item = self.server_tree.topLevelItem(j)
-                        if top_item.text(0) == tg_id:
-                            tg_item = top_item
-                            break
-
-                    if tg_item:
-                        # Avoid duplicates within the TG
-                        existing_ports = [tg_item.child(k).text(0) for k in range(tg_item.childCount())]
-                        # Check if port_name exists (no bullet prefix needed with icons)
-                        if port_name not in existing_ports:
-                            port_item = QTreeWidgetItem([port_name, ""])
-                            # Set status icon (icon-based, consistent with Streams table)
-                            status_icon = QIcon(r_icon("icons/green_dot.png"))
-                            # Scale icon to smaller size (12x12)
-                            icon_pixmap = status_icon.pixmap(12, 12)
-                            scaled_icon = QIcon(icon_pixmap)
-                            port_item.setIcon(0, scaled_icon)
-                            port_item.setToolTip(0, f"{port_name} - Up")
-                            tg_item.addChild(port_item)
-                            readded_ports.append(port)
-                            # Remove from removed_interfaces
-                            self.removed_interfaces.discard(port)
-
-        if readded_ports:
-            logger.info(f"Re-added ports: {readded_ports}")
-            # Session save removed - only save on explicit user action (Save Session menu or Apply button)
-            #QMessageBox.information(self, "Ports Re-added", f"Re-added ports: {', '.join(readded_ports)}")
-        else:
-            QMessageBox.information(self, "No Ports Selected", "No ports were selected to re-add.")
-
-        dialog.accept()
     def on_server_checkbox_state_changed(self, address, state):
         """Handle state changes for the server selection checkboxes."""
         # Not by row: that changes when a server is removed.

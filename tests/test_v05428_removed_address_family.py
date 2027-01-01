@@ -191,7 +191,7 @@ def _add_both(env, monkeypatch, p):
     monkeypatch.setattr(AddOspfDialog, "exec_", ospf)
     monkeypatch.setattr(AddBgpDialog, "exec_", bgp)
     _select_device(env, "dev1")
-    getattr(getattr(env.tab, f"{p.slug}_handler"), f"prompt_add_{p.slug}")()
+    p.click(env, "add")
 
 
 @BOTH

@@ -48,7 +48,7 @@ say(all=time.monotonic() - start, checks=checks(), tips=[tip("a1"), tip("b3")], 
     after=bar(), waited=IN_WINDOW)
 ''', TWO)
     assert out["took"] < .3 and out["all"] < 1.2 and out["waited"] == []
-    assert "2 devices" in out["bar"] and out["after"] == "" and out["off"] and out["on"]
+    assert "2 devices" in out["bar"] and out["after"] == "ARP of 2 devices checked." and out["off"] and out["on"]
     assert out["checks"] == [1, 1] and out["tips"] == ["ARP resolved", "ARP resolved"]
 
 

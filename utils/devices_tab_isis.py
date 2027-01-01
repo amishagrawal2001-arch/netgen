@@ -17,7 +17,10 @@ import time
 from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.devices_tab_bgp import agrees_to_all, delete_rows, selected_families, with_route_pools
 from utils.devices_tab_background import wait_for_turn
-from utils.devices_tab_rows import device_cell, device_key, keeps_view, neighbors_in_one_row
+from utils.devices_tab_icons import (
+    delete_key, fresh_status, row_to_add_to, same_on_right_click)
+from utils.devices_tab_rows import (
+    device_cell, device_key, keeps_view, neighbors_in_one_row, rows_or_all)
 from utils.isis_net import isis_net_area
 from utils.qthread_keepalive import keep
 from utils.server_errors import (
@@ -119,39 +122,6 @@ class ISISHandler:
         except Exception:
             pass  # overlay is advisory; never block sub-tab render
 
-        # v0.2.95: Delete-key shortcut + right-click context menu.
-        # Same pattern that landed on the BGP / OSPF sub-tabs.
-        try:
-            from PyQt5.QtWidgets import QShortcut, QMenu
-            from PyQt5.QtGui import QKeySequence
-            from PyQt5.QtCore import Qt as _Qt
-            _isis_del = QShortcut(
-                QKeySequence(_Qt.Key_Delete), self.parent.isis_table,
-            )
-            _isis_del.setContext(_Qt.WidgetShortcut)
-            _isis_del.activated.connect(self.prompt_delete_isis)
-
-            self.parent.isis_table.setContextMenuPolicy(_Qt.CustomContextMenu)
-            def _on_isis_ctx(pos):
-                menu = QMenu(self.parent.isis_table)
-                act_refresh = menu.addAction("Refresh IS-IS table")
-                act_apply   = menu.addAction("Apply IS-IS configurations")
-                menu.addSeparator()
-                act_delete  = menu.addAction("Delete selected IS-IS")
-                act = menu.exec_(self.parent.isis_table.viewport().mapToGlobal(pos))
-                if act is act_refresh:
-                    try: self.update_isis_table()
-                    except Exception: pass
-                elif act is act_apply:
-                    try: self.apply_isis_configurations()
-                    except Exception: pass
-                elif act is act_delete:
-                    try: self.prompt_delete_isis()
-                    except Exception: pass
-            self.parent.isis_table.customContextMenuRequested.connect(_on_isis_ctx)
-        except Exception:
-            pass
-
         # IS-IS action bar — unified chrome with Devices + BGP + OSPF.
         from PyQt5.QtWidgets import QFrame
         from PyQt5.QtCore import Qt
@@ -206,17 +176,17 @@ class ISISHandler:
 
         # Config group (left)
         self.parent.add_isis_button                = _isis_btn("add.png",    "Add IS-IS")
-        self.parent.edit_isis_button               = _isis_btn("edit.png",   "Edit ISIS Configuration")
-        self.parent.delete_isis_button             = _isis_btn("remove.png", "Delete ISIS Configuration")
+        self.parent.edit_isis_button               = _isis_btn("edit.png",   "Edit IS-IS Configuration")
+        self.parent.delete_isis_button             = _isis_btn("Trash.png",   "Delete IS-IS Configuration")
         # v0.5.213: Attach/Detach Route Pools — parity with OSPF UI.
-        self.parent.attach_isis_route_pools_button = _isis_btn("readd.png",  "Attach Route Pools to IS-IS Device")
-        self.parent.detach_isis_route_pools_button = _isis_btn("remove.png", "Detach Route Pools from IS-IS Device")
+        self.parent.attach_isis_route_pools_button = _isis_btn("link.png",    "Attach Route Pools (selected rows, or all devices when none is selected)")
+        self.parent.detach_isis_route_pools_button = _isis_btn("unlink.png",  "Detach Route Pools (selected rows, or all devices when none is selected)")
 
         # Runtime group (right)
-        self.parent.apply_isis_button   = _isis_btn("apply.png",   "Apply ISIS configurations to server", style=BTN_APPLY)
-        self.parent.isis_start_button   = _isis_btn("start.png",   "Start IS-IS")
-        self.parent.isis_stop_button    = _isis_btn("stop.png",    "Stop IS-IS")
-        self.parent.isis_refresh_button = _isis_btn("refresh.png", "Refresh ISIS Status")
+        self.parent.apply_isis_button   = _isis_btn("apply.png",   "Apply IS-IS Configuration to the Server (selected rows, or all devices when none is selected)", style=BTN_APPLY)
+        self.parent.isis_start_button   = _isis_btn("start.png",  "Start IS-IS (selected rows, or all devices when none is selected)")
+        self.parent.isis_stop_button    = _isis_btn("stop.png",   "Stop IS-IS (selected rows, or all devices when none is selected)")
+        self.parent.isis_refresh_button = _isis_btn("refresh.png", "Refresh IS-IS Status")
 
         # Wire signals
         self.parent.add_isis_button.clicked.connect(self.prompt_add_isis)
@@ -227,12 +197,14 @@ class ISISHandler:
         self.parent.apply_isis_button.clicked.connect(self.apply_isis_configurations)
         self.parent.isis_start_button.clicked.connect(self.start_isis_protocol)
         self.parent.isis_stop_button.clicked.connect(self.stop_isis_protocol)
-        self.parent.isis_refresh_button.clicked.connect(self.refresh_isis_status)
+        self.parent.isis_refresh_button.clicked.connect(
+            lambda: self.refresh_isis_status(self.parent.isis_refresh_button))
 
-        for b in (self.parent.add_isis_button, self.parent.edit_isis_button,
+        config = (self.parent.add_isis_button, self.parent.edit_isis_button,
                   self.parent.delete_isis_button,
                   self.parent.attach_isis_route_pools_button,
-                  self.parent.detach_isis_route_pools_button):
+                  self.parent.detach_isis_route_pools_button)
+        for b in config:
             isis_controls.addWidget(b)
 
         sep = QLabel()
@@ -242,9 +214,12 @@ class ISISHandler:
         isis_controls.addWidget(sep)
         isis_controls.addSpacing(4)
 
-        for b in (self.parent.apply_isis_button, self.parent.isis_start_button,
-                  self.parent.isis_stop_button, self.parent.isis_refresh_button):
+        runtime = (self.parent.apply_isis_button, self.parent.isis_start_button,
+                   self.parent.isis_stop_button, self.parent.isis_refresh_button)
+        for b in runtime:
             isis_controls.addWidget(b)
+        same_on_right_click(self.parent.isis_table, *config, None, *runtime)
+        delete_key(self.parent.isis_table, self.prompt_delete_isis)
 
         isis_controls.addStretch(1)
         layout.addWidget(action_bar)
@@ -1216,67 +1191,11 @@ class ISISHandler:
                     f"[ISIS APPLY] could not show {kind} results dialog: {dlg_exc}")
 
 
-    def refresh_isis_status(self):
-        """Refresh IS-IS neighbor status.
-
-        First kicks a server-side force-check so the DB reflects live
-        isisd state (Up / Init / Down, system-id, hold-time, etc.),
-        then re-renders the table from the (now-fresh) DB. Without the
-        force-check the button only re-displayed whatever the periodic
-        monitor last wrote — same stale-cache UX bug we fixed for ARP.
-        """
-        # v0.5.426 (audit stream-NN3): server-side force-check moved
-        # to a background QThread (parity with BGP/OSPF Refresh
-        # buttons in the same slice). Pre-fix the sync
-        # `requests.post(timeout=15)` froze the UI for 15s per
-        # Refresh ISIS click on an unreachable server.
-        try:
-            import requests
-            from PyQt5.QtCore import QThread, pyqtSignal
-            logger.info("[ISIS REFRESH] Refreshing ISIS status from database...")
-
-            server_url = self.parent.get_server_url(silent=True)
-            if server_url:
-                class _IsisForceCheckWorker(QThread):
-                    finished_probe = pyqtSignal()
-
-                    def __init__(self, url):
-                        super().__init__()
-                        self._url = url
-
-                    def run(self):
-                        try:
-                            fc = requests.post(
-                                f"{self._url}/api/isis/monitor/force-check", timeout=15
-                            )
-                            if fc.status_code == 200:
-                                logger.info("[ISIS REFRESH] force-check OK")
-                            else:
-                                logger.warning(f"[ISIS REFRESH] force-check returned HTTP {fc.status_code}")
-                        except Exception as exc:
-                            logger.warning(f"[ISIS REFRESH] force-check failed (will show cached state): {exc}")
-                        self.finished_probe.emit()
-
-                _w = _IsisForceCheckWorker(server_url)
-                def _after_probe():
-                    # The force-check just rewrote the DB rows: render from a fetch made after it.
-                    self.parent.device_db_snapshot.refresh_after_write("isis", self.update_isis_table)
-                _w.finished_probe.connect(_after_probe)
-                try:
-                    from utils.qthread_keepalive import keep as _keep
-                    _keep(_w)
-                except Exception:
-                    pass
-                _w.start()
-
-            # Immediate render from cached DB state so the operator
-            # sees SOMETHING even when the server is dead; the async
-            # force-check above will schedule a second render.
-            self.update_isis_table()
-            logger.info("[ISIS REFRESH] ISIS cached state rendered, force-check scheduled (async)")
-        except Exception as e:
-            logger.error(f"[ISIS REFRESH ERROR] Error refreshing ISIS status: {e}")
-
+    def refresh_isis_status(self, button=None):
+        """The table as it is known, and again when the servers have looked at
+        their IS-IS neighbors. `button`: the Refresh icon, when that was clicked."""
+        self.update_isis_table()
+        fresh_status(self.parent, "IS-IS", self.parent.isis_table, self.update_isis_table, button)
 
     @keeps_view("isis")
     def update_isis_table(self):
@@ -2317,19 +2236,8 @@ class ISISHandler:
         it at column 3). Also preserves the ISIS backward-compat mirror
         `is_is_config` on every write.
         """
-        # Get selection from ISIS table (not devices table)
-        selected_items = self.parent.isis_table.selectedItems()
-        if not selected_items:
-            # No rows selected - select all rows
-            total_rows = self.parent.isis_table.rowCount()
-            if total_rows > 0:
-                self.parent.isis_table.selectAll()
-                logger.info(f"[ISIS TABLE] All {total_rows} rows selected")
-                return
-            else:
-                QMessageBox.warning(self.parent, "No IS-IS Devices", "No IS-IS devices are configured. Please add IS-IS configuration first.")
-                return
-
+        if not rows_or_all(self.parent, self.parent.isis_table, "IS-IS"):
+            return
         with_route_pools(self.parent, self.parent.isis_table, self._attach_route_pools)
 
     def _attach_route_pools(self, available_pools):
@@ -2770,16 +2678,9 @@ class ISISHandler:
         ISIS column layout: Neighbor Type is column 2 (OSPF has it at
         column 3). Preserves the `is_is_config` legacy mirror.
         """
+        if not rows_or_all(self.parent, self.parent.isis_table, "IS-IS"):
+            return
         selected_items = self.parent.isis_table.selectedItems()
-        if not selected_items:
-            total_rows = self.parent.isis_table.rowCount()
-            if total_rows > 0:
-                self.parent.isis_table.selectAll()
-                logger.info(f"[ISIS TABLE] All {total_rows} rows selected")
-                return
-            else:
-                QMessageBox.warning(self.parent, "No IS-IS Devices", "No IS-IS devices are configured.")
-                return
 
         selected_devices = []
         processed_devices = set()
@@ -2947,12 +2848,9 @@ class ISISHandler:
 
     def prompt_add_isis(self):
         """Add IS-IS configuration to selected device."""
-        selected_items = self.parent.devices_table.selectedItems()
-        if not selected_items:
-            QMessageBox.warning(self.parent, "No Selection", "Please select a device to add IS-IS configuration.")
+        row = row_to_add_to(self.parent, "IS-IS")
+        if row is None:
             return
-
-        row = selected_items[0].row()
         device = self.parent._device_in_row(row)    # another row can be there after the dialog
         device_name = self.parent.devices_table.item(row, self.parent.COL["Device Name"]).text()
         

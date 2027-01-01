@@ -34,6 +34,7 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.devices_tab_background import in_background, tell
+from utils.devices_tab_icons import delete_key, same_on_right_click, server_names
 from utils.local_time import local_time
 from utils.qt_later import later
 from utils.qthread_keepalive import keep
@@ -1110,66 +1111,6 @@ class DHCPHandler:
         except Exception:
             pass  # overlay is advisory; never block sub-tab render
 
-        # v0.2.95: Delete-key shortcut + right-click context menu.
-        # Closes the cross-tab keyboard/mouse-RMB consistency sweep.
-        # v0.5.218 (audit fix I): pre-fix the Delete-key shortcut
-        # was `.connect(self.delete_selected_pool)` — but that
-        # method only exists on ManageDHCPPoolsDialog, not on
-        # DHCPHandler. The connect raised AttributeError at wiring
-        # time, the outer bare `except Exception: pass` swallowed
-        # it, and everything below (setContextMenuPolicy + the
-        # customContextMenuRequested wire-up) never ran. Symptom:
-        # Delete key did nothing on the DHCP subtab, right-click
-        # showed no context menu. Fix: wire to a real handler on
-        # DHCPHandler (`delete_selected_dhcp_row`, which detaches
-        # all pools from the selected device — the sensible per-
-        # row "delete" for a DHCP status table), point the menu
-        # entry at the same method, and upgrade the outer except
-        # to log at ERROR so a future missing-symbol regression
-        # surfaces in the logs instead of silently disabling the
-        # whole shortcut+menu block.
-        try:
-            from PyQt5.QtWidgets import QShortcut, QMenu
-            from PyQt5.QtGui import QKeySequence
-            from PyQt5.QtCore import Qt as _Qt
-            _dhcp_del = QShortcut(
-                QKeySequence(_Qt.Key_Delete), self.parent.dhcp_table,
-            )
-            _dhcp_del.setContext(_Qt.WidgetShortcut)
-            _dhcp_del.activated.connect(self.delete_selected_dhcp_row)
-
-            self.parent.dhcp_table.setContextMenuPolicy(_Qt.CustomContextMenu)
-            def _on_dhcp_ctx(pos):
-                menu = QMenu(self.parent.dhcp_table)
-                act_refresh = menu.addAction("Refresh DHCP status")
-                act_apply   = menu.addAction("Apply DHCP pools")
-                menu.addSeparator()
-                act_delete  = menu.addAction("Detach pools from selected device")
-                act = menu.exec_(self.parent.dhcp_table.viewport().mapToGlobal(pos))
-                if act is act_refresh:
-                    try: self.refresh_dhcp_status()
-                    except Exception as _rc_exc:
-                        logging.error(f"[DHCP UI] context-menu Refresh failed: {_rc_exc}")
-                elif act is act_apply:
-                    try: self.apply_dhcp_pools()
-                    except Exception as _ap_exc:
-                        logging.error(f"[DHCP UI] context-menu Apply failed: {_ap_exc}")
-                elif act is act_delete:
-                    try: self.delete_selected_dhcp_row()
-                    except Exception as _dl_exc:
-                        logging.error(f"[DHCP UI] context-menu Detach failed: {_dl_exc}")
-            self.parent.dhcp_table.customContextMenuRequested.connect(_on_dhcp_ctx)
-        except Exception as _wire_exc:
-            # v0.5.218: log at ERROR so a future missing-symbol wiring
-            # regression is visible in logs (the whole shortcut+menu
-            # block used to silently disappear). We still `pass`
-            # afterwards to keep the app usable — losing keyboard
-            # shortcuts on one subtab is not worth crashing over.
-            logging.error(
-                f"[DHCP UI] failed to wire Delete-key shortcut + context menu: "
-                f"{_wire_exc}"
-            )
-
         # DHCP action bar — unified chrome with Devices + BGP + OSPF
         # + ISIS + VXLAN.
         from PyQt5.QtWidgets import QFrame, QLabel
@@ -1234,13 +1175,17 @@ class DHCPHandler:
         # into a serving DHCP box. "Manage" defines named pools;
         # "Attach" hangs them off the selected server device.
         self.parent.dhcp_manage_button  = _dhcp_btn(
-            "edit.png",  "Manage Pools",
+            "pools.png", "Manage Pools",
             "Create, edit, or delete named DHCP pools (reusable across devices).",
         )
         self.parent.dhcp_attach_button  = _dhcp_btn(
-            "readd.png", "Attach Pool",
+            "link.png",  "Attach Pool",
             "Attach one or more named DHCP pools to the selected server device. "
             "Use this when the device shows State='No Pool'.",
+        )
+        self.parent.dhcp_detach_button  = _dhcp_btn(
+            "unlink.png",  "Detach Pools",
+            "Detach all DHCP pools from the selected server device. This stops its DHCP server.",
         )
 
         # Runtime group (right)
@@ -1261,7 +1206,7 @@ class DHCPHandler:
         # button POSTs /api/device/dhcp/restart which calls
         # ensure_dhcp_services with force_client_restart=True.
         self.parent.dhcp_restart_button = _dhcp_btn(
-            "reload.png" if False else "refresh.png",  # icon fallback
+            "restart.png",
             "Restart DHCP",
             "Force-restart dnsmasq (server-mode) or dhclient (client-"
             "mode) on the selected device. Use this to kick a stuck "
@@ -1271,6 +1216,7 @@ class DHCPHandler:
 
         self.parent.dhcp_manage_button.clicked.connect(self.manage_dhcp_pools)
         self.parent.dhcp_attach_button.clicked.connect(self.attach_dhcp_pools)
+        self.parent.dhcp_detach_button.clicked.connect(self.delete_selected_dhcp_row)
         self.parent.dhcp_apply_button.clicked.connect(self.apply_dhcp_pools)
         # v0.5.250: user-clicked Refresh shows the modal progress
         # dialog; auto-triggered refreshes are silent.
@@ -1279,7 +1225,9 @@ class DHCPHandler:
         )
         self.parent.dhcp_restart_button.clicked.connect(self.restart_dhcp_service)
 
-        for b in (self.parent.dhcp_manage_button, self.parent.dhcp_attach_button):
+        config = (self.parent.dhcp_manage_button, self.parent.dhcp_attach_button,
+                  self.parent.dhcp_detach_button)
+        for b in config:
             controls.addWidget(b)
 
         sep = QLabel()
@@ -1289,12 +1237,12 @@ class DHCPHandler:
         controls.addWidget(sep)
         controls.addSpacing(4)
 
-        for b in (
-            self.parent.dhcp_apply_button,
-            self.parent.dhcp_restart_button,
-            self.parent.dhcp_refresh_button,
-        ):
+        runtime = (self.parent.dhcp_apply_button, self.parent.dhcp_restart_button,
+                   self.parent.dhcp_refresh_button)
+        for b in runtime:
             controls.addWidget(b)
+        same_on_right_click(self.parent.dhcp_table, *config, None, *runtime)
+        delete_key(self.parent.dhcp_table, self.delete_selected_dhcp_row)
 
         controls.addStretch(1)
         layout.addWidget(action_bar)
@@ -1378,6 +1326,7 @@ class DHCPHandler:
                 super().__init__()
                 self.urls = urls
                 self._should_stop = False
+                self.not_fresh = []     # the servers that did not look, and why
 
             def stop(self):
                 self._should_stop = True
@@ -1411,11 +1360,13 @@ class DHCPHandler:
                         logging.warning(
                             f"[DHCP UI] force-check returned HTTP {fc.status_code}"
                         )
+                        self.not_fresh.append((url, response_reason(fc)))
                 except Exception as fc_exc:
                     logging.warning(
                         f"[DHCP UI] force-check failed "
                         f"(will show cached state): {fc_exc}"
                     )
+                    self.not_fresh.append((url, request_error_reason(fc_exc)))
 
                 if self._should_stop:
                     return [], "cancelled"
@@ -1504,6 +1455,15 @@ class DHCPHandler:
                 for url in server_urls}
             devices = [dict(entry, asked_server=url)
                        for url, rows in self._dhcp_answers.items() for entry in rows]
+            if user_initiated and not err:
+                names = server_names(self.parent)
+                problems = [f"{names.get(url, url)}: {why}" for url, why in worker.not_fresh]
+                if problems:
+                    tell(self.parent, f"No fresh DHCP status from {'; '.join(problems)}. "
+                                      f"The table shows the last known state.", 15000)
+                else:
+                    tell(self.parent, f"DHCP status of {len(devices)} device"
+                                      f"{'' if len(devices) == 1 else 's'} checked.")
 
             # v0.5.219 (audit fix C5): defer the table populate to
             # the next event-loop tick so it runs AFTER the QThread's
@@ -2128,16 +2088,11 @@ class DHCPHandler:
                         json=self.body, timeout=20,
                     )
                 except requests.RequestException as exc:
-                    self.finished.emit(False, 0, str(exc), None)
+                    self.finished.emit(False, 0, request_error_reason(exc), None)
                     return
                 if response.status_code != 200:
-                    err = response.text
-                    try:
-                        err = response.json().get("error", err)
-                    except ValueError:
-                        pass
                     self.finished.emit(
-                        False, response.status_code, err or "", None,
+                        False, response.status_code, response_reason(response), None,
                     )
                     return
                 try:
@@ -2218,7 +2173,7 @@ class DHCPHandler:
                 fail_msg = err or default_msg
                 QTimer.singleShot(0, lambda t=title, m=fail_msg: _show_modal(
                     t,
-                    f"{operation.title()} failed for device {device_name}",
+                    f"{'Detach' if detach_all else operation.title()} failed for device {device_name}",
                     [f"❌ {device_name}: {m}"],
                     "warning",
                     False,

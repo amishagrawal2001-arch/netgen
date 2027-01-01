@@ -17,6 +17,8 @@ import uuid
 from widgets.l2_emulation_tab import no_server_text
 from widgets.port_picker import PastePortDialog, known_ports, show_port_too
 from widgets.stream_dialog import AddStreamDialog
+from utils.devices_tab_background import tell
+from utils.devices_tab_icons import menu_icon
 from utils.qicon_loader import qicon, r_icon
 from utils.stream_ports import (
     SAME, forget_port_macs, free_name, loss_of, mac_in, name_of, names_on, port_of, rx_of,
@@ -230,12 +232,12 @@ class TrafficGenClientStreamControl:
         # configuration trio. Semantic comes from the icons (▶ vs ⬛), not
         # from button colors.
         self.start_stream_button = _action_btn(
-            "start.png", "Start Selected streams", self.start_stream,
+            "start.png", "Start Selected Streams", self.start_stream,
         )
         button_layout.addWidget(self.start_stream_button)
 
         self.stop_stream_button = _action_btn(
-            "stop.png", "Stop Selected streams", self.stop_stream,
+            "stop.png", "Stop Selected Streams", self.stop_stream,
         )
         button_layout.addWidget(self.stop_stream_button)
 
@@ -245,7 +247,7 @@ class TrafficGenClientStreamControl:
         self.all_streams_toggle_btn.setIconSize(QSize(ICON_PX, ICON_PX))
         self.all_streams_toggle_btn.setFixedSize(BTN_W + 6, BTN_H)
         self.all_streams_toggle_btn.setCursor(Qt.PointingHandCursor)
-        self.all_streams_toggle_btn.setToolTip("Start all enabled streams in the table")
+        self.all_streams_toggle_btn.setToolTip("Start All Enabled Streams in the Table")
         self.all_streams_toggle_btn.setStyleSheet(BTN_BASE)
         self.all_streams_toggle_btn.clicked.connect(self._toggle_all_streams)
         # Both states use the same neutral style — kept as separate names
@@ -306,6 +308,8 @@ class TrafficGenClientStreamControl:
         servers that are not selected or offline count too: one that runs
         there must not go unnoticed."""
         self._stream_counts = running, total
+        # A stream that ended by itself: Start All is right again, not Stop All.
+        self.update_all_streams_toggle_ui()
         hidden = getattr(self, "_streams_of_other_servers", 0)
         chip = getattr(self, "_stream_count_chip", None)
         if chip is None:
@@ -1013,22 +1017,24 @@ class TrafficGenClientStreamControl:
             self.stream_table.selectRow(row)
         menu = QMenu(self.stream_table)
         slots = {}
-        for text, slot, needs_row in (
-            ("Start", self.start_stream, True),
-            ("Stop", self.stop_stream, True),
-            (None, None, None),
-            ("Edit...", self.edit_selected_stream, True),
-            ("Copy", self.copy_selected_stream, True),
-            ("Paste", self.paste_stream_to_interface, False),
-            (None, None, None),
-            ("Test Report...", self.show_report_of_stream, True),
-            (None, None, None),
-            ("Delete...", self.remove_selected_stream, True),
+        for text, slot, needs_row, icon in (
+            ("Start", self.start_stream, True, "start"),
+            ("Stop", self.stop_stream, True, "stop"),
+            (None, None, None, None),
+            ("Edit...", self.edit_selected_stream, True, "edit"),
+            ("Copy", self.copy_selected_stream, True, "copy"),
+            ("Paste", self.paste_stream_to_interface, False, "paste"),
+            (None, None, None, None),
+            ("Test Report...", self.show_report_of_stream, True, None),
+            (None, None, None, None),
+            ("Delete...", self.remove_selected_stream, True, "Trash"),
         ):
             if text is None:
                 menu.addSeparator()
                 continue
             action = menu.addAction(text)
+            if icon:
+                action.setIcon(menu_icon(menu, QIcon(r_icon(f"icons/{icon}.png"))))
             action.setEnabled(row >= 0 if needs_row else bool(
                 getattr(self, "copied_streams", None)))
             slots[text] = slot
@@ -1106,6 +1112,8 @@ class TrafficGenClientStreamControl:
                 delattr(self, "copied_stream")
 
         logger.info(f"[COPY] Prepared {len(self.copied_streams)} stream(s) for paste.")
+        tell(self, "1 stream copied. Paste asks for the ports." if len(copied) == 1
+             else f"{len(copied)} streams copied. Paste asks for the ports.")
 
     def paste_stream_to_interface(self):
         # Accept legacy single-copy clipboard if multi-copy is not present

@@ -12,7 +12,9 @@ from utils.wide_form import WideForm
 
 
 class AddVxlanDialog(QDialog):
-    def __init__(self, parent=None, device_name="", edit_mode=False, device_ipv4="", loopback_ipv4=""):
+    def __init__(self, parent=None, device_name="", edit_mode=False, device_ipv4="", loopback_ipv4="",
+                 tunnel=None):
+        """`tunnel`: with edit_mode, the one to change, as in utils.vxlan.tunnels_of()."""
         super().__init__(parent)
         self.edit_mode = edit_mode
         title = f"Edit VXLAN Configuration - {device_name}" if edit_mode else f"Add VXLAN Tunnel - {device_name}"
@@ -35,6 +37,24 @@ class AddVxlanDialog(QDialog):
         
         self.layout.addWidget(self.button_box)
         self.setLayout(self.layout)
+        if tunnel:
+            self._show_tunnel(tunnel)
+
+    def _show_tunnel(self, tunnel):
+        """Edit: the fields have this tunnel, which keeps its VNI."""
+        self.vni_input.setText(str(tunnel.get("vni") or ""))
+        self.vni_input.setReadOnly(True)
+        self.vni_input.setStyleSheet("color: gray;")
+        self.vni_input.setToolTip("The VNI is the name of the tunnel. For another one, "
+                                  "delete this tunnel and add a new one.")
+        self.udp_port_input.setText(str(tunnel.get("udp_port") or 4789))
+        self.local_endpoint_input.setText(tunnel.get("local_ip") or "")
+        self.remote_endpoint_input.setText(", ".join(tunnel.get("remote_peers") or []))
+        self.vlan_id_input.setText(str(tunnel.get("vlan_id") or ""))
+        address, prefix = tunnel.get("bridge_svi_ip") or "", tunnel.get("bridge_svi_subnet")
+        self.bridge_svi_ip_input.setText(
+            f"{address}/{str(prefix).split('/')[-1]}" if address and prefix and "/" not in address else address)
+        self.increment_group.hide()
 
     def setup_vxlan_form(self):
         """Setup VXLAN configuration form for Approach 2 (VLAN-aware bridge)."""
@@ -155,7 +175,7 @@ class AddVxlanDialog(QDialog):
         layout.addWidget(bridge_group)
 
         # Increment Options (for adding multiple tunnels)
-        increment_group = QGroupBox("Increment Options (for Multiple Tunnels)")
+        increment_group = self.increment_group = QGroupBox("Increment Options (for Multiple Tunnels)")
         increment_layout = QVBoxLayout(increment_group)
         increment_layout.setSpacing(5)
         increment_layout.setContentsMargins(10, 12, 10, 8)

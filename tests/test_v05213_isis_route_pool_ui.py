@@ -121,23 +121,17 @@ def test_detach_route_pools_button_wired():
 
 
 def test_route_pools_buttons_added_to_layout():
-    """Buttons that aren't added to isis_controls never
-    render. Guard the layout loop so the two new buttons stay
-    in it."""
-    # The layout for-loop grouping the config-side buttons.
-    m = re.search(
-        r"for b in \(self\.parent\.add_isis_button,.*?\):",
-        ISIS_SRC, re.DOTALL,
-    )
-    assert m, "isis toolbar config-group layout loop moved"
-    loop = m.group(0)
-    assert "attach_isis_route_pools_button" in loop, (
-        "attach button not added to isis_controls layout — "
-        "attribute exists but it never appears in the toolbar."
-    )
-    assert "detach_isis_route_pools_button" in loop, (
-        "detach button not added to isis_controls layout."
-    )
+    """A button that no layout has is never shown."""
+    from tests.devices_window import run_devices
+    out = run_devices("""
+icons = [d.add_isis_button, d.attach_isis_route_pools_button, d.detach_isis_route_pools_button]
+def places(layout):
+    here = [layout.indexOf(b) for b in icons]
+    below = [layout.itemAt(n).layout() for n in range(layout.count())]
+    return here if here[0] >= 0 else next((found for one in below if one for found in [places(one)] if found), None)
+say(places=places(d.add_isis_button.parent().layout()))
+""", "")
+    assert out["places"] and 0 <= out["places"][0] < out["places"][1] < out["places"][2]
 
 
 # ─────────────────────────────────────────────────────────────────────

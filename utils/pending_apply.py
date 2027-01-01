@@ -40,6 +40,13 @@ def edited(device: dict, protocol: str, families=BOTH) -> None:
             _parts(device) | {f"{protocol}/{af}" for af in families or BOTH}))
 
 
+def waits(device: dict, protocol: str, family) -> bool:
+    """Whether this part was edited here and its server does not have it yet,
+    also while an Apply of it runs."""
+    mark = device.get("_needs_apply")
+    return mark is True or mark == _APPLYING or f"{protocol}/{family}" in _parts(device)
+
+
 def edits(device: dict) -> int:
     """Grows with every edit: an Apply sees if there was one while it ran."""
     return device.get("_edits") or 0

@@ -30,11 +30,9 @@ handlers; this slice fixes the 5 most-hot and user-visible.
        (and the selective GET loop in BGP) — all three protocols
        had the same shape: a `requests.post(timeout=15)` on the UI
        thread froze the client for 15 s per click when the server
-       was unreachable. Fix: three per-protocol async workers
-       (`_BgpRefreshWorker`, `_OspfForceCheckWorker`,
-       `_IsisForceCheckWorker`), each re-renders its table from
-       cache immediately AND re-renders a second time when the
-       probe completes.
+       was unreachable. Fix: `fresh_status()` in
+       utils/devices_tab_icons.py asks the servers in threads and
+       draws the table when they have answered.
 
   NN4  `widgets/preflight_bar.py:PreflightBar.refresh` sync
        `requests.get(timeout=5)` fired from the 60-second QTimer,
@@ -61,6 +59,8 @@ from __future__ import annotations
 
 import ast
 import re
+
+import pytest
 import sys
 from pathlib import Path
 
@@ -178,52 +178,15 @@ def test_nn2_proto_toggle_worker_defined_and_wired():
 # ─── NN3: refresh buttons async in BGP / OSPF / ISIS ───
 
 
-def test_nn3_marker_present_in_all_three():
-    assert "v0.5.426 (audit stream-NN3)" in _read("utils/devices_tab_bgp.py")
-    assert "v0.5.426 (audit stream-NN3)" in _read("utils/devices_tab_ospf.py")
-    assert "v0.5.426 (audit stream-NN3)" in _read("utils/devices_tab_isis.py")
-
-
-def test_nn3_bgp_refresh_async():
-    src = _read("utils/devices_tab_bgp.py")
-    _idx = src.index("def refresh_bgp_status")
-    _after = src[_idx:]
-    _end = _after.find("\n    def ", 100)
-    body = _after[: _end if _end > 0 else 20000]
-    assert "class _BgpRefreshWorker(QThread):" in body
-    assert "_w.start()" in body
-    _live = _strip_comments(body)
-    # Pre-fix sync GET loop + force-check POST must be gone from
-    # the UI-thread body (inside the worker's run() is fine — but
-    # that's inside the `class _BgpRefreshWorker`).
-    _pre_worker = body[: body.index("class _BgpRefreshWorker(QThread):")]
-    _pw_live = _strip_comments(_pre_worker)
-    assert "requests.get(" not in _pw_live
-    assert "requests.post(" not in _pw_live
-
-
-def test_nn3_ospf_refresh_async():
-    src = _read("utils/devices_tab_ospf.py")
-    _idx = src.index("def refresh_ospf_status")
-    _after = src[_idx:]
-    _end = _after.find("\n    def ", 100)
-    body = _after[: _end if _end > 0 else 20000]
-    assert "class _OspfForceCheckWorker(QThread):" in body
-    _pre_worker = body[: body.index("class _OspfForceCheckWorker(QThread):")]
-    _live = _strip_comments(_pre_worker)
-    assert "requests.post(" not in _live
-
-
-def test_nn3_isis_refresh_async():
-    src = _read("utils/devices_tab_isis.py")
-    _idx = src.index("def refresh_isis_status")
-    _after = src[_idx:]
-    _end = _after.find("\n    def ", 100)
-    body = _after[: _end if _end > 0 else 20000]
-    assert "class _IsisForceCheckWorker(QThread):" in body
-    _pre_worker = body[: body.index("class _IsisForceCheckWorker(QThread):")]
-    _live = _strip_comments(_pre_worker)
-    assert "requests.post(" not in _live
+@pytest.mark.parametrize("proto", ["bgp", "ospf", "isis"])
+def test_nn3_refresh_asks_beside_the_window(proto):
+    """In the window with slow servers: test_ui_icon_rows.py."""
+    src = _read(f"utils/devices_tab_{proto}.py")
+    body = src[src.index(f"def refresh_{proto}_status"):]
+    body = body[:body.index("\n    def ", 10)]
+    assert "fresh_status(" in body and "requests." not in body
+    shared = _read("utils/devices_tab_icons.py")
+    assert "in_background(tab, lambda: side_by_side(ask" in shared
 
 
 # ─── NN4: preflight_bar.refresh → QThread ───

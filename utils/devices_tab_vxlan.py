@@ -25,10 +25,11 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.device_db_snapshot import FRESH_SEC
-from utils.devices_tab_background import in_background
+from utils.devices_tab_background import in_background, tell
+from utils.devices_tab_icons import delete_key, same_on_right_click, server_names
 from utils.devices_tab_rows import device_key, keeps_view
 from utils.local_time import local_time
-from utils.pending_apply import applied
+from utils.pending_apply import applied, waits
 from utils.qicon_loader import qicon
 from utils.qt_later import later
 from utils.server_errors import request_error_reason, response_reason
@@ -144,41 +145,6 @@ class VXLANHandler:
         except Exception:
             pass  # overlay is advisory; never block sub-tab render
 
-        # v0.2.95: Delete-key shortcut + right-click context menu.
-        # Same pattern that landed on BGP / OSPF / IS-IS sub-tabs.
-        # VXLAN's delete handler removes selected tunnel rows; apply
-        # lives on the parent (DevicesTab) so menu reaches into it.
-        try:
-            from PyQt5.QtWidgets import QShortcut, QMenu
-            from PyQt5.QtGui import QKeySequence
-            from PyQt5.QtCore import Qt as _Qt
-            _vxlan_del = QShortcut(
-                QKeySequence(_Qt.Key_Delete), self.parent.vxlan_table,
-            )
-            _vxlan_del.setContext(_Qt.WidgetShortcut)
-            _vxlan_del.activated.connect(self.delete_selected_vxlan_tunnels)
-
-            self.parent.vxlan_table.setContextMenuPolicy(_Qt.CustomContextMenu)
-            def _on_vxlan_ctx(pos):
-                menu = QMenu(self.parent.vxlan_table)
-                act_refresh = menu.addAction("Refresh VXLAN table")
-                act_apply   = menu.addAction("Apply VXLAN configurations")
-                menu.addSeparator()
-                act_delete  = menu.addAction("Delete selected VXLAN tunnel(s)")
-                act = menu.exec_(self.parent.vxlan_table.viewport().mapToGlobal(pos))
-                if act is act_refresh:
-                    try: self.refresh_vxlan_table()
-                    except Exception: pass
-                elif act is act_apply:
-                    try: self.parent.apply_vxlan_configurations()
-                    except Exception: pass
-                elif act is act_delete:
-                    try: self.delete_selected_vxlan_tunnels()
-                    except Exception: pass
-            self.parent.vxlan_table.customContextMenuRequested.connect(_on_vxlan_ctx)
-        except Exception:
-            pass
-
         # VXLAN action bar — unified chrome with Devices + BGP + OSPF + ISIS.
         from PyQt5.QtWidgets import QFrame, QLabel
         action_bar = QFrame()
@@ -227,11 +193,12 @@ class VXLANHandler:
 
         # Config group (left)
         self.parent.add_vxlan_button    = _vxlan_btn("icons/add.png",   "Add VXLAN Tunnel")
+        self.parent.edit_vxlan_button   = _vxlan_btn("icons/edit.png",  "Edit VXLAN Tunnel")
         self.parent.delete_vxlan_button = _vxlan_btn("icons/Trash.png", "Delete Selected VXLAN Tunnel(s)")
 
         # Runtime group (right)
-        self.parent.apply_vxlan_button  = _vxlan_btn("icons/apply.png",   "Apply VXLAN configurations to server", style=BTN_APPLY)
-        refresh_button                  = _vxlan_btn("icons/refresh.png", "Refresh VXLAN status")
+        self.parent.apply_vxlan_button  = _vxlan_btn("icons/apply.png",   "Apply VXLAN Configuration to the Server (selected rows)", style=BTN_APPLY)
+        refresh_button                  = _vxlan_btn("icons/refresh.png", "Refresh VXLAN Status")
 
         # EVPN Type-2 bulk-inject (v0.2.63). Opens a small dialog that
         # POSTs to /api/evpn/type2/inject + lists active injections. The
@@ -239,19 +206,23 @@ class VXLANHandler:
         # plain-English explanation since this is a less-common power
         # user feature.
         evpn_inject_button = _vxlan_btn(
-            "icons/start.png",
+            "icons/advertise.png",
             "EVPN Type-2 bulk inject — manufacture N synthetic MAC/IP "
             "entries on a VXLAN iface so FRR/BGP advertises them as "
             "Type-2 routes. For scale-testing EVPN peers."
         )
 
         self.parent.add_vxlan_button.clicked.connect(self.parent.prompt_add_vxlan)
+        self.parent.edit_vxlan_button.clicked.connect(self.parent.prompt_edit_vxlan)
+        self.parent.vxlan_table.doubleClicked.connect(lambda _cell: self.parent.prompt_edit_vxlan())
         self.parent.delete_vxlan_button.clicked.connect(self.delete_selected_vxlan_tunnels)
         self.parent.apply_vxlan_button.clicked.connect(self.parent.apply_vxlan_configurations)
-        refresh_button.clicked.connect(self.refresh_vxlan_table)
+        refresh_button.clicked.connect(self.refresh_clicked)
         evpn_inject_button.clicked.connect(self._open_evpn_inject_dialog)
 
-        for b in (self.parent.add_vxlan_button, self.parent.delete_vxlan_button):
+        config = (self.parent.add_vxlan_button, self.parent.edit_vxlan_button,
+                  self.parent.delete_vxlan_button)
+        for b in config:
             controls.addWidget(b)
 
         sep = QLabel()
@@ -261,9 +232,11 @@ class VXLANHandler:
         controls.addWidget(sep)
         controls.addSpacing(4)
 
-        for b in (self.parent.apply_vxlan_button, refresh_button,
-                  evpn_inject_button):
+        runtime = (self.parent.apply_vxlan_button, refresh_button, evpn_inject_button)
+        for b in runtime:
             controls.addWidget(b)
+        same_on_right_click(self.parent.vxlan_table, *config, None, *runtime)
+        delete_key(self.parent.vxlan_table, self.delete_selected_vxlan_tunnels)
 
         controls.addStretch(1)
 
@@ -364,6 +337,21 @@ class VXLANHandler:
             self._timer.stop()
             self._monitoring_active = False
 
+    def refresh_clicked(self):
+        """The Refresh icon: asks the servers also when the rows are fresh."""
+        def draw():
+            self.refresh_vxlan_table()
+            away = [server_names(self.parent).get(server, server)
+                    for server in self.parent.device_db_snapshot.unanswered()]
+            if away:
+                tell(self.parent, f"No answer from {', '.join(away)}, so its VXLAN tunnels are not fresh.", 15000)
+                return
+            count = self.parent.vxlan_table.rowCount()
+            tell(self.parent, f"{count} VXLAN tunnel{'' if count == 1 else 's'} read from the servers."
+                 if count else "No device in this table has VXLAN.")
+
+        self.parent.device_db_snapshot.refresh_after_write("vxlan", draw)
+
     @keeps_view("vxlan")
     def refresh_vxlan_table(self):
         """Refresh the VXLAN status table from database and local memory."""
@@ -418,6 +406,7 @@ class VXLANHandler:
                                         "vlan": device.get("VLAN", "0"),
                                         "vxlan_config": vxlan_cfg if vxlan_cfg else {},
                                         "vxlan_state": "Pending",  # Mark as pending until applied
+                                        "_needs_apply": device.get("_needs_apply"),
                                     }
                                     devices_from_local.append(local_device)
                                     logging.debug(f"[VXLAN TAB] Found local device with VXLAN: {local_device.get('device_name')}, interface_key: {iface_key}, config keys: {list(vxlan_cfg.keys()) if vxlan_cfg else 'none'}")
@@ -591,8 +580,16 @@ class VXLANHandler:
                     merged_tunnels = []
                     db_vnis = {t.get("vni") for t in db_tunnels if isinstance(t, dict) and t.get("vni")}
                     
-                    # Start with DB tunnels (source of truth for applied tunnels)
-                    merged_tunnels.extend(db_tunnels)
+                    # Start with DB tunnels (source of truth for applied tunnels).
+                    # One that was edited here is shown as it was edited; the old
+                    # values stayed until the Apply.
+                    edited_here = {str(t.get("vni")): t for t in local_tunnels
+                                   if isinstance(t, dict) and waits(device, "VXLAN", t.get("vni"))}
+                    for db_tunnel in db_tunnels:
+                        mine = edited_here.get(str(db_tunnel.get("vni")))
+                        merged_tunnels.append(db_tunnel if mine is None else {
+                            **{key: value for key, value in db_tunnel.items() if key.endswith("_interface")},
+                            **{key: value for key, value in mine.items() if value not in (None, "")}})
                     
                     # Only add local tunnels that don't exist in DB (new, unapplied tunnels)
                     for local_tunnel in local_tunnels:

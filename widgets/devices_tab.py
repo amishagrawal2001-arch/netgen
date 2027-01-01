@@ -31,8 +31,10 @@ from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler, move_dhcp_pools
 from utils.devices_tab_vxlan import VXLANHandler
 from utils.devices_tab_background import in_background, side_by_side, tell, wait_for_turn
+from utils.devices_tab_icons import add_button, menu_icon, row_to_add_to, server_names
 from utils.devices_tab_rows import device_key, select_again
 from utils.pending_apply import apply_begins, apply_ended, changed_families, edited
+from utils.vxlan import tunnels_of
 from utils.qthread_keepalive import keep
 from utils.sse_client import SSEWorker
 from utils.table_filter_bar import make_filter_field
@@ -2046,40 +2048,30 @@ class DevicesTab(QWidget):
 
         self.add_button    = _btn("add.png",     "Add Device")
         self.edit_button   = _btn("edit.png",    "Edit Device")
-        self.remove_button = _btn("remove.png",  "Remove Device")
+        self.remove_button = _btn("Trash.png",   "Remove Device")
 
         # Apply gets the blue-accented BTN_APPLY style, matching the
         # streams Apply button.
-        self.apply_button = QPushButton("✓")
-        self.apply_button.setFixedSize(BTN_W, BTN_H)
-        self.apply_button.setCursor(Qt.PointingHandCursor)
-        self.apply_button.setToolTip("Check & Reconfigure Selected Devices")
-        self.apply_button.setStyleSheet(BTN_APPLY)
+        self.apply_button  = _btn("apply.png",   "Apply: Check & Reconfigure Selected Devices",
+                                  style=BTN_APPLY)
 
-        self.ping_button   = _btn("start.png",   "Ping Test")
-        self.arp_button    = _btn("refresh.png", "Refresh ARP Status")
+        self.ping_button   = _btn("ping.png",    "Ping Test: pings the gateway from the selected devices")
+        self.arp_button    = _btn("refresh.png",
+                                  "Refresh ARP Status (selected devices, or all when none is selected)")
         self.copy_button   = _btn("copy.png",    "Copy Device")
         self.paste_button  = _btn("paste.png",   "Paste Device")
         self.start_device_button = _btn("start.png", "Start Selected Devices")
         self.stop_device_button  = _btn("stop.png",  "Stop Selected Devices")
 
-        # BGP Route Pool Management button — emoji label, no icon
-        self.manage_route_pools_button = QPushButton("🗂")
-        self.manage_route_pools_button.setFixedSize(BTN_W, BTN_H)
-        self.manage_route_pools_button.setCursor(Qt.PointingHandCursor)
-        self.manage_route_pools_button.setToolTip("Manage BGP Route Pools")
-        self.manage_route_pools_button.setStyleSheet(BTN_BASE)
+        self.manage_route_pools_button = _btn(
+            "pools.png", "Manage Route Pools (for BGP, OSPF and IS-IS)")
 
         # Bulk-edit button — operates on the multi-row table selection.
         # Opens a dialog where the operator picks which fields to edit
         # and a per-field auto-increment step, then mutates every
         # selected device in one go. Saves the "edit 8 devices in a
         # row" loop.
-        self.bulk_edit_button = QPushButton("⧉")
-        self.bulk_edit_button.setFixedSize(BTN_W, BTN_H)
-        self.bulk_edit_button.setCursor(Qt.PointingHandCursor)
-        self.bulk_edit_button.setToolTip("Bulk-edit selected devices")
-        self.bulk_edit_button.setStyleSheet(BTN_BASE)
+        self.bulk_edit_button = _btn("edit_several.png", "Bulk-Edit Selected Devices")
         self.bulk_edit_button.clicked.connect(self._open_bulk_edit_dialog)
 
         # Group buttons logically with a separator (config left,
@@ -2254,307 +2246,14 @@ class DevicesTab(QWidget):
         """Setup the BGP sub-tab with BGP-specific functionality."""
         return self.bgp_handler.setup_bgp_subtab()
     
-    def setup_bgp_subtab_old(self):
-        """Setup the BGP sub-tab with BGP-specific functionality (old implementation - kept for reference)."""
-        layout = QVBoxLayout(self.bgp_subtab)
-        
-        # BGP Neighbors Table - each neighbor IP gets its own row
-        bgp_headers = ["Device", "BGP Status", "Neighbor Type", "Neighbor IP", "Source IP", "BGP Local AS", "BGP Remote AS", "State", "Routes", "Route Pools", "Keepalive", "Hold-time"]
-        self.bgp_table = QTableWidget(0, len(bgp_headers))
-        self.bgp_table.setWordWrap(False)  # else cut at a hyphen or a colon
-        self.bgp_table.setHorizontalHeaderLabels(bgp_headers)
-        self.BGP_COL = {h: i for i, h in enumerate(bgp_headers)}
-        
-        # Enable inline editing for the BGP table
-        self.bgp_table.setEditTriggers(QTableWidget.DoubleClicked | QTableWidget.EditKeyPressed)
-        self.bgp_table.setSelectionBehavior(QTableWidget.SelectRows)
-        
-        # Connect selection changed signal to update attach button state
-        self.bgp_table.selectionModel().selectionChanged.connect(self.on_bgp_selection_changed)
-        
-        # Connect cell changed signal for handling checkbox changes
-        self.bgp_table.cellChanged.connect(self.on_bgp_table_cell_changed)
-
-        # Section header removed — the BGP tab itself + table column
-        # names already make it clear what's shown.
-        layout.addWidget(self.bgp_table)
-        
-        # BGP Controls
-        bgp_controls = QHBoxLayout()
-        
-        # Add BGP button
-        def load_icon(filename: str) -> QIcon:
-            return qicon("resources", f"icons/{filename}")
-        
-        self.add_bgp_button = QPushButton()
-        self.add_bgp_button.setIcon(load_icon("add.png"))
-        self.add_bgp_button.setIconSize(QSize(16, 16))
-        self.add_bgp_button.setFixedSize(32, 28)
-        self.add_bgp_button.setToolTip("Add BGP")
-        self.add_bgp_button.clicked.connect(self.prompt_add_bgp)
-        
-        # Edit BGP button
-        self.edit_bgp_button = QPushButton()
-        self.edit_bgp_button.setIcon(load_icon("edit.png"))
-        self.edit_bgp_button.setIconSize(QSize(16, 16))
-        self.edit_bgp_button.setFixedSize(32, 28)
-        self.edit_bgp_button.setToolTip("Edit BGP Configuration")
-        self.edit_bgp_button.clicked.connect(self.prompt_edit_bgp)
-        
-        # Delete BGP button
-        self.delete_bgp_button = QPushButton()
-        self.delete_bgp_button.setIcon(load_icon("remove.png"))
-        self.delete_bgp_button.setIconSize(QSize(16, 16))
-        self.delete_bgp_button.setFixedSize(32, 28)
-        self.delete_bgp_button.setToolTip("Delete BGP Configuration")
-        self.delete_bgp_button.clicked.connect(self.prompt_delete_bgp)
-        
-        # Refresh BGP Status button
-        self.bgp_refresh_button = QPushButton()
-        self.bgp_refresh_button.setIcon(load_icon("refresh.png"))
-        self.bgp_refresh_button.setFixedSize(32, 28)
-        self.bgp_refresh_button.setToolTip("Refresh BGP Status")
-        self.bgp_refresh_button.clicked.connect(self.refresh_bgp_status)
-        
-        
-        # Apply BGP button
-        self.apply_bgp_button = QPushButton()
-        self.apply_bgp_button.setIcon(load_icon("apply.png"))
-        self.apply_bgp_button.setFixedSize(32, 28)
-        self.apply_bgp_button.setToolTip("Apply BGP configurations to server")
-        self.apply_bgp_button.clicked.connect(self.apply_bgp_configurations)
-        
-        # BGP Start/Stop buttons
-        self.bgp_start_button = QPushButton()
-        self.bgp_start_button.setIcon(load_icon("start.png"))
-        self.bgp_start_button.setIconSize(QSize(16, 16))
-        self.bgp_start_button.setFixedSize(32, 28)
-        self.bgp_start_button.setToolTip("Start BGP")
-        self.bgp_start_button.clicked.connect(self.start_bgp_protocol)
-        
-        self.bgp_stop_button = QPushButton()
-        self.bgp_stop_button.setIcon(load_icon("stop.png"))
-        self.bgp_stop_button.setIconSize(QSize(16, 16))
-        self.bgp_stop_button.setFixedSize(32, 28)
-        self.bgp_stop_button.setToolTip("Stop BGP")
-        self.bgp_stop_button.clicked.connect(self.stop_bgp_protocol)
-        
-        # Attach Route Pools button (in BGP tab - neighbor-specific)
-        self.attach_route_pools_button = QPushButton()
-        self.attach_route_pools_button.setIcon(load_icon("readd.png"))
-        self.attach_route_pools_button.setFixedSize(32, 28)
-        self.attach_route_pools_button.setToolTip("Attach Route Pools to BGP Neighbor")
-        self.attach_route_pools_button.clicked.connect(self.prompt_attach_route_pools)
-        
-        bgp_controls.addWidget(self.add_bgp_button)
-        bgp_controls.addWidget(self.edit_bgp_button)
-        bgp_controls.addWidget(self.delete_bgp_button)
-        bgp_controls.addWidget(self.attach_route_pools_button)
-        bgp_controls.addWidget(self.apply_bgp_button)
-        bgp_controls.addWidget(self.bgp_start_button)
-        bgp_controls.addWidget(self.bgp_stop_button)
-        bgp_controls.addWidget(self.bgp_refresh_button)
-        bgp_controls.addStretch()
-        layout.addLayout(bgp_controls)
-
     def setup_ospf_subtab(self):
         """Setup the OSPF sub-tab with OSPF-specific functionality."""
         return self.ospf_handler.setup_ospf_subtab()
     
-    def setup_ospf_subtab_old(self):
-        """Setup the OSPF sub-tab with OSPF-specific functionality (old implementation - kept for reference)."""
-        layout = QVBoxLayout(self.ospf_subtab)
-        
-        # OSPF Neighbors Table
-        ospf_headers = ["Device", "OSPF Status", "Area ID", "Neighbor Type", "Interface", "Neighbor ID", "State", "Priority", "Dead Timer", "Uptime", "Graceful Restart"]
-        self.ospf_table = QTableWidget(0, len(ospf_headers))
-        self.ospf_table.setWordWrap(False)  # else cut at a hyphen or a colon
-        self.ospf_table.setHorizontalHeaderLabels(ospf_headers)
-        
-        # Enable inline editing for the OSPF table
-        self.ospf_table.setEditTriggers(QTableWidget.DoubleClicked | QTableWidget.EditKeyPressed)
-        self.ospf_table.setSelectionBehavior(QTableWidget.SelectRows)
-        
-        # Connect cell changed signal for inline editing
-        self.ospf_table.cellChanged.connect(self.on_ospf_table_cell_changed)
-
-        # Section header removed — see BGP block for rationale.
-        layout.addWidget(self.ospf_table)
-        
-        # OSPF Controls
-        ospf_controls = QHBoxLayout()
-        
-        # Add OSPF button
-        def load_icon(filename: str) -> QIcon:
-            return qicon("resources", f"icons/{filename}")
-        
-        self.add_ospf_button = QPushButton()
-        self.add_ospf_button.setIcon(load_icon("add.png"))
-        self.add_ospf_button.setIconSize(QSize(16, 16))
-        self.add_ospf_button.setFixedSize(32, 28)
-        self.add_ospf_button.setToolTip("Add OSPF")
-        self.add_ospf_button.clicked.connect(self.prompt_add_ospf)
-        
-        self.edit_ospf_button = QPushButton()
-        self.edit_ospf_button.setIcon(load_icon("edit.png"))
-        self.edit_ospf_button.setIconSize(QSize(16, 16))
-        self.edit_ospf_button.setFixedSize(32, 28)
-        self.edit_ospf_button.setToolTip("Edit OSPF Configuration")
-        self.edit_ospf_button.clicked.connect(self.prompt_edit_ospf)
-        
-        self.delete_ospf_button = QPushButton()
-        self.delete_ospf_button.setIcon(load_icon("remove.png"))
-        self.delete_ospf_button.setIconSize(QSize(16, 16))
-        self.delete_ospf_button.setFixedSize(32, 28)
-        self.delete_ospf_button.setToolTip("Delete OSPF Configuration")
-        self.delete_ospf_button.clicked.connect(self.prompt_delete_ospf)
-        
-        self.ospf_refresh_button = QPushButton()
-        self.ospf_refresh_button.setIcon(load_icon("refresh.png"))
-        self.ospf_refresh_button.setIconSize(QSize(16, 16))
-        self.ospf_refresh_button.setFixedSize(32, 28)
-        self.ospf_refresh_button.setToolTip("Refresh OSPF Status")
-        self.ospf_refresh_button.clicked.connect(self.refresh_ospf_status)
-        
-        # OSPF Start/Stop buttons
-        self.ospf_start_button = QPushButton()
-        self.ospf_start_button.setIcon(load_icon("start.png"))
-        self.ospf_start_button.setIconSize(QSize(16, 16))
-        self.ospf_start_button.setFixedSize(32, 28)
-        self.ospf_start_button.setToolTip("Start OSPF")
-        self.ospf_start_button.clicked.connect(self.start_ospf_protocol)
-        
-        self.ospf_stop_button = QPushButton()
-        self.ospf_stop_button.setIcon(load_icon("stop.png"))
-        self.ospf_stop_button.setIconSize(QSize(16, 16))
-        self.ospf_stop_button.setFixedSize(32, 28)
-        self.ospf_stop_button.setToolTip("Stop OSPF")
-        self.ospf_stop_button.clicked.connect(self.stop_ospf_protocol)
-        
-        self.apply_ospf_button = QPushButton()
-        self.apply_ospf_button.setIcon(load_icon("apply.png"))
-        self.apply_ospf_button.setIconSize(QSize(16, 16))
-        self.apply_ospf_button.setFixedSize(32, 28)
-        self.apply_ospf_button.setToolTip("Apply OSPF Configuration to FRR")
-        self.apply_ospf_button.clicked.connect(self.apply_ospf_configurations)
-        
-        ospf_controls.addWidget(self.add_ospf_button)
-        ospf_controls.addWidget(self.edit_ospf_button)
-        ospf_controls.addWidget(self.delete_ospf_button)
-        ospf_controls.addWidget(self.apply_ospf_button)
-        ospf_controls.addWidget(self.ospf_start_button)
-        ospf_controls.addWidget(self.ospf_stop_button)
-        ospf_controls.addWidget(self.ospf_refresh_button)
-        ospf_controls.addStretch()
-        layout.addLayout(ospf_controls)
-
     def setup_isis_subtab(self):
         """Setup the ISIS sub-tab with ISIS-specific functionality."""
         return self.isis_handler.setup_isis_subtab()
     
-    def setup_isis_subtab_old(self):
-        """Setup the ISIS sub-tab with ISIS-specific functionality (old implementation - kept for reference)."""
-        layout = QVBoxLayout(self.isis_subtab)
-        
-        # ISIS Neighbors Table with requested columns
-        isis_headers = ["Device", "ISIS Status", "Neighbor Type", "Neighbor Hostname", "Interface", "ISIS Area", "Level", "ISIS Net", "System ID", "Hello Interval", "Multiplier"]
-        self.isis_table = QTableWidget(0, len(isis_headers))
-        self.isis_table.setWordWrap(False)  # else cut at a hyphen or a colon
-        self.isis_table.setHorizontalHeaderLabels(isis_headers)
-        
-        # Set column widths for better visibility
-        self.isis_table.setColumnWidth(0, 120)  # Device
-        self.isis_table.setColumnWidth(1, 100)  # ISIS Status
-        self.isis_table.setColumnWidth(2, 120)  # Neighbor Type
-        self.isis_table.setColumnWidth(3, 150)  # Neighbor Hostname
-        self.isis_table.setColumnWidth(4, 100)  # Interface
-        self.isis_table.setColumnWidth(5, 120)  # ISIS Area
-        self.isis_table.setColumnWidth(6, 80)   # Level
-        self.isis_table.setColumnWidth(7, 200)  # ISIS Net
-        self.isis_table.setColumnWidth(8, 120)  # System ID
-        self.isis_table.setColumnWidth(9, 100)  # Hello Interval
-        self.isis_table.setColumnWidth(10, 100)  # Multiplier
-        
-        # Enable inline editing for the ISIS table
-        self.isis_table.setEditTriggers(QTableWidget.DoubleClicked | QTableWidget.EditKeyPressed)
-        self.isis_table.setSelectionBehavior(QTableWidget.SelectRows)
-        
-        # Connect cell changed signal for inline editing
-        self.isis_table.cellChanged.connect(self.on_isis_table_cell_changed)
-
-        # Section header removed — see BGP block for rationale.
-        layout.addWidget(self.isis_table)
-        
-        # ISIS Controls
-        isis_controls = QHBoxLayout()
-        
-        # Add ISIS button
-        def load_icon(filename: str) -> QIcon:
-            return qicon("resources", f"icons/{filename}")
-        
-        self.add_isis_button = QPushButton()
-        self.add_isis_button.setIcon(load_icon("add.png"))
-        self.add_isis_button.setIconSize(QSize(16, 16))
-        self.add_isis_button.setFixedSize(32, 28)
-        self.add_isis_button.setToolTip("Add IS-IS")
-        self.add_isis_button.clicked.connect(self.prompt_add_isis)
-        
-        # Edit ISIS button
-        self.edit_isis_button = QPushButton()
-        self.edit_isis_button.setIcon(load_icon("edit.png"))
-        self.edit_isis_button.setIconSize(QSize(16, 16))
-        self.edit_isis_button.setFixedSize(32, 28)
-        self.edit_isis_button.setToolTip("Edit ISIS Configuration")
-        self.edit_isis_button.clicked.connect(self.prompt_edit_isis)
-        
-        # Delete ISIS button
-        self.delete_isis_button = QPushButton()
-        self.delete_isis_button.setIcon(load_icon("remove.png"))
-        self.delete_isis_button.setIconSize(QSize(16, 16))
-        self.delete_isis_button.setFixedSize(32, 28)
-        self.delete_isis_button.setToolTip("Delete ISIS Configuration")
-        self.delete_isis_button.clicked.connect(self.prompt_delete_isis)
-        
-        # ISIS refresh button with icon
-        self.isis_refresh_button = QPushButton()
-        self.isis_refresh_button.setIcon(load_icon("refresh.png"))
-        self.isis_refresh_button.setIconSize(QSize(16, 16))
-        self.isis_refresh_button.setFixedSize(32, 28)
-        self.isis_refresh_button.setToolTip("Refresh ISIS Status")
-        self.isis_refresh_button.clicked.connect(self.refresh_isis_status)
-        
-        # Apply ISIS button
-        self.apply_isis_button = QPushButton()
-        self.apply_isis_button.setIcon(load_icon("apply.png"))
-        self.apply_isis_button.setFixedSize(32, 28)
-        self.apply_isis_button.setToolTip("Apply ISIS configurations to server")
-        self.apply_isis_button.clicked.connect(self.apply_isis_configurations)
-        
-        # IS-IS Start/Stop buttons
-        self.isis_start_button = QPushButton()
-        self.isis_start_button.setIcon(load_icon("start.png"))
-        self.isis_start_button.setIconSize(QSize(16, 16))
-        self.isis_start_button.setFixedSize(32, 28)
-        self.isis_start_button.setToolTip("Start IS-IS")
-        self.isis_start_button.clicked.connect(self.start_isis_protocol)
-        
-        self.isis_stop_button = QPushButton()
-        self.isis_stop_button.setIcon(load_icon("stop.png"))
-        self.isis_stop_button.setIconSize(QSize(16, 16))
-        self.isis_stop_button.setFixedSize(32, 28)
-        self.isis_stop_button.setToolTip("Stop IS-IS")
-        self.isis_stop_button.clicked.connect(self.stop_isis_protocol)
-        
-        isis_controls.addWidget(self.add_isis_button)
-        isis_controls.addWidget(self.edit_isis_button)
-        isis_controls.addWidget(self.delete_isis_button)
-        isis_controls.addWidget(self.apply_isis_button)
-        isis_controls.addWidget(self.isis_start_button)
-        isis_controls.addWidget(self.isis_stop_button)
-        isis_controls.addWidget(self.isis_refresh_button)
-        isis_controls.addStretch()
-        layout.addLayout(isis_controls)
-
     def prompt_edit_isis(self):
         """Edit ISIS configuration for selected device."""
         return self.isis_handler.prompt_edit_isis()
@@ -2582,10 +2281,6 @@ class DevicesTab(QWidget):
     def refresh_bgp_status(self):
         """Refresh BGP neighbor status from database - only update status, don't replace table."""
         return self.bgp_handler.refresh_bgp_status()
-    def on_bgp_selection_changed(self):
-        """Update attach button tooltip when selection changes."""
-        return self.bgp_handler.on_bgp_selection_changed()
-
     def on_cell_changed(self, row, col):
         """Handle inline edits to device table cells.
 
@@ -2698,12 +2393,9 @@ class DevicesTab(QWidget):
 
     def prompt_add_bgp(self):
         """Add BGP configuration to the currently selected device."""
-        selected_items = self.devices_table.selectedItems()
-        if not selected_items:
-            QMessageBox.warning(self, "No Selection", "Please select a device to add BGP configuration.")
+        row = row_to_add_to(self, "BGP")
+        if row is None:
             return
-
-        row = selected_items[0].row()
         device = self._device_in_row(row)       # another row can be there after the dialog
         device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
 
@@ -2729,12 +2421,9 @@ class DevicesTab(QWidget):
 
     def prompt_add_vxlan(self):
         """Add VXLAN configuration to the currently selected device."""
-        selected_items = self.devices_table.selectedItems()
-        if not selected_items:
-            QMessageBox.warning(self, "No Selection", "Please select a device to add VXLAN tunnel.")
+        row = row_to_add_to(self, "VXLAN")
+        if row is None:
             return
-
-        row = selected_items[0].row()
         added_to = self._device_in_row(row)     # another row can be there after the dialog
         device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
 
@@ -2954,6 +2643,48 @@ class DevicesTab(QWidget):
             # Use QTimer to refresh after a short delay to ensure device data is updated
             from PyQt5.QtCore import QTimer
             QTimer.singleShot(100, self.vxlan_handler.refresh_vxlan_table)
+
+    def prompt_edit_vxlan(self):
+        """Change the tunnel of the selected row. Edit Device has the first one
+        of a device only."""
+        rows = sorted({index.row() for index in self.vxlan_table.selectedIndexes()})
+        if len(rows) != 1:
+            QMessageBox.information(self, "Edit VXLAN Tunnel",
+                                    "Tunnels are edited one at a time. Select one row."
+                                    if rows else "Select the tunnel to edit.")
+            return
+        shown = self.vxlan_table.item(rows[0], 0).data(Qt.UserRole) or {}
+        device = self._device_of_row(rows[0], self.vxlan_table)
+        if not device:
+            QMessageBox.warning(self, "Edit VXLAN Tunnel",
+                                "The device of this tunnel is not in the Devices tab. Press F5 there to load it.")
+            return
+        vni = str(shown.get("vni") or "")
+        # A tunnel that only the server knows is in the row
+        stored = device.get("vxlan_config") or shown.get("vxlan_cfg") or {}
+        tunnels = [dict(one) for one in stored.get("tunnels") or [stored]]
+        place = next((n for n, one in enumerate(tunnels) if str(one.get("vni") or "") == vni), None)
+        known = tunnels_of({"tunnels": tunnels[place:place + 1]}) if place is not None else []
+        if not known:
+            QMessageBox.warning(self, "Edit VXLAN Tunnel", f"{device.get('Device Name')} has no tunnel with VNI {vni} any more.")
+            return
+        dialog = AddVxlanDialog(self, device.get("Device Name", ""), edit_mode=True, tunnel=known[0])
+        before = dialog.get_values()
+        if dialog.exec_() != dialog.Accepted:
+            return
+        values = dialog.get_values()
+        if values == before:
+            tell(self, "The tunnel was not changed.")
+            return
+        # What the dialog does not have stays: the names of its interfaces
+        tunnels[place] = {**{key: value for key, value in tunnels[place].items()
+                             if key not in ("vlan_id", "bridge_svi_subnet", "remote_endpoints")}, **values}
+        device = self._find_device(device.get("device_id")) or device     # a reload can have been meanwhile
+        device["vxlan_config"] = {"tunnels": tunnels}
+        edited(device, "VXLAN", [known[0]["vni"]])
+        self.update_device_table(self.main_window.all_devices)
+        self.vxlan_handler.refresh_vxlan_table()
+        tell(self, f"The tunnel with VNI {vni} is changed. Apply it to change it on the server.")
 
     def apply_vxlan_configurations(self):
         """Apply VXLAN configurations to the server for selected devices."""
@@ -5796,6 +5527,7 @@ class DevicesTab(QWidget):
         """Apply selected devices and automatically trigger ARP operations."""
         selected_items = self.devices_table.selectedItems()
         if not selected_items:
+            QMessageBox.warning(self, "No Selection", "Please select one or more devices to apply.")
             return
 
         # Get unique rows from selected items
@@ -6087,20 +5819,18 @@ class DevicesTab(QWidget):
         VRF-aware probe path (see run_tgen_server.get_device_arp_status)
         so multi-device deployments resolve correctly.
         """
-        selected_items = self.devices_table.selectedItems()
-        if not selected_items:
-            QMessageBox.warning(self, "No Selection", "Please select one or more devices to refresh ARP status.")
-            return
-
-        selected_rows = {item.row() for item in selected_items}
+        # It changes nothing, so without a selection it is for all, as in the other tabs
+        selected_rows = {item.row() for item in self.devices_table.selectedItems()} or {
+            row for row in range(self.devices_table.rowCount()) if not self.devices_table.isRowHidden(row)}
         if not selected_rows:
-            QMessageBox.warning(self, "No Selection", "Please select one or more devices to refresh ARP status.")
+            QMessageBox.information(self, "Refresh ARP Status", "There is no device in this table yet.")
             return
 
         devices = [device for device in map(self._device_of_row, sorted(selected_rows)) if device]
         of_server = {}      # two servers: each knows its own devices only
         for device in devices:
             of_server.setdefault(self._server_of(device), []).append(device)
+        count = "1 device" if len(devices) == 1 else f"{len(devices)} devices"
 
         def check(item):
             """In a thread: ({device: its state}, why there was no fresh check)."""
@@ -6137,8 +5867,7 @@ class DevicesTab(QWidget):
                     row, resolved=state.get("overall_resolved", False),
                     status_text=state.get("overall_status", "Unknown"),
                     device_status=(self._device_of_row(row) or {}).get("Status", "Unknown"))
-            names = {server.get("address"): f"TG {server.get('tg_id', '0')}"
-                     for server in getattr(self.main_window, "server_interfaces", None) or []}
+            names = server_names(self)
             problems, known = [], []
             for server_url, (its_states, problem) in zip(of_server, answers or []):
                 if problem:
@@ -6150,9 +5879,10 @@ class DevicesTab(QWidget):
                 logger.warning(f"[REFRESH ARP] force-check failed: {problems}")
                 tell(self, f"No fresh ARP check for {'; '.join(problems)}."
                            + (f" Shown for {', '.join(known)} is the last known state." if known else ""), 15000)
+            else:
+                tell(self, f"ARP of {count} checked.")
 
         self.arp_button.setEnabled(False)
-        count = "1 device" if len(devices) == 1 else f"{len(devices)} devices"
         in_background(self, lambda: side_by_side(check, list(of_server.items())), show,
                       doing=f"Checking ARP of {count}…")
 
@@ -7947,6 +7677,9 @@ class DevicesTab(QWidget):
             existing_devices=_existing, exclude_device_id=_self_id,
             ports=self._known_ports(of=iface),
         )
+        several = len({item.row() for item in selected_items})
+        dialog.setWindowTitle(f"Edit Device - {device_name}" + (
+            f" (first of {several} selected)" if several > 1 else ""))
 
         # Pre-fill basics
         dialog.device_name_input.setText(device_name)
@@ -9708,6 +9441,14 @@ class DevicesTab(QWidget):
         act_edit.setEnabled(has_selection)
         act_edit.triggered.connect(self.prompt_edit_device)
 
+        add_button(menu, self.bulk_edit_button, "Bulk-Edit", has_selection)
+
+        menu.addSeparator()
+
+        for button, text in ((self.start_device_button, "Start"), (self.stop_device_button, "Stop"),
+                             (self.ping_button, ""), (self.arp_button, "")):
+            add_button(menu, button, text, has_selection)
+
         menu.addSeparator()
 
         act_copy = menu.addAction("Copy")
@@ -9730,6 +9471,10 @@ class DevicesTab(QWidget):
         act_delete = menu.addAction("Delete")
         act_delete.setEnabled(has_selection)
         act_delete.triggered.connect(self.remove_selected_device)
+        for action, button in ((act_apply, self.apply_button), (act_edit, self.edit_button),
+                               (act_copy, self.copy_button), (act_paste, self.paste_button),
+                               (act_delete, self.remove_button)):
+            action.setIcon(menu_icon(menu, button.icon()))
 
         menu.addSeparator()
         # F5 itself is a shortcut of the whole tab, see __init__: here only its name

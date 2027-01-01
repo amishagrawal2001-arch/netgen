@@ -494,7 +494,7 @@ def test_adding_it_again_starts_clean(env, p, monkeypatch):
     monkeypatch.setattr(AddOspfDialog, "exec_", ospf_v6)
     monkeypatch.setattr(AddBgpDialog, "exec_", bgp_v6)
     _select_device(env, "dev1")
-    getattr(getattr(env.tab, f"{p.slug}_handler"), f"prompt_add_{p.slug}")()
+    p.click(env, "add")
 
     config = device[p.key]
     assert not p.pending(device)

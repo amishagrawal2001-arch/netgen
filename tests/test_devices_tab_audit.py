@@ -182,54 +182,22 @@ def test_every_apply_path_kicks_preflight(apply_method, host_file):
     ("setup_vxlan_subtab", "utils/devices_tab_vxlan.py",
      "vxlan_table", "delete_selected_vxlan_tunnels"),
     ("setup_dhcp_subtab",  "utils/devices_tab_dhcp.py",
-     "dhcp_table",  "delete_selected_pool"),
+     "dhcp_table",  "delete_selected_dhcp_row"),
 ])
 def test_v0_2_95_subtab_has_delete_key_and_context_menu(
     setup_method, host_file, table_attr, delete_handler,
 ):
-    """Each sub-tab's setup_*_subtab body must wire:
-      * A QShortcut bound to Qt.Key_Delete on its table widget.
-      * setContextMenuPolicy(Qt.CustomContextMenu) on the same table.
-      * customContextMenuRequested.connect to a handler.
-      * The protocol's delete handler is reachable from both (the
-        shortcut hits it directly, the menu has a 'Delete selected …'
-        entry).
-    Catches accidental regressions of the v0.2.95 cross-tab sweep."""
+    """Each sub-tab has the Delete key and the menu of its icons on its table.
+    What they do is tested in the window, see test_ui_icon_rows.py."""
     src = (REPO / host_file).read_text()
-    # NB: my context-menu wiring contains a nested `def _on_*_ctx(pos):`
-    # inside a try-block, so the existing "stop at next def" regex
-    # truncates the method body early. Anchor on `\n    def ` (4-space
-    # indent = class-body level) so we capture through to the *next*
-    # method, not the nested helper.
     m = re.search(
         rf"def {setup_method}\(self\).*?(?=\n    def |\Z)",
         src, flags=re.DOTALL,
     )
     assert m is not None, f"{setup_method} not found in {host_file}"
     body = m.group(0)
-    # Delete-key shortcut on this protocol's table.
-    assert "Key_Delete" in body, (
-        f"{setup_method} missing Qt.Key_Delete shortcut on {table_attr} — "
-        f"v0.2.95 cross-tab Delete-key wiring regressed."
-    )
-    assert table_attr in body, (
-        f"{setup_method} references no {table_attr} — refactor moved the "
-        f"table attribute? Update the audit pin."
-    )
-    # Right-click custom menu policy + handler connect.
-    assert "CustomContextMenu" in body, (
-        f"{setup_method} missing setContextMenuPolicy(Qt.CustomContextMenu) "
-        f"on {table_attr} — v0.2.95 right-click wiring regressed."
-    )
-    assert "customContextMenuRequested" in body, (
-        f"{setup_method} missing customContextMenuRequested.connect — "
-        f"context menu won't fire."
-    )
-    # Delete-handler reachable.
-    assert delete_handler in body, (
-        f"{setup_method} doesn't reach {delete_handler} from either the "
-        f"Delete-key shortcut or the context-menu 'Delete selected' entry."
-    )
+    assert re.search(rf"delete_key\(self\.parent\.{table_attr}, self\.(parent\.)?{delete_handler}\)", body)
+    assert f"same_on_right_click(self.parent.{table_attr}, *config, None, *runtime)" in body
 
 
 # ──────────────────────────────────────── v0.2.95: OSPF dialog live validators

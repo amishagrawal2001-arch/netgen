@@ -16,7 +16,9 @@ import logging
 from utils.bgp import normalize_neighbor_ip
 from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.devices_tab_background import in_background, side_by_side, tell, wait_for_turn
-from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
+from utils.devices_tab_icons import delete_key, fresh_status, same_on_right_click
+from utils.devices_tab_rows import (
+    device_cell, device_key, keeps_view, rows_or_all, select_again)
 from utils.pending_apply import applied as edits_applied, edited, edits
 from utils.qthread_keepalive import keep
 from utils.server_errors import (
@@ -725,9 +727,6 @@ class BGPHandler:
         self.parent.bgp_table.setEditTriggers(QTableWidget.DoubleClicked | QTableWidget.EditKeyPressed)
         self.parent.bgp_table.setSelectionBehavior(QTableWidget.SelectRows)
         
-        # Connect selection changed signal to update attach button state
-        self.parent.bgp_table.selectionModel().selectionChanged.connect(self.on_bgp_selection_changed)
-        
         # Connect cell changed signal for handling checkbox changes
         self.parent.bgp_table.cellChanged.connect(self.on_bgp_table_cell_changed)
         
@@ -778,42 +777,6 @@ class BGPHandler:
         except Exception:
             pass  # overlay is advisory; never block sub-tab render
 
-        # v0.2.95: Delete-key shortcut + right-click context menu.
-        # Lifts the v0.2.74/v0.2.85 main-Devices-table affordances
-        # over to the BGP sub-tab so the keyboard + mouse-RMB UX is
-        # the same wherever the operator is. Scoped to the table
-        # widget so inline-edit Delete doesn't fire the row-delete.
-        try:
-            from PyQt5.QtWidgets import QShortcut, QMenu
-            from PyQt5.QtGui import QKeySequence
-            from PyQt5.QtCore import Qt as _Qt
-            _bgp_del = QShortcut(
-                QKeySequence(_Qt.Key_Delete), self.parent.bgp_table,
-            )
-            _bgp_del.setContext(_Qt.WidgetShortcut)
-            _bgp_del.activated.connect(self.parent.prompt_delete_bgp)
-
-            self.parent.bgp_table.setContextMenuPolicy(_Qt.CustomContextMenu)
-            def _on_bgp_ctx(pos):
-                menu = QMenu(self.parent.bgp_table)
-                act_refresh = menu.addAction("Refresh BGP status")
-                act_apply   = menu.addAction("Apply BGP configurations")
-                menu.addSeparator()
-                act_delete  = menu.addAction("Delete selected BGP")
-                act = menu.exec_(self.parent.bgp_table.viewport().mapToGlobal(pos))
-                if act is act_refresh:
-                    try: self.parent.refresh_bgp_status()
-                    except Exception: pass
-                elif act is act_apply:
-                    try: self.parent.apply_bgp_configurations()
-                    except Exception: pass
-                elif act is act_delete:
-                    try: self.parent.prompt_delete_bgp()
-                    except Exception: pass
-            self.parent.bgp_table.customContextMenuRequested.connect(_on_bgp_ctx)
-        except Exception:
-            pass  # never block sub-tab render on shortcut/menu wiring
-        
         # BGP action bar — same chrome as the Devices action row
         # (grey footer QFrame, BTN_BASE / BTN_APPLY styles, 28×24 px
         # buttons, vertical divider between config and runtime
@@ -874,13 +837,14 @@ class BGPHandler:
         # Config group (left)
         self.parent.add_bgp_button            = _bgp_btn("add.png",     "Add BGP")
         self.parent.edit_bgp_button           = _bgp_btn("edit.png",    "Edit BGP Configuration")
-        self.parent.delete_bgp_button         = _bgp_btn("remove.png",  "Delete BGP Configuration")
-        self.parent.attach_route_pools_button = _bgp_btn("readd.png",   "Attach Route Pools to BGP Neighbor")
+        self.parent.delete_bgp_button         = _bgp_btn("Trash.png",   "Delete BGP Configuration")
+        self.parent.attach_route_pools_button = _bgp_btn("link.png",    "Attach Route Pools (selected rows, or all devices when none is selected)")
+        self.parent.detach_route_pools_button = _bgp_btn("unlink.png",  "Detach Route Pools (selected rows, or all devices when none is selected)")
 
         # Runtime group (right)
-        self.parent.apply_bgp_button   = _bgp_btn("apply.png",   "Apply BGP configurations to server", style=BTN_APPLY)
-        self.parent.bgp_start_button   = _bgp_btn("start.png",   "Start BGP")
-        self.parent.bgp_stop_button    = _bgp_btn("stop.png",    "Stop BGP")
+        self.parent.apply_bgp_button   = _bgp_btn("apply.png",   "Apply BGP Configuration to the Server (selected rows, or all devices when none is selected)", style=BTN_APPLY)
+        self.parent.bgp_start_button   = _bgp_btn("start.png",  "Start BGP (selected rows, or all devices when none is selected)")
+        self.parent.bgp_stop_button    = _bgp_btn("stop.png",   "Stop BGP (selected rows, or all devices when none is selected)")
         self.parent.bgp_refresh_button = _bgp_btn("refresh.png", "Refresh BGP Status")
 
         # Wire signals
@@ -888,14 +852,18 @@ class BGPHandler:
         self.parent.edit_bgp_button.clicked.connect(self.parent.prompt_edit_bgp)
         self.parent.delete_bgp_button.clicked.connect(self.parent.prompt_delete_bgp)
         self.parent.attach_route_pools_button.clicked.connect(self.parent.prompt_attach_route_pools)
+        self.parent.detach_route_pools_button.clicked.connect(self.prompt_detach_route_pools)
         self.parent.apply_bgp_button.clicked.connect(self.parent.apply_bgp_configurations)
         self.parent.bgp_start_button.clicked.connect(self.parent.start_bgp_protocol)
         self.parent.bgp_stop_button.clicked.connect(self.parent.stop_bgp_protocol)
-        self.parent.bgp_refresh_button.clicked.connect(self.parent.refresh_bgp_status)
+        self.parent.bgp_refresh_button.clicked.connect(
+            lambda: self.refresh_bgp_status(self.parent.bgp_refresh_button))
 
         # Layout: config | sep | runtime  (matches Devices action row)
-        for b in (self.parent.add_bgp_button, self.parent.edit_bgp_button,
-                  self.parent.delete_bgp_button, self.parent.attach_route_pools_button):
+        config = (self.parent.add_bgp_button, self.parent.edit_bgp_button,
+                  self.parent.delete_bgp_button, self.parent.attach_route_pools_button,
+                  self.parent.detach_route_pools_button)
+        for b in config:
             bgp_controls.addWidget(b)
 
         sep = QLabel()
@@ -905,130 +873,23 @@ class BGPHandler:
         bgp_controls.addWidget(sep)
         bgp_controls.addSpacing(4)
 
-        for b in (self.parent.apply_bgp_button, self.parent.bgp_start_button,
-                  self.parent.bgp_stop_button, self.parent.bgp_refresh_button):
+        runtime = (self.parent.apply_bgp_button, self.parent.bgp_start_button,
+                   self.parent.bgp_stop_button, self.parent.bgp_refresh_button)
+        for b in runtime:
             bgp_controls.addWidget(b)
+        same_on_right_click(self.parent.bgp_table, *config, None, *runtime)
+        delete_key(self.parent.bgp_table, self.parent.prompt_delete_bgp)
 
         bgp_controls.addStretch(1)
         layout.addWidget(action_bar)
 
 
-    def refresh_bgp_status(self):
-        """Refresh BGP neighbor status.
-
-        Probe scope:
-          * If specific BGP-table rows are selected, hit the
-            per-device /api/bgp/status/<id> for each unique device —
-            cheaper than re-probing the entire fleet, and writes the
-            same fields to the DB on the server side.
-          * If nothing is selected, fall back to the
-            /api/bgp/monitor/force-check fleet-wide probe.
-
-        Either way, kick the probe before re-rendering the table so
-        the UI doesn't just re-display whatever the periodic 30s
-        monitor last wrote.
-        """
-        try:
-            import requests
-            server_url = self.parent.get_server_url(silent=True)
-            if not server_url:
-                return
-
-            # The devices of the selected BGP rows, each on its own server.
-            selected_device_ids = {}
-            try:
-                tbl = self.parent.bgp_table
-                for row in {it.row() for it in tbl.selectedItems()}:
-                    device = self.parent._device_of_row(row, tbl)
-                    own_url = device and self.parent._server_of(device)
-                    if own_url and device.get("device_id"):
-                        selected_device_ids[device["device_id"]] = own_url
-            except Exception as sel_exc:
-                logger.debug(f"[BGP REFRESH] selection scan failed: {sel_exc}")
-
-            # v0.5.426 (audit stream-NN3): both the selective per-
-            # device GET loop (timeout=10 each) and the fleet-wide
-            # force-check POST (timeout=15) now run on a background
-            # QThread. Pre-fix the Refresh BGP button could freeze
-            # the UI for N × 10s (selective, N selected devices) or
-            # 15s (force-check) on an unreachable server. Table
-            # repaint from cache still schedules at the end so the
-            # UI stays responsive even when the server is dead.
-            from PyQt5.QtCore import QThread, pyqtSignal, QTimer
-
-            class _BgpRefreshWorker(QThread):
-                finished_probe = pyqtSignal()
-
-                def __init__(self, url, sel_ids):
-                    super().__init__()
-                    self._url = url
-                    self._sel = sel_ids
-
-                def run(self):
-                    if self._sel:
-                        for did, own_url in self._sel.items():
-                            try:
-                                r = requests.get(
-                                    f"{own_url}/api/bgp/status/{did}", timeout=10
-                                )
-                                if r.status_code == 200:
-                                    logger.info(f"[BGP REFRESH] selective probe OK for {did}")
-                                else:
-                                    logger.warning(
-                                        f"[BGP REFRESH] selective probe HTTP {r.status_code} for {did}"
-                                    )
-                            except Exception as exc:
-                                logger.warning(
-                                    f"[BGP REFRESH] selective probe failed for {did}: {exc}"
-                                )
-                    else:
-                        try:
-                            fc = requests.post(
-                                f"{self._url}/api/bgp/monitor/force-check", timeout=15
-                            )
-                            if fc.status_code == 200:
-                                logger.info("[BGP REFRESH] force-check OK")
-                            else:
-                                logger.warning(f"[BGP REFRESH] force-check returned HTTP {fc.status_code}")
-                        except Exception as exc:
-                            logger.warning(f"[BGP REFRESH] force-check failed (will show cached state): {exc}")
-                    self.finished_probe.emit()
-
-            _w = _BgpRefreshWorker(server_url, selected_device_ids)
-            def _after_probe():
-                # The probe just rewrote the DB rows: render from a fetch made after it.
-                self.parent.device_db_snapshot.refresh_after_write("bgp", self.parent.update_bgp_table)
-            _w.finished_probe.connect(_after_probe)
-            try:
-                from utils.qthread_keepalive import keep as _keep
-                _keep(_w)
-            except Exception:
-                pass
-            _w.start()
-            if selected_device_ids:
-                logger.info(
-                    f"[BGP REFRESH] BGP status refresh scheduled "
-                    f"(selective, {len(selected_device_ids)} device(s), async)"
-                )
-            else:
-                logger.info("[BGP REFRESH] BGP status refresh scheduled (fleet, async)")
-        except Exception as e:
-            logger.error(f"Error refreshing BGP status: {e}")
-
-
-    def on_bgp_selection_changed(self):
-        """Update attach button tooltip when selection changes."""
-        selection_model = self.parent.bgp_table.selectionModel()
-        total_rows = self.parent.bgp_table.rowCount()
-        selected_count = len(selection_model.selectedRows()) if selection_model else 0
-        
-        # Keep the same icon, just update tooltip
-        if selected_count == total_rows and total_rows > 0:
-            self.parent.attach_route_pools_button.setToolTip("Attach Route Pools to All BGP Neighbors")
-        else:
-            self.parent.attach_route_pools_button.setToolTip("Attach Route Pools to BGP Neighbor")
-
-
+    def refresh_bgp_status(self, button=None):
+        """The servers look at their BGP sessions now, then the table is drawn.
+        With selected rows only at the sessions of those devices. `button`: the
+        Refresh icon, when that was clicked."""
+        fresh_status(self.parent, "BGP", self.parent.bgp_table, self.parent.update_bgp_table,
+                     button, of_device="/api/bgp/status")
 
     def _routes_item(self, device_id, neighbor_ip, state):
         """The cell with the routes of a session. It was "0" for every one,
@@ -1632,20 +1493,46 @@ class BGPHandler:
 
     def prompt_attach_route_pools(self):
         """Open dialog to attach route pools to selected BGP neighbors (Step 2: Attach to BGP)."""
-        # Get selection from BGP table (not devices table)
-        selected_items = self.parent.bgp_table.selectedItems()
-        if not selected_items:
-            # No rows selected - select all rows
-            total_rows = self.parent.bgp_table.rowCount()
-            if total_rows > 0:
-                self.parent.bgp_table.selectAll()
-                logger.info(f"[BGP TABLE] All {total_rows} rows selected")
-                return
-            else:
-                QMessageBox.warning(self.parent, "No BGP Neighbors", "No BGP neighbors are configured. Please add BGP neighbors first.")
-                return
-        
+        if not rows_or_all(self.parent, self.parent.bgp_table, "BGP"):
+            return
         with_route_pools(self.parent, self.parent.bgp_table, self._attach_route_pools)
+
+    def prompt_detach_route_pools(self):
+        """Take the route pools off the chosen BGP neighbors, as OSPF and IS-IS do."""
+        tab, table = self.parent, self.parent.bgp_table
+        if not rows_or_all(tab, table, "BGP"):
+            return
+        attached = {}
+        for row in sorted({item.row() for item in table.selectedItems()}):
+            device, neighbor_ip = tab._device_of_row(row, table), table.item(row, 3).text()
+            if not isinstance(device, dict) or is_pending_removal(device, "BGP"):
+                continue
+            pools = attached_pools(device.get("bgp_config") or {}).get(neighbor_ip)
+            if pools:
+                attached[(device_key(table, row), neighbor_ip)] = (device, neighbor_ip, pools)
+        if not attached:
+            QMessageBox.information(tab, "No Route Pools",
+                                    "No route pools are attached to the selected BGP neighbors.")
+            return
+        lines = [f"  • {device.get('Device Name')}, neighbor {neighbor_ip}: {', '.join(pools)}"
+                 for device, neighbor_ip, pools in attached.values()]
+        if len(lines) > 15:
+            lines[15:] = [f"  and {len(lines) - 15} more"]
+        count = "1 BGP neighbor" if len(attached) == 1 else f"{len(attached)} BGP neighbors"
+        if QMessageBox.question(tab, "Detach Route Pools",
+                                f"Detach all route pools from {count}?\n\n" + "\n".join(lines),
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        for device, neighbor_ip, _pools in attached.values():
+            # The empty list tells the server to take the routes away
+            device["bgp_config"]["route_pools"][neighbor_ip] = []
+            edited(device, "BGP", ["ipv6" if ":" in neighbor_ip else "ipv4"])
+        tab.main_window.save_session()
+        tab.update_bgp_table()
+        logger.info(f"[BGP ROUTE POOLS] Detached the route pools from {count}")
+        QMessageBox.information(tab, "Route Pools Detached",
+                                f"The route pools are detached from {count}.\n\n"
+                                f"Click 'Apply BGP' to take the routes away on the server.")
 
     def _attach_route_pools(self, available_pools):
         """The dialog, for the rows that are chosen now."""
@@ -1883,34 +1770,6 @@ class BGPHandler:
                               f"Successfully attached {len(selected_pools)} route pool(s) to {total_neighbors} BGP neighbor(s).\n\n"
                               f"Total routes to advertise: {total_routes}\n\n"
                               f"Click 'Apply BGP' to configure routes on server.")
-
-
-    def prompt_add_bgp(self):
-        """Add BGP configuration to selected device."""
-        selected_items = self.parent.devices_table.selectedItems()
-        if not selected_items:
-            QMessageBox.warning(self.parent, "No Selection", "Please select a device to add BGP configuration.")
-            return
-
-        row = selected_items[0].row()
-        device = self.parent._device_in_row(row)    # another row can be there after the dialog
-        device_name = self.parent.devices_table.item(row, self.parent.COL["Device Name"]).text()
-        
-        # Get device IP addresses and gateway addresses from the table
-        device_ipv4 = self.parent.devices_table.item(row, self.parent.COL["IPv4"]).text() if self.parent.devices_table.item(row, self.parent.COL["IPv4"]) else ""
-        device_ipv6 = self.parent.devices_table.item(row, self.parent.COL["IPv6"]).text() if self.parent.devices_table.item(row, self.parent.COL["IPv6"]) else ""
-        gateway_ipv4 = self.parent.devices_table.item(row, self.parent.COL["IPv4 Gateway"]).text() if self.parent.devices_table.item(row, self.parent.COL["IPv4 Gateway"]) else ""
-        gateway_ipv6 = self.parent.devices_table.item(row, self.parent.COL["IPv6 Gateway"]).text() if self.parent.devices_table.item(row, self.parent.COL["IPv6 Gateway"]) else ""
-        
-        from widgets.add_bgp_dialog import AddBgpDialog
-        dialog = AddBgpDialog(self.parent, device_name, edit_mode=False, device_ipv4=device_ipv4, device_ipv6=device_ipv6, gateway_ipv4=gateway_ipv4, gateway_ipv6=gateway_ipv6)
-        if dialog.exec_() != dialog.Accepted:
-            return
-
-        bgp_config = dialog.get_values()
-        
-        # Update the device with BGP configuration
-        self.parent._update_device_protocol(device, "BGP", bgp_config)
 
 
     def prompt_edit_bgp(self):
