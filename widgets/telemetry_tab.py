@@ -101,10 +101,14 @@ class TelemetryTab(QWidget):
         self.remove_button = button("Remove", self.remove_or_bring_back)
         self.values_button = button("Values…", self.show_values,
                                     "Everything that this switch sent last.")
+        self.check_button = button("Check…", self.show_check, "Is the telemetry of this switch "
+                                   "right? What netgen sent, received and lost, against what the "
+                                   "switch reported.")
         self.report_button = button("Test Report…", self.show_report, "Where the packets of a "
                                     "test were lost: sent, into and out of each switch, received.")
         for one in (self.install_button, self.add_button, self.start_button, self.stop_button,
-                    self.edit_button, self.remove_button, self.values_button, self.report_button):
+                    self.edit_button, self.remove_button, self.values_button, self.check_button,
+                    self.report_button):
             bar.addWidget(one)
         self.status = StatusLine()
         self.status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -474,7 +478,8 @@ class TelemetryTab(QWidget):
             "Upgrade Server…" if listed and not keeps else
             "Out of the list. What was added is not read any more, or gets nothing more. What is "
             "stored stays until it is too old.")
-        self.values_button.setEnabled(len(switches) == 1 and len(mine) == 1)
+        for one in (self.values_button, self.check_button):
+            one.setEnabled(len(switches) == 1 and len(mine) == 1)
         self._show_why()
 
     @staticmethod
@@ -502,7 +507,7 @@ class TelemetryTab(QWidget):
             return
         menu = QMenu(self.table)
         for one in (self.add_button, self.start_button, self.stop_button, self.edit_button,
-                    self.values_button, self.remove_button):
+                    self.values_button, self.check_button, self.remove_button):
             if one.isEnabled() and not one.isHidden() and (
                     one is not self.add_button or self.chosen("found", "found_server")):
                 menu.addAction(one.text(), one.click)
@@ -771,6 +776,12 @@ class TelemetryTab(QWidget):
         if len(chosen) == 1:
             ValuesWindow(self.main_window, self.collector(), chosen[0].about["id"],
                          chosen[0].name, chosen[0].text).show()
+
+    def show_check(self) -> None:
+        from widgets.telemetry_check_window import CheckWindow
+        chosen = self.chosen("switch")
+        if len(chosen) == 1:
+            CheckWindow(self.main_window, self, chosen[0].about).show()
 
     def show_report(self, stream: str = "") -> None:
         from widgets.telemetry_report_window import ReportWindow

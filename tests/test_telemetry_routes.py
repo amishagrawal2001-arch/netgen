@@ -88,6 +88,12 @@ def test_a_telemetry_server_elsewhere(collector, client, monkeypatch):  # noqa: 
     ("put", "/api/telemetry/found", {"found": [{"key": "collector", "hidden": True}]}, 400,
      "Stop the telemetry server first"),
     ("post", "/api/telemetry/destinations/test", {"address": "ftp://x"}, 400, "not an address"),
+    ("get", "/api/telemetry/switches/nope/check", None, 404, "This switch is not in the list"),
+    ("post", "/api/telemetry/switches/nope/check", {"streams": []}, 404, "This switch is not in"),
+    ("post", "/api/telemetry/switches/nope/watches", {"neighbor": "192.0.2.9"}, 404, "This switch"),
+    ("get", "/api/telemetry/watches/nope", None, 404, "This test is not in the list"),
+    ("post", "/api/telemetry/watches/nope/result", {}, 404, "This test is not in the list"),
+    ("post", "/api/telemetry/sessions/break", {"device_id": "nope"}, 404, "This device is not in"),
     ("put", "/api/telemetry/destinations/nope", {}, 404, "This telemetry server is not in the list"),
     ("post", "/api/telemetry/report", {"streams": []}, 400, "names no stream"),
 ])
@@ -188,6 +194,15 @@ def test_the_token_for_metrics_opens_only_metrics(collector, locked):  # noqa: F
     ("post", "/api/telemetry/delete_data", "admin"),
     ("post", "/api/telemetry/storage", "admin"),
     ("put", "/api/telemetry/files/x", "admin"),
+    ("get", "/api/telemetry/switches/x/check", "viewer"),
+    ("post", "/api/telemetry/switches/x/check", "viewer"),
+    ("get", "/api/telemetry/clock", "viewer"),
+    ("get", "/api/telemetry/sessions", "viewer"),
+    ("post", "/api/telemetry/sessions/break", "operator"),
+    ("post", "/api/telemetry/switches/x/watches", "operator"),
+    ("get", "/api/telemetry/watches/x", "viewer"),
+    ("delete", "/api/telemetry/watches/x", "operator"),
+    ("post", "/api/telemetry/watches/x/result", "operator"),
 ])
 def test_who_may_do_what(collector, locked, method, path, lowest):  # noqa: F811
     order = ("viewer", "operator", "admin")

@@ -4,6 +4,21 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+Is the telemetry of a switch right? netgen knows what it has sent and received,
+so it can check that. Update the client, and upgrade the server with telemetry
+and the servers with devices.
+
+### New
+
+- **Telemetry Check**: select a switch in the Telemetry tab and press Check…, or right-click it. For a test of the last 24 hours it shows what netgen did, what the switch reported, and the result: the packets into and out of its ports, their bytes, its drops, whether every value came (and when one is missing), and whether the values came in time. What can't be judged, for example because other traffic used the port, is said as such and is no failure.
+- **The last result is next to it.** The collector keeps the last 20 results of each switch with the software that it ran, so a new software can be compared with the one before. Older results can be looked at later, copied and saved as a file.
+- **Test Speed…** in the same window: netgen takes one of its own BGP neighbours down for some seconds, and measures how long the switch takes to report it, against a limit of your choice. It works while streams run, and when the device and the collector are on two servers whose clocks differ. BGP comes back by itself, also when netgen ends in the middle. Nothing is changed on the switch.
+
+### Fixed
+
+- **Test Report counts a switch from before the first packet.** The counts to compare with could be up to 7 seconds younger than the start of the test, so a switch seemed to have counted fewer packets than were sent.
+- **Test Report finds a test that begins while it is open.** It said that there was none until Refresh was pressed.
+
 ## [0.5.445] - 2027-01-01
 
 The server console shows all disks and can make the main disk bigger, and the

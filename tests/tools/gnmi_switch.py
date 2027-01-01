@@ -14,6 +14,10 @@ ports count what the control page says:
     curl 'localhost:8901/set?refuse=qos'        ends a request that asks for it
     curl 'localhost:8901/set?late=12'           asked for more than 3 paths at once, it sends
                                                 all but the ports only after 12 s
+    curl 'localhost:8901/set?skip=2'            leaves the next two values out
+    curl 'localhost:8901/set?on_change=0'       can't report a change by itself
+    curl 'localhost:8901/set?slow=2.5'          reports a change of BGP only after 2.5 s
+    curl 'localhost:8901/set?bgp=IDLE&neighbor_address=192.0.2.1'
     curl 'localhost:8901/add?port=et-0/0/1&in_pkts=1200000000'
     curl 'localhost:8901/state'
 """
@@ -105,6 +109,8 @@ class Switch:
     def __init__(self, name, ports=8):
         self.name, self.lock = name, threading.Lock()
         self.silent, self.hide, self.refuse, self.late = False, set(), set(), 0.0
+        self.skip, self.on_change, self.slow = 0, True, 0.0
+        self.before = {}            # {neighbour: (its state of before, until when that is said)}
         self.asked, self.neighbors, self.bgp = [], {}, {"192.0.2.1": "ESTABLISHED"}
         self.addresses = {}         # {neighbour: its management address}
         self.at = time.time()
@@ -132,12 +138,21 @@ class Switch:
         for key in ("hide", "refuse"):
             if key in wanted:
                 setattr(self, key, set(filter(None, wanted[key].split(","))))
-        if "late" in wanted:
-            self.late = float(wanted["late"])
+        for key in ("late", "slow"):
+            if key in wanted:
+                setattr(self, key, float(wanted[key]))
+        if "skip" in wanted:
+            self.skip = int(wanted["skip"])
+        if "on_change" in wanted:
+            self.on_change = wanted["on_change"] == "1"
         if "silent" in wanted:
             self.silent = wanted["silent"] == "1"
         if "bgp" in wanted:
-            self.bgp["192.0.2.1"] = wanted["bgp"]
+            address = wanted.get("neighbor_address", "192.0.2.1")
+            waits = self.before.get(address, ("", 0))[1] > time.time()
+            if self.bgp.get(address) not in (None, wanted["bgp"]) and not waits:
+                self.before[address] = self.bgp[address], time.time() + self.slow
+            self.bgp[address] = wanted["bgp"]
         port = self.ports.get(wanted.get("port", ""))
         if port:
             queue = port["queues"].get(int(wanted.get("queue", 0)))
@@ -196,6 +211,8 @@ class Switch:
                     "management-address": self.addresses.get(who, "192.0.2.250"),
                     "system-description": "A switch"}))
         for address, state in self.bgp.items():
+            old, until = self.before.get(address, ("", 0))
+            state = old if time.time() < until else state
             out.append(([("network-instances", {}),
                          ("network-instance", {"name": "default"}), ("protocols", {}),
                          ("protocol", {"identifier": "BGP", "name": "BGP"}), ("bgp", {}),
@@ -333,22 +350,30 @@ class Session(socketserver.BaseRequestHandler):
             if (said.get("username"), said.get("password")) != self.server.login:
                 return self.end(stream, 16, "authentication failed")
             asked = dict(fields(request)).get(1)
-            every = 10.0
+            every, modes = 10.0, set()
             for field, value in fields(asked or b""):
                 if field == 2:
                     one = dict(fields(value))
                     wanted.append([dict(fields(elem))[1].decode() for f, elem in
                                    fields(one.get(1, b"")) if f == 3])
+                    modes.add(one.get(2, 0))
                     every = min(every, one.get(3, 10 ** 10) / 1e9) or 1.0
             switch.asked.append(["/" + "/".join(path) for path in wanted])
             wrong = [path for path in wanted if path and path[0] in switch.refuse]
             if wrong:
                 return self.end(stream, 3, "Unsupported subscription path, /" + "/".join(wrong[0]))
+            if 1 in modes and not switch.on_change:
+                return self.end(stream, 3, "ON_CHANGE is not supported for this path")
             self.answered.add(stream)
             self.send(HEADERS, 4, stream, b"\x88" + plain("content-type", "application/grpc"))
+            if modes == {1}:
+                return self.changes(stream, switch, wanted)
             first, began = True, time.monotonic()
             while not self.over.is_set() and stream in self.streams:
-                if not switch.silent:
+                counts = any("counters" in path for path in wanted)
+                if counts and switch.skip > 0:
+                    switch.skip -= 1
+                elif not switch.silent:
                     late = len(wanted) > 3 and time.monotonic() - began < switch.late
                     for one in switch.notifications(wanted, late):
                         self.message(stream, one)
@@ -358,6 +383,22 @@ class Session(socketserver.BaseRequestHandler):
                 self.over.wait(every)
         except (ConnectionError, OSError):
             pass
+
+
+    def changes(self, stream, switch, wanted):
+        """All values once, then each when it changes."""
+        known = {}
+        while not self.over.is_set() and stream in self.streams:
+            for one in switch.notifications(wanted):
+                what = fields(fields(one)[0][1])[1:]        # without the time
+                key = what[0][1]                            # the path up to the values
+                if known.get(key) != what and not switch.silent:
+                    self.message(stream, one)
+                known[key] = what
+            if not known.get("synced"):
+                self.message(stream, number(3, 1))
+                known["synced"] = True
+            self.over.wait(0.02)
 
 
 class Server(socketserver.ThreadingTCPServer):

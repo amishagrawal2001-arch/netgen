@@ -24,7 +24,7 @@ class Database:
 
     def __init__(self, *switches):
         self.series = []
-        self.switches = [{"name": n, "address": f"192.0.2.{i}", "hostname": n, "every": 5}
+        self.switches = [{"id": n, "name": n, "address": f"192.0.2.{i}", "hostname": n, "every": 5}
                          for i, n in enumerate(switches, 1)]
         self.asked = []
 
@@ -48,17 +48,18 @@ class Database:
 
     def query(self, text, at=None):
         self.asked.append(text)
-        over = re.fullmatch(r"(\w+)\((.*)\[(\d+)([smd])\]\)", text)
+        over = re.fullmatch(r"(\w+)\((.*)\[(\d+)([smhd])\]\)", text)
         if not over:
             return [(la, how(at)) for la, how in self._find(text) if how(at) is not None]
         what, which, count, unit = over.groups()
-        length = min(1000, int(count) * {"s": 1, "m": 60, "d": 86400}[unit])
+        length = min(1000, int(count) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit])
         out = []
         for labels, how in self._find(which):
             values = [v for v in (how(at - s) for s in range(length, -1, -1)) if v is not None]
             if values:
                 out.append((labels, {
                     "last_over_time": values[-1], "min_over_time": min(values),
+                    "max_over_time": max(values),
                     "resets": sum(b < a for a, b in zip(values, values[1:]))}[what]))
         if what in ("resets", "min_over_time"):
             assert len({la["__name__"] for la, _v in out}) <= 1, "Prometheus refuses that"
@@ -105,8 +106,8 @@ def two_switches(in_a=SENT, out_a=SENT, in_b=SENT, out_b=SENT, drops_a=0, drops_
     return db
 
 
-def ask(db, received=SENT, sent=SENT, now=NOW, ended=ENDED, near="switch-a", far="switch-b",
-        **more):
+def asked(received=SENT, sent=SENT, now=NOW, ended=ENDED, near="switch-a", far="switch-b",
+          **more):
     stream = {"name": "storage", "sent": sent, "received": received, "began_ago": now - BEGAN,
               "ended_ago": None if ended is None else now - ended}
     end = {"p1": near, "p8": far}
@@ -117,7 +118,11 @@ def ask(db, received=SENT, sent=SENT, now=NOW, ended=ENDED, near="switch-a", far
         for key, server, port in (("from", "tgen-a", "p1"), ("to", "tgen-b", "p8"))}}
     body["streams"][0].update(more.pop("stream", {}))
     body.update(more)
-    return telemetry_report.report(body, db, now)
+    return body
+
+
+def ask(db, now=NOW, **more):
+    return telemetry_report.report(asked(now=now, **more), db, now)
 
 
 def fact(said, name):
@@ -347,6 +352,53 @@ def test_a_switch_that_sends_its_values_late():
     db.add("switch_seen_time_seconds", lambda t: ENDED - 60 if t < ENDED else None,
            switch="switch-a", part="counts")
     assert ask(db, received=left, now=ENDED + 200)["state"] == "ready"
+
+
+def in_rounds(db, every, scrape, sent, late=1.0):
+    """As a real database has it: the switch sends its counters now and then
+    (`sent`: its phase), and the database looks every 5 s (`scrape`)."""
+    def of(t):
+        looked = (t - scrape) // 5 * 5 + scrape
+        return (looked - late - sent) // every * every + sent      # when they were counted
+    for labels, how in list(db.series):
+        if labels["__name__"].endswith("_total"):
+            db.add(labels["__name__"], lambda t, how=how: how(of(t)),
+                   **{k: v for k, v in labels.items() if k != "__name__"})
+    for switch in db.switches:
+        switch["every"] = every
+        db.add("switch_seen_time_seconds", lambda t: of(t), switch=switch["name"], part="counts")
+    return db
+
+
+@pytest.mark.parametrize("every", [1, 2, 5, 10, 30])
+@pytest.mark.parametrize("late", [1.0, 60.0])
+def test_no_packet_of_the_test_is_in_the_counts_from_before(every, late):
+    """The first counts that it took could be up to 7 s after the start, so the
+    switch seemed to have counted fewer packets than were sent."""
+    left = SENT - 57000
+    for scrape in (0.0, 1.5, 3.0, 4.5):
+        for part in range(0, 10):
+            db = in_rounds(two_switches(out_a=left, in_b=left, out_b=left, drops_a=57000),
+                           every, scrape, every * part / 10, late)
+            said = ask(db, received=left, now=ENDED + late + 2 * every + 20)
+            assert said["state"] == "ready", said
+            assert counts(said)["Into switch-a"] == SENT, (scrape, part)
+            assert said["verdict"].startswith("57,000 packets lost, all of them in switch-a.")
+
+
+def test_a_switch_that_was_added_during_the_test():
+    """What it had counted before is not known, and nothing is made up."""
+    db = two_switches()
+    for labels, how in list(db.series):
+        if labels.get("switch") == "switch-a":
+            db.add(labels["__name__"], lambda t, how=how: how(t) if t > BEGAN + 40 else None,
+                   **{k: v for k, v in labels.items() if k != "__name__"})
+    db.add("switch_seen_time_seconds", lambda t: t - 1 if t > BEGAN + 40 else None,
+           switch="switch-a", part="counts")
+    said = ask(db)
+    assert counts(said)["Into switch-a"] is None, said
+    assert "No values of switch-a from before the test are stored, so it can't be compared." in \
+        said["notes"]
 
 
 def test_other_traffic_is_not_mistaken_for_the_stream():

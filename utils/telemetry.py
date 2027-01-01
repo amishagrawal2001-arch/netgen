@@ -649,6 +649,11 @@ def _find(new: Dict[str, Any], switch_id: str) -> Dict[str, Any]:
     raise KeyError(switch_id)
 
 
+def switch_of(switch_id: str) -> Dict[str, Any]:
+    """With its password: not for an answer. KeyError when there is none."""
+    return _find(settings(), switch_id)
+
+
 def _with_test(switch: Dict[str, Any], before: Dict[str, Any]) -> Dict[str, Any]:
     """The switch with what its test found: the paths that it has."""
     found = _TESTED.get(_fingerprint(switch))
@@ -708,9 +713,11 @@ _STOPPABLE = ('exec 3>&1 >/dev/null 2>&1; "$@" >&3 2>&1 3>&- & exec 3>&-; read -
 
 
 def _telegraf_try(conf: str, seconds: int,
-                  each: Callable[[str], Optional[float]] = lambda line: None) -> str:
+                  each: Callable[[str], Optional[float]] = lambda line: None,
+                  began: Callable[[Callable[[], None]], None] = lambda end: None) -> str:
     """What Telegraf prints when it runs with these settings for a moment.
-    `each(line)`: in how many seconds it can end, or None to go on."""
+    `each(line)`: in how many seconds it can end, or None to go on.
+    `began(end)`: gets a function that ends it, whatever it prints."""
     folder = _path(SETTINGS)
     fd, path = tempfile.mkstemp(dir=folder, prefix=".try-", suffix=".conf")
     try:
@@ -731,6 +738,7 @@ def _telegraf_try(conf: str, seconds: int,
             env={"PATH": "/usr/bin:/bin", "HOME": "/", "GOMAXPROCS": "4"}, **as_user)
         ends = [threading.Timer(seconds + 20, run.stdin.close)]
         ends[0].start()
+        began(run.stdin.close)
         out = []
         try:
             for line in run.stdout:

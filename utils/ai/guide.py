@@ -24,7 +24,8 @@ statistics below show TX, RX and loss.
 VXLAN. Then Apply and Start. The sub-tabs BGP, OSPF, ISIS, DHCP and VXLAN show the state of each neighbor.
 - L2 Emulation tab: LACP, LLDP, BFD, VRRP, PIM, IGMP and others: Start emulation…, Find peers.
 - Stateful TCP tab: real TCP connections. Topology tab: a drawing of devices and streams.
-- Telemetry tab: values of real switches by gNMI (after Install > Install Telemetry...).
+- Telemetry tab: values of real switches by gNMI (after Install > Install Telemetry...). Check... compares
+  what a switch reported of a test with what netgen sent and received, and measures how fast it reports.
 - Capture menu: Start Packet Capture, All Captures… Replay: the stream's tab PCAP Replay.
 - Netgen AI (button at the top right, or Tools > Netgen AI): Chat, Troubleshooting, Test Plans, Run Tests, \
 Code Generator. Its Settings... choose who answers.

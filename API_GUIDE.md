@@ -1330,6 +1330,15 @@ netgen reads the switches under test over gNMI and stores the values on one serv
 | DELETE | `/api/telemetry/destinations/<one_id>` | Remove it. |
 | GET | `/api/telemetry/tests` | The streams of this server in the last 24 hours, and what is beside its ports. |
 | POST | `/api/telemetry/report` | Where packets of a test were lost: `streams`, `from` and `to`. The client makes it from `/api/telemetry/tests` of both servers. |
+| POST | `/api/telemetry/switches/<switch_id>/check` | Is what this switch reported of a test right? The body is that of `/api/telemetry/report`, with `title`. Each of the `rows` has what was `expected`, what was `reported`, the `result` and its `level` (`ok`, `bad`, or `warn` when it can't be judged). Kept when the caller is an operator. |
+| GET | `/api/telemetry/switches/<switch_id>/check` | The last 20 results with the software of the switch, how fast it was, and the BGP neighbours that it has now. |
+| GET | `/api/telemetry/sessions` | The BGP sessions of the running devices of this server: `device`, `device_id`, `own` addresses, `neighbor`, `up`. |
+| POST | `/api/telemetry/sessions/break` | Take one of them down for some `seconds` (1 to 60): `device_id`, `neighbor`. It comes back by itself. Answers after that, with the time when it went down. Needs operator. |
+| POST | `/api/telemetry/switches/<switch_id>/watches` | Listen for up to 3 minutes to what the switch says of the BGP `neighbor`. Answers at once with the id `watch`. Needs operator. |
+| GET | `/api/telemetry/watches/<called>` | What it said, and when: `events`. |
+| POST | `/api/telemetry/watches/<called>/result` | How fast it reported that the session went down, and whether within the `limit`: `from`, `to` (between which times it went down), `exact`. It is kept for the next check. Needs operator. |
+| DELETE | `/api/telemetry/watches/<called>` | End it. Needs operator. |
+| GET | `/api/telemetry/clock` | The time of this server, to compare the clocks of two. |
 | GET | `/api/telemetry/login` | User, password and port for Grafana and other clients of the database. Needs operator. |
 | POST | `/api/telemetry/login/new` | Make a new password. Needs admin. |
 | POST | `/api/telemetry/storage` | How long and how much is kept: `days`, `gb`. Needs admin. |
