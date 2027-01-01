@@ -25,7 +25,7 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.device_db_snapshot import FRESH_SEC
-from utils.devices_tab_background import in_background
+from utils.devices_tab_background import in_background, tell
 from utils.devices_tab_icons import delete_key, same_on_right_click
 from utils.devices_tab_rows import device_key, keeps_view
 from utils.local_time import local_time
@@ -339,7 +339,13 @@ class VXLANHandler:
 
     def refresh_clicked(self):
         """The Refresh icon: asks the servers also when the rows are fresh."""
-        self.parent.device_db_snapshot.refresh_after_write("vxlan", self.refresh_vxlan_table)
+        def draw():
+            self.refresh_vxlan_table()
+            count = self.parent.vxlan_table.rowCount()
+            tell(self.parent, f"{count} VXLAN tunnel{'' if count == 1 else 's'} read from the servers."
+                 if count else "No device in this table has VXLAN.")
+
+        self.parent.device_db_snapshot.refresh_after_write("vxlan", draw)
 
     @keeps_view("vxlan")
     def refresh_vxlan_table(self):

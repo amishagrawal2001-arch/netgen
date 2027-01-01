@@ -121,12 +121,12 @@ def test_refresh_of_vxlan_asks_the_server():
     out = run_devices(TABS + """
 show("VXLAN"); pump(.5); SERVERS[0].asked.clear(); w.statusBar().clearMessage()
 icon, = [b for b in TAB.currentWidget().findChildren(QPushButton) if b.toolTip() == "Refresh VXLAN Status"]
-icon.click(); there = wait(lambda: any(path == DEVICES for _, path, _ in SERVERS[0].asked))
+icon.click(); there = wait(lambda: any(path == DEVICES for _, path, _ in SERVERS[0].asked)); wait(lambda: w.statusBar().currentMessage())
 say(there=there, bar=w.statusBar().currentMessage(), rows=d.vxlan_table.rowCount())
 """, '''
 has(SERVERS[0], row("a1", vxlan_config=dict(enabled=True, vni="100", local_ip="10.0.1.1", remote_peers=["10.0.9.9"])))
 ''')
-    assert out["there"] and "went wrong" not in out["bar"]
+    assert out["there"] and out["bar"] == "1 VXLAN tunnel read from the servers."
     assert out["rows"] == 1
 
 
@@ -411,6 +411,11 @@ def test_detach_of_the_dhcp_pools_has_an_icon():
     """Only the Delete key and the menu had it."""
     out = run_devices(TABS + """
 show("DHCP"); wait(lambda: d.dhcp_table.rowCount()); nothing(d.dhcp_table); say(none=said(d.dhcp_detach_button))
-del BOXES[:]; d.dhcp_table.selectRow(0); say(one=said(d.dhcp_detach_button))
+TOLD = []
+_tab.MultiDeviceResultsDialog.__init__ = lambda box, title, text, lines, parent: (QDialog.__init__(box), TOLD.append([title, text, lines]))[0]
+_tab.MultiDeviceResultsDialog.exec_ = lambda box: 0
+PATH = ("POST", "/api/device/dhcp/server/attach_pools"); SERVERS[0].answers[PATH] = (500, {"error": "dnsmasq is missing"})
+del BOXES[:]; d.dhcp_table.selectRow(0); say(one=said(d.dhcp_detach_button)); wait(lambda: TOLD); say(told=TOLD)
 """, EVERY)
     assert out["none"][0][1] == "Select Device" and out["one"][0][1] == "Detach DHCP Pools"
+    assert out["told"] == [["DHCP Detach Failed", "Detach failed for device a3", ["❌ a3: dnsmasq is missing"]]]

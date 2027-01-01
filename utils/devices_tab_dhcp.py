@@ -2076,16 +2076,11 @@ class DHCPHandler:
                         json=self.body, timeout=20,
                     )
                 except requests.RequestException as exc:
-                    self.finished.emit(False, 0, str(exc), None)
+                    self.finished.emit(False, 0, request_error_reason(exc), None)
                     return
                 if response.status_code != 200:
-                    err = response.text
-                    try:
-                        err = response.json().get("error", err)
-                    except ValueError:
-                        pass
                     self.finished.emit(
-                        False, response.status_code, err or "", None,
+                        False, response.status_code, response_reason(response), None,
                     )
                     return
                 try:
@@ -2166,7 +2161,7 @@ class DHCPHandler:
                 fail_msg = err or default_msg
                 QTimer.singleShot(0, lambda t=title, m=fail_msg: _show_modal(
                     t,
-                    f"{operation.title()} failed for device {device_name}",
+                    f"{'Detach' if detach_all else operation.title()} failed for device {device_name}",
                     [f"❌ {device_name}: {m}"],
                     "warning",
                     False,
