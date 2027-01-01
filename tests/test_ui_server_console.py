@@ -6,7 +6,7 @@ pytest.importorskip("PyQt5")
 from tests.ui_streams import UNTICKED, run  # noqa: E402
 
 HELP = """
-OPENED, WORKS = [], [True]
+OPENED, WORKS, ICONS = [], [True], []
 def opened():
     found = [n for url in OPENED for n, s in enumerate(SERVERS) if url == s.url + "/admin"]
     assert len(found) == len(OPENED), OPENED
@@ -62,6 +62,7 @@ def menu(widget, at, press=True):
         popup = QApplication.activePopupWidget()
         if popup:
             seen.extend(a.text() for a in popup.actions() if a.text())
+            ICONS.extend(not a.icon().isNull() for a in popup.actions() if "Console" in a.text())
             if press:
                 popup.actions()[0].trigger()
             popup.close()
@@ -75,14 +76,27 @@ def on(item, column):
 select(server(0))
 say(address=[on(server(1), 1), opened()])
 name = tree.itemWidget(server(1), 0).findChild(QLabel, "serverName")
-say(name=[menu(name, name.rect().center()), opened()])
+say(name=[menu(name, name.rect().center()), opened()], icons=ICONS)
 server(0).setExpanded(True); pump(.3)
 say(port=[on(server(0).child(0), 0), opened()])
 say(empty=[menu(tree.viewport(), QPoint(30, tree.viewport().height() - 5)), opened()])
 """)
     assert out["address"] == out["name"] == [["Open Server Console"], [1]]
+    assert out["icons"] == [True, True]
     assert out["port"][0][:2] == ["Online", "Offline"] and out["port"][1] == []
     assert out["empty"] == [[], []]
+
+
+def test_the_icon_of_the_menu_is_seen_in_dark_mode_too():
+    out = run(HELP + """
+def colours(text):
+    menu = QMenu(); look = menu.palette(); look.setColor(QPalette.WindowText, QColor(text)); menu.setPalette(look)
+    image = server_console.menu_icon(menu).pixmap(64, 64).toImage()
+    return sorted({QColor(image.pixel(x, y)).name() for x in range(64) for y in range(64)
+                   if image.pixelColor(x, y).alpha() == 255})
+say(dark=colours("#ffffff"), light=colours("#000000"))
+""")
+    assert out["dark"] == ["#ffffff"] and out["light"] == ["#000000"]
 
 
 def test_without_a_browser_the_address_is_shown():

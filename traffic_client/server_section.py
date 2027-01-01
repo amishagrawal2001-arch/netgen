@@ -479,7 +479,7 @@ class TrafficGenClientServerSection():
         if parent is None:
             address = item.text(1)
             menu = QMenu(self.server_tree)
-            menu.addAction(server_console.TITLE,
+            menu.addAction(server_console.menu_icon(menu), server_console.TITLE,
                            lambda: server_console.open_console(self, address))
             menu.exec_(self.server_tree.viewport().mapToGlobal(pos))
             return
