@@ -24,6 +24,7 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 - **Stop ALL turns back into Start All when the streams end by themselves.** The icon still showed Stop, and a click on it started all streams.
 - **Icons that did nothing visible** say what is missing or what they did: Apply of the devices without a selection, Apply of the streams when nothing was edited, Add Ports when no port was deleted. Attach and Detach Route Pools go on with all rows when none is selected; the first click only selected them.
 - The console's list of mounted disks ended after 16 without a word. It has all of them now.
+- In the client, the SSH fields of an upgrade were a little squeezed now and then, when the answer of GitHub above them came. The same could happen in other windows with a form.
 - Delete Port asks when there are streams on the port, because a saved session leaves them out when it is opened again. Add Ports shows the deleted ports at once; they were hidden in closed rows. Edit Device has the name of the device in its title, and says when it is the first of several that are selected.
 
 ### Changed

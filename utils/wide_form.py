@@ -10,3 +10,10 @@ class WideForm(QFormLayout):
     def __init__(self, *args):
         super().__init__(*args)
         self.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+
+    def setGeometry(self, rect):  # noqa: N802 - Qt override
+        """A text that got shorter kept its old height now and then, and the
+        fields below it were squeezed: Qt uses the row heights that it worked
+        out last. Asking for another width makes it work them out again."""
+        self.heightForWidth(rect.width() + 1)
+        super().setGeometry(rect)
