@@ -66,8 +66,9 @@ say(menus=menus)
 """)
     linux, bound = out["menus"]
     assert [a[0] for a in linux][:2] == ["Online", "Offline"] and linux[2][0].startswith("MTU")
-    assert [a[1] for a in linux] == [True, True, True]
-    assert [a[1] for a in bound] == [False, False, False]
+    assert [a[0] for a in linux][3:] == ["Reset Interface...", "Delete Port from List"]
+    assert [a[1] for a in linux] == [True] * 5
+    assert [a[1] for a in bound] == [False, False, False, True, True]
     assert "Unbind it first" in bound[0][2]
 
 

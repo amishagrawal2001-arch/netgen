@@ -7,10 +7,15 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 ### New
 
 - **The server console opens from the list of servers** in the client: with the new button below the list, for the server that is selected, or with a right-click on a server. The button in Add TGEN Chassis has the same name now, Open Server Console, and when no browser can be opened the client shows the address to copy.
+- **A right-click on a row of BGP, OSPF, IS-IS, DHCP or VXLAN has everything that the icons below do**, with the same pictures; it had three entries. The menu of a device has Start, Stop, Ping, Refresh ARP and Bulk-Edit too, that of a port Reset Interface and Delete Port, that of a server Refresh and Add Deleted Ports.
+- **VXLAN tunnels can be edited**, with the new icon or a double-click. Edit Device reaches the first tunnel of a device only; others had to be deleted and added again. The VNI stays, and the table shows the change before it is applied.
+- **Route pools can be detached from BGP neighbors**, as from OSPF and IS-IS, and DHCP has a button for Detach Pools.
+- **Add BGP, OSPF, IS-IS and VXLAN ask for the device** when none is selected in the Devices tab, with a list that says which ones have the protocol. They only said where to click.
 
 ### Fixed
 
 - **Refresh Interface List keeps what is selected**, asks all the selected servers instead of the first one, and says below the window what came: the number of ports, new ones and those that are gone. When a server doesn't answer, the client says why and its ports stay in the list; they disappeared without a word.
+- **Refresh of BGP, OSPF and IS-IS asks each server that has a device in the table**, or in the selected rows. It asked one server only, and when that failed the table looked as if it was fresh. The line below the window says how many devices were checked, or which server did not answer and why. Refresh ARP is for all devices when none is selected.
 - **Refresh in the VXLAN tab works again.** It ended with an error that only the log had.
 - **Stop ALL turns back into Start All when the streams end by themselves.** The icon still showed Stop, and a click on it started all streams.
 - **Icons that did nothing visible** say what is missing or what they did: Apply of the devices without a selection, Apply of the streams when nothing was edited, Add Ports when no port was deleted. Attach and Detach Route Pools go on with all rows when none is selected; the first click only selected them.

@@ -17,6 +17,7 @@ from PyQt5.QtGui import QIcon, QPainter, QPixmap, QColor, QFont, QPolygonF
 from PyQt5.QtCore import QItemSelectionModel, QModelIndex, QPointF, QRectF, Qt, QSize, QTimer
 
 
+from utils.devices_tab_icons import add_button
 from utils.qicon_loader import qicon, r_icon
 from utils.server_errors import body_reason, response_reason
 from traffic_client import port_mtu
@@ -459,16 +460,19 @@ class TrafficGenClientServerSection():
         operator can bring an interface up or down via
         POST /api/interfaces/<name>/admin — no SSH needed.
 
-        On a server it has the console of that server."""
+        Below them, and on a server, what the icons under the list do."""
         item = self.server_tree.itemAt(pos)
         if item is None:
             return
+        if not item.isSelected():
+            self.server_tree.setCurrentItem(item)       # the icons are for what is selected
         parent = item.parent()
         if parent is None:
-            address = item.text(1)
             menu = QMenu(self.server_tree)
-            menu.addAction(server_console.menu_icon(menu), server_console.TITLE,
-                           lambda: server_console.open_console(self, address))
+            menu.setToolTipsVisible(True)
+            add_button(menu, self.server_console_button, server_console.TITLE)
+            add_button(menu, self.refresh_interface_button)
+            add_button(menu, self.readd_port_button, "Add Deleted Ports...")
             menu.exec_(self.server_tree.viewport().mapToGlobal(pos))
             return
         # Extract interface name. The display label is "Port:
@@ -523,6 +527,9 @@ class TrafficGenClientServerSection():
         menu.addAction(down_action)
         menu.addSeparator()
         menu.addAction(mtu_action)
+        menu.addSeparator()
+        add_button(menu, self.reset_interface_button, "Reset Interface...")
+        add_button(menu, self.remove_interface_button, "Delete Port from List")
         menu.exec_(self.server_tree.viewport().mapToGlobal(pos))
 
     def _update_iface_icon_for_operstate(self, server_addr, iface, operstate):

@@ -23,6 +23,8 @@ from utils.devices_tab_bgp import (
     say_already_marked, say_marked_for_removal, selected_families, show_apply_results, split_apply,
     store_protocol_config, with_route_pools)
 from utils.devices_tab_background import in_background, wait_for_turn
+from utils.devices_tab_icons import (
+    delete_key, fresh_status, row_to_add_to, same_on_right_click)
 from utils.devices_tab_rows import (
     PARTLY_UP, device_cell, device_key, keeps_view, neighbors_in_one_row, rows_or_all,
     select_again)
@@ -153,39 +155,6 @@ class OSPFHandler:
         except Exception:
             pass  # overlay is advisory; never block sub-tab render
 
-        # v0.2.95: Delete-key shortcut + right-click context menu.
-        # Same pattern that landed on the BGP sub-tab in v0.2.95 #1.
-        try:
-            from PyQt5.QtWidgets import QShortcut, QMenu
-            from PyQt5.QtGui import QKeySequence
-            from PyQt5.QtCore import Qt as _Qt
-            _ospf_del = QShortcut(
-                QKeySequence(_Qt.Key_Delete), self.parent.ospf_table,
-            )
-            _ospf_del.setContext(_Qt.WidgetShortcut)
-            _ospf_del.activated.connect(self.prompt_delete_ospf)
-
-            self.parent.ospf_table.setContextMenuPolicy(_Qt.CustomContextMenu)
-            def _on_ospf_ctx(pos):
-                menu = QMenu(self.parent.ospf_table)
-                act_refresh = menu.addAction("Refresh OSPF table")
-                act_apply   = menu.addAction("Apply OSPF configurations")
-                menu.addSeparator()
-                act_delete  = menu.addAction("Delete selected OSPF")
-                act = menu.exec_(self.parent.ospf_table.viewport().mapToGlobal(pos))
-                if act is act_refresh:
-                    try: self.update_ospf_table()
-                    except Exception: pass
-                elif act is act_apply:
-                    try: self.apply_ospf_configurations()
-                    except Exception: pass
-                elif act is act_delete:
-                    try: self.prompt_delete_ospf()
-                    except Exception: pass
-            self.parent.ospf_table.customContextMenuRequested.connect(_on_ospf_ctx)
-        except Exception:
-            pass
-
         # OSPF action bar — unified chrome with the Devices + BGP rows
         # (grey footer QFrame, BTN_BASE / BTN_APPLY styles, 28×24 px
         # buttons, vertical divider between config and runtime groups).
@@ -261,12 +230,14 @@ class OSPFHandler:
         self.parent.apply_ospf_button.clicked.connect(self.apply_ospf_configurations)
         self.parent.ospf_start_button.clicked.connect(self.start_ospf_protocol)
         self.parent.ospf_stop_button.clicked.connect(self.stop_ospf_protocol)
-        self.parent.ospf_refresh_button.clicked.connect(self.refresh_ospf_status)
+        self.parent.ospf_refresh_button.clicked.connect(
+            lambda: self.refresh_ospf_status(self.parent.ospf_refresh_button))
 
-        for b in (self.parent.add_ospf_button, self.parent.edit_ospf_button,
+        config = (self.parent.add_ospf_button, self.parent.edit_ospf_button,
                   self.parent.delete_ospf_button,
                   self.parent.attach_ospf_route_pools_button,
-                  self.parent.detach_ospf_route_pools_button):
+                  self.parent.detach_ospf_route_pools_button)
+        for b in config:
             ospf_controls.addWidget(b)
 
         sep = QLabel()
@@ -276,99 +247,22 @@ class OSPFHandler:
         ospf_controls.addWidget(sep)
         ospf_controls.addSpacing(4)
 
-        for b in (self.parent.apply_ospf_button, self.parent.ospf_start_button,
-                  self.parent.ospf_stop_button, self.parent.ospf_refresh_button):
+        runtime = (self.parent.apply_ospf_button, self.parent.ospf_start_button,
+                   self.parent.ospf_stop_button, self.parent.ospf_refresh_button)
+        for b in runtime:
             ospf_controls.addWidget(b)
+        same_on_right_click(self.parent.ospf_table, *config, None, *runtime)
+        delete_key(self.parent.ospf_table, self.prompt_delete_ospf)
 
         ospf_controls.addStretch(1)
         layout.addWidget(action_bar)
     
-    def refresh_ospf_status(self):
-        """Refresh OSPF neighbor status.
+    def refresh_ospf_status(self, button=None):
+        """The table as it is known, and again when the servers have looked at
+        their OSPF neighbors. `button`: the Refresh icon, when that was clicked."""
+        self.update_ospf_table()
+        fresh_status(self.parent, "OSPF", self.parent.ospf_table, self.update_ospf_table, button)
 
-        First kicks a server-side force-check so the DB reflects live
-        ospfd state (Full / 2-Way / ExStart / Down etc.), then re-renders
-        the table. Previously this skipped the probe and just re-read
-        the cache, so the button rarely seemed to do anything between
-        the periodic 30s monitor ticks.
-        """
-        # v0.5.426 (audit stream-NN3): server-side force-check moved
-        # to a background QThread. Pre-fix `requests.post(timeout=15)`
-        # ran on the UI thread, so the Refresh OSPF button froze the
-        # client for 15s on an unreachable server. Table repaint
-        # (read-only) still happens immediately so the UI shows cached
-        # state while the probe is in-flight.
-        try:
-            import requests
-            from PyQt5.QtCore import QThread, pyqtSignal
-            logger.info("[OSPF REFRESH] Refreshing OSPF table display from database...")
-
-            server_url = self.parent.get_server_url(silent=True)
-            if server_url:
-                class _OspfForceCheckWorker(QThread):
-                    finished_probe = pyqtSignal()
-
-                    def __init__(self, url):
-                        super().__init__()
-                        self._url = url
-
-                    def run(self):
-                        try:
-                            fc = requests.post(
-                                f"{self._url}/api/ospf/monitor/force-check", timeout=15
-                            )
-                            if fc.status_code == 200:
-                                logger.info("[OSPF REFRESH] force-check OK")
-                            else:
-                                logger.warning(f"[OSPF REFRESH] force-check returned HTTP {fc.status_code}")
-                        except Exception as exc:
-                            logger.warning(f"[OSPF REFRESH] force-check failed (will show cached state): {exc}")
-                        self.finished_probe.emit()
-
-                _w = _OspfForceCheckWorker(server_url)
-                # When the probe completes, re-render the OSPF table
-                # so the operator sees the live state the force-check
-                # just wrote. Done on the UI thread via the signal.
-                def _after_probe():
-                    self.parent.device_db_snapshot.refresh_after_write("ospf", self.update_ospf_table)
-                _w.finished_probe.connect(_after_probe)
-                try:
-                    from utils.qthread_keepalive import keep as _keep
-                    _keep(_w)
-                except Exception:
-                    pass
-                _w.start()
-
-            # Immediate render from cached DB state (fast; non-
-            # blocking). The async force-check above will schedule a
-            # second render when it completes.
-            try:
-                self.parent.ospf_table.cellChanged.disconnect()
-            except Exception:
-                pass
-            self.update_ospf_table()
-            self.parent.ospf_table.viewport().update()
-            self.parent.ospf_table.repaint()
-            try:
-                self.parent.ospf_table.cellChanged.connect(self.on_ospf_table_cell_changed)
-            except Exception:
-                pass
-
-            logger.info(
-                f"[OSPF REFRESH] OSPF table refreshed (cached), "
-                f"async force-check scheduled — "
-                f"{self.parent.ospf_table.rowCount()} rows displayed"
-            )
-        except Exception as e:
-            logger.error(f"[OSPF REFRESH ERROR] Error refreshing OSPF table: {e}")
-            import traceback
-            traceback.print_exc()
-            # Try to reconnect signal even on error
-            try:
-                self.parent.ospf_table.cellChanged.connect(self.on_ospf_table_cell_changed)
-            except Exception:
-                pass
-    
     @keeps_view("ospf")
     def update_ospf_table(self):
         """Update OSPF table with data from devices."""
@@ -919,12 +813,9 @@ class OSPFHandler:
     
     def prompt_add_ospf(self):
         """Add OSPF configuration to selected device."""
-        selected_items = self.parent.devices_table.selectedItems()
-        if not selected_items:
-            QMessageBox.warning(self.parent, "No Selection", "Click a device in the Devices tab first, then Add OSPF here.")
+        row = row_to_add_to(self.parent, "OSPF")
+        if row is None:
             return
-
-        row = selected_items[0].row()
         device = self.parent._device_in_row(row)    # another row can be there after the dialog
         device_name = self.parent.devices_table.item(row, self.parent.COL["Device Name"]).text()
         

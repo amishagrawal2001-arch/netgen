@@ -17,6 +17,7 @@ import uuid
 from widgets.l2_emulation_tab import no_server_text
 from widgets.port_picker import PastePortDialog, known_ports, show_port_too
 from widgets.stream_dialog import AddStreamDialog
+from utils.devices_tab_icons import menu_icon
 from utils.qicon_loader import qicon, r_icon
 from utils.stream_ports import (
     SAME, forget_port_macs, free_name, loss_of, mac_in, name_of, names_on, port_of, rx_of,
@@ -1015,22 +1016,24 @@ class TrafficGenClientStreamControl:
             self.stream_table.selectRow(row)
         menu = QMenu(self.stream_table)
         slots = {}
-        for text, slot, needs_row in (
-            ("Start", self.start_stream, True),
-            ("Stop", self.stop_stream, True),
-            (None, None, None),
-            ("Edit...", self.edit_selected_stream, True),
-            ("Copy", self.copy_selected_stream, True),
-            ("Paste", self.paste_stream_to_interface, False),
-            (None, None, None),
-            ("Test Report...", self.show_report_of_stream, True),
-            (None, None, None),
-            ("Delete...", self.remove_selected_stream, True),
+        for text, slot, needs_row, icon in (
+            ("Start", self.start_stream, True, "start"),
+            ("Stop", self.stop_stream, True, "stop"),
+            (None, None, None, None),
+            ("Edit...", self.edit_selected_stream, True, "edit"),
+            ("Copy", self.copy_selected_stream, True, "copy"),
+            ("Paste", self.paste_stream_to_interface, False, "paste"),
+            (None, None, None, None),
+            ("Test Report...", self.show_report_of_stream, True, None),
+            (None, None, None, None),
+            ("Delete...", self.remove_selected_stream, True, "Trash"),
         ):
             if text is None:
                 menu.addSeparator()
                 continue
             action = menu.addAction(text)
+            if icon:
+                action.setIcon(menu_icon(menu, QIcon(r_icon(f"icons/{icon}.png"))))
             action.setEnabled(row >= 0 if needs_row else bool(
                 getattr(self, "copied_streams", None)))
             slots[text] = slot

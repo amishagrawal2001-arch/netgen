@@ -94,7 +94,7 @@ def test_I_delete_key_wired_to_real_method():
     )
     # The new wire points at delete_selected_dhcp_row.
     assert (
-        "_dhcp_del.activated.connect(self.delete_selected_dhcp_row)"
+        "delete_key(self.parent.dhcp_table, self.delete_selected_dhcp_row)"
         in src
     ), (
         "Delete-key shortcut no longer connects to "
@@ -121,82 +121,6 @@ def test_I_delete_method_exists_on_dhcp_handler():
     assert "delete_selected_dhcp_row" in method_names, (
         "DHCPHandler.delete_selected_dhcp_row is missing — the "
         "Delete-key wire will resolve to AttributeError again."
-    )
-
-
-def test_I_context_menu_setup_runs_after_delete_wire():
-    """The context-menu setup (setContextMenuPolicy +
-    customContextMenuRequested.connect) MUST come after the fixed
-    Delete-key wire, but no longer sit behind a try/except that
-    would silently swallow a future AttributeError from the wire
-    without at least logging it."""
-    src = _dhcp_tab_src()
-    idx_wire = src.find(
-        "_dhcp_del.activated.connect(self.delete_selected_dhcp_row)"
-    )
-    idx_policy = src.find(
-        "self.parent.dhcp_table.setContextMenuPolicy"
-    )
-    idx_menu = src.find(
-        "self.parent.dhcp_table.customContextMenuRequested.connect"
-    )
-    assert idx_wire > 0 and idx_policy > 0 and idx_menu > 0, (
-        "Delete-key wire / setContextMenuPolicy / "
-        "customContextMenuRequested.connect anchors missing"
-    )
-    assert idx_policy > idx_wire, (
-        "setContextMenuPolicy no longer follows the Delete-key "
-        "wire — layout regressed"
-    )
-    assert idx_menu > idx_policy, (
-        "customContextMenuRequested.connect no longer follows "
-        "setContextMenuPolicy — layout regressed"
-    )
-
-
-def test_I_outer_wire_except_logs_at_error():
-    """The outer try/except around the shortcut+menu setup used to
-    be a bare `except Exception: pass`. Post-fix it MUST at
-    least emit a logging.error line so a future missing-symbol
-    regression surfaces in logs instead of silently killing the
-    whole block."""
-    src = _dhcp_tab_src()
-    # Find the wire block by anchoring on the Delete-key wire.
-    idx_wire = src.find(
-        "_dhcp_del.activated.connect(self.delete_selected_dhcp_row)"
-    )
-    assert idx_wire > 0
-    # Slice a comfortable window that includes the outer except.
-    window = src[idx_wire:idx_wire + 3500]
-    # The window must contain a logging.error call — either
-    # inside the outer except (`_wire_exc`) or one of the
-    # per-menu-item excepts. All three per-item excepts also
-    # switched to logging.error.
-    assert "logging.error" in window, (
-        "The outer wiring/context-menu try/except no longer "
-        "emits any logging.error — a future AttributeError "
-        "will silently disable the block again."
-    )
-    # And crucially the outer except is no longer bare-pass.
-    # Search for the specific `_wire_exc` anchor from the fix.
-    assert "_wire_exc" in window, (
-        "The outer except no longer captures the exception into "
-        "_wire_exc for logging — Bug I safety net regressed."
-    )
-    # Ensure the pre-fix bare `except Exception: pass` right after
-    # the customContextMenuRequested.connect call is gone.
-    tail = src[
-        src.find(
-            "self.parent.dhcp_table.customContextMenuRequested.connect"
-        ):
-    ]
-    # The outer except must reference _wire_exc, not be
-    # `except Exception:\n            pass`.
-    assert re.search(
-        r"except\s+Exception\s+as\s+_wire_exc", tail,
-    ), (
-        "Outer wiring try/except is no longer typed to "
-        "_wire_exc — the safety-net logging is gone."
     )
 
 

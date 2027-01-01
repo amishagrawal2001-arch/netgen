@@ -31,8 +31,10 @@ from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler, move_dhcp_pools
 from utils.devices_tab_vxlan import VXLANHandler
 from utils.devices_tab_background import in_background, side_by_side, tell, wait_for_turn
+from utils.devices_tab_icons import add_button, menu_icon, row_to_add_to, server_names
 from utils.devices_tab_rows import device_key, select_again
 from utils.pending_apply import apply_begins, apply_ended, changed_families, edited
+from utils.vxlan import tunnels_of
 from utils.qthread_keepalive import keep
 from utils.sse_client import SSEWorker
 from utils.table_filter_bar import make_filter_field
@@ -2054,7 +2056,8 @@ class DevicesTab(QWidget):
                                   style=BTN_APPLY)
 
         self.ping_button   = _btn("ping.png",    "Ping Test: pings the gateway from the selected devices")
-        self.arp_button    = _btn("refresh.png", "Refresh ARP Status")
+        self.arp_button    = _btn("refresh.png",
+                                  "Refresh ARP Status (selected devices, or all when none is selected)")
         self.copy_button   = _btn("copy.png",    "Copy Device")
         self.paste_button  = _btn("paste.png",   "Paste Device")
         self.start_device_button = _btn("start.png", "Start Selected Devices")
@@ -2390,12 +2393,9 @@ class DevicesTab(QWidget):
 
     def prompt_add_bgp(self):
         """Add BGP configuration to the currently selected device."""
-        selected_items = self.devices_table.selectedItems()
-        if not selected_items:
-            QMessageBox.warning(self, "No Selection", "Click a device in the Devices tab first, then Add BGP here.")
+        row = row_to_add_to(self, "BGP")
+        if row is None:
             return
-
-        row = selected_items[0].row()
         device = self._device_in_row(row)       # another row can be there after the dialog
         device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
 
@@ -2421,12 +2421,9 @@ class DevicesTab(QWidget):
 
     def prompt_add_vxlan(self):
         """Add VXLAN configuration to the currently selected device."""
-        selected_items = self.devices_table.selectedItems()
-        if not selected_items:
-            QMessageBox.warning(self, "No Selection", "Click a device in the Devices tab first, then Add VXLAN Tunnel here.")
+        row = row_to_add_to(self, "VXLAN")
+        if row is None:
             return
-
-        row = selected_items[0].row()
         added_to = self._device_in_row(row)     # another row can be there after the dialog
         device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
 
@@ -2646,6 +2643,48 @@ class DevicesTab(QWidget):
             # Use QTimer to refresh after a short delay to ensure device data is updated
             from PyQt5.QtCore import QTimer
             QTimer.singleShot(100, self.vxlan_handler.refresh_vxlan_table)
+
+    def prompt_edit_vxlan(self):
+        """Change the tunnel of the selected row. Edit Device has the first one
+        of a device only."""
+        rows = sorted({index.row() for index in self.vxlan_table.selectedIndexes()})
+        if len(rows) != 1:
+            QMessageBox.information(self, "Edit VXLAN Tunnel",
+                                    "Tunnels are edited one at a time. Select one row."
+                                    if rows else "Select the tunnel to edit.")
+            return
+        shown = self.vxlan_table.item(rows[0], 0).data(Qt.UserRole) or {}
+        device = self._device_of_row(rows[0], self.vxlan_table)
+        if not device:
+            QMessageBox.warning(self, "Edit VXLAN Tunnel",
+                                "The device of this tunnel is not in the Devices tab. Press F5 there to load it.")
+            return
+        vni = str(shown.get("vni") or "")
+        # A tunnel that only the server knows is in the row
+        stored = device.get("vxlan_config") or shown.get("vxlan_cfg") or {}
+        tunnels = [dict(one) for one in stored.get("tunnels") or [stored]]
+        place = next((n for n, one in enumerate(tunnels) if str(one.get("vni") or "") == vni), None)
+        known = tunnels_of({"tunnels": tunnels[place:place + 1]}) if place is not None else []
+        if not known:
+            QMessageBox.warning(self, "Edit VXLAN Tunnel", f"{device.get('Device Name')} has no tunnel with VNI {vni} any more.")
+            return
+        dialog = AddVxlanDialog(self, device.get("Device Name", ""), edit_mode=True, tunnel=known[0])
+        before = dialog.get_values()
+        if dialog.exec_() != dialog.Accepted:
+            return
+        values = dialog.get_values()
+        if values == before:
+            tell(self, "The tunnel was not changed.")
+            return
+        # What the dialog does not have stays: the names of its interfaces
+        tunnels[place] = {**{key: value for key, value in tunnels[place].items()
+                             if key not in ("vlan_id", "bridge_svi_subnet", "remote_endpoints")}, **values}
+        device = self._find_device(device.get("device_id")) or device     # a reload can have been meanwhile
+        device["vxlan_config"] = {"tunnels": tunnels}
+        edited(device, "VXLAN", [known[0]["vni"]])
+        self.update_device_table(self.main_window.all_devices)
+        self.vxlan_handler.refresh_vxlan_table()
+        tell(self, f"The tunnel with VNI {vni} is changed. Apply it to change it on the server.")
 
     def apply_vxlan_configurations(self):
         """Apply VXLAN configurations to the server for selected devices."""
@@ -5780,14 +5819,11 @@ class DevicesTab(QWidget):
         VRF-aware probe path (see run_tgen_server.get_device_arp_status)
         so multi-device deployments resolve correctly.
         """
-        selected_items = self.devices_table.selectedItems()
-        if not selected_items:
-            QMessageBox.warning(self, "No Selection", "Please select one or more devices to refresh ARP status.")
-            return
-
-        selected_rows = {item.row() for item in selected_items}
+        # It changes nothing, so without a selection it is for all, as in the other tabs
+        selected_rows = {item.row() for item in self.devices_table.selectedItems()} or {
+            row for row in range(self.devices_table.rowCount()) if not self.devices_table.isRowHidden(row)}
         if not selected_rows:
-            QMessageBox.warning(self, "No Selection", "Please select one or more devices to refresh ARP status.")
+            QMessageBox.information(self, "Refresh ARP Status", "There is no device in this table yet.")
             return
 
         devices = [device for device in map(self._device_of_row, sorted(selected_rows)) if device]
@@ -5830,8 +5866,7 @@ class DevicesTab(QWidget):
                     row, resolved=state.get("overall_resolved", False),
                     status_text=state.get("overall_status", "Unknown"),
                     device_status=(self._device_of_row(row) or {}).get("Status", "Unknown"))
-            names = {server.get("address"): f"TG {server.get('tg_id', '0')}"
-                     for server in getattr(self.main_window, "server_interfaces", None) or []}
+            names = server_names(self)
             problems, known = [], []
             for server_url, (its_states, problem) in zip(of_server, answers or []):
                 if problem:
@@ -9404,6 +9439,14 @@ class DevicesTab(QWidget):
         act_edit.setEnabled(has_selection)
         act_edit.triggered.connect(self.prompt_edit_device)
 
+        add_button(menu, self.bulk_edit_button, "Bulk-Edit", has_selection)
+
+        menu.addSeparator()
+
+        for button, text in ((self.start_device_button, "Start"), (self.stop_device_button, "Stop"),
+                             (self.ping_button, ""), (self.arp_button, "")):
+            add_button(menu, button, text, has_selection)
+
         menu.addSeparator()
 
         act_copy = menu.addAction("Copy")
@@ -9426,6 +9469,10 @@ class DevicesTab(QWidget):
         act_delete = menu.addAction("Delete")
         act_delete.setEnabled(has_selection)
         act_delete.triggered.connect(self.remove_selected_device)
+        for action, button in ((act_apply, self.apply_button), (act_edit, self.edit_button),
+                               (act_copy, self.copy_button), (act_paste, self.paste_button),
+                               (act_delete, self.remove_button)):
+            action.setIcon(menu_icon(menu, button.icon()))
 
         menu.addSeparator()
         # F5 itself is a shortcut of the whole tab, see __init__: here only its name

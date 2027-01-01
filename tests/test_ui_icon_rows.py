@@ -185,12 +185,232 @@ look("ISIS", _isis, d.isis_table, d.attach_isis_route_pools_button, d.detach_isi
         assert title == "Route Pools" and "No device in this table" in text
 
 
-def test_add_of_a_protocol_says_where_to_click():
-    out = run_devices(TABS + """
-boxes = {}
-for name, icon in (("BGP", d.add_bgp_button), ("OSPF", d.add_ospf_button), ("ISIS", d.add_isis_button), ("VXLAN", d.add_vxlan_button)):
-    show(name); nothing(d.devices_table); boxes[name] = said(icon)
-say(boxes=boxes)
+PICK = """
+asked, ANSWER = [], [None]
+def pick(parent, title, label, names, current, editable):
+    asked.append([title, list(names), current]); name = ANSWER[0]
+    return (names[current] if name is None else name, name is not False)
+QInputDialog.getItem = staticmethod(pick)
+from widgets.add_bgp_dialog import AddBgpDialog
+from widgets.add_ospf_dialog import AddOspfDialog
+from widgets.add_isis_dialog import AddIsisDialog
+opened = []
+def shown(box): opened.append(box.windowTitle()); return box.Rejected
+for one in (AddBgpDialog, AddOspfDialog, AddIsisDialog, _tab.AddBgpDialog, _tab.AddVxlanDialog): one.exec_ = shown
+"""
+
+
+def test_add_of_a_protocol_asks_for_the_device():
+    """It only said: click a device in the other tab first."""
+    out = run_devices(TABS + PICK + """
+ICONS = (("BGP", d.add_bgp_button), ("OSPF", d.add_ospf_button), ("ISIS", d.add_isis_button), ("VXLAN", d.add_vxlan_button))
+for name, icon in ICONS:
+    show(name); nothing(d.devices_table); icon.click(); pump(.1)
+say(asked=asked[:], opened=opened[:], kept=len(d.devices_table.selectedItems()))
+del asked[:], opened[:]; ANSWER[0] = False; d.add_bgp_button.click(); say(cancel=[len(asked), opened[:]])
+select("a1"); d.add_bgp_button.click(); say(selected=[len(asked), opened[:]])
+d.devices_table.clearSelection(); d.devices_table.setRowCount(0); del BOXES[:], opened[:]
+d.add_bgp_button.click(); say(empty=[len(asked), opened, [list(b[:3]) for b in BOXES]])
 """, ALL)
-    for name, ((_, title, text),) in out["boxes"].items():
-        assert "Devices tab first" in text, name
+    titles = [title for title, _names, _current in out["asked"]]
+    assert titles == ["Add BGP", "Add OSPF", "Add IS-IS", "Add VXLAN"]
+    bgp, ospf = out["asked"][0], out["asked"][1]
+    assert [name.split(",")[0] for name in bgp[1]] == ["a1", "a2"]
+    assert bgp[1][0].endswith("(has BGP)") and bgp[2] == 1          # the one without BGP
+    assert all(name.endswith("(has OSPF)") for name in ospf[1]) and ospf[2] == 0
+    assert [title.rsplit(" - ")[-1] for title in out["opened"]] == ["a2", "a1", "a1", "a1"]
+    assert out["kept"] == 0 and out["cancel"] == [1, []]
+    assert out["selected"][0] == 1 and out["selected"][1][0].endswith("a1")
+    assert out["empty"][0] == 1 and "no device yet" in out["empty"][2][0][2]
+
+
+MENU = """
+from utils.devices_tab_icons import menu_text
+MENUS = []
+def popup(press=None):
+    def run(menu, *a):
+        MENUS.append([a.text() for a in menu.actions() if a.text()])
+        assert all(not a.icon().isNull() for a in menu.actions() if a.text() and "(F5)" not in a.text())
+        for a in menu.actions():
+            if a.text() == press: a.trigger()
+    QMenu.exec_ = run
+def right(table, line, press=None):
+    popup(press); at = table.visualItemRect(table.item(line, 0)).center() if line is not None else QPoint(5, table.viewport().height() - 3)
+    table.customContextMenuRequested.emit(at); pump(.2); return MENUS[-1]
+def lines(table): return sorted({i.row() for i in table.selectedIndexes()})
+"""
+EVERY = '''
+VX = lambda vni, **more: dict(dict(vni=vni, local_ip="10.0.1.1", remote_peers=["10.0.9.9"], udp_port=4789), **more)
+has(SERVERS[0], row("a1", bgp_config=BGP, ospf_config=OSPF, isis_config=ISIS, protocols=["BGP", "OSPF", "ISIS", "VXLAN"],
+        vxlan_config={"tunnels": [VX(100), VX(200, vlan_id=7, bridge_svi_ip="10.0.9.1", bridge_svi_subnet="24", vxlan_interface="vx200-a1")]}),
+    row("a3", dhcp_config=dict(mode="server", pool_names=["p1"]), dhcp_mode="server", protocols=["DHCP"]))
+has(SERVERS[1], row("b2", bgp_config=BGP, ospf_config=OSPF, isis_config=ISIS, protocols=["BGP", "OSPF", "ISIS"]))
+SERVERS[0].answers["/api/dhcp/monitor/force-check"] = {}
+SERVERS[0].answers["/api/device/dhcp/status"] = {"devices": [dict(device_id="a3", device_name="a3", interface="ens1f0np0",
+    vlan=0, mode="server", state="Running", pool_names=["p1"])]}
+for s in SERVERS:
+    for one in ("bgp", "ospf", "isis"): s.answers[("POST", f"/api/{one}/monitor/force-check")] = {}
+    for one in ("a1", "b2"): s.answers[f"/api/bgp/status/{one}"] = {}
+'''
+
+
+def test_a_right_click_has_what_the_icons_do():
+    """The menus had three of them, and an error was in nobody's sight."""
+    out = run_devices(TABS + MENU + """
+found = {}
+for name in ("BGP", "OSPF", "ISIS", "DHCP", "VXLAN"):
+    show(name); page = TAB.currentWidget(); table = page.findChildren(QTableWidget)[0]
+    wait(lambda: table.rowCount())
+    icons = [menu_text(b) for b in page.findChildren(QPushButton) if b.isVisible() and b.toolTip() and b.width() < 200]
+    nothing(table); right(table, 0); one = lines(table)
+    table.selectAll(); right(table, 0); every = lines(table)
+    nothing(table); right(table, None); none = lines(table)
+    clicked = []
+    for b in page.findChildren(QPushButton):
+        b.blockSignals(False); b.clicked.disconnect(); b.clicked.connect(lambda _on, b=b: clicked.append(menu_text(b)))
+    for text in MENUS[-1]: right(table, 0, text)
+    found[name] = [icons, MENUS[-1], clicked, one, every == list(range(table.rowCount())), none]
+say(found=found)
+""", EVERY)
+    for name, (icons, menu, clicked, one, every, none) in out["found"].items():
+        assert len(menu) > 4 and sorted(menu) == sorted(icons), name
+        assert clicked == menu, name
+        assert one == [0] and every and none == [], name
+    assert {"Edit VXLAN Tunnel", "EVPN Type-2 bulk inject"} <= set(out["found"]["VXLAN"][1])
+    assert {"Detach Route Pools", "Start BGP", "Stop BGP"} <= set(out["found"]["BGP"][1])
+    assert "Detach Pools" in out["found"]["DHCP"][1]
+
+
+def test_the_menu_of_the_devices_has_start_stop_and_ping():
+    out = run_devices(TABS + MENU + """
+show("Devices"); right(d.devices_table, line("a1"), "Stop"); wait(lambda: posts(SERVERS[0])); pump(.3)
+say(menu=MENUS[-1], sent=[path for path, _ in posts(SERVERS[0])], other=posts(SERVERS[1]))
+""", EVERY)
+    assert ["Apply selected", "Edit", "Bulk-Edit", "Start", "Stop", "Ping Test", "Refresh ARP Status",
+            "Copy", "Paste", "Delete"] == out["menu"][:10]
+    assert "/api/device/stop" in out["sent"] and out["other"] == []
+
+
+def test_the_menu_of_a_port():
+    out = run(MENU + """
+tree = w.server_tree; tree.topLevelItem(1).setExpanded(True); pump(.2)
+port = tree.topLevelItem(1).child(0)
+def on(item, press=None):
+    popup(press); BOXES.clear(); tree.clearSelection()
+    def run(menu, *a):
+        MENUS.append([a.text() for a in menu.actions() if a.text()])
+        [a.trigger() for a in menu.actions() if a.text() == press]
+    QMenu.exec_ = run
+    w._on_server_tree_context_menu(tree.visualItemRect(item).center()); pump(.2)
+    return [MENUS[-1], [list(b[:3]) for b in BOXES], [i.text(0) for i in tree.selectedItems()]]
+name = port.text(0)
+say(reset=on(port, "Reset Interface..."), name=name, sent=[a[1] for s in SERVERS for a in s.asked if "reset" in a[1]])
+""")
+    menu, boxes, selected = out["reset"]
+    assert menu[-2:] == ["Reset Interface...", "Delete Port from List"]
+    assert boxes[0][1] == "Confirm Interface Reset" and out["name"] in boxes[0][2]
+    assert selected == [out["name"]]
+
+
+def test_refresh_asks_every_server_and_says_how_it_went():
+    """Only one server was asked, and a failure was only in the log."""
+    out = run_devices(TABS + """
+def checks(): return [[path for _, path, _ in s.asked if "force-check" in path or "/bgp/status/" in path] for s in SERVERS]
+def press(icon, table, *rows):
+    nothing(table); [table.selectRow(r) for r in rows]; [s.asked.clear() for s in SERVERS]
+    start = time.monotonic(); icon.click(); took, grey, doing = time.monotonic() - start, not icon.isEnabled(), w.statusBar().currentMessage()
+    wait(icon.isEnabled); return [took < .3 and grey, doing, checks(), w.statusBar().currentMessage()]
+for name, key, icon, table in (("BGP", "bgp", d.bgp_refresh_button, d.bgp_table), ("OSPF", "ospf", d.ospf_refresh_button, d.ospf_table),
+                               ("ISIS", "isis", d.isis_refresh_button, d.isis_table)):
+    show(name); wait(lambda: table.rowCount() > 1)
+    def slow(_r): time.sleep(.5); return {}
+    path = ("POST", f"/api/{key}/monitor/force-check")
+    SERVERS[0].answers[path] = slow; good = press(icon, table)
+    SERVERS[1].answers[path] = (500, {"error": "the monitor is off"}); bad = press(icon, table)
+    say(**{key: [good, bad, press(icon, table, line("b2", table))]})
+d.bgp_table.setRowCount(0); SERVERS[0].asked.clear()
+""", EVERY)
+    for key, name in (("bgp", "BGP"), ("ospf", "OSPF"), ("isis", "IS-IS")):
+        good, bad, one = out[key]
+        check = f"/api/{key}/monitor/force-check"
+        assert good == [True, f"Checking {name}…", [[check], [check]], f"{name} status of 2 devices checked."]
+        assert bad[3] == (f"No fresh {name} status from TG 1: the monitor is off. "
+                          f"The table shows the last known state.")
+        assert one[2] == [[], ["/api/bgp/status/b2" if key == "bgp" else check]]
+
+
+def test_bgp_can_detach_its_route_pools():
+    out = run_devices(TABS + """
+show("BGP"); wait(lambda: d.bgp_table.rowCount()); icon = d.detach_route_pools_button
+def pools(): return [device(one)["bgp_config"]["route_pools"] for one in ("a1", "b2")]
+def press(answer):
+    nothing(d.bgp_table); QMessageBox.question = staticmethod(lambda _p, title, text, *a: BOXES.append(("question", title, text)) or answer); icon.click(); pump(.3); return [list(b[:3]) for b in BOXES]
+say(no=press(QMessageBox.No), kept=pools(), marks0=device("a1").get("_needs_apply"))
+say(yes=press(QMessageBox.Yes), gone=pools(), marks=[device("a1")["_needs_apply"], device("b2")["_needs_apply"]])
+say(again=press(QMessageBox.Yes))
+""", EVERY)
+    (_, title, text), = out["no"]
+    assert title == "Detach Route Pools" and "2 BGP neighbors" in text
+    assert "a1, neighbor 10.0.1.254: pool1" in text and "b2, neighbor 10.0.1.254: pool1" in text
+    assert out["kept"] == [{"10.0.1.254": ["pool1"]}] * 2 and not out["marks0"]
+    assert out["gone"] == [{"10.0.1.254": []}] * 2 and out["marks"] == ["BGP/ipv4"] * 2
+    assert "Apply BGP" in out["yes"][1][2] and out["again"][0][1] == "No Route Pools"
+
+
+def test_a_vxlan_tunnel_can_be_edited():
+    """Edit Device has the first one of a device only; the second had to be
+    deleted and added again."""
+    out = run_devices(TABS + """
+show("VXLAN"); T = d.vxlan_table; wait(lambda: T.rowCount() == 2)
+seen = []
+def box(change, answer=1):
+    def shown(box):
+        seen.append([box.windowTitle(), box.vni_input.text(), box.vni_input.isReadOnly(), box.vlan_id_input.text(),
+                     box.bridge_svi_ip_input.text(), box.remote_endpoint_input.text(), box.increment_group.isHidden()])
+        change(box); return answer
+    _tab.AddVxlanDialog.exec_ = shown
+def tunnel(): return device("a1")["vxlan_config"]["tunnels"]
+line200 = next(r for r in range(2) if T.item(r, d.VXLAN_COL["VNI"]).text() == "200")
+before = json.loads(json.dumps(tunnel()))
+nothing(T); say(none=said(d.edit_vxlan_button)); T.selectAll(); del BOXES[:]; say(two=said(d.edit_vxlan_button))
+box(lambda b: None); T.clearSelection(); T.selectRow(line200); d.edit_vxlan_button.click(); pump(.2)
+say(same=tunnel() == before, mark0=device("a1").get("_needs_apply"), bar0=w.statusBar().currentMessage())
+def change(b): b.remote_endpoint_input.setText("10.0.9.8, 10.0.9.7"); b.vlan_id_input.clear()
+box(change, 0); T.selectRow(line200); T.doubleClicked.emit(T.model().index(line200, 0)); say(cancel=tunnel() == before)
+box(change); T.doubleClicked.emit(T.model().index(line200, 0)); pump(.3)
+say(seen=seen, now=tunnel(), first=tunnel()[0] == before[0], mark=device("a1")["_needs_apply"], bar=w.statusBar().currentMessage(),
+    shown=[T.item(r, d.VXLAN_COL["Remote Endpoint(s)"]).text() for r in range(T.rowCount())])
+T.selectRow(line200); d.apply_vxlan_button.click()
+wait(lambda: any("apply" in path for path, _ in posts(SERVERS[0])))
+say(sent=[body.get("vxlan_config") for path, body in posts(SERVERS[0]) if "apply" in path])
+""", EVERY)
+    assert "Select the tunnel" in out["none"][0][2] and "one at a time" in out["two"][0][2]
+    assert out["same"] and not out["mark0"] and out["bar0"] == "The tunnel was not changed."
+    assert out["seen"][0] == ["Edit VXLAN Configuration - a1", "200", True, "7", "10.0.9.1/24", "10.0.9.9", True]
+    assert out["cancel"] and out["first"] and out["mark"] == "VXLAN/200" and "Apply it" in out["bar"]
+    second = out["now"][1]
+    assert second["remote_peers"] == ["10.0.9.8", "10.0.9.7"] and "vlan_id" not in second
+    assert second["vxlan_interface"] == "vx200-a1" and second["bridge_svi_ip"] == "10.0.9.1/24"
+    assert "10.0.9.8, 10.0.9.7" in out["shown"]
+    sent = {str(one["vni"]): one for one in out["sent"][0]["tunnels"]}
+    assert sent["200"]["remote_peers"] == ["10.0.9.8", "10.0.9.7"] and sent["100"]["remote_peers"] == ["10.0.9.9"]
+
+
+def test_refresh_arp_without_a_selection_is_for_all():
+    out = run_devices(TABS + """
+for s in SERVERS: s.answers[("POST", "/api/arp/monitor/force-check")] = {}
+show("Devices"); nothing(d.devices_table); [s.asked.clear() for s in SERVERS]; d.arp_button.click(); wait(d.arp_button.isEnabled)
+say(boxes=BOXES, asked=[sum("arp/monitor/force-check" in p for _, p, _ in s.asked) for s in SERVERS])
+d.devices_table.setRowCount(0); d.arp_button.click(); say(empty=[list(b[:3]) for b in BOXES])
+""", EVERY)
+    assert out["boxes"] == [] and out["asked"] == [1, 1]
+    assert "no device in this table" in out["empty"][0][2]
+
+
+def test_detach_of_the_dhcp_pools_has_an_icon():
+    """Only the Delete key and the menu had it."""
+    out = run_devices(TABS + """
+show("DHCP"); wait(lambda: d.dhcp_table.rowCount()); nothing(d.dhcp_table); say(none=said(d.dhcp_detach_button))
+del BOXES[:]; d.dhcp_table.selectRow(0); say(one=said(d.dhcp_detach_button))
+""", EVERY)
+    assert out["none"][0][1] == "Select Device" and out["one"][0][1] == "Detach DHCP Pools"

@@ -13,6 +13,8 @@ def opened():
     del OPENED[:]
     return found
 from widgets import server_console
+from utils.devices_tab_icons import menu_icon
+from utils.qicon_loader import r_icon
 class Desktop:
     @staticmethod
     def openUrl(url):
@@ -81,7 +83,7 @@ server(0).setExpanded(True); pump(.3)
 say(port=[on(server(0).child(0), 0), opened()])
 say(empty=[menu(tree.viewport(), QPoint(30, tree.viewport().height() - 5)), opened()])
 """)
-    assert out["address"] == out["name"] == [["Open Server Console"], [1]]
+    assert out["address"] == out["name"] == [["Open Server Console", "Refresh Interface List", "Add Deleted Ports..."], [1]]
     assert out["icons"] == [True, True]
     assert out["port"][0][:2] == ["Online", "Offline"] and out["port"][1] == []
     assert out["empty"] == [[], []]
@@ -91,7 +93,7 @@ def test_the_icon_of_the_menu_is_seen_in_dark_mode_too():
     out = run(HELP + """
 def colours(text):
     menu = QMenu(); look = menu.palette(); look.setColor(QPalette.WindowText, QColor(text)); menu.setPalette(look)
-    image = server_console.menu_icon(menu).pixmap(64, 64).toImage()
+    image = menu_icon(menu, QIcon(r_icon("icons/console.png"))).pixmap(64, 64).toImage()
     return sorted({QColor(image.pixel(x, y)).name() for x in range(64) for y in range(64)
                    if image.pixelColor(x, y).alpha() == 255})
 say(dark=colours("#ffffff"), light=colours("#000000"))
