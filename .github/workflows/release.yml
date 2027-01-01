@@ -59,6 +59,10 @@ jobs:
   build-wheel:
     name: Wheel (universal)
     runs-on: ubuntu-latest
+    env:
+      # With this secret the wheel is published locked (utils/package_lock.py).
+      # Without it nothing changes.
+      NETGEN_PACKAGE_SECRET: ${{ secrets.NETGEN_PACKAGE_SECRET }}
     steps:
       - uses: actions/checkout@v4
 
@@ -71,11 +75,22 @@ jobs:
           python -m pip install --upgrade pip build
           python -m build --wheel
 
+      # Before the upload: anyone with a GitHub account can get an artifact of
+      # a public repository.
+      - name: Lock the wheel
+        if: env.NETGEN_PACKAGE_SECRET != ''
+        run: |
+          python -m pip install cryptography
+          python utils/package_lock.py lock dist/*.whl
+
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
           name: wheel
-          path: dist/*.whl
+          path: |
+            dist/*.whl
+            dist/*.whl.locked
+          if-no-files-found: error
           # Workflow-run artifacts default to 90 days; we only need
           # them long enough for the `release` job to download them
           # in the same workflow run, plus a small buffer for
@@ -127,6 +142,9 @@ jobs:
           pip install -r requirements.txt
 
       - name: Build DMG
+        env:
+          # "yes": the app does not take the readable wheel along.
+          NETGEN_LOCKED_PACKAGES: ${{ secrets.NETGEN_PACKAGE_SECRET != '' && 'yes' || '' }}
         run: |
           # Tools the script expects on PATH
           brew install create-dmg || true
@@ -154,6 +172,8 @@ jobs:
           python-version: '3.11'
 
       - name: Build Windows .exe
+        env:
+          NETGEN_LOCKED_PACKAGES: ${{ secrets.NETGEN_PACKAGE_SECRET != '' && 'yes' || '' }}
         shell: pwsh
         run: |
           .\build_windows.ps1
@@ -248,7 +268,7 @@ jobs:
           # `gh release create *.{whl,dmg,exe,AppImage}` works.
           mkdir -p release-assets
           find artifacts/ -type f \
-              \( -name "*.whl" -o -name "*.dmg" \
+              \( -name "*.whl" -o -name "*.whl.locked" -o -name "*.dmg" \
                  -o -name "*.exe" -o -name "*.AppImage" \) \
               -exec cp {} release-assets/ \;
           ls -la release-assets/

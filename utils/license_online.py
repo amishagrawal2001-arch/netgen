@@ -6,6 +6,8 @@ The Tyllink license server (tyllink-be) is the same one NexTerm uses:
                                          (refresh_token instead of password)
     POST {server}/licenses/heartbeat    check in; returns a fresh token pair
     POST {server}/licenses/deactivate   sign out (frees the seat)
+    POST {server}/licenses/package-key  the key of a release whose packages are
+                                         locked, see package_key()
 
 Signing in and checking in can answer with `features`, a list such as
 ["dpdk", "ai"]: what the license includes of utils.license.SOLD_SEPARATELY.
@@ -81,7 +83,11 @@ _REASONS = {
     "DEVICE_LIMIT_REACHED": "Every seat on this license is in use on other computers.",
     "DEVICE_MISMATCH": "Your seat moved to another computer, so this one was signed out.",
     "SESSION_EXPIRED": "Your session ended. Sign in again.",
+    "PACKAGE_NOT_FOUND": "The license server has no key for this version yet. Try again later.",
 }
+
+SIGN_IN_FIRST = ("This package is locked. Sign in with your Tyllink account first: "
+                 "Help → License Status….")
 
 
 def explain(code: Optional[str]) -> str:
@@ -322,6 +328,84 @@ def heartbeat() -> Tuple[str, str]:
     _audit("online-signed-out", f"reason=UNRECOGNISED status={status} code={code or '-'}")
     msg = explain(code) if code else f"The license server refused this (HTTP {status})."
     return "revoked", msg
+
+
+def package_key(version: str) -> Tuple[Optional[bytes], str]:
+    """The key that opens the locked packages of a release (see
+    utils/package_lock.py). (key, "") or (None, reason). Blocks.
+
+    Asked like this, with the access token as Bearer:
+        POST /licenses/package-key {"version": "0.5.448", "license_id": ...,
+                                    "device_id": ..., and what sign_in() tells
+                                    of this computer}
+    Answers:
+        {"status": "VALID", "key": "<32 bytes, base64>"}
+        {"status": "INVALID", "reason_code": "LICENSE_EXPIRED"}, or another
+        code that sign-in and heartbeat use, or PACKAGE_NOT_FOUND
+
+    Without a sign-in, the key can be part of the offline activation code, as
+    "package_keys": {"0.5.448": "<key>"}."""
+    from utils.package_lock import secret_from_text
+
+    def as_key(text: Any) -> Optional[bytes]:
+        try:
+            key = secret_from_text(text)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return key if len(key) == 32 else None
+
+    if not _read_session():
+        key = as_key(_offline_package_keys().get(version))
+        return (key, "") if key else (None, SIGN_IN_FIRST)
+    for again in (True, False):
+        s = _read_session() or {}
+        status, data, err = _post("/licenses/package-key", {
+            "version": version, "license_id": s.get("license_id"), "device_id": s.get("device_id"),
+            **_client_info(),
+        }, timeout=_TIMEOUT_CHECK, token=s.get("access_token"), server=s.get("server"))
+        if status is None:
+            return None, err
+        if status == 200 and data.get("status") == "VALID":
+            key = as_key(data.get("key"))
+            if key:
+                _audit("package-key", f"version={version} license={s.get('license_id')}")
+                return key, ""
+            return None, "The license server's answer can't be used. Try again later."
+        code = data.get("reason_code")
+        if again and (code == "SESSION_EXPIRED" or (status == 401 and not code)):
+            if (_read_session() or {}).get("access_token") != s.get("access_token"):
+                continue        # the client has checked in meanwhile
+            state, why = refresh()
+            if state != "ok":
+                return None, why
+            continue
+        if code:
+            return None, explain(code)
+        if status in (404, 405):
+            return None, "The license server can't give keys for packages yet. Ask for help."
+        if status >= 500 or status == 429:
+            return None, f"The license server is busy (HTTP {status}). Try again later."
+        break
+    return None, f"The license server refused this (HTTP {status})."
+
+
+def _offline_package_keys() -> Dict[str, Any]:
+    """The keys in the offline activation code, if that is valid here."""
+    import base64
+    lic = _license.load()
+    if not lic.is_valid or not lic.jwt_token:
+        return {}
+    try:        # load() has checked its signature
+        part = lic.jwt_token.split(".")[1]
+        keys = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))).get("package_keys")
+    except (ValueError, IndexError, AttributeError):
+        return {}
+    return keys if isinstance(keys, dict) else {}
+
+
+def can_ask_for_keys(version: str) -> bool:
+    """Whether package_key() has anything to go on. Asks nobody."""
+    return bool(_read_session()) or version in _offline_package_keys()
 
 
 def sign_out() -> str:

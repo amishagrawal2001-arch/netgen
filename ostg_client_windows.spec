@@ -36,6 +36,10 @@ def _discover_bundled_wheel():
     """v0.3.16+: ship the wheel inside the .exe so a new-user Fresh
     Install flow doesn't need a separate wheel download. Mirrors the
     macOS spec's helper. See ostg_client.spec for full rationale."""
+    if os.environ.get("NETGEN_LOCKED_PACKAGES"):
+        print("[spec] the packages of this release are locked: the client does "
+              "not take the readable wheel along")
+        return []
     dist_dir = os.path.join(SPECPATH, "dist")
     candidates = sorted(
         glob.glob(os.path.join(dist_dir, "ostg_trafficgen-*.whl")),

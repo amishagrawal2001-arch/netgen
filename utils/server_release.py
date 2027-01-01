@@ -10,6 +10,10 @@ file name, address, size and sha256 come from GitHub's release API over
 verified https, and every one of them is checked against a strict pattern
 here BEFORE it can reach a shell or a download. The server only unpacks a
 file whose sha256 matches.
+
+A release can have its package and its wheel locked (utils/package_lock.py).
+This computer then downloads and opens them, with the key that the license
+server gives to a licensed client. The server never downloads those itself.
 """
 from __future__ import annotations
 
@@ -24,6 +28,8 @@ from dataclasses import dataclass
 from shlex import quote as _shquote
 from typing import Callable, Optional
 from urllib.parse import urljoin, urlsplit
+
+from utils import package_lock
 
 REPO = "amishagrawal2001-arch/netgen"
 LATEST_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -116,6 +122,11 @@ class DownloadStopped(ServerReleaseError):
         super().__init__("Download stopped.")
 
 
+class CantOpen(ServerReleaseError):
+    """The package is there, but it is locked and did not open. Another way to
+    get the same file is no help."""
+
+
 # ───────────────────────────────────────────────────────────── lookup
 
 
@@ -126,10 +137,15 @@ class ServerRelease:
     size: int       # bytes
     sha256: str     # 64 lower-case hex digits
     url: str        # https://github.com/<repo>/releases/download/<tag>/<name>
+    locked: bool = False    # name, size and sha256 are those of the locked file
 
     @property
     def label(self) -> str:
         return f"v{self.version}, {megabytes(self.size)} MB"
+
+    @property
+    def plain_name(self) -> str:
+        return package_lock.plain_name(self.name)
 
 
 def megabytes(n: int) -> int:
@@ -153,7 +169,8 @@ def parse_release(data, before="netgen-server-", after="-linux-x86_64.tar.gz",
 
     Raises ``missing`` when the release simply has none (true for many
     releases: the server package is built separately), BadReleaseData when
-    any field is not exactly what we expect.
+    any field is not exactly what we expect. A locked file only counts when
+    the release does not have it readable too.
     """
     tag = release_tag(data)
     assets = data.get("assets")
@@ -162,6 +179,10 @@ def parse_release(data, before="netgen-server-", after="-linux-x86_64.tar.gz",
 
     version = tag.lstrip("v")
     found = [a for a in assets if _looks_like_package(a, before, after)]
+    locked = not found
+    if locked:
+        after += package_lock.ENDING
+        found = [a for a in assets if _looks_like_package(a, before, after)]
     if not found:
         raise missing(version)
     if len(found) > 1:
@@ -185,7 +206,7 @@ def parse_release(data, before="netgen-server-", after="-linux-x86_64.tar.gz",
     if type(size) is not int or not 0 < size <= _MAX_SIZE:
         raise BadReleaseData(f"unexpected size {size!r}")
     return ServerRelease(version=version, name=name, size=size,
-                         sha256=d.group(1), url=url)
+                         sha256=d.group(1), url=url, locked=locked)
 
 
 def _looks_like_package(asset: dict, before: str, after: str) -> bool:
@@ -321,14 +342,68 @@ def _download(release, dest, progress, should_stop, timeout) -> None:
             response.close()
 
 
+def fetch(release: ServerRelease, dest: str,
+          progress: Optional[Callable[[int, int], None]] = None,
+          should_stop: Optional[Callable[[], bool]] = None) -> ServerRelease:
+    """Download to ``dest``, and open it when it is locked. Returns what is at
+    ``dest`` now: for a locked release another name, size and sha256."""
+    if not release.locked:
+        download(release, dest, progress, should_stop)
+        return release
+    key = _key_for(release.version)     # first: without it the download is for nothing
+    locked = dest + package_lock.ENDING
+    try:
+        download(release, locked, progress, should_stop)
+        return _open(locked, key, dest, release, None, should_stop)
+    finally:
+        try:
+            os.unlink(locked)
+        except OSError:
+            pass
+
+
+def _key_for(version: str) -> bytes:
+    from utils import license_online
+    key, why = license_online.package_key(version)
+    if key is None:
+        raise CantOpen(why)
+    return key
+
+
+def _open(locked: str, key: bytes, dest: str, release: ServerRelease,
+          progress, should_stop) -> ServerRelease:
+    try:
+        said = package_lock.unlock(locked, key, dest, progress, should_stop)
+        if (said.version, said.name) != (release.version, release.plain_name):
+            os.unlink(dest)
+            raise CantOpen("The package does not contain what its name says.",
+                           f"{release.name}: {said.name}")
+    except package_lock.Stopped as e:
+        raise DownloadStopped() from e
+    except package_lock.WrongKey as e:
+        raise CantOpen("The license server gave a key that does not open this package. "
+                       "Try again later, or ask for help.", str(e)) from e
+    except package_lock.BadPackage as e:
+        raise CantOpen(str(e)) from e
+    except OSError as e:
+        raise CantOpen("This computer has no disk space left for the package."
+                       if e.errno == errno.ENOSPC else
+                       "This computer could not save the package.", str(e)) from e
+    return ServerRelease(version=said.version, name=said.name, size=said.size,
+                         sha256=said.sha256, url=release.url)
+
+
 class SharedDownload:
     """One file for several servers: the first that needs it downloads it, the
     others wait for that. It stays on this computer as long as this object.
     The calls block."""
 
+    chosen = False      # the user picked a file, nothing comes from GitHub
+
     def __init__(self, release: Optional[ServerRelease] = None):
         self.release = release
         self.path = ""
+        self.got: Optional[ServerRelease] = None    # what is at path
         self._folder = None
         self._there = 0         # bytes, for those who wait
         self._looks, self._loads = _Turn(), _Turn()
@@ -357,11 +432,14 @@ class SharedDownload:
                     self._folder = self._folder or tempfile.TemporaryDirectory(prefix="netgen-download-")
                 except OSError as e:
                     raise DownloadFailed("This computer could not save the package.", str(e)) from e
-                path = os.path.join(self._folder.name, release.name)
-                download(release, path, told, should_stop)
+                path = os.path.join(self._folder.name, release.plain_name)
+                self.got = self._get(path, told, should_stop)
                 self.path = path
             return self.path
         return self._loads.take(work, waits)
+
+    def _get(self, path: str, told, should_stop) -> ServerRelease:
+        return fetch(self.release, path, told, should_stop)
 
 
 class NewestWheel(SharedDownload):
@@ -375,6 +453,33 @@ class NewestWheel(SharedDownload):
                 self.release = fetch_latest_wheel()
             return self.release
         return self._looks.take(work)
+
+
+class LockedFile(SharedDownload):
+    """A locked package that the user picked on this computer. It is opened
+    once, also for several servers."""
+
+    chosen = True
+
+    def __init__(self, path: str):
+        super().__init__()
+        self._file = path
+
+    def look_up(self) -> ServerRelease:
+        if self.release is None:
+            try:
+                said = package_lock.read_header(self._file)
+            except package_lock.BadPackage as e:
+                raise CantOpen(str(e)) from e
+            except OSError as e:
+                raise CantOpen("This computer can't read the package.", str(e)) from e
+            self.release = ServerRelease(
+                version=said.version, name=said.name + package_lock.ENDING, size=said.size,
+                sha256=said.sha256, url="", locked=True)
+        return self.release
+
+    def _get(self, path: str, told, should_stop) -> ServerRelease:
+        return _open(self._file, _key_for(self.release.version), path, self.release, told, should_stop)
 
 
 class _Turn:

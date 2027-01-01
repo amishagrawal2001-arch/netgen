@@ -346,6 +346,30 @@ def test_the_python_package_replaces_itself(github, tmp_path, monkeypatch):
     assert installed() == ["ostg_trafficgen-0.5.9.dist-info"] and not new.parent.exists()
 
 
+@posix
+def test_a_locked_python_package(github, tmp_path, monkeypatch):
+    """It is opened with the key for the user's license, and pip gets it under
+    the name that it needs."""
+    from utils import license_online, package_lock
+    monkeypatch.setattr(cu.sys, "prefix", str(tmp_path / "venv"))
+    monkeypatch.setattr(cu, "_run", lambda command, *_a, **_k: (ran.append(command), (0, "", ""))[1])
+    ran, key = [], b"k" * 32
+    plain = wheel(tmp_path, "0.5.9")
+    data = plain.read_bytes()
+    github.files[plain.name + ".locked"] = open(package_lock.lock(str(plain), key), "rb").read()
+    how = cu.PythonPackage(tmp_path)
+    monkeypatch.setattr(license_online, "package_key", lambda version: (None, "Your license has ended."))
+    with pytest.raises(cu.UpdateError, match="Your license has ended."):
+        how.prepare(how.look())
+    assert ran == []
+    monkeypatch.setattr(license_online, "package_key", lambda version: (key, "") if version == "0.5.9" else 1 / 0)
+    new = how.prepare(how.look())
+    assert new.name == plain.name and new.read_bytes() == data and str(new) in ran[0]
+    assert [f.name for f in new.parent.iterdir()] == [plain.name]
+    how.forget(new)
+    assert not new.parent.exists()
+
+
 def test_what_github_says_is_not_offered_when_it_is_not_newer(github, tmp_path, monkeypatch):
     how = cu.OneFile(tmp_path / "x", "-windows.exe")
     github.files["Netgen-Client-0.5.9-windows.exe"] = b"x"

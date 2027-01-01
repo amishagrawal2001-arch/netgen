@@ -368,10 +368,14 @@ class LicenseActivationDialog(QDialog):
             self, "License activated",
             f"License activated for {result.email or 'this device'}.\n\n"
             f"Type: {result.license_type}  ·  Billing: {billing}\n"
-            f"Entitlement ends: {end}\n\n"
-            "Netgen will now start."
+            f"Entitlement ends: {end}"
+            + self._what_now()
         )
         self.accept()
+
+    def _what_now(self) -> str:
+        """Without a parent this window is the one before the client starts."""
+        return "" if self.parent() else "\n\nNetgen will now start."
 
     def _on_sign_in(self) -> None:
         """Sign in with the Tyllink account: takes a seat on the user's
@@ -414,8 +418,8 @@ class LicenseActivationDialog(QDialog):
             f"Type: {lic.license_type}  ·  Billing: {lic.billing_type}\n"
             f"License ends: {end}\n\n"
             "This computer now uses one of your seats. Signing in on "
-            "another computer moves the seat there.\n\n"
-            "Netgen will now start."
+            "another computer moves the seat there."
+            + self._what_now()
         )
         self.accept()
 

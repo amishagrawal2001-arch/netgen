@@ -28,6 +28,7 @@ import functools
 import html as _html
 import os
 import re
+import shutil
 import socket
 import tempfile
 import threading
@@ -35,7 +36,7 @@ import time
 from shlex import quote as _shquote
 from typing import Optional
 
-from utils import install_log, server_login, server_probe, server_release
+from utils import install_log, package_lock, server_login, server_probe, server_release
 from utils.qthread_keepalive import keep as _keep_thread
 from utils.server_errors import response_reason
 from utils.wide_form import WideForm
@@ -116,11 +117,12 @@ def _new_part(before: str, now: str) -> str:
 class _Upgrades:
     """What both ways to upgrade a server do first. Their wheel_path may be a
     NewestWheel: this computer gets it from GitHub, as many a server has no
-    way there."""
+    way there. Or a LockedFile, which this computer opens."""
 
     fetching = False        # this computer looks or downloads; the server
                             # knows of nothing yet
     not_fetched = False     # there is no wheel, so nothing will be changed
+    not_opened = False      # there is one, but this computer can't open it
 
     def _get_ready(self) -> bool:
         """Ask what must be asked, and have the wheel as a file. False when
@@ -135,14 +137,15 @@ class _Upgrades:
                 self.log_chunk.emit("[client] The newest release on GitHub is "
                                     f"{newest.release.version}\n")
         name = newest.release.name if newest else os.path.basename(self.wheel_path)
+        from_github = newest is not None and not newest.chosen
         wanted, here = self._parse_wheel_version(name) or "", self._running_version()
         if self._stop:
             return False
         if "older" not in self.agreed and server_probe.is_older(wanted, here):
-            what = "newest release on GitHub" if newest else "wheel"
+            what = "newest release on GitHub" if from_github else "wheel"
             self.question = ("older", f"This server runs netgen {here}. The {what} has the "
                                       f"older version {wanted}. Install it anyway?")
-        elif newest and here == wanted and "same" not in self.agreed:
+        elif from_github and here == wanted and "same" not in self.agreed:
             self.question = ("same", f"This server runs netgen {here} already. That is the "
                                      f"newest version. Install it again?")
         if self.question[0]:
@@ -152,17 +155,22 @@ class _Upgrades:
             self.log_chunk.emit(f"[client] The server runs netgen {here}\n")
         if newest is not None:
             if not newest.path:
-                self.log_chunk.emit(f"[client] GET {newest.release.url}\n")
+                self.log_chunk.emit(f"[client] GET {newest.release.url}\n" if from_github else
+                                    f"[client] Opening {name}\n")
                 if not self._from_github(newest.download, self._show_download(newest.release),
                                          lambda: self._stop):
                     return False
-                self.log_chunk.emit(f"[client] Downloaded {name}, its checksum is right\n")
+                if from_github:
+                    self.log_chunk.emit(f"[client] Downloaded {name}, its checksum is right\n")
+                if newest.release.locked:
+                    self.log_chunk.emit("[client] Opened it with the key for your license\n")
             self.wheel_path, self.fetching = newest.path, False
         return True
 
     def _from_github(self, work, *args) -> bool:
-        """work(*args), a call of the NewestWheel. False after saying why it
-        failed, or when the window was closed meanwhile, which says it."""
+        """work(*args), a call of the NewestWheel or LockedFile. False after
+        saying why it failed, or when the window was closed meanwhile, which
+        says it."""
         try:
             work(*args)
         except Exception as e:  # noqa: BLE001 - one that nobody catches ends the client
@@ -170,6 +178,7 @@ class _Upgrades:
                 self.reason = str(e) if isinstance(e, server_release.ServerReleaseError) else (
                     f"This computer could not get the new version: {str(e) or repr(e)}")
                 self.not_fetched = True
+                self.not_opened = isinstance(e, server_release.CantOpen)
                 self.log_chunk.emit(f"[client] [ERROR] {self.reason}\n")
                 if getattr(e, "detail", ""):
                     self.log_chunk.emit(f"[client] {e.detail}\n")
@@ -806,7 +815,8 @@ class SshInstallWorker(QThread):
         dpdk: Optional[bool] = None,
         # Touch nothing but DPDK, with the installer already on the server.
         dpdk_only: bool = False,
-        # For several servers: this computer downloads the package once.
+        # For several servers: this computer downloads the package once. Or
+        # the locked package that the user picked (a LockedFile).
         shared: Optional[server_release.SharedDownload] = None,
     ):
         super().__init__()
@@ -1014,7 +1024,9 @@ class SshInstallWorker(QThread):
         removed again and nothing else changed on the server."""
         try:
             self._prepare_server(client)
-            if not (self.server_downloads and self._server_download(client)):
+            # A server can't open a locked package.
+            if self.release.locked or not (
+                    self.server_downloads and self._server_download(client)):
                 try:
                     self._client_download_and_copy(client)
                 except _PackageError as e:
@@ -1123,57 +1135,64 @@ class SshInstallWorker(QThread):
         return False
 
     def _client_download_and_copy(self, client) -> None:
-        rel = self.release
-        local = ""
-        if self.shared is None:
-            fd, local = tempfile.mkstemp(prefix="netgen-server-", suffix=".tar.gz")
-            os.close(fd)
+        rel, folder = self.release, ""
+        chosen = self.shared is not None and self.shared.chosen
         try:
-            self.log_chunk.emit(f"[client] this computer downloads {rel.url}\n")
-            self.status.emit(f"This computer is downloading {rel.label}...")
+            if self.shared is None:
+                folder = tempfile.mkdtemp(prefix="netgen-server-")
+            local = os.path.join(folder, rel.plain_name) if folder else ""
+            if chosen:
+                self.log_chunk.emit(f"[client] this computer opens {rel.name}\n")
+                self.status.emit(f"Opening {rel.name}...")
+            else:
+                self.log_chunk.emit(f"[client] this computer downloads {rel.url}\n")
+                self.status.emit(f"This computer is downloading {rel.label}...")
             try:
                 self._download_here(local)
             except server_release.DownloadStopped:
                 raise _Stopped()
             except server_release.ServerReleaseError as e:
                 if e.detail:
-                    self.log_chunk.emit(f"[client] download: {e.detail}\n")
+                    self.log_chunk.emit(f"[client] {'open' if chosen else 'download'}: {e.detail}\n")
                 raise _PackageError(str(e)) from e
+            if rel.locked:
+                self.log_chunk.emit("[client] package opened with the key for your license\n")
             self._copy_and_check(client, local or self.shared.path)
         finally:
             self.shared = None      # the last one that needs it is gone, then it is deleted
-            if local:
-                try:
-                    os.unlink(local)
-                except OSError:
-                    pass
+            if folder:
+                shutil.rmtree(folder, ignore_errors=True)
 
     def _download_here(self, local: str) -> None:
-        """Download to ``local`` on a helper thread. A connection that
-        hangs answers nothing for up to 15 s; stop() must not wait for
-        that, so the helper is then left to end by itself."""
-        rel, done, result = self.release, [0], []
+        """Download to ``local`` on a helper thread, and open it if it is
+        locked: then ``release`` is what was in it. A connection that hangs
+        answers nothing for up to 15 s; stop() must not wait for that, so the
+        helper is then left to end by itself."""
+        rel, shared, done, result = self.release, self.shared, [0], []
 
         def work() -> None:
             how = dict(should_stop=lambda: self._stop,
                        progress=lambda n, _total: done.__setitem__(0, n))
             try:
-                if self.shared is not None:
-                    self.shared.download(**how)
+                if shared is not None:
+                    shared.download(**how)
+                    result.append(shared.got)
                 else:
-                    server_release.download(rel, local, **how)
-                result.append(None)
+                    result.append(server_release.fetch(rel, local, **how))
             except BaseException as e:  # noqa: BLE001 - raised again below
                 result.append(e)
 
-        show = self._mb_progress(f"This computer is downloading v{rel.version}")
+        show = self._mb_progress(
+            f"Opening v{rel.version}" if shared is not None and shared.chosen else
+            f"This computer is downloading v{rel.version}")
         helper = threading.Thread(target=work, name="package-download", daemon=True)
         helper.start()
         while helper.is_alive():
             helper.join(0.1)
             show(done[0], rel.size)  # raises _Stopped
-        if result[0] is not None:
+        if isinstance(result[0], BaseException):
             raise result[0]
+        self.release = result[0]
 
     def _copy_and_check(self, client, local: str) -> None:
         rel = self.release
@@ -2360,6 +2379,7 @@ class InstallServerDialog(QDialog):
         self._up_lookup: Optional[_ReleaseLookup] = None  # running one
         self._up_looked_up = 0.0                          # when it last worked
         self._up_newest = ""                              # and what it said
+        self._up_locked = False                           # that one needs a key
         # The question that is on screen (does not block other windows), and
         # those that wait for their turn.
         self._question: Optional[QDialog] = None
@@ -2955,7 +2975,7 @@ class InstallServerDialog(QDialog):
         install_ostg_complete.py field is irrelevant)."""
         if not hasattr(self, "_fresh_install_mode_label"):
             return
-        path = _typed_path(self.ssh_wheel).lower()
+        path = package_lock.plain_name(_typed_path(self.ssh_wheel)).lower()
         is_tarball = path.endswith(".tar.gz")
         is_wheel = path.endswith(".whl")
         if is_tarball:
@@ -3016,8 +3036,9 @@ class InstallServerDialog(QDialog):
         # on whether the operator is on the Fresh Install tab (tarball
         # is the recommended fresh-install path) or the Upgrade tab
         # (wheel is the routine upgrade artifact).
-        wheel_filter = "Python wheels (*.whl)"
-        tarball_filter = "Server tarballs (netgen-server-*-linux-*.tar.gz)"
+        wheel_filter = "Python wheels (*.whl *.whl.locked)"
+        tarball_filter = ("Server tarballs (netgen-server-*-linux-*.tar.gz "
+                          "netgen-server-*-linux-*.tar.gz.locked)")
         all_filter = "All files (*)"
         if prefer_tarball:
             filt_str = f"{tarball_filter};;{wheel_filter};;{all_filter}"
@@ -3044,8 +3065,7 @@ class InstallServerDialog(QDialog):
             # NEITHER .whl NOR a server tarball.
             try:
                 import os as _os
-                if not (path.lower().endswith(".whl")
-                        or path.lower().endswith(".tar.gz")):
+                if not package_lock.plain_name(path).lower().endswith((".whl", ".tar.gz")):
                     QMessageBox.warning(
                         self,
                         "Not a .whl or .tar.gz file",
@@ -3089,6 +3109,7 @@ class InstallServerDialog(QDialog):
         self._up_lookup = None
         if isinstance(result, server_release.ServerRelease):
             self._up_looked_up, self._up_newest = time.time(), result.version
+            self._up_locked = result.locked
             stale = self._stale_artifact_note(result.name)
             text = (f"<b>{_html.escape(result.label)}.</b> This computer downloads it and "
                     f"sends it to the server.") + (f" &nbsp;{stale}" if stale else "")
@@ -3098,9 +3119,11 @@ class InstallServerDialog(QDialog):
         self._show_upgrade_source()
 
     def _picked_wheel(self):
-        """What to upgrade with: the path of a file, or a NewestWheel. None
-        after saying what is missing."""
+        """What to upgrade with: the path of a file, a LockedFile or a
+        NewestWheel. None after saying what is missing."""
         if self.up_github_rb.isChecked():
+            if self._up_locked and not self._may_open(self._up_newest):
+                return None
             return server_release.NewestWheel()
         wheel = _typed_path(self.up_wheel)
         if not wheel or not os.path.isfile(wheel):
@@ -3108,7 +3131,47 @@ class InstallServerDialog(QDialog):
                 f"There is no file {wheel}." if wheel else "No wheel file is picked.")
                 + "\n\nPick one, or choose \"Newest version from GitHub\".")
             return None
-        return wheel
+        if not package_lock.is_locked(wheel):
+            return wheel
+        locked = server_release.LockedFile(wheel)
+        try:
+            release = locked.look_up()
+        except server_release.CantOpen as e:
+            QMessageBox.warning(self, "Can't open this file", str(e))
+            return None
+        if not release.plain_name.endswith(".whl"):
+            QMessageBox.warning(self, "Not a wheel", (
+                f"{os.path.basename(wheel)} is the full package. An upgrade takes the wheel "
+                "(ostg_trafficgen-...-py3-none-any.whl.locked).\n\nPick that one, or use the "
+                "full package on the Fresh install tab."))
+            return None
+        return locked if self._may_open(release.version) else None
+
+    def _may_open(self, version: str) -> bool:
+        """A locked package opens with the key for the user's license. Who is
+        not signed in can do that here. False when it can't be opened."""
+        from utils import license_online
+        if license_online.can_ask_for_keys(version):
+            return True
+        box = QMessageBox(QMessageBox.Information, "Sign in first", (
+            f"The package of netgen v{version} is locked, and your license opens it. "
+            "Sign in with your Tyllink account once, then this happens by itself."),
+            QMessageBox.NoButton, self)
+        sign_in = box.addButton("Sign In…", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(sign_in)
+        box.exec_()
+        if box.clickedButton() is sign_in:
+            from widgets.license_activation_dialog import LicenseActivationDialog
+            done = LicenseActivationDialog(self).exec_()
+            if license_online.can_ask_for_keys(version):
+                return True
+            if done:    # a trial was started, or an offline license pasted
+                QMessageBox.warning(self, "Still locked", (
+                    f"This license works, but it does not open the package of netgen v{version}. "
+                    "Sign in with your Tyllink account, or ask for an offline license that "
+                    "includes this version."))
+        return False
 
     def _set_upgrade_busy(self, busy: bool) -> None:
         self._run.upgrading = busy
@@ -3279,6 +3342,10 @@ class InstallServerDialog(QDialog):
                 f"Guide §9a) when this happens.",
                 short=f"Not upgraded: {self._http_broken_reason}",
             )
+        elif getattr(worker, "not_opened", False):
+            self._end_run("critical", "Upgrade failed",
+                          "This computer can't open the new version. Nothing was changed on the "
+                          f"server.\n\n{reason}", short=f"Not upgraded: {reason}")
         elif getattr(worker, "not_fetched", False):
             self._end_run("critical", "Upgrade failed",
                           "The new version could not be downloaded. Nothing was changed on the "
@@ -3932,6 +3999,9 @@ class InstallServerDialog(QDialog):
         if problem:
             QMessageBox.warning(self, "Missing", problem)
             return
+        locked = self._locked_version() if what == INSTALL else ""
+        if locked and not self._may_open(locked):
+            return
         for run in self._new_runs(hosts, what):
             with self._for(run):
                 pending = dict(login=dict(host=run.host, **login), state=None)
@@ -3974,8 +4044,9 @@ class InstallServerDialog(QDialog):
             release = self._release
             return server_probe.Source(
                 "release", release.version if release else "",
-                release.label if release else "", self.pkg_auto_rb.isChecked())
-        path = _typed_path(self.ssh_wheel)
+                release.label if release else "",
+                self.pkg_auto_rb.isChecked() and not (release and release.locked))
+        path = package_lock.plain_name(_typed_path(self.ssh_wheel))
         return server_probe.Source(
             "package" if path.lower().endswith(".tar.gz") else "wheel",
             server_probe.version_in_name(path), os.path.basename(path))
@@ -3987,6 +4058,14 @@ class InstallServerDialog(QDialog):
         if not wheel or not os.path.isfile(wheel):
             return ("Pick a wheel (.whl) or server tarball "
                     "(netgen-server-*-linux-*.tar.gz).")
+        if package_lock.is_locked(wheel):
+            try:
+                name = server_release.LockedFile(wheel).look_up().plain_name
+            except server_release.CantOpen as e:
+                return str(e)
+            return "" if name.endswith(".tar.gz") else (
+                "This is the locked package for an upgrade. An install takes the full package "
+                "(netgen-server-...-linux-x86_64.tar.gz.locked).")
         _is_tarball_check = wheel.lower().endswith(".tar.gz")
         if not _is_tarball_check:
             # Legacy wheel install needs install_ostg_complete.py
@@ -3996,6 +4075,15 @@ class InstallServerDialog(QDialog):
                         "installs — the install scripts ship inside "
                         "the tarball.)")
         return ""
+
+    def _locked_version(self) -> str:
+        """The version that needs a key before it can be installed, or ""."""
+        if not self.pkg_file_rb.isChecked():
+            return self._release.version if self._release and self._release.locked else ""
+        path = _typed_path(self.ssh_wheel)
+        if not package_lock.is_locked(path) or self._file_problem():
+            return ""
+        return server_release.LockedFile(path).look_up().version
 
     def _release_problem(self) -> str:
         """Why there is no package from GitHub, and what to do about it."""
@@ -4070,6 +4158,14 @@ class InstallServerDialog(QDialog):
             self._append_log(f"[check] [ERROR] {self._release_text}\n")
             self._not_started(self._release_problem())
             return
+        locked = self._locked_version()
+        if locked:      # it may not have been known yet when Install was clicked
+            from utils import license_online
+            if not license_online.can_ask_for_keys(locked):
+                self._cancel_pending_install()
+                self._append_log(f"[check] [ERROR] {license_online.SIGN_IN_FIRST}\n")
+                self._not_started(license_online.SIGN_IN_FIRST)
+                return
         state = pending["state"]
         plan = server_probe.make_plan(state, self._picked_source(), self.dpdk_cb.isChecked())
         if plan.blockers:
@@ -4133,7 +4229,10 @@ class InstallServerDialog(QDialog):
     def _say_plan(self, plan, state) -> None:
         self._append_log(f"[check] {plan.title}\n")
         if self.pkg_auto_rb.isChecked():
-            if state.internet:
+            if self._release is not None and self._release.locked:
+                text = ("This computer downloads the package, opens it with the key for your "
+                        "license and copies it over.")
+            elif state.internet:
                 text = "The server can reach GitHub: it downloads the package itself."
             elif plan.server_downloads:
                 text = ("It is not known whether the server can reach GitHub: it tries, "
@@ -4161,6 +4260,19 @@ class InstallServerDialog(QDialog):
         # The file field carries a wheel or a server tarball; the worker
         # takes a different way for each.
         wheel = _typed_path(self.ssh_wheel)
+        if package_lock.is_locked(wheel):
+            batch = self._run.batch
+            shared = batch.package or server_release.LockedFile(wheel)
+            if batch.several:
+                batch.package = shared
+            try:
+                release = shared.look_up()
+            except server_release.CantOpen as e:
+                self._not_started(str(e))
+                return
+            self._launch_install(release=release, shared=shared, server_downloads=False,
+                                 dpdk=plan.dpdk, resume_mode=False, **login)
+            return
         is_tarball = wheel.lower().endswith(".tar.gz")
         flags = []
         if not is_tarball:

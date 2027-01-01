@@ -943,6 +943,15 @@ def test_a_release_candidate_comes_before_its_release():
     assert out == [-1, 1, 1, 1, 0]
 
 
+def test_a_locked_package_is_not_sent_to_the_server():
+    out = run_page("""
+        t.$('#upgrade-wheel-file').files = [{name: 'ostg_trafficgen-1.3.0-py3-none-any.whl.locked', size: 9}];
+        await t.click('#btn-upgrade-wheel');
+        return [t.toasts().length, t.all('.toast.bad').map(x => x.textContent).join(' ')];
+    """)
+    assert out[0] == 1 and "only the netgen client can open it" in out[1], out
+
+
 def test_upgrade_that_loses_the_connection_is_no_failure():
     """The server restarts at the end. Calling that a failure was wrong."""
     out = run_page("""

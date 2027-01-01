@@ -276,6 +276,14 @@ def upload(server, content=None, **form):
                       "ostg_trafficgen-9.9-py3-none-any.whl"), **form})
 
 
+def test_a_locked_package_is_refused_with_the_way_to_go(server):
+    r = server.client.post("/api/admin/upgrade_wheel", environ_base=CALLER, data={
+        "wheel": (io.BytesIO(b"NGPKG1"), "ostg_trafficgen-9.9-py3-none-any.whl.locked")})
+    assert r.status_code == 400
+    assert "only the netgen client can open it" in r.get_json()["error"]
+    assert "Install / Upgrade Server" in r.get_json()["error"]
+
+
 def test_an_upload_is_kept_with_its_version_and_checksum(server):
     content = package()
     assert upload(server, content, force="true").status_code == 200
