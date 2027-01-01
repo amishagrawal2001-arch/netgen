@@ -158,8 +158,8 @@ def test_health_disk_enumerates_mounts():
     assert 'disk["mounts"]' in body or '"mounts"' in body
     # Skips pseudo-FS.
     assert "tmpfs" in body and "_skip_types" in body
-    # Caps to a sane upper bound.
-    assert "[:16]" in body or "len(mounts) > 16" in body
+    # All of them: a list that stops somewhere has to say so.
+    assert "[:16]" not in body
 
 
 # ─── Admin HTML ───

@@ -12,6 +12,10 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 - **Route pools can be detached from BGP neighbors**, as from OSPF and IS-IS, and DHCP has a button for Detach Pools.
 - **Add BGP, OSPF, IS-IS and VXLAN ask for the device** when none is selected in the Devices tab, with a list that says which ones have the protocol. They only said where to click.
 
+- **The Disks card of the server console shows every disk of the server**, not only those with files of netgen. When one of those is low, it names the disks that have room.
+- **Find the largest folders** shows what fills a disk, and what the known ones are for (Docker, Kubernetes, language models, the swap file). It only looks.
+- **The main disk can get bigger from the console**: with as much as you want of the space that it already has but doesn't use (the Ubuntu installer often leaves most of a drive that way), or with a whole drive that is empty. The server keeps running. A drive that has anything on it is never offered, and the console says why. Adding a drive is for good, so its name has to be typed first. Needs a main disk with LVM.
+
 ### Fixed
 
 - **Refresh Interface List keeps what is selected**, asks all the selected servers instead of the first one, and says below the window what came: the number of ports, new ones and those that are gone. When a server doesn't answer, the client says why and its ports stay in the list; they disappeared without a word.
@@ -19,6 +23,8 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 - **Refresh in the VXLAN tab works again.** It ended with an error that only the log had.
 - **Stop ALL turns back into Start All when the streams end by themselves.** The icon still showed Stop, and a click on it started all streams.
 - **Icons that did nothing visible** say what is missing or what they did: Apply of the devices without a selection, Apply of the streams when nothing was edited, Add Ports when no port was deleted. Attach and Detach Route Pools go on with all rows when none is selected; the first click only selected them.
+- The console's list of mounted disks ended after 16 without a word. It has all of them now.
+- In the client, the SSH fields of an upgrade were a little squeezed now and then, when the answer of GitHub above them came. The same could happen in other windows with a form.
 - Delete Port asks when there are streams on the port, because a saved session leaves them out when it is opened again. Add Ports shows the deleted ports at once; they were hidden in closed rows. Edit Device has the name of the device in its title, and says when it is the first of several that are selected.
 
 ### Changed

@@ -219,6 +219,22 @@ assert d.log_view.height() > with_fields > log, (d.log_view.height(), with_field
 """)
 
 
+def test_a_text_that_gets_shorter_gives_its_height_back():
+    """The answer of GitHub replaces a longer text, and the fields below it
+    were squeezed then, now and then."""
+    windows("""
+d = shown(install(), 900, 600)
+d.up_ssh_enable_cb.setChecked(True); pump(0.5)
+label, fields = d._up_info_lbl, d._up_ssh_form
+text = label.text()
+for longer in ("<br>one", "<br>one<br>more") * 8:
+    label.setText(text + longer); pump(0.03)
+    label.setText(text); pump(0.05)
+    assert wait(lambda: label.height() <= label.heightForWidth(label.width()) + 2, 1), (label.height(), label.heightForWidth(label.width()))
+    assert fields.height() >= fields.minimumSizeHint().height() - 1, fields.height()
+""")
+
+
 @pytest.mark.parametrize("name, happens, row", [
     ("rdma", "d._run_log = [{'rows': [{'bw_gbps': 90.0}]}]; d._render_results_card()",
      "_results_card"),

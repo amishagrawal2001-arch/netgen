@@ -18935,6 +18935,21 @@ except Exception as _bp_err:
     logging.error(f"[OLLAMA] Blueprint registration failed: {_bp_err}")
 
 
+# What fills a disk, and a bigger main disk: server/disk_routes.py, utils/server_disks.py.
+try:
+    from server.disk_routes import (
+        disk_bp,
+        configure as _configure_disk_bp,
+    )
+    _configure_disk_bp(
+        check_role=require_role,
+        audit=lambda *args, **fields: _admin_audit(*args, **fields),
+        busy=lambda: _busy_refusal(can_force=False))
+    app.register_blueprint(disk_bp)
+except Exception as _bp_err:
+    logging.error(f"[DISKS] Blueprint registration failed: {_bp_err}")
+
+
 def _streams_of_a_day():
     """[(row of /api/streams/stats, its settings)] of the streams that run or
     have ended in the last 24 hours, with their last counts."""
@@ -25877,17 +25892,19 @@ def _mounted_disks():
                 parts = line.split()
                 if len(parts) < 3:
                     continue
-                device, mountpoint, fstype = parts[0], parts[1], parts[2]
+                device, fstype = parts[0], parts[2]
+                # A space in a path is \040 there.
+                mountpoint = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), parts[1])
                 if fstype in _skip_types:
                     continue
                 # Dedupe bind mounts pointing at the same device.
                 if device.startswith("/dev/") and device in _seen_devices:
                     continue
-                _seen_devices.add(device)
                 # Filter to mountpoints rooted in / (skip
                 # /var/lib/docker/overlay2/* containers).
                 if "/docker/" in mountpoint or "/containers/" in mountpoint:
                     continue
+                _seen_devices.add(device)
                 try:
                     _u = _shutil.disk_usage(mountpoint)
                 except Exception:
@@ -25902,13 +25919,10 @@ def _mounted_disks():
                         int(100 * (_u.total - _u.free) / _u.total)
                         if _u.total else 0
                     ),
+                    # A CD is full and always was.
+                    "read_only": "ro" in parts[3].split(",") if len(parts) > 3 else False,
                 })
-        # Sort largest-first so the boot disk floats to the top.
         mounts.sort(key=lambda m: -m["total_mb"])
-        # Cap to 16 entries — enterprise boxes with many LUNs
-        # don't need to spam the dashboard.
-        if len(mounts) > 16:
-            mounts = mounts[:16]
     except Exception as _de:
         logging.debug(f"[DISK] /proc/mounts read failed: {_de}")
     return mounts
@@ -28792,6 +28806,11 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     .mgmt { background: #fffbeb; }
     #oll-find { margin-top: 10px; }
     #oll-here table { margin-top: 10px; }
+    #card-disks h3 { margin-top: 16px; }
+    #disk-largest .mono { overflow-wrap: anywhere; }
+    #disk-largest .num, #disk-grow .num, #disk-grow .mono { white-space: nowrap; }
+    #disk-grow td { overflow-wrap: normal; }
+    #disk-grow table { margin-top: 12px; }
     #oll-here .mono { overflow-wrap: anywhere; }
     #oll-here td + td { white-space: nowrap; }
     .row-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
@@ -28913,6 +28932,13 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     <section class="card" id="card-disks" tabindex="-1">
       <div class="card-head"><h2>Disks</h2><span class="pill" id="p-disks">…</span></div>
       <div id="disk-rows"><div class="empty">Not known yet.</div></div>
+      <div class="actions">
+        <select id="disk-pick" aria-label="Disk to look at" hidden></select>
+        <button type="button" class="secondary" id="btn-disk-largest">Find the largest folders</button>
+        <button type="button" class="secondary" id="btn-disk-grow">Make the main disk bigger…</button>
+      </div>
+      <div id="disk-largest" role="status" hidden></div>
+      <div id="disk-grow" role="status" hidden></div>
     </section>
 
     <section class="card wide" id="card-nics" tabindex="-1">
@@ -29822,18 +29848,163 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         rowHtml('Container service (containerd)', serviceHtml(e.containerd)));
     }
 
-    function renderDisks(d) {
-      const list = disksOf(d);
-      const worst = list.map(x => x.level in RANK ? x.level : diskLevel(x)).sort((a, b) => RANK[b] - RANK[a])[0];
-      setPill($('p-disks'), worst || '', { ok: 'Enough space', warn: 'Low', bad: 'Very low' }[worst] || 'Not known');
-      setHtml($('disk-rows'), !list.length ? '<div class="empty">This server did not report its disks.</div>'
-        : list.map(x => {
-          const level = x.level in RANK ? x.level : diskLevel(x);
-          const used = Math.min(100, Math.max(0, 100 - (x.free_percent != null ? x.free_percent : 100 * x.free_mb / x.total_mb)));
-          return `<div>${level === 'ok' ? escapeHtml(diskText(x)) : tone(level, diskText(x))}</div>
-            <div class="meter ${level === 'ok' ? '' : level}"><div style="width: ${used.toFixed(1)}%;"></div></div>`;
-        }).join('') + (worst && worst !== 'ok' ? '<p class="note">If this server also runs Kubernetes, it may delete images or stop work when a disk is this full.</p>' : ''));
+    // Disks that are there but hold nothing of netgen. A boot disk is small, so only its share counts.
+    function otherDisks(d) {
+      const mine = new Set(disksOf(d).map(x => x.path));
+      return ((d.disk || {}).mounts || []).filter(m => m && m.mountpoint && m.total_mb > 0 && !mine.has(m.mountpoint)).map(m => {
+        const free_percent = 100 * m.free_mb / m.total_mb;
+        return { path: m.mountpoint, free_mb: m.free_mb, total_mb: m.total_mb, free_percent, read_only: !!m.read_only, network: !String(m.device).startsWith('/dev/'),
+          level: m.read_only || free_percent >= 15 ? 'ok' : free_percent < 10 ? 'bad' : 'warn' };
+      });
     }
+    const listText = (items) => items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
+    const MANY_DISKS = 12;
+    function renderDisks(d) {
+      const list = disksOf(d), others = otherDisks(d);
+      const levelOf = (x) => x.level in RANK ? x.level : diskLevel(x);
+      const worst = list.map(levelOf).sort((a, b) => RANK[b] - RANK[a])[0];
+      setPill($('p-disks'), worst || '', { ok: 'Enough space', warn: 'Low', bad: 'Very low' }[worst] || 'Not known');
+      const row = (x) => {
+        const level = levelOf(x);
+        const used = Math.min(100, Math.max(0, 100 - (x.free_percent != null ? x.free_percent : 100 * x.free_mb / x.total_mb)));
+        const text = x.name ? diskText(x) : `${x.path}: ${sizeMb(x.free_mb)} free of ${sizeMb(x.total_mb)}, ${Math.round(x.free_percent)}%`;
+        const more = [x.network && 'over the network', x.read_only && 'read only'].filter(Boolean).join(', ');
+        return `<div>${level === 'ok' ? escapeHtml(text) : tone(level, text)}${more ? ` <span class="small">${more}</span>` : ''}</div>
+          <div class="meter ${level === 'ok' ? '' : level}"><div style="width: ${used.toFixed(1)}%;"></div></div>`;
+      };
+      const room = others.filter(x => x.level === 'ok' && !x.network && !x.read_only && x.free_mb >= 20 * 1024).sort((a, b) => b.free_mb - a.free_mb).slice(0, 3);
+      const shown = others.filter((x, i) => i < MANY_DISKS || x.level !== 'ok'), rest = others.length - shown.length;
+      setHtml($('disk-rows'), !list.length && !others.length ? '<div class="empty">This server did not report its disks.</div>'
+        : list.map(row).join('')
+        + (worst && worst !== 'ok' ? `<p class="note">${room.length ? `There is room on ${escapeHtml(listText(room.map(x => `${x.path} (${sizeMb(x.free_mb)} free)`)))}: large folders can go there. ` : ''}If this server also runs Kubernetes, it may delete images or stop work when a disk is this full.</p>` : '')
+        + (others.length ? `<h3>Other disks of this server</h3>${shown.map(row).join('')}` : '')
+        + (rest ? `<p class="note">And ${num(rest)} more, all with enough space: <a href="#card-mounts">All mounted disks</a></p>` : ''));
+      // A disk over the network is slow to look through, and often very large.
+      const local = [...list, ...others.filter(x => !x.network && !x.read_only)].map(x => x.path), pick = $('disk-pick'), was = pick.value;
+      setHtml(pick, local.map(path => `<option value="${escapeHtml(path)}">${path === '/' ? 'Main disk (/)' : escapeHtml(path)}</option>`).join(''));
+      if (local.includes(was)) pick.value = was;
+      pick.hidden = local.length < 2;
+      $('btn-disk-largest').hidden = !local.length;
+    }
+
+    // ---------- what fills a disk ----------
+    let largestSoon = 0, largestRuns = false;
+    async function refreshLargest(body) {
+      let d;
+      clearTimeout(largestSoon);
+      try {
+        const r = await api('/api/admin/disks/largest', body ? { method: 'POST', json: body } : {});
+        d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+      } catch (e) {
+        if (body) toast(problem(e), true);      // nobody asked for it when the page opens
+        if (largestRuns && !(e instanceof SignInNeeded)) largestSoon = setTimeout(refreshLargest, 5000);
+        return;
+      }
+      showLargest(d);
+      largestRuns = d.running;
+      if (d.running) largestSoon = setTimeout(refreshLargest, 2000);
+    }
+    function showLargest(d) {
+      const box = $('disk-largest'), folders = d.folders || [], what = d.path === '/' ? 'the main disk' : escapeHtml(d.path);
+      box.hidden = !d.path || d.stopped === true;
+      if (box.hidden) return;
+      setHtml(box, `<h3>Largest folders of ${what}</h3>` + (d.running
+        ? `<p>Looking for ${escapeHtml(duration(d.seconds))}. A disk with many files takes some minutes. <button type="button" class="link" id="btn-largest-stop">Stop</button></p>`
+        : d.error ? `<p class="t-bad">${escapeHtml(d.error)}</p>`
+        : (!folders.length ? '<p>No folder or file there has 512 MB or more.</p>'
+          : `<table><thead><tr><th>Folder or file</th><th class="num">Size</th></tr></thead><tbody>${folders.map(f =>
+            `<tr><td><span class="mono">${escapeHtml(f.path)}${f.folder ? '/' : ''}</span>${f.note ? `<br><span class="small">${escapeHtml(f.note)}</span>` : ''}</td><td class="num">${escapeHtml(sizeMb(f.size_mb))}</td></tr>`).join('')}</tbody></table>`)
+          + (d.hidden_mb ? `<p class="note">About ${escapeHtml(sizeMb(d.hidden_mb))} more is in use but in no folder: deleted files that a program still has open, or files below a folder that has another disk now.</p>` : '')
+          + `<p class="note">As of ${escapeHtml(when(d.when))}. Nothing was changed.</p>`));
+    }
+    $('btn-disk-largest').addEventListener('click', () => busyWhile($('btn-disk-largest'), () => refreshLargest({ path: $('disk-pick').value || '/' })));
+    $('disk-largest').addEventListener('click', (ev) => { if (ev.target.id === 'btn-largest-stop') refreshLargest({ stop: true }); });
+
+    // ---------- a bigger main disk ----------
+    let growth = null, growSoon = 0;
+    async function refreshGrowth(asked) {
+      const box = $('disk-grow');
+      box.hidden = false;
+      if (!growth || asked) setHtml(box, '<h3>Bigger main disk</h3><p>Looking at the drives of this server…</p>');
+      try {
+        const r = await api('/api/admin/disks/growth', { limit: 120 }), d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+        growth = d;
+        showGrowth();
+        if (d.now.running) watchGrowth();
+      } catch (e) {
+        setHtml(box, `<h3>Bigger main disk</h3><p class="t-bad">${escapeHtml(`The drives could not be read. ${problem(e)}`)}</p>`);
+      }
+    }
+    function showGrowth() {
+      const d = growth, now = d.now || {}, drives = d.drives || [];
+      const last = now.running ? `<p>The main disk is getting bigger${now.after_mb ? `, it has ${escapeHtml(sizeMb(now.after_mb))} so far` : ''}. Very large drives take some minutes. The server keeps running.</p>`
+        : now.error ? `<p class="t-bad">${escapeHtml(now.error)}</p>`
+        : now.ended_at ? `<p class="t-ok">The main disk has ${escapeHtml(sizeMb(now.after_mb))} now, before it had ${escapeHtml(sizeMb(now.before_mb))}.</p>` : '';
+      const rows = drives.map(x => {
+        return `<tr><td><span class="mono">${escapeHtml(x.path)}</span>${x.model ? `<br><span class="small">${escapeHtml(x.model)}</span>` : ''}</td><td class="num">${escapeHtml(sizeMb(x.size_mb))}</td>
+          <td>${x.why ? escapeHtml(x.why) : d.drives_why ? 'Empty' : `Empty <button type="button" class="secondary" data-change data-drive="${escapeHtml(x.id)}">Add to the main disk…</button>`}</td></tr>`;
+      }).join('');
+      setHtml($('disk-grow'), '<h3>Bigger main disk</h3>' + last + (now.running ? '' : !d.can ? `<p>${escapeHtml(d.why)}</p>`
+        : (d.unused_mb ? `<p>${escapeHtml(sizeMb(d.unused_mb))} belongs to the main disk already, but is not used.</p>
+            <div class="actions"><label>Take <input type="number" id="disk-gb" min="1" max="${Math.floor(d.unused_mb / 1024)}" value="${Math.floor(d.unused_mb / 1024)}" style="width: 90px;"> GB</label>
+            <button type="button" data-change data-drive="">Make it bigger…</button></div>` : '<p>The main disk uses all of the space that was set aside for it.</p>')
+          + (!drives.length ? '<p>There is no other drive in this server.</p>'
+            : `<table><thead><tr><th>Other drives</th><th class="num">Size</th><th>State</th></tr></thead><tbody>${rows}</tbody></table>`
+            + (d.drives_why ? `<p class="t-warn">No drive can be added here. ${escapeHtml(d.drives_why)}</p>` : '<p class="note">Only a drive that is completely empty can be added.</p>'))));
+      refreshButtons();
+    }
+    async function growMainDisk(id) {
+      const x = (growth.drives || []).find(y => y.id === id);
+      const most = Math.floor(growth.unused_mb / 1024), gb = x ? 0 : Number($('disk-gb').value);
+      if (!x && !(Number.isInteger(gb) && gb >= 1 && gb <= most)) { toast(`Type a whole number from 1 to ${most}.`, true); return; }
+      const all = gb === most, sum = sizeMb(growth.size_mb + (x ? x.size_mb : all ? growth.unused_mb : gb * 1024));
+      const yes = await ask(x ? {
+        title: `Add ${x.path} to the main disk?`, danger: true, ok: 'Add this drive', type: x.name,
+        lines: [`${[x.model, sizeMb(x.size_mb)].filter(Boolean).join(', ')}. The main disk has about ${sum} then. The server keeps running.`,
+          ['This is for good: the drive can\'t be taken out again.',
+            'The main disk is on more than one drive then. When one of them fails, all of it is lost, also the system. Have a backup.',
+            'The drive looks empty. If something is on it after all, it is gone.']],
+      } : {
+        title: `Give ${num(gb)} GB more to the main disk?`, ok: 'Make it bigger',
+        lines: [`The main disk has about ${sum} then. The server keeps running, and no file is touched.`,
+          `This is for good: it can't get smaller again.${all ? ' Take less if you want to keep space for snapshots or other volumes.' : ''}`],
+      });
+      if (!yes) return;
+      // The server looks at the drives once more first. The end of the last change must not stand there meanwhile.
+      const before = growth.now;
+      growth.now = { running: true };
+      showGrowth();
+      let res;
+      try {
+        res = await change('/api/admin/disks/grow', x ? { drive: x.id, confirm: x.name } : all ? {} : { size_mb: gb * 1024 }, { limit: 120 });
+      } catch (e) {
+        growth.now = before;
+        showGrowth();
+        throw e;
+      }
+      if (!res.done) { report(res); return refreshGrowth(); }
+      growth.now = res.data;
+      showGrowth();
+      watchGrowth();
+    }
+    function watchGrowth() {
+      clearTimeout(growSoon);
+      growSoon = setTimeout(async () => {
+        const now = await optional('/api/admin/disks/grow');
+        if (now && now.running) { growth.now = now; showGrowth(); }
+        if (!now || now.running) return watchGrowth();
+        toast(now.error || `The main disk has ${sizeMb(now.after_mb)} now.`, !!now.error);
+        refreshHealth();
+        refreshGrowth();
+      }, 2000);
+    }
+    $('btn-disk-grow').addEventListener('click', () => busyWhile($('btn-disk-grow'), () => refreshGrowth(true)));
+    $('disk-grow').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-drive]');
+      if (btn) busyWhile(btn, () => growMainDisk(btn.dataset.drive));
+    });
 
     const isNvidia = (i) => /^mlx[45]_core$/i.test(i.driver || i.kernel_driver || '');
     // Only cards that must leave their Linux driver need vfio and IOMMU. null: cards not loaded yet.
@@ -31664,7 +31835,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     for (const [id, load] of Object.entries(SECTION_LOAD)) $(id).addEventListener('toggle', () => { if ($(id).open) load(); });
 
     function refreshAll() {
-      const work = [refreshHealth(), refreshStreams(), refreshInterfaces(), refreshContainers(), refreshDeps(), refreshTelemetry(), refreshOllama()];
+      const work = [refreshHealth(), refreshStreams(), refreshInterfaces(), refreshContainers(), refreshDeps(), refreshTelemetry(), refreshOllama(), refreshLargest()];
       for (const [id, load] of Object.entries(SECTION_LOAD)) if ($(id).open) work.push(load());
       return Promise.all(work);
     }
