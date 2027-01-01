@@ -10,7 +10,8 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 - A disk that is kept in a file, for example a `/tmp` of its own, says so and names the file: what is in it takes nothing from the main disk.
 - **The install guides are right again**, in the client (Help → Install Guide…) and in `INSTALL.md`. They told of buttons, menus and options that no longer exist, and that the client brings the server package along.
 - Values… and Check… on the Telemetry tab open one window for each switch. A second click brings it to the front.
-- **The client says when newer telemetry programs are there.** An upgrade of netgen brings their versions, but does not install them. Only the server console said so. The Telemetry tab and Install → Install Telemetry… now name the program and both versions.
+- **The client says when newer telemetry programs are there.** An upgrade of netgen brings their versions, but does not install them. Only the server console said so. The Telemetry tab and Install → Install Telemetry… now name the program and both versions. For a server that has telemetry already, the list says so instead of "Ready to install".
+- The list of topics beside a guide shows whole titles.
 - Messages that send you to a menu name the one that exists, for example for the route pools of a device, the DPDK guide and the Quick Start Wizard.
 
 ### Fixed

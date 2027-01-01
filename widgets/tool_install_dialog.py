@@ -49,6 +49,7 @@ class Stand(NamedTuple):
     there: bool                     # there is nothing to install
     short: str = "Not installed"    # for the list of the servers
     text: str = ""                  # for the user, "" for what the window says anyway
+    ready: str = "Ready to install"     # for the list, when it can be installed there
 
 
 def log_path(kind: str) -> str:
@@ -306,7 +307,7 @@ class InstallPage(QWidget):
         self.checks.setText(checks_html(found, self))
         if not stops:
             self._say(stand.text or self.dialog.READY)
-            self._stands("install", "Install", "Ready to install", "ok")
+            self._stands("install", "Install", stand.ready, "ok")
         elif all(r.get("can_bring") for r in stops):
             self._say(self.dialog.NO_INTERNET)
             self._stands("bring", "Download and Install", "Ready, through this computer", "ok")

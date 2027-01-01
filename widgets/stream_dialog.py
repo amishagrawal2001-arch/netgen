@@ -5707,6 +5707,9 @@ def _open_help_dialog(parent, title, html, more=()):
         browser.verticalScrollBar().setValue(target_y)
 
     toc.itemClicked.connect(_on_toc_click)
+    toc.setWordWrap(True)       # long ones were cut off
+    toc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    toc.setResizeMode(QListWidget.Adjust)
 
     splitter.addWidget(toc)
     splitter.addWidget(browser)

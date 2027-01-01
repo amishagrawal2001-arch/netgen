@@ -692,6 +692,7 @@ def test_newer_programs_are_offered(tab, window, servers, newer, says):
     made.show()
     until(lambda: made.go.isEnabled())
     assert says in made.status.text() and "stored values stay" in made.status.text()
+    assert made.page.short == f"Installed, ready {'for the newer programs' if newer else 'to install again'}"
     made.close()
 
 
