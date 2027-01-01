@@ -1,0 +1,12 @@
+name: rx-dead-check
+on: { push: { branches: [claude/rx-dead-check] } }
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git fetch -q --depth 1 origin tag v0.5.446
+          git worktree add -q /tmp/old v0.5.446
+          for d in /tmp/old $PWD; do echo "== $(grep -m1 ^version $d/pyproject.toml)"; sudo python3 .github/rx_dead_check.py $d 2>&1; done
