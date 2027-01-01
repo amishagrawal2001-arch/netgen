@@ -80,7 +80,7 @@ def has_systemd_run() -> bool:
 
 
 def outside_of_the_service(description: str, limit_s: int = 0,
-                           env: Optional[Dict[str, str]] = None) -> List[str]:
+                           env: Optional[Dict[str, str]] = None, unit: str = "") -> List[str]:
     """What goes before a command that installs packages: it runs in a unit of
     its own then, and this process still gets its output and exit code.
 
@@ -89,13 +89,15 @@ def outside_of_the_service(description: str, limit_s: int = 0,
     writing changes to /etc/shadow". It also goes on when netgen restarts.
 
     Empty without systemd or when this is not root. `env` is for the command,
-    which gets nothing of the environment of this process."""
+    which gets nothing of the environment of this process. With `unit` as its
+    name it can be found again, and there is never a second one."""
     if (os.geteuid() != 0 or not has_systemd_run()
             or not os.path.isdir("/run/systemd/system")):
         return []
     return [
         _systemd_run_path or "systemd-run", "--wait", "--pipe", "--collect",
         "--quiet", f"--description={description}",
+        *([f"--unit={unit}"] if unit else []),
         *([f"--property=RuntimeMaxSec={limit_s}"] if limit_s else []),
         *(f"--setenv={k}={v}" for k, v in (env or {}).items()), "--"]
 

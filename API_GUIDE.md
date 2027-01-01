@@ -1411,6 +1411,11 @@ This is what the admin console (`/admin`) uses. The calls that change something 
 | GET | `/api/admin/journal` | The end of the server's log. Query: `lines`, `level`, `since_hours`. |
 | GET | `/api/admin/report.html` | A report of the state as a page. |
 | GET | `/api/admin/diag_bundle` | Logs and state as a `.tar.gz`, for support. |
+| GET | `/api/admin/disks/largest` | The largest folders and files of the disk that was looked at last: `path`, `running`, `folders` with `path`, `size_mb` and a `note` when it is known what it is. |
+| POST | `/api/admin/disks/largest` | `{"path": "/"}`: look for the largest folders of the disk that is mounted there. Answers at once, changes nothing. `{"stop": true}` ends it. All disks are in `disk.mounts` of `/api/admin/health`. Role: operator. |
+| GET | `/api/admin/disks/growth` | Whether the main disk can get bigger: `can` and `why` not, `unused_mb` that belongs to it already, and the other `drives`, each with a `why` when it can't be added. Changes nothing. |
+| POST | `/api/admin/disks/grow` | Make the main disk bigger, which can't be undone. `{}`: with the unused space, or `size_mb` of it. `{"drive": "<id>", "confirm": "sdb"}`: with this empty drive, `id` from `growth` and `confirm` its name. Answers at once. |
+| GET | `/api/admin/disks/grow` | How far that is, and how it ended: `running`, `error`, `before_mb`, and `after_mb`, its size now. It goes on when netgen restarts. |
 | GET | `/api/admin/deps` | The programs that netgen needs, and which are there. |
 | POST | `/api/admin/deps/install` | Install one: `name`. |
 | GET | `/api/admin/install_checks/<kind>` | Whether something can be installed here (`dpdk`, `rdma`, `docker`, `ollama`, `telemetry`). Changes nothing. |
