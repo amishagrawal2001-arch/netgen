@@ -3,6 +3,7 @@ import threading
 import time
 
 import pytest
+from PyQt5.QtCore import QEvent
 from PyQt5.QtWidgets import QApplication, QFileDialog
 
 from tests.test_telemetry_windows import (  # noqa: F401
@@ -11,6 +12,7 @@ from tests.test_telemetry_windows import (  # noqa: F401
 from utils import telemetry_check_client as cc
 from utils import telemetry_client as tc
 from widgets.telemetry_check_window import CheckWindow, SpeedWindow
+from widgets.telemetry_values_window import ValuesWindow
 
 NOW = 1_800_000_000.0
 PATH = "/api/telemetry/switches/id-switch-a/check"
@@ -158,8 +160,20 @@ def test_the_button(tab, servers):  # noqa: F811
         tab.table.item(r, c) and tab.table.item(r, c).text() == "switch-a" for c in range(4)))
     tab.table.selectRow(place)
     assert tab.check_button.isEnabled()
-    tab.check_button.click()
-    assert any(isinstance(w, CheckWindow) for w in QApplication.topLevelWidgets())
+    def shown(kind):
+        return [w for w in QApplication.topLevelWidgets() if isinstance(w, kind) and w.isVisible()]
+    # A second click brings the same window to the front.
+    for button, kind in ((tab.check_button, CheckWindow), (tab.values_button, ValuesWindow)):
+        before = shown(kind)
+        button.click()
+        new, = [w for w in shown(kind) if w not in before]
+        button.click()
+        assert [w for w in shown(kind) if w not in before] == [new]
+        new.reject()
+        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        button.click()
+        again, = [w for w in shown(kind) if w not in before]
+        again.reject()
 
 
 # --------------------------------------------------------------- how fast it is

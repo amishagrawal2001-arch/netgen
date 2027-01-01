@@ -564,9 +564,9 @@ _INSTALL_GUIDE_HTML = r"""
 <h1>Netgen — Installation Guide</h1>
 
 <div class="lede">
-Fresh install in 3 commands on the Linux box that owns the NICs.
-Run the wizard once via <code>netgen-install</code>, then the
-admin console handles DPDK readiness with a single click.
+netgen has two parts: the client on your computer, and a server on
+the Linux machine with the network cards. The client installs the
+server for you.
 </div>
 
 <h2>Quickstart — pick one</h2>
@@ -593,16 +593,17 @@ laptop, the client can drive the whole install for you:</p>
     <b>Install → Install / Upgrade Server…</b></li>
 <li>Switch to the <b>Fresh install via SSH</b> tab</li>
 <li>Enter the target Linux host + SSH user + key/password</li>
-<li>Click <b>Install</b>. The dialog SFTPs the bundled tarball
-    assets to the host, runs <code>netgen-install</code> over
-    SSH, and streams the live log inline (with error extraction
-    so failures don't make you scroll a 1000-line log)</li>
+<li>Click <b>Install</b>. The client looks at the host, says what
+    it will do, and asks. Then it installs the newest release from
+    GitHub and shows the log</li>
 <li>When done, <b>Server → Add TGEN Chassis…</b> → enter the server
     URL → green LED = ready</li>
 </ol>
 
-<p>The wheel + tarball are bundled inside every client artifact,
-so step 1 covers everything — no separate download.</p>
+<p>The host downloads the package itself. If it has no internet,
+your laptop downloads it and copies it over. Without any internet,
+bring the package on a USB stick and choose
+<b>File on this computer</b>.</p>
 
 <h3>Path B — Direct on the Linux server (no laptop needed)</h3>
 
@@ -618,13 +619,10 @@ sudo mkdir -p /opt/netgen-server &amp;&amp; \
 <pre>systemctl status netgen-server
 curl -s http://localhost:5050/api/admin/health | jq .health   # "healthy"</pre>
 
-<h3>Then — DPDK readiness (both paths)</h3>
+<h3>Then — DPDK (both paths)</h3>
 
-<p>After the server is running, browse to
-<code>http://&lt;server&gt;:5050/admin</code> and click
-<b>Tools → DPDK → ★ Setup DPDK</b> to allocate hugepages,
-load vfio, build <code>tx_worker</code>, and (if needed) flip
-the IOMMU GRUB cmdline. Reboot if prompted.</p>
+<p>The install from the client does it, if <b>Install DPDK</b> was
+ticked. Else see step 2.</p>
 
 <h2>Prerequisites</h2>
 
@@ -646,30 +644,27 @@ Python.</b> Only system tools needed at install time are
 <code>bash</code>, <code>tar</code>, and (optionally)
 <code>docker</code> for the FRR / DHCP features.</p>
 
-<h2>Step 2 — DPDK readiness (one click)</h2>
+<h2>Step 2 — DPDK, for line-rate traffic</h2>
 
-<p>After the tarball install, the DPDK Runtime tile in the admin
-console will be red on a fresh box. Click <b>Tools → DPDK → ★ Setup
-DPDK</b>. The wizard:</p>
+<p>Two places do the same: here <b>Tools → DPDK → ★ Setup DPDK…</b>, and
+in the admin console (<code>http://&lt;server&gt;:5050/admin</code>) the card
+<b>DPDK (fast traffic)</b> with its button <b>Install DPDK</b>. What it
+needs is checked first. It:</p>
 
 <ol>
-<li>apt-installs DPDK build deps (meson, ninja, pyelftools, libnuma-dev, …)</li>
-<li>Builds DPDK 23.11 from source against your kernel</li>
-<li>Loads <code>vfio</code> + <code>vfio_pci</code> (persists in
-    <code>/etc/modules-load.d/</code>)</li>
-<li>Allocates 2 MiB hugepages (persists in <code>/etc/fstab</code>
-    + sysctl)</li>
-<li>Builds <code>tx_worker</code> + installs to
-    <code>/usr/local/bin/tx_worker</code></li>
-<li>Configures IOMMU GRUB cmdline if missing → prompts reboot
-    (not for NVIDIA/Mellanox cards)</li>
+<li>installs the build tools and libraries</li>
+<li>builds DPDK 23.11 from source, unless a DPDK that works is there</li>
+<li>loads <code>vfio</code> + <code>vfio_pci</code> and sets memory aside
+    (2 MB hugepages), also after a restart</li>
+<li>builds <code>tx_worker</code> and <code>rx_worker</code>, netgen's own
+    programs, into <code>/usr/local/bin</code></li>
+<li>says when a change of the boot settings (IOMMU) and a reboot are
+    needed; not for NVIDIA/Mellanox cards</li>
 </ol>
 
-<p>Total time on a fresh Ubuntu 24.04 box: 10–15 minutes (most
-of it the DPDK source build).</p>
-
-<p>For perftest-based RDMA streams, also run <b>Tools → Setup
-RDMA…</b>. Installs <code>rdma-core</code>, <code>perftest</code>,
+<p>It takes 10 to 30 minutes, most of it the build. For RDMA streams there
+are <b>Tools → RDMA → Setup RDMA…</b> and the console's card <b>RDMA</b>.
+They install <code>rdma-core</code>, <code>perftest</code> and
 <code>infiniband-diags</code>.</p>
 
 <h2>Step 3 — Client (operator laptop)</h2>
@@ -706,31 +701,23 @@ is wrong with a device, works without it. A cloud AI can answer instead:
 <p>From the client: <b>Install → Install / Upgrade Server…</b>, tab <b>Upgrade
 running server</b>. It takes the newest release from GitHub.</p>
 
-<p>From the admin console: <b>Tools → Upgrade Wheel</b> → drag the
-new <code>.whl</code> in. Server restarts itself when pip is done.</p>
+<p>From the admin console: card <b>Version</b>, <b>Upgrade netgen</b>. Choose
+the new <code>.whl</code>. The server restarts by itself at the end.</p>
 
 <p>From a shell on the server:</p>
 
 <pre>sudo netgen-upgrade /path/to/ostg_trafficgen-&lt;new-version&gt;-py3-none-any.whl</pre>
 
-<p>Both paths share the same state machinery (locked, persists
-across server restart).</p>
+<p>All do the same. Devices, streams and settings stay; running traffic
+stops. If the new version does not start, the one before comes back.</p>
 
 <h2>Uninstall</h2>
 
-<pre># Linux server
-sudo systemctl stop netgen-server
-sudo /opt/netgen-server/bin/netgen-uninstall
-sudo rm -rf /opt/netgen-server
+<pre># Linux server. Without --purge the programs, devices and settings stay
+sudo /opt/netgen-server/bin/netgen-uninstall --purge</pre>
 
-# macOS client
-rm -rf "/Applications/Netgen Client.app"
-
-# Linux client
-rm Netgen-Client-*-linux-x86_64.AppImage
-rm -rf ~/.config/netgen-client
-
-# Windows client — Settings → Apps → Netgen Client → Uninstall</pre>
+<p>The client is one file or app: delete it. Its settings are in
+<code>~/.netgen</code>, on Linux also in <code>~/.config/Netgen</code>.</p>
 
 <h2>Auth (optional)</h2>
 
@@ -761,11 +748,12 @@ SSH:</p>
 <ul>
 <li><b>Server health</b> — admin page top banner names concrete
     degraded items</li>
-<li><b>Logs</b> — <b>Tools → Server Journal</b> or
+<li><b>Logs</b> — <b>Details → Server log</b> or
     <code>GET /api/admin/journal?lines=300</code></li>
-<li><b>DPDK install log</b> — streamed inline by the wizard</li>
-<li><b>Per-iface diagnostics</b> — click ℹ️ on any iface row for
-    the full <code>ethtool</code> dump</li>
+<li><b>Install logs</b> — <b>Install log</b>: DPDK, RDMA, Docker, Ollama,
+    telemetry, upgrade</li>
+<li><b>Network cards</b> — <b>Details</b> of a card shows all that
+    <code>ethtool</code> says</li>
 <li><b>Cache inspection</b> —
     <code>GET /api/admin/caches</code></li>
 <li><b>Tool presence</b> —
@@ -774,25 +762,25 @@ SSH:</p>
 
 <table>
 <tr><th>Symptom</th><th>Likely cause</th><th>Fix</th></tr>
-<tr><td><code>netgen-install</code> exits with "Docker missing"</td>
-    <td>No Docker; FRR/DHCP features won't work</td>
-    <td>Install Docker, or pass <code>--skip-docker</code></td></tr>
-<tr><td>Make-Ready hangs at "Building DPDK"</td>
-    <td>apt mirror slow; first install only</td>
-    <td>Wait — log streams live</td></tr>
-<tr><td><code>tx_worker binary</code> tile red</td>
-    <td>install_dpdk.sh didn't finish, or wrong path</td>
-    <td>Tile tooltip names the fix; <code>$TX_WORKER_BIN</code>
-        env override is the escape hatch</td></tr>
+<tr><td>BGP, OSPF, IS-IS and DHCP do not start</td>
+    <td>Docker is not installed on the server</td>
+    <td>Admin console, <b>Basic tools</b>: install Docker. Everything else
+        works without it</td></tr>
+<tr><td>The DPDK install stays at "Building DPDK"</td>
+    <td>A slow download; only the first time</td>
+    <td>Wait: the log goes on</td></tr>
+<tr><td>The console says that DPDK needs a repair</td>
+    <td>The build of netgen's own programs did not finish</td>
+    <td>Card <b>DPDK (fast traffic)</b>: <b>Repair DPDK</b></td></tr>
 <tr><td>Stream starts, dies in &lt;1s, <code>tx_count=0</code></td>
     <td>DPDK init failed</td>
     <td>Journal has <code>[dpdk]</code> error lines naming the cause</td></tr>
 <tr><td>Wrong port physically</td>
     <td>Operator forgot which cable is which</td>
-    <td>Click 💡 button on the row → blinks LED for 5s</td></tr>
+    <td>Console, <b>More → Blink its light</b> of the card: 5 seconds</td></tr>
 <tr><td>Concurrent operators interfere</td>
     <td>Two browser tabs on same iface</td>
-    <td>Per-iface lock returns <code>409 IFACE_BUSY</code> — retry</td></tr>
+    <td>The second one gets <code>409 IFACE_BUSY</code>: try again</td></tr>
 </table>
 
 <h2>Variations (less common)</h2>
@@ -821,8 +809,7 @@ sudo ./install_turnkey.sh            # full local install</pre>
 <h2>See also</h2>
 
 <ul>
-<li><b>This guide</b> is mirrored as <code>INSTALL.md</code> in
-    the GitHub repo.</li>
+<li>In more detail: <code>INSTALL.md</code> in the GitHub repo.</li>
 <li><b>What's New</b> — Help menu → What's New</li>
 <li><b>API reference</b> —
     <code>http://&lt;server&gt;:5050/admin/api-guide</code></li>

@@ -773,15 +773,30 @@ class TelemetryTab(QWidget):
     def show_values(self) -> None:
         from widgets.telemetry_values_window import ValuesWindow
         chosen = self.chosen("switch")
-        if len(chosen) == 1:
-            ValuesWindow(self.main_window, self.collector(), chosen[0].about["id"],
-                         chosen[0].name, chosen[0].text).show()
+        if len(chosen) == 1 and not self._is_open(ValuesWindow, chosen[0].about["id"]):
+            self._open(ValuesWindow(self.main_window, self.collector(), chosen[0].about["id"],
+                                    chosen[0].name, chosen[0].text), chosen[0].about["id"])
 
     def show_check(self) -> None:
         from widgets.telemetry_check_window import CheckWindow
         chosen = self.chosen("switch")
-        if len(chosen) == 1:
-            CheckWindow(self.main_window, self, chosen[0].about).show()
+        if len(chosen) == 1 and not self._is_open(CheckWindow, chosen[0].about["id"]):
+            self._open(CheckWindow(self.main_window, self, chosen[0].about), chosen[0].about["id"])
+
+    def _open(self, window, switch_id: str) -> None:
+        window.about_switch = (self.collector(), switch_id)
+        window.show()
+
+    def _is_open(self, kind, switch_id: str) -> bool:
+        """One window of a kind for each switch: that one comes to the front."""
+        for window in QApplication.topLevelWidgets():
+            if isinstance(window, kind) and window.isVisible() and (
+                    getattr(window, "about_switch", None) == (self.collector(), switch_id)):
+                window.setWindowState(window.windowState() & ~Qt.WindowMinimized)
+                window.raise_()
+                window.activateWindow()
+                return True
+        return False
 
     def show_report(self, stream: str = "") -> None:
         from widgets.telemetry_report_window import ReportWindow

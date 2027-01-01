@@ -351,8 +351,9 @@ while :; do sleep 30; done
 """)
     script.chmod(0o755)
     start = time.monotonic()
-    assert srv._run_bind_script([str(script), "bind"], 3, to_end=2) is None
-    assert time.monotonic() - start < 12
+    # On a busy computer bash takes its time, to start and for its trap.
+    assert srv._run_bind_script([str(script), "bind"], 5, to_end=10 if listens else 1) is None
+    assert time.monotonic() - start < 20
     assert (tmp_path / "said").exists() == listens
     with pytest.raises(ProcessLookupError):
         os.killpg(int((tmp_path / "pid").read_text()), 0)

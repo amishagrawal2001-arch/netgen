@@ -8,6 +8,8 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 - **The Disks card of the server console says what its numbers mean.** A percentage is what is free ("11% free"), a bar shows what is taken. Only the bare number stood beside the bar, so the two seemed to contradict each other.
 - A disk that is kept in a file, for example a `/tmp` of its own, says so and names the file: what is in it takes nothing from the main disk.
+- **The install guides are right again**, in the client (Help → Install Guide…) and in `INSTALL.md`. They told of buttons, menus and options that no longer exist, and that the client brings the server package along.
+- Values… and Check… on the Telemetry tab open one window for each switch. A second click brings it to the front.
 
 ## [0.5.447] - 2027-01-01
 
