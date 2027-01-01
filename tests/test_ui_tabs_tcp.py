@@ -115,7 +115,8 @@ def test_stop_goes_to_the_server_whose_rows_are_shown():
 def test_a_late_answer_of_another_server_is_not_shown():
     out = run("""
     choose(0); t = tab("Stateful TCP"); shown(t, "aaaa", "bbbb", "cccc")
-    SERVERS[0].answers[API + "sessions"] = slow; choose(1); pump(.2); choose(0)
+    SERVERS[0].answers[API + "sessions"] = slow; choose(1)
+    wait(lambda: sent(SERVERS[1], "sessions"), 5); choose(0)     # asked, and its answer is on the way
     seen = set()
     for _ in range(40):
         pump(.05); seen.update(ids(t))
