@@ -422,8 +422,9 @@ def test_counters_that_were_cleared():
 
 
 @pytest.mark.parametrize("near, far, word", [
-    ("", "switch-b", "no LLDP comes in there"),
-    ("switch-a", "", "no LLDP comes in there"),
+    ("", "", "no LLDP comes in there"),
+    ("", "other-1", "no LLDP comes in there"),
+    ("other-1", "", "no LLDP comes in there"),
     ("other-1", "other-1", "other-1 is not measured. Add it in the Telemetry tab."),
 ])
 def test_a_way_that_is_not_known(near, far, word):
@@ -433,12 +434,61 @@ def test_a_way_that_is_not_known(near, far, word):
     assert word in said["notes"][0]
 
 
+@pytest.mark.parametrize("near, far, steps, verdict, note", [
+    ("switch-a", "", ["Sent by tgen-a", "Into switch-a", "Received by tgen-b"],
+     "5,000 packets lost, all of them between switch-a and tgen-b. The way between them is not "
+     "known.", "What is on the other side of ens5 of tgen-b is not known: no LLDP comes in there. "
+     "So only the way into switch-a is measured."),
+    ("", "switch-b", ["Sent by tgen-a", "Out of switch-b", "Received by tgen-b"],
+     "5,000 packets lost, all of them between switch-b and tgen-b. switch-b sent them, and tgen-b "
+     "did not count them. It may be too slow for this rate.",
+     "What is on the other side of ens5 of tgen-a is not known: no LLDP comes in there. "
+     "So only the way out of switch-b is measured."),
+])
+def test_only_the_switch_at_one_end_is_known(near, far, steps, verdict, note):
+    said = ask(two_switches(), received=SENT - 5000, near=near, far=far)
+    assert [s["name"] for s in said["steps"]] == steps
+    assert said["verdict"] == verdict and said["notes"][0] == note
+
+
+def no_receiver(**more):
+    body = asked(far="", received=None, **more)
+    body["to"] = {"server": "", "port": "", "neighbors": []}
+    return body
+
+
+def test_a_stream_that_nobody_receives():
+    """The switch behind the port that sends is known all the same."""
+    said = telemetry_report.report(no_receiver(), two_switches(), NOW)
+    assert [(s["name"], s["port"], s["count"]) for s in said["steps"]] == [
+        ("Sent by tgen-a", "ens5", SENT), ("Into switch-a", "p1", SENT)]
+    assert (said["verdict"], said["level"]) == (
+        "The stream has no port that receives, so the loss is not known. All packets came into "
+        "switch-a.", "warn")
+    assert said["notes"] == ["The port that receives is not known. So only the way into switch-a "
+                             "is measured."]
+    assert fact(said, "Errors on the links") == "none"
+    said = telemetry_report.report(no_receiver(), two_switches(in_a=SENT - 5000), NOW)
+    assert said["verdict"] == ("5,000 packets lost, all of them between tgen-a and switch-a. "
+                               "tgen-a sent them, and they did not come in there.")
+    said = telemetry_report.report(no_receiver(now=BEGAN + 60, ended=None), two_switches(),
+                                   BEGAN + 60)
+    assert said["verdict"] == "The test still runs."
+    said = telemetry_report.report(no_receiver(near="other-1"), two_switches(), NOW)
+    assert said["notes"] == ["The port that receives is not known."] and len(said["steps"]) == 1
+
+
 def test_only_one_side_is_measured():
     said = ask(two_switches(), received=SENT - 5000, far="other-1")
     print(said)
     assert said["verdict"] == ("5,000 packets lost, all of them between switch-a and tgen-b. "
                                "other-1 is not measured.")
     assert "How switch-a and other-1 are connected is not known" in said["notes"][0]
+    # Before the first switch nothing is unknown.
+    left = SENT - 5000
+    said = ask(two_switches(in_a=left, out_a=left), received=left, far="other-1")
+    assert said["verdict"] == ("5,000 packets lost, all of them between tgen-a and switch-a. "
+                               "tgen-a sent them, and they did not come in there.")
 
 
 def test_lost_before_the_first_switch():

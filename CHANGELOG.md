@@ -4,6 +4,11 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+### Fixed
+
+- **Telemetry Check and Test Report work for a stream without a receiving port.** They said "It is not known whether this test went through…", although the switch behind the port that sends is known. That switch is checked now: its count, its bytes, and whether all values came and in time. The same goes for a port whose other side sends no LLDP: the switch at the other end is still measured.
+- **Test Report gives the right reason for a loss before the first switch.** When the way behind that switch was not known, it said so for this loss too.
+
 ## [0.5.446] - 2027-01-01
 
 Is the telemetry of a switch right? netgen knows what it has sent and received,

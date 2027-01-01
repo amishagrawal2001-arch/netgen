@@ -382,12 +382,19 @@ def _way(telemetry, body: Dict[str, Any], switches: List[Dict[str, Any]], at: fl
     last, out = net.beside_server(receiver)
     net.shorten()
     shown = {key: node.shown for key, node in net.nodes.items()}
-    for key, end in ((first, sender), (last, receiver)):
-        if not key and end.get("port"):
-            return {"layers": None, "why": f"What is on the other side of {end['port']} of "
-                    f"{end.get('server')} is not known: no LLDP comes in there."}
     if not first or not last:
-        return {"layers": None, "why": "The port that receives is not known."}
+        why = " ".join(f"What is on the other side of {end['port']} of {end.get('server')} is not "
+                       "known: no LLDP comes in there." if end.get("port") else
+                       "The port that receives is not known."
+                       for key, end in ((first, sender), (last, receiver)) if not key)
+        near = net.nodes[first or last] if first or last else None
+        if near is None or not near.switch or not (into or out):
+            return {"layers": None, "why": why}
+        # One end is known, so at least the switch there can be measured.
+        near.into, near.out = {into} - {""}, {out} - {""}
+        return {"layers": [[near], []] if first else [[], [near]], "open": True,
+                "why": f"{why} So only the way {'into' if first else 'out of'} {near.shown} is "
+                       "measured."}
     if not net.nodes[first].switch and not net.nodes[last].switch:
         both = shown[first] if first == last else _and([shown[first], shown[last]])
         return {"layers": None, "why": f"{both} {'is' if first == last else 'are'} not measured. "
@@ -467,6 +474,10 @@ class Report:
                             "port": ports[0] if len(ports) == 1 else
                             f"{len(ports)} ports" if ports else "",
                             "count": None if None in counts else sum(counts)})
+        if self.way.get("open"):
+            out = [s for s in out if s["port"] or s["at"] < 0]
+        if not self.body["to"].get("port"):
+            return out
         end = {"port": self.body["to"].get("port") or "", "unit": self.unit}
         if self.too_slow:
             out.append({**end, "name": f"Into {self.receiver}", "at": len(self.layers) + 0.0,
@@ -569,7 +580,8 @@ class Report:
         if rest > self.slack:
             one, other = self.beside(int(before["at"] // 1)), self.beside(int(-(-after["at"] // 1)))
             hidden = [n.shown for n in dict.fromkeys(node for _n, node in inside) if not n.switch]
-            open_way = any(not layer for layer in self.layers)
+            open_way = any(not layer and before["at"] <= n and n + 0.5 <= after["at"]
+                           for n, layer in enumerate(self.layers))
             node = next((n for n in self.nodes if n.switch and
                          n in (self.layers[int(after["at"])] if after["at"] < len(self.layers)
                                else [])), None)
@@ -710,16 +722,19 @@ class Report:
                               if self.dropped(n)), key=lambda d: -d[0])
             if not dropped:
                 return ("The test still runs. No switch on the way has dropped a packet so far."
-                        if any(self.has_drops(n) for n in self.measured) else
-                        "The test still runs."), "ok"
+                        if any(self.has_drops(n) for n in self.measured)
+                        and not self.way.get("open") else "The test still runs."), "ok"
             count, at, node = dropped[0]
             return (f"The test still runs. So far {node.shown} has dropped {_n(count)} packets. "
                     f"{self.queue_words(node, at)}"), "bad"
         if self.received is None:
             found = [p for p in places if p["count"] > 0]
             if not found:
-                return (f"{self.receiver} did not count what came in, so the loss is not known. "
-                        + ("The switches lost nothing." if self.measured else "")).strip(), "warn"
+                port = self.body["to"].get("port")
+                return ((f"{self.receiver} did not count what came in" if port else
+                         "The stream has no port that receives") + ", so the loss is not known."
+                        + (self._came_in() if self.way.get("open") else
+                           " The switches lost nothing." if self.measured else "")), "warn"
             total = sum(p["count"] for p in found)
         else:
             total = self.sent - self.received
@@ -748,6 +763,14 @@ class Report:
         if rest > self.slack:
             text += f" Where the other {_n(rest)} were lost is not known."
         return text, "bad"
+
+    def _came_in(self) -> str:
+        """For a test of which only the first switch is known"""
+        first = next(iter(self.layers[0]), None)
+        count = self.counters.of("switch_port_in_packets_total", first.name, first.into) \
+            if first else None
+        return "" if count is None or count < self.sent - self.slack or self.unit != "packets" \
+            else f" All packets came into {first.shown}."
 
     def answer(self) -> Dict[str, Any]:
         steps = self.steps()
