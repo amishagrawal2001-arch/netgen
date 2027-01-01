@@ -675,6 +675,26 @@ def test_install_starts_nothing(window, servers, monkeypatch):
     assert not made.isVisible()
 
 
+@pytest.mark.parametrize("newer, says", [
+    ({"telegraf": "1.41.0"}, "brings Telegraf 1.41.0 (1.40.0 is installed)."), ({}, "repairs it.")])
+def test_newer_programs_are_offered(tab, window, servers, newer, says):
+    """An upgrade of netgen brings their versions, but does not install them."""
+    status = {**servers.answers[A, "", "/api/telemetry/status"].data, "newer": newer,
+              "collector": {"version": "1.40.0"}, "database": {"version": "3.17.0"}}
+    status["switches"] = [{**switch("switch-a", 11), "started": True}]
+    servers.set(A, "/api/telemetry/status", status)
+    tab.refresh()
+    until(lambda: not tab._asking and "switch-c" not in texts(tab))
+    assert bool(newer) == ("can get Telegraf 1.41.0 (1.40.0 is installed)" in tab.why.text())
+    servers.set(A, "/api/admin/install_tool/telemetry/log", {"running": False, "log": ""})
+    servers.set(A, "/api/admin/install_checks/telemetry?fresh=1", CHECKS)
+    made = TelemetryInstallDialog(window, [A], {A: "TG 0"}, A)
+    made.show()
+    until(lambda: made.go.isEnabled())
+    assert says in made.status.text() and "stored values stay" in made.status.text()
+    made.close()
+
+
 def test_a_failed_install_says_why(window, servers, monkeypatch):
     made = install_window(window, monkeypatch, servers)
     servers.set(B, "/api/admin/install_tool/telemetry", {"started": True})

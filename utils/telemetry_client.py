@@ -93,6 +93,16 @@ def collectors(looks: Dict[str, Dict[str, Any]]) -> List[str]:
     return sorted(have, key=lambda s: -len(looks[s]["status"].get("switches") or ()))
 
 
+def newer_programs(status: Optional[Dict[str, Any]]) -> str:
+    """Which programs of telemetry are older than those that the netgen of
+    this server brings: "Telegraf 1.41.0 (1.40.0 is installed)", or ""."""
+    status = status or {}
+    here = {"telegraf": status.get("collector"), "prometheus": status.get("database")}
+    return " and ".join(
+        f"{program.capitalize()} {version} ({(here.get(program) or {}).get('version')} is installed)"
+        for program, version in (status.get("newer") or {}).items())
+
+
 def query_address(server: str, status: Dict[str, Any]) -> str:
     host = host_of(server)
     return f"http://{f'[{host}]' if ':' in host else host}:{status.get('port') or 9090}"

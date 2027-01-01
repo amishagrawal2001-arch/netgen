@@ -434,6 +434,10 @@ class TelemetryTab(QWidget):
                          "server is enough."), False
         else:
             text, bad = tc.why_line(self._rows, self.chosen_keys())
+            newer = tc.newer_programs(look.get("status"))
+            if newer and not text:
+                text = (f"{self.title_of(collector)} can get {newer}: Install → Install "
+                        "Telemetry…. Your switches and the stored values stay.")
         self.why.setText(text)
         self.why.setVisible(bool(text))
         self.why.setStyleSheet(f"color: {'#b91c1c' if bad else '#475569'};")
