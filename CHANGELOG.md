@@ -4,6 +4,12 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+## [0.5.445] - 2027-01-01
+
+The server console shows all disks and can make the main disk bigger, and the
+icons and right-click menus of the client do what they say. Update the client,
+and upgrade the servers for what is new in the console.
+
 ### New
 
 - **The server console opens from the list of servers** in the client: with the new button below the list, for the server that is selected, or with a right-click on a server. The button in Add TGEN Chassis has the same name now, Open Server Console, and when no browser can be opened the client shows the address to copy.
@@ -11,7 +17,6 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 - **VXLAN tunnels can be edited**, with the new icon or a double-click. Edit Device reaches the first tunnel of a device only; others had to be deleted and added again. The VNI stays, and the table shows the change before it is applied.
 - **Route pools can be detached from BGP neighbors**, as from OSPF and IS-IS, and DHCP has a button for Detach Pools.
 - **Add BGP, OSPF, IS-IS and VXLAN ask for the device** when none is selected in the Devices tab, with a list that says which ones have the protocol. They only said where to click.
-
 - **The Disks card of the server console shows every disk of the server**, not only those with files of netgen. When one of those is low, it names the disks that have room.
 - **Find the largest folders** shows what fills a disk, and what the known ones are for (Docker, Kubernetes, language models, the swap file). It only looks.
 - **The main disk can get bigger from the console**: with as much as you want of the space that it already has but doesn't use (the Ubuntu installer often leaves most of a drive that way), or with a whole drive that is empty. The server keeps running. A drive that has anything on it is never offered, and the console says why. Adding a drive is for good, so its name has to be typed first. Needs a main disk with LVM.
