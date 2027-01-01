@@ -6,13 +6,15 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [0.5.447] - 2027-01-01
 
-Telemetry Check and Test Report work for streams that no port receives. Upgrade
-the server with telemetry. The client can stay as it is.
+Telemetry Check and Test Report work for streams that no port receives, and a
+DPDK receiver that died no longer blocks its card. Upgrade the server with
+telemetry and the servers that receive with DPDK. The client can stay as it is.
 
 ### Fixed
 
 - **Telemetry Check and Test Report work for a stream without a receiving port.** They said "It is not known whether this test went through…", although the switch behind the port that sends is known. That switch is checked now: its count, its bytes, and whether all values came and in time. The same goes for a port whose other side sends no LLDP: the switch at the other end is still measured.
 - **Test Report gives the right reason for a loss before the first switch.** When the way behind that switch was not known, it said so for this loss too.
+- **A DPDK receiver that died no longer keeps its card in use.** When it ended without a last report, for example because the memory ran out, and had run for more than 3 seconds, netgen still took it for running. On a card that is bound to DPDK the next stream was refused with "is in use: it receives the stream …" until the old stream was stopped. This was so since 0.5.255.
 
 ## [0.5.446] - 2027-01-01
 

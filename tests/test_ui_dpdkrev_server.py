@@ -310,6 +310,29 @@ def test_a_receiver_that_has_died_has_no_card(bound, api):      # noqa: F811
     assert bound("start", "ens3f0", named("back"))[0] == 200
 
 
+@pytest.mark.parametrize("unit", [None, "netgen-rx-one"])
+def test_a_receiver_that_was_killed_later_has_no_card(bound, api, monkeypatch, unit):   # noqa: F811
+    """After 3 seconds its last count kept it "running", and its card in use."""
+    receives = dict(flow_tracking_enabled=True, rx_port="ens3f0", rx_engine="dpdk")
+    bound("start", "ens1f0", named("one", **receives))
+    handle = manager.registry()._handles["one"]
+    until = time.monotonic() + 20
+    while not handle.latest() and time.monotonic() < until:
+        time.sleep(0.02)
+    handle.started_at -= 60
+    assert handle.latest() and handle.is_running()
+    code, said = bound("start", "ens3f0", named("back"))
+    assert code == 409 and "it receives the stream 'one'" in said["refused_streams"][0]["error"]
+
+    handle.proc.kill()
+    handle.proc.wait(10)
+    if unit:        # systemd knows nothing of it any more, then its output tells
+        monkeypatch.setattr(handle, "unit", unit)
+        handle._reader.join(10)
+    assert not handle.is_running()
+    assert bound("start", "ens3f0", named("back"))[0] == 200
+
+
 def test_a_reset_does_not_hit_the_stream_of_another(lab):       # noqa: F811
     device = lab.card("ens1f0", "0000:01:00.0", "vfio-pci", "0x14e4")
     lab.noted(history={"0000:01:00.0": {"name": "ens1f0"}})
