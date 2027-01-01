@@ -3768,7 +3768,7 @@ class TrafficGenClientStatisticsSection():
                 summary = wdw.get("summary") or "Wire is dropping frames."
                 rx_item.setToolTip(summary if wdw.get("reason") == "card" else
                     f"⚠ Wire delivery warning\n\n{summary}\n\n"
-                    f"See Help → DPDK Workflow Guide → "
+                    f"See Help → DPDK Traffic Blast Workflow → "
                     f"Troubleshooting: RX = 0 with DPDK."
                 )
             self.stream_statistics_table.setItem(row, 4, rx_item)

@@ -3434,7 +3434,7 @@ destination MAC. The Statistics tab's RX-count cell prefixes a
 column.</span></p>
 
 <h3>Help: DPDK troubleshooting section <span class="ver new">0.5.114</span></h3>
-<p><strong>Help → DPDK Workflow Guide → section 8</strong> covers MAC
+<p><strong>Help → DPDK Traffic Blast Workflow → section 8</strong> covers MAC
 autopopulate workflow, Mellanox bifurcated rx_engine=scapy
 workaround with chip-grab mechanism, switch storm-control with
 srv06's measured cap table (~650 kpps before the QFX5130 access

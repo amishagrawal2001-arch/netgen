@@ -3223,7 +3223,7 @@ class DeviceDatabase:
                 f"device {device_id} (neighbor {neighbor_ip}): "
                 f"FK violation — one or more pool names "
                 f"{pool_names} do not exist in route_pools. "
-                f"Save the pool first (Tools → BGP → Manage Route "
+                f"Save the pool first (Devices tab, button Manage Route "
                 f"Pools), then re-attach. ({_fk_exc})"
             )
             return False

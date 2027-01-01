@@ -63,8 +63,7 @@ def test_tooltip_references_dpdk_guide():
     pointer the icon is a dead-end UX."""
     sec_src = (Path("traffic_client/statistics_section.py")
                ).read_text(encoding="utf-8")
-    assert "DPDK Workflow Guide" in sec_src or \
-           "DPDK guide" in sec_src.lower(), (
+    assert "Help → DPDK Traffic Blast Workflow" in sec_src, (
         "Tooltip must reference the DPDK guide so operators "
         "have a path from icon → walkthrough"
     )

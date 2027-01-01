@@ -712,7 +712,7 @@ class StatefulTcpTab(QWidget):
     _EMPTY_TEXT = (
         "No stateful-TCP sessions running.\n\n"
         "Click ‘Start session…’ to launch a client or server,\n"
-        "or open Help → Capabilities → Stateful TCP for the workflow guide.")
+        "or open Help → Supported Features…, part Stateful TCP, for the steps.")
 
     # Two-tone role badge — client = blue, server = violet. Matches the
     # L2 tab's per-protocol colour convention without being noisy.

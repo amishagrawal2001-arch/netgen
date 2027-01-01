@@ -4921,8 +4921,8 @@ def _attach_known_route_pools(device_id, key, pools, what, warnings):
         found.append({
             "code": "unknown_pools",
             "unknown_pools": unknown,
-            "message": (f"{what}: attached pool(s) {unknown} do not exist on the server. Save them in "
-                        f"Tools → BGP → Manage Route Pools, then apply again."),
+            "message": (f"{what}: attached pool(s) {unknown} do not exist on the server. Save them "
+                        f"first (Devices tab, button Manage Route Pools), then apply again."),
         })
     if known and not saved:
         found.append({

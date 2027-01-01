@@ -1367,7 +1367,7 @@ class MakeDpdkReadyDialog(QDialog):
         if parent is None:
             QMessageBox.information(
                 self, "Unbind NIC",
-                "Use Tools → DPDK → Unbind Interface… to return a "
+                "Use Tools → DPDK → Advanced → Unbind Interface… to return a "
                 "DPDK-bound NIC to the kernel driver.",
             )
             return
