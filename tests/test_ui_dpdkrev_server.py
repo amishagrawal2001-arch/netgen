@@ -113,7 +113,13 @@ def test_the_kernel_counts_what_rx_worker_cannot_see(started_with, more, name): 
     assert said["actual"] == "scapy" and f"this stream is {name}" in said["reason"]
 
 
-def test_a_receiver_without_memory_for_long_frames_does_not_count(api, receiver):   # noqa: F811
+@pytest.mark.parametrize("read_after", [0, 0.1], ids=["at once", "after its first count"])
+def test_a_receiver_without_memory_for_long_frames_does_not_count(      # noqa: F811
+        api, receiver, monkeypatch, read_after):
+    """On a busy server its first count can be read before what it said earlier."""
+    notice = dpdk_rx_worker._notice
+    monkeypatch.setattr(dpdk_rx_worker, "_notice",
+                        lambda *a: time.sleep(read_after) or notice(*a))
     receiver((0, "too few free huge pages for long frames"),
              (0, "frames above 1518 bytes are not counted"), (0, f"{READY}, link=up"))
     _took, said = start(api, frame_size=9000)

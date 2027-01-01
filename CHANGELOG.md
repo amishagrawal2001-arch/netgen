@@ -13,6 +13,10 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 - **The client says when newer telemetry programs are there.** An upgrade of netgen brings their versions, but does not install them. Only the server console said so. The Telemetry tab and Install → Install Telemetry… now name the program and both versions.
 - Messages that send you to a menu name the one that exists, for example for the route pools of a device, the DPDK guide and the Quick Start Wizard.
 
+### Fixed
+
+- On a busy server a DPDK receiver without memory for frames above 1518 bytes could be used for a stream of such frames, which then all looked lost. Its first count was read before its message. Now the message is waited for, and the kernel counts these streams.
+
 ## [0.5.447] - 2027-01-01
 
 Telemetry Check and Test Report work for streams that no port receives, and a
