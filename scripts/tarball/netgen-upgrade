@@ -189,6 +189,9 @@ def _wheel_path(argv: list[str]) -> Path:
     wheel = Path(names[0]).resolve()
     if not wheel.is_file():
         raise UpgradeStopped(f"There is no file {wheel}.")
+    if wheel.suffix == ".locked":
+        raise UpgradeStopped(f"{wheel.name} is locked, and only the netgen client can open it. Upgrade "
+                             "this server with the client: Install → Install / Upgrade Server.")
     if wheel.suffix != ".whl":
         raise UpgradeStopped(f"{wheel.name} is not a wheel: its name must end with .whl.")
     return wheel

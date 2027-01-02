@@ -4,6 +4,10 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+### Added
+
+- **The server package and the wheel of a release can be locked.** They are then published encrypted, each release with a key of its own, and only a client with a license can open them: it gets the key from the license server, opens the package and installs it. Nobody sees or types a password. This works for Fresh install, for upgrades, for several servers at once, for a file on this computer, and for a client that was installed as a Python package. Who is not signed in is asked to do that first. Releases are only locked when the secret `NETGEN_PACKAGE_SECRET` is set for the release build; without it nothing changes.
+
 ## [0.5.448] - 2027-01-02
 
 The server checks the license too, and a license can leave out DPDK and Netgen

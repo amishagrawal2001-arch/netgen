@@ -103,6 +103,10 @@ jobs:
     # but our install script + DPDK build step still link against
     # host glibc, so we keep the older floor.
     runs-on: ubuntu-22.04
+    env:
+      # With this secret the package is published locked (utils/package_lock.py).
+      # Without it nothing changes.
+      NETGEN_PACKAGE_SECRET: ${{ secrets.NETGEN_PACKAGE_SECRET }}
     steps:
       - uses: actions/checkout@v4
 
@@ -1007,6 +1011,17 @@ jobs:
           echo "FRR daemons up:$UP"
           docker exec "$NAME" vtysh -c 'show version'
 
+      # Before the upload: anyone with a GitHub account can get an artifact of
+      # a public repository. Without the secret nothing changes.
+      - name: Lock the package and the wheel
+        if: env.NETGEN_PACKAGE_SECRET != ''
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/lock
+          /tmp/lock/bin/pip install --quiet cryptography
+          /tmp/lock/bin/python utils/package_lock.py lock \
+            "${{ steps.pack.outputs.TARBALL }}" dist/*.whl
+
       - name: Upload tarball as CI artifact
         uses: actions/upload-artifact@v4
         with:
@@ -1016,7 +1031,9 @@ jobs:
           # keeping them paired makes the relationship clear.
           path: |
             netgen-server-*-linux-x86_64.tar.gz
+            netgen-server-*-linux-x86_64.tar.gz.locked
             dist/*.whl
+            dist/*.whl.locked
           if-no-files-found: error
           retention-days: 7
 
@@ -1035,7 +1052,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: netgen-server-*-linux-x86_64.tar.gz
+          # The package, or the locked one: there is only one of them.
+          files: netgen-server-*-linux-x86_64.tar.gz*
           fail_on_unmatched_files: true
           # Don't touch the release body — release.yml's CHANGELOG-
           # driven notes are the authoritative content. We're only

@@ -235,7 +235,7 @@ _WORDS = {
 
 def _download(release, target, progress, should_stop) -> None:
     try:
-        server_release.download(release, str(target), progress, should_stop)
+        server_release.fetch(release, str(target), progress, should_stop)
     except server_release.ServerReleaseError as e:
         logger.warning("[UPDATE] %s %s", e, e.detail)
         raise UpdateError(_WORDS.get(type(e), str(e)))
@@ -320,7 +320,7 @@ class PythonPackage(Installed):
                               "Install netgen in a virtual environment.")
         folder = Path(tempfile.mkdtemp(prefix="netgen-update-"))
         try:
-            wheel = folder / newest.package.name
+            wheel = folder / newest.package.plain_name
             _download(newest.package, wheel, progress, should_stop)
             # What it needs is got here already, and said if it can't be.
             code, _out, err = _run([sys.executable, "-m", "pip", "install", "--dry-run", str(wheel),

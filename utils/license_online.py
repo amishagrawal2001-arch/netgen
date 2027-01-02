@@ -6,6 +6,8 @@ The Tyllink license server (tyllink-be) is the same one NexTerm uses:
                                          (refresh_token instead of password)
     POST {server}/licenses/heartbeat    check in; returns a fresh token pair
     POST {server}/licenses/deactivate   sign out (frees the seat)
+    POST {server}/licenses/package-key  the key of a release whose packages are
+                                         locked, see package_key()
 
 Signing in and checking in can answer with `features`, a list such as
 ["dpdk", "ai"]: what the license includes of utils.license.SOLD_SEPARATELY.
@@ -39,6 +41,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from utils import license as _license
 from utils.license import PRODUCT_CODE, License, _audit, machine_fingerprint
+from utils.package_lock import Header, secret_from_text
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +84,11 @@ _REASONS = {
     "DEVICE_LIMIT_REACHED": "Every seat on this license is in use on other computers.",
     "DEVICE_MISMATCH": "Your seat moved to another computer, so this one was signed out.",
     "SESSION_EXPIRED": "Your session ended. Sign in again.",
+    "PACKAGE_NOT_FOUND": "The license server has no key for this package. Ask for help.",
 }
+
+SIGN_IN_FIRST = ("This package is locked. Sign in with your Tyllink account first: "
+                 "Help → License Status….")
 
 
 def explain(code: Optional[str]) -> str:
@@ -322,6 +329,61 @@ def heartbeat() -> Tuple[str, str]:
     _audit("online-signed-out", f"reason=UNRECOGNISED status={status} code={code or '-'}")
     msg = explain(code) if code else f"The license server refused this (HTTP {status})."
     return "revoked", msg
+
+
+def package_key(header: Header) -> Tuple[Optional[bytes], str]:
+    """The key that opens the locked package with this header (see
+    utils/package_lock.py). (key, "") or (None, reason). Blocks.
+
+    Asked like this, with the access token as Bearer:
+        POST /licenses/package-key {"version": "0.5.448", "salt": "<hex>",
+                                    "key_check": "<hex>", "license_id": ...,
+                                    "device_id": ..., and what sign_in() tells
+                                    of this computer}
+    Answers:
+        {"status": "VALID", "key": "<32 bytes, base64>"}
+        {"status": "INVALID", "reason_code": "LICENSE_EXPIRED"}, or another
+        code that sign-in and heartbeat use, or PACKAGE_NOT_FOUND"""
+    def as_key(text: Any) -> Optional[bytes]:
+        try:
+            key = secret_from_text(text)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return key if len(key) == 32 else None
+
+    if not _read_session():
+        return None, SIGN_IN_FIRST
+    for again in (True, False):
+        s = _read_session() or {}
+        status, data, err = _post("/licenses/package-key", {
+            "version": header.version, "salt": header.salt.hex(), "key_check": header.key_check,
+            "license_id": s.get("license_id"), "device_id": s.get("device_id"),
+            **_client_info(),
+        }, timeout=_TIMEOUT_CHECK, token=s.get("access_token"), server=s.get("server"))
+        if status is None:
+            return None, err
+        if status == 200 and data.get("status") == "VALID":
+            key = as_key(data.get("key"))
+            if key:
+                _audit("package-key", f"version={header.version} license={s.get('license_id')}")
+                return key, ""
+            return None, "The license server's answer can't be used. Try again later."
+        code = data.get("reason_code")
+        if again and (code == "SESSION_EXPIRED" or (status == 401 and not code)):
+            if (_read_session() or {}).get("access_token") != s.get("access_token"):
+                continue        # the client has checked in meanwhile
+            state, why = refresh()
+            if state != "ok":
+                return None, why
+            continue
+        if code:
+            return None, explain(code)
+        if status in (404, 405):
+            return None, "The license server can't give keys for packages yet. Ask for help."
+        if status >= 500 or status == 429:
+            return None, f"The license server is busy (HTTP {status}). Try again later."
+        break
+    return None, f"The license server refused this (HTTP {status})."
 
 
 def sign_out() -> str:

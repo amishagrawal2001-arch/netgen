@@ -39,6 +39,10 @@ def _discover_bundled_wheel():
     Picks the most-recently-modified wheel so re-running the build
     after bumping version always grabs the fresh artifact.
     """
+    if os.environ.get("NETGEN_LOCKED_PACKAGES"):
+        print("[spec] the packages of this release are locked: the client does "
+              "not take the readable wheel along")
+        return []
     dist_dir = os.path.join(SPECPATH, "dist")
     candidates = sorted(
         glob.glob(os.path.join(dist_dir, "ostg_trafficgen-*.whl")),

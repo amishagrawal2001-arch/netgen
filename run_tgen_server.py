@@ -28387,6 +28387,12 @@ def api_admin_upgrade_wheel():
     f = request.files["wheel"]
     if not f or not f.filename:
         return jsonify({"ok": False, "error": "Empty wheel upload"}), 400
+    if f.filename.lower().endswith(".locked"):
+        return jsonify({
+            "ok": False,
+            "error": ("This package is locked, and only the netgen client can open it. Upgrade "
+                      "this server with the client: Install → Install / Upgrade Server."),
+        }), 400
     if not _allowed_wheel_name(f.filename):
         return jsonify({
             "ok": False,
@@ -31795,6 +31801,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     $('btn-upgrade-wheel').addEventListener('click', () => busyWhile($('btn-upgrade-wheel'), async () => {
       const file = ($('upgrade-wheel-file').files || [])[0];
       if (!file) { toast('Choose a netgen package first.', true); return; }
+      if (/\.locked$/i.test(file.name)) { toast('This package is locked, and only the netgen client can open it. Upgrade this server with the client: Install → Install / Upgrade Server.', true); return; }
       if (!/\.whl$/i.test(file.name)) { toast('This is not a netgen package. Its name must end with .whl.', true); return; }
       const now = (health || {}).netgen_running_version || (health || {}).netgen_version || '', to = wheelVersion(file.name);
       const n = await liveCounts(), step = to && now ? compareVersions(to, now) : 1;
