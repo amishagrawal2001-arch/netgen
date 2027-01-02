@@ -4921,8 +4921,8 @@ def _attach_known_route_pools(device_id, key, pools, what, warnings):
         found.append({
             "code": "unknown_pools",
             "unknown_pools": unknown,
-            "message": (f"{what}: attached pool(s) {unknown} do not exist on the server. Save them in "
-                        f"Tools → BGP → Manage Route Pools, then apply again."),
+            "message": (f"{what}: attached pool(s) {unknown} do not exist on the server. Save them "
+                        f"first (Devices tab, button Manage Route Pools), then apply again."),
         })
     if known and not saved:
         found.append({
@@ -25940,6 +25940,7 @@ def _mounted_disks():
                     ),
                     # A CD is full and always was.
                     "read_only": "ro" in parts[3].split(",") if len(parts) > 3 else False,
+                    "file": admin_status.file_behind(mountpoint) if device.startswith("/dev/loop") else None,
                 })
         mounts.sort(key=lambda m: -m["total_mb"])
     except Exception as _de:
@@ -29677,7 +29678,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (!out.length && old.opt_netgen) out.push(Object.assign({ name: 'Main disk', path: '/opt/netgen-server' }, old.opt_netgen));
       return out.map(x => Object.assign(x, { free_percent: 100 * x.free_mb / x.total_mb, level: diskLevel(x) }));
     }
-    const diskText = (x) => `${x.name} (${x.path}): ${sizeMb(x.free_mb)} free of ${sizeMb(x.total_mb)}, ${Math.round(x.free_percent != null ? x.free_percent : 100 * x.free_mb / x.total_mb)}%`;
+    const diskText = (x) => `${x.name ? `${x.name} (${x.path})` : x.path}: ${sizeMb(x.free_mb)} free of ${sizeMb(x.total_mb)} (${Math.round(x.free_percent != null ? x.free_percent : 100 * x.free_mb / x.total_mb)}% free)`;
 
     // An older server sends its problems as short technical texts without a card.
     const OLD_TEXTS = [
@@ -29872,7 +29873,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       const mine = new Set(disksOf(d).map(x => x.path));
       return ((d.disk || {}).mounts || []).filter(m => m && m.mountpoint && m.total_mb > 0 && !mine.has(m.mountpoint)).map(m => {
         const free_percent = 100 * m.free_mb / m.total_mb;
-        return { path: m.mountpoint, free_mb: m.free_mb, total_mb: m.total_mb, free_percent, read_only: !!m.read_only, network: !String(m.device).startsWith('/dev/'),
+        return { path: m.mountpoint, free_mb: m.free_mb, total_mb: m.total_mb, free_percent, read_only: !!m.read_only, file: m.file, network: !String(m.device).startsWith('/dev/'),
           level: m.read_only || free_percent >= 15 ? 'ok' : free_percent < 10 ? 'bad' : 'warn' };
       });
     }
@@ -29886,15 +29887,15 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       const row = (x) => {
         const level = levelOf(x);
         const used = Math.min(100, Math.max(0, 100 - (x.free_percent != null ? x.free_percent : 100 * x.free_mb / x.total_mb)));
-        const text = x.name ? diskText(x) : `${x.path}: ${sizeMb(x.free_mb)} free of ${sizeMb(x.total_mb)}, ${Math.round(x.free_percent)}%`;
-        const more = [x.network && 'over the network', x.read_only && 'read only'].filter(Boolean).join(', ');
+        const text = diskText(x);
+        const more = [x.network && 'over the network', x.read_only && 'read only', x.file && `a disk of its own, in the file ${escapeHtml(x.file)}`].filter(Boolean).join(', ');
         return `<div>${level === 'ok' ? escapeHtml(text) : tone(level, text)}${more ? ` <span class="small">${more}</span>` : ''}</div>
           <div class="meter ${level === 'ok' ? '' : level}"><div style="width: ${used.toFixed(1)}%;"></div></div>`;
       };
       const room = others.filter(x => x.level === 'ok' && !x.network && !x.read_only && x.free_mb >= 20 * 1024).sort((a, b) => b.free_mb - a.free_mb).slice(0, 3);
       const shown = others.filter((x, i) => i < MANY_DISKS || x.level !== 'ok'), rest = others.length - shown.length;
       setHtml($('disk-rows'), !list.length && !others.length ? '<div class="empty">This server did not report its disks.</div>'
-        : list.map(row).join('')
+        : '<p class="note">The filled part of a bar is taken. The percentage is what is free.</p>' + list.map(row).join('')
         + (worst && worst !== 'ok' ? `<p class="note">${room.length ? `There is room on ${escapeHtml(listText(room.map(x => `${x.path} (${sizeMb(x.free_mb)} free)`)))}: large folders can go there. ` : ''}If this server also runs Kubernetes, it may delete images or stop work when a disk is this full.</p>` : '')
         + (others.length ? `<h3>Other disks of this server</h3>${shown.map(row).join('')}` : '')
         + (rest ? `<p class="note">And ${num(rest)} more, all with enough space: <a href="#card-mounts">All mounted disks</a></p>` : ''));

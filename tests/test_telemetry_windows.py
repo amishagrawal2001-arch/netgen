@@ -675,6 +675,27 @@ def test_install_starts_nothing(window, servers, monkeypatch):
     assert not made.isVisible()
 
 
+@pytest.mark.parametrize("newer, says", [
+    ({"telegraf": "1.41.0"}, "brings Telegraf 1.41.0 (1.40.0 is installed)."), ({}, "repairs it.")])
+def test_newer_programs_are_offered(tab, window, servers, newer, says):
+    """An upgrade of netgen brings their versions, but does not install them."""
+    status = {**servers.answers[A, "", "/api/telemetry/status"].data, "newer": newer,
+              "collector": {"version": "1.40.0"}, "database": {"version": "3.17.0"}}
+    status["switches"] = [{**switch("switch-a", 11), "started": True}]
+    servers.set(A, "/api/telemetry/status", status)
+    tab.refresh()
+    until(lambda: not tab._asking and "switch-c" not in texts(tab))
+    assert bool(newer) == ("can get Telegraf 1.41.0 (1.40.0 is installed)" in tab.why.text())
+    servers.set(A, "/api/admin/install_tool/telemetry/log", {"running": False, "log": ""})
+    servers.set(A, "/api/admin/install_checks/telemetry?fresh=1", CHECKS)
+    made = TelemetryInstallDialog(window, [A], {A: "TG 0"}, A)
+    made.show()
+    until(lambda: made.go.isEnabled())
+    assert says in made.status.text() and "stored values stay" in made.status.text()
+    assert made.page.short == f"Installed, ready {'for the newer programs' if newer else 'to install again'}"
+    made.close()
+
+
 def test_a_failed_install_says_why(window, servers, monkeypatch):
     made = install_window(window, monkeypatch, servers)
     servers.set(B, "/api/admin/install_tool/telemetry", {"started": True})
@@ -1049,8 +1070,9 @@ def lines(page):
 
 
 def test_the_values_by_port_and_neighbour(window, servers):
-    servers.set(A, "/api/telemetry/switches/s11/values", {"now": time.time(), "values": [
-        {**row, "time": time.time() - 3} for row in VALUES["values"]]})
+    now = time.time()
+    servers.set(A, "/api/telemetry/switches/s11/values", {"now": now, "values": [
+        {**row, "time": now - 3} for row in VALUES["values"]]})
     made = ValuesWindow(window, A, "s11", "switch-a", "The switch doesn't have: Queues.")
     made.show()
     until(lambda: made._now)
@@ -1060,7 +1082,7 @@ def test_the_values_by_port_and_neighbour(window, servers):
     assert list(lines(made.ports)) == ["e9", "e10"]
     assert lines(made.ports)["e10"] == [
         "● Up", "400G", "tgen-a, ens5", "40 Gbit/s · 10 %", "—", "1 M", "—", "7", "2",
-        tc.clock(time.time() - 3)]
+        tc.clock(now - 3)]
     assert lines(made.ports)["e9"][7] == "1,200  +300/s"
     made.all_ports.setChecked(True)
     assert list(lines(made.ports)) == ["e9", "e10", "e11", "lo0"]

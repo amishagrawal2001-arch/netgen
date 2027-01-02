@@ -21,8 +21,17 @@ class TelemetryInstallDialog(ToolInstallDialog):
     def stands(self, server: str) -> Stand:
         """It can be installed again, to repair it or for newer programs."""
         said = tc.ask(server, "/api/telemetry/status").data
-        there = isinstance(said, dict) and said.get("installed")
-        return Stand(False, "Installed, can be installed again" if there else "Not installed")
+        if not (isinstance(said, dict) and said.get("installed")):
+            return Stand(False)
+        newer = tc.newer_programs(said)
+        if newer:
+            return Stand(False, "Installed, newer programs are there",
+                         f"This install brings {newer}. Your switches and the stored values stay.",
+                         "Installed, ready for the newer programs")
+        return Stand(False, "Installed, can be installed again",
+                     "Telemetry is on this server already, and its programs are up to date. Installing "
+                     "it again repairs it. Your switches and the stored values stay.",
+                     "Installed, ready to install again")
 
     def bring(self, server: str, say, percent, stopped) -> None:
         from utils.telemetry_bring import bring

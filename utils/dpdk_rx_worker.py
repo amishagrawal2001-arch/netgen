@@ -127,6 +127,7 @@ class RxHandle:
     longest_packet: int = 0
     # What it says about itself: see _notice().
     _receives: threading.Event = field(default_factory=threading.Event)
+    _said_ready: threading.Event = field(default_factory=threading.Event)
     link_is_up: bool = True
     started_late: bool = False
     no_long_frames: bool = False
@@ -151,6 +152,9 @@ class RxHandle:
             if time.monotonic() > give_up_at:
                 self.started_late = True
                 return
+        # Its counts and its words come on two ways: what it said before its first
+        # count, such as that it misses long frames, can be read after that one.
+        self._said_ready.wait(0.5)
         give_up_at = time.monotonic() + link_within
         while not (self.link_is_up or self.has_ended() or time.monotonic() > give_up_at):
             time.sleep(0.02)
@@ -314,6 +318,7 @@ def _notice(handle: "RxHandle", line: str) -> None:
     if "queue worker(s) on port" in line or line.endswith(" link=up"):
         handle.link_is_up = not line.endswith("link=down")
         handle._receives.set()
+        handle._said_ready.set()
     elif line.startswith("frames above 1518 bytes are not counted"):
         handle.no_long_frames = True
     elif line.startswith("the card takes no rule for the stream"):

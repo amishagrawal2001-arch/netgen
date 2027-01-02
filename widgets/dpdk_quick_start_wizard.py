@@ -944,7 +944,7 @@ class _DonePage(QWizardPage):
             self._summary.setText(
                 f"<p>{text}</p>"
                 "<p>The wizard ended without a card that is ready. You can "
-                "re-run it any time from <b>Tools → DPDK → "
+                "re-run it any time from <b>Tools → DPDK → Advanced → "
                 "Quick Start Wizard…</b>. Already-completed steps "
                 "will be skipped automatically.</p>"
             )

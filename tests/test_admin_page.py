@@ -73,7 +73,7 @@ def test_older_server_problems_are_put_in_plain_words():
     assert out["line"] == "Ready, with warnings"
     assert out["links"] == ["#card-dpdk", "#card-disks"]
     # 14 % free. /data is not used by netgen, so it is no problem here.
-    assert "Main disk (/): 61 GB free of 436 GB, 14%" in out["list"][1]
+    assert "Main disk (/): 61 GB free of 436 GB (14% free)" in out["list"][1]
 
 
 @pytest.mark.parametrize("status, code, text", [

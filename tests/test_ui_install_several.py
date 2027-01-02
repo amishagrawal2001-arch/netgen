@@ -184,6 +184,7 @@ def test_the_window_opened_again_shows_all_that_run():
     tick(2); wait(lambda: d.go.isEnabled() and "2" in d.go.text()); d.go.click(); wait(lambda: lines()[2] == "Installing…")
     d.close_button.click(); wait(chips); chips()[0].click(); d = install()
     wait(lambda: all(p.step or p.working for p in d.pages)); wait(lambda: lines()[0] == lines()[2] == "Installing…")
+    wait(lambda: "Downloads" in d.pages[2].log.toPlainText())
     w.server_interfaces.append({"tg_id": 5, "address": T.url + "/x", "online": True})
     install_menu()["Install Netgen AI..."].trigger()
     say(lines=lines(), chips=len(chips()), log=d.pages[2].log.toPlainText(), rows=len(lines()), same=install() is d)

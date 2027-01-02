@@ -1652,7 +1652,7 @@ iommu_active() {
 iommu_left_off() {
     log_info "IOMMU is off. The boot settings of this server are not changed."
     _netgen_dpdk_set iommu_configured off
-    add_todo "IOMMU is off. Only Intel and Broadcom cards need it for DPDK; NVIDIA/Mellanox cards work without it. Switch it on in the admin console (Configure IOMMU). It needs a reboot."
+    add_todo "IOMMU is off. Only Intel and Broadcom cards need it for DPDK; NVIDIA/Mellanox cards work without it. Switch it on in the admin console (card DPDK, button Turn on IOMMU). It needs a reboot."
 }
 
 # Will the server start with this option ("intel_iommu=on")? Reads the boot
@@ -1878,7 +1878,7 @@ step_nic_binding() {
         # connects this server, nobody can reach the server any more.
         log_info "No network card is changed"
         if vfio_card_present; then
-            add_todo "To use an Intel or Broadcom card with DPDK, choose the test port in the admin console or in the client (Bind interface to DPDK). Never choose the port that connects this server to your network."
+            add_todo "To use an Intel or Broadcom card with DPDK, choose the test port in the admin console (card Network cards, button Bind to DPDK) or in the client (Tools → DPDK → Advanced → Bind Interface). Never choose the port that connects this server to your network."
         fi
         return 0
     fi
