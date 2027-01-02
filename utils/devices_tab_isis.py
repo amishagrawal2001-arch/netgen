@@ -15,7 +15,8 @@ import logging
 import time
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
-from utils.devices_tab_bgp import agrees_to_all, delete_rows, selected_families, with_route_pools
+from utils.devices_tab_bgp import (
+    agrees_to_all, apply_to_all, delete_rows, selected_families, with_route_pools)
 from utils.devices_tab_background import wait_for_turn
 from utils.devices_tab_icons import (
     delete_key, fresh_status, row_to_add_to, same_on_right_click)
@@ -968,11 +969,10 @@ class ISISHandler:
         """Run the ISIS-apply HTTP calls; return
         `{"results": [...], "success_count": N, "failed_count": N}`.
         Safe to call from a QThread.run()."""
-        wait_for_turn(devices)
-        results = []
-        success_count = 0
-        failed_count = 0
-        for device in devices:
+        def answer(line, success_count=0, failed_count=0):
+            return {"results": [line], "success_count": success_count, "failed_count": failed_count}
+
+        def apply_one(device):
             device_id = device.get("device_id")
             device_name = device.get("Device Name", "Unknown")
             per_device_server_url = self.parent._get_server_url_from_interface(
@@ -981,17 +981,13 @@ class ISISHandler:
             isis_config = self._isis_config_to_send(device)
 
             if not device_id or not isis_config:
-                results.append(
+                return answer(
                     f"ℹ️ {device_name}: skipped (missing "
-                    f"device_id or isis_config)"
-                )
-                continue
+                    f"device_id or isis_config)")
 
             no_server = self._no_server(device)
             if no_server:
-                results.append(f"❌ {device_name}: {no_server}")
-                failed_count += 1
-                continue
+                return answer(f"❌ {device_name}: {no_server}", failed_count=1)
 
             all_route_pools = getattr(self.parent.main_window,
                                       'bgp_route_pools', [])
@@ -1010,32 +1006,24 @@ class ISISHandler:
             }
 
             if not per_device_server_url:
-                results.append(
+                return answer(
                     f"ℹ️ {device_name}: skipped (no server URL "
-                    f"resolved from interface)"
-                )
-                continue
+                    f"resolved from interface)")
 
             post_url = f"{per_device_server_url}/api/device/isis/configure"
             try:
                 response = requests.post(post_url, json=isis_data, timeout=(10, 60))
             except Exception as e:
                 logger.error(f"[ISIS POST] Exception posting to {post_url}: {e}")
-                results.append(f"❌ {device_name}: {request_error_reason(e)}")
-                failed_count += 1
-                continue
+                return answer(f"❌ {device_name}: {request_error_reason(e)}", failed_count=1)
 
             if response.status_code == 200:
                 self._isis_applied(device, isis_config)
-                results.append(applied_line(
-                    device_name, "ISIS configuration applied", answer_warnings(response)))
-                success_count += 1
-            else:
-                results.append(f"❌ {device_name}: {response_reason(response)}")
-                failed_count += 1
+                return answer(applied_line(
+                    device_name, "ISIS configuration applied", answer_warnings(response)), success_count=1)
+            return answer(f"❌ {device_name}: {response_reason(response)}", failed_count=1)
 
-        return {"results": results, "success_count": success_count,
-                "failed_count": failed_count}
+        return apply_to_all(apply_one, devices)
 
     def _remove_isis_network(self, devices, server_url):
         """Run the ISIS-remove HTTP calls + local-only cleanup;

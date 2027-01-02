@@ -83,16 +83,19 @@ def in_background(window, work, then, doing="", closed=None, devices=()):
     return worker
 
 
-def side_by_side(work, items):
-    """[work(item)] with a thread for each item. In a thread itself. They are
-    daemons: Python would wait for others before it ends, however slow a server
-    is."""
+def side_by_side(work, items, at_once=None):
+    """[work(item)] with a thread for each item, or for `at_once` of them at a
+    time. In a thread itself. They are daemons: Python would wait for others
+    before it ends, however slow a server is."""
     answers = [None] * len(items)
+    places = iter(range(len(items)))
 
-    def one(place):
-        answers[place] = work(items[place])
+    def some():
+        for place in places:
+            answers[place] = work(items[place])
 
-    threads = [threading.Thread(target=one, args=(place,), daemon=True) for place in range(len(items))]
+    threads = [threading.Thread(target=some, daemon=True)
+               for _ in range(min(len(items), at_once or len(items)))]
     for thread in threads:
         thread.start()
     for thread in threads:

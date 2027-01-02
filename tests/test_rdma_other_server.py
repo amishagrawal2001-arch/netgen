@@ -62,6 +62,8 @@ def in_vrf(monkeypatch, tmp_path):
     ("client", "mlx5_0", "198.51.100.9", f"198.51.100.9 via 192.0.2.1 dev {CARD} table 1001", False),
     ("client", "mlx5_0", "203.0.113.4", "local 203.0.113.4 dev lo table local src 203.0.113.4", False),
     ("client", "mlx5_0", "192.0.2.10", f"local 192.0.2.10 dev {VRF} table 1001 src 192.0.2.10", False),
+    ("client", "mlx5_0", "203.0.113.5", "203.0.113.5 dev eno1 src 192.0.2.10 uid 0", False),     # management network
+    ("client", "mlx5_0", "192.0.2.20", "192.0.2.20 dev vlan12 table 1001 src 192.0.2.10", False),  # of another VRF
     ("client", "mlx5_0", "tgen-b", None, False), ("client", "mlx5_0", "192.0.2.20", "", False),
     ("client", "mlx5_1", "192.0.2.20", None, False), ("server", "mlx5_0", "", None, False)])
 def test_a_client_half_runs_where_its_neighbor_is(in_vrf, role, device, peer, way, inside):

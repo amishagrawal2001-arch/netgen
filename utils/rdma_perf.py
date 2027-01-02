@@ -1111,12 +1111,22 @@ def _is_connecting(port: int) -> bool:
     return False
 
 
+def _master_of(card: str) -> str:
+    """The VRF, bridge or bond that this network card belongs to, or ""."""
+    try:
+        return os.path.basename(os.readlink(os.path.join(_NET_SYSFS_ROOT, card, "master")))
+    except OSError:
+        return ""
+
+
 def vrf_of_card(dev: Any) -> str:
     """The VRF of the network card of this RDMA device: a netgen device
     without a VLAN on it has put it there. "" when it is in none."""
     for card in _list_net_ifaces(str(dev or "")):
+        master = _master_of(card)
+        if not master:
+            continue
         try:
-            master = os.path.basename(os.readlink(os.path.join(_NET_SYSFS_ROOT, card, "master")))
             kind = subprocess.run(["ip", "-o", "link", "show", "dev", master, "type", "vrf"],
                                   capture_output=True, text=True, timeout=5).stdout
         except (OSError, subprocess.SubprocessError):
@@ -1139,10 +1149,13 @@ def _within_vrf(cmd: List[str], role: str, opts: Dict[str, Any]) -> List[str]:
                              capture_output=True, text=True, timeout=5)
     except (ValueError, OSError, subprocess.SubprocessError):
         return cmd
-    # Through a router it can be the address of the management card as well. An
-    # address of this server is "local": both halves are here, and wait outside.
-    neighbor = (way.returncode == 0 and " dev " in way.stdout and " via " not in way.stdout
-                and not way.stdout.startswith("local "))
+    # An address that no card of the VRF reaches gets the answer of the main
+    # table: the management network, also without a router. From inside, no
+    # answer would come back. An address of this server is "local": both halves
+    # are here, and wait outside.
+    card = re.search(r" dev (\S+)", way.stdout)
+    neighbor = (way.returncode == 0 and card and _master_of(card[1]) == vrf
+                and " via " not in way.stdout and not way.stdout.startswith("local "))
     return ["ip", "vrf", "exec", vrf, *cmd] if neighbor else cmd
 
 
