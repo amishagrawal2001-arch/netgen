@@ -193,6 +193,17 @@ def test_a_license_of_another_computer_counts(signed):
     assert not licenses.verify_jwt(headers[check.HEADER]).is_valid, "nobody can activate it there"
 
 
+def test_what_the_license_server_sends_for_the_servers(signed):
+    """typ "proof": a netgen server takes it, and it is no license key"""
+    headers = signed(typ="proof", features=["ai"])
+    assert post("/api/rdma/perftest/start", headers)[0] == 400
+    assert post("/api/admin/dpdk/rx/start", headers)[1]["error"] == "Your license does not include DPDK."
+    assert not licenses.verify_jwt(headers[check.HEADER]).is_valid
+    licenses.save(headers[check.HEADER])
+    assert not licenses.load().is_valid
+    assert post("/api/rdma/perftest/start", signed(typ="access"))[0] == 403
+
+
 def test_the_key_of_the_server_is_for_scripts(signed):
     licenses.save(signed(features=["ai"])[check.HEADER])
     assert post("/api/rdma/perftest/start")[0] == 400

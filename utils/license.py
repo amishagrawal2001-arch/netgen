@@ -56,7 +56,7 @@ import socket
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -367,6 +367,7 @@ def named_features(said: Any) -> Optional[FrozenSet[str]]:
 def verify_jwt(token: str,
                pubkey_pem: Optional[str] = None,
                allow_fingerprint_mismatch: bool = False,
+               types: Sequence[str] = ("offline",),
                ) -> License:
     """Verify a raw JWT string and return a resolved License.
 
@@ -376,6 +377,9 @@ def verify_jwt(token: str,
     Set `allow_fingerprint_mismatch=True` for diagnostics dialogs
     that want to display a JWT's contents even when it's bound to
     a different machine.
+
+    `types`: an activation code is "offline". "proof" is what the
+    license server sends for shown(), and nobody can activate it.
     """
     if not token:
         return License(reason="no license")
@@ -414,7 +418,7 @@ def verify_jwt(token: str,
         return License(jwt_token=token,
                        reason=f"JWT decode failed: {exc}")
 
-    reason = _check_payload(payload, allow_fingerprint_mismatch)
+    reason = _check_payload(payload, allow_fingerprint_mismatch, types)
     # Extract common fields regardless of validity so the UI can
     # display "expired since X" or "wrong product" with context.
     exp_ts = payload.get("exp")
@@ -450,10 +454,11 @@ def verify_jwt(token: str,
 
 
 def _check_payload(payload: Dict[str, Any],
-                   allow_fingerprint_mismatch: bool) -> str:
+                   allow_fingerprint_mismatch: bool,
+                   types: Sequence[str] = ("offline",)) -> str:
     """Return "ok" if the payload passes every semantic check,
     otherwise a human-friendly reason string."""
-    if payload.get("typ") != "offline":
+    if payload.get("typ") not in types:
         return f"unexpected token type ({payload.get('typ')!r})"
     if payload.get("product_code") != PRODUCT_CODE:
         got = payload.get("product_code")
@@ -831,7 +836,8 @@ def is_feature_licensed(feature: str,
 
 def shown(token: str) -> License:
     """The license that somebody on another computer shows, see proof()"""
-    return _maybe_grace(verify_jwt(token, allow_fingerprint_mismatch=True))
+    return _maybe_grace(verify_jwt(
+        token, allow_fingerprint_mismatch=True, types=("offline", "proof")))
 
 
 def proof() -> str:

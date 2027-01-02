@@ -11,8 +11,9 @@ Signing in and checking in can answer with `features`, a list such as
 ["dpdk", "ai"]: what the license includes of utils.license.SOLD_SEPARATELY.
 Without it the license includes everything. They can also answer with
 `license_proof`: the license as the netgen servers can check it, signed like
-an offline activation code and with the same claims (utils.license), valid for
-some days. The client sends it along, see utils.server_login.
+an offline activation code and with the same claims but typ = "proof"
+(utils.license), valid for some days. The client sends it along, see
+utils.server_login.
 
 `server` is the API root, e.g. http://127.0.0.1:8000/api/v1. Signing in takes
 a seat on the user's NetGen license for this computer (its device
