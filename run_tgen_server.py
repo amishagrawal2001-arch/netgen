@@ -43,7 +43,7 @@ from utils.arp_monitor import ARPStatusMonitor
 from utils.dhcp import _iface_parent, ensure_dhcp_services, stop_dhcp_services
 from utils.dpdk_bind_safety import DPDK_DRIVERS, script_errors
 from utils import container_exec, docker_outage, request_answers, vxlan as vxlan_utils
-from utils import admin_status, card_mac, host_state
+from utils import admin_status, card_mac, host_state, mac_neighbors
 from utils import host_packages as _host_packages
 from utils import systemd_scope as _systemd_scope
 from utils import hugepages as _hugepages
@@ -5976,6 +5976,9 @@ def start_device():
             except Exception as e:
                 logging.warning(f"[DEVICE START] Error configuring IPv6 address: {e}")
                 result["ipv6_configured"] = False
+        mac_neighbors.announce(iface_name,
+                               ipv4 if result.get("ipv4_configured") else "",
+                               ipv6 if result.get("ipv6_configured") else "")
 
         # Update only the device status in DB if known
         try:
@@ -8979,6 +8982,12 @@ def apply_device():
                 logging.warning(f"[DEVICE APPLY] Error configuring IPv6 address: {e}")
                 result["ipv6_configured"] = False
         
+        # Before others are asked: the peer of this device may be applied at the
+        # same time, and asks for this one.
+        mac_neighbors.announce(iface_name_for_commands,
+                               ipv4 if result.get("ipv4_configured") else "",
+                               ipv6 if result.get("ipv6_configured") else "")
+
         # Step 5: Add host routes to gateways (for reachability) but NEVER add default routes on host
         # Default routes should only be added inside FRR containers, not on the host system
         # Adding default routes on the host would overwrite the management default route and break connectivity
@@ -8994,54 +9003,9 @@ def apply_device():
                     logging.debug(f"[DEVICE APPLY] Added host route to IPv4 gateway {ipv4_gateway}/32 on {iface_name}")
                     result["ipv4_gateway_route_added"] = True
                     
-                    # CRITICAL: Ensure gateway ARP entry is kernel-managed, not zebra-managed
-                    # Zebra-managed ARP entries can cause ping failures
-                    try:
-                        # Check if ARP entry exists and is zebra-managed
-                        neigh_check = subprocess.run(
-                            ["ip", "neigh", "show", ipv4_gateway, "dev", iface_name_for_commands],
-                            capture_output=True, text=True, timeout=5
-                        )
-                        if neigh_check.returncode == 0 and neigh_check.stdout:
-                            neigh_output = neigh_check.stdout.strip()
-                            # Check if it's zebra-managed or FAILED
-                            if "proto zebra" in neigh_output or "FAILED" in neigh_output or "NOARP" in neigh_output:
-                                # Delete the zebra-managed/failed ARP entry
-                                subprocess.run(
-                                    ["ip", "neigh", "del", ipv4_gateway, "dev", iface_name_for_commands],
-                                    capture_output=True, text=True, timeout=5
-                                )
-                                logging.info(f"[DEVICE APPLY] Deleted zebra-managed/failed ARP entry for gateway {ipv4_gateway}")
-                                time.sleep(0.2)  # Brief delay after deletion
-                        
-                        # Try to resolve gateway MAC address via ARP
-                        arp_resolve = subprocess.run(
-                            ["ping", "-c", "1", "-W", "1", ipv4_gateway],
-                            capture_output=True, text=True, timeout=3
-                        )
-                        
-                        # Check ARP table again to get the MAC address
-                        neigh_check2 = subprocess.run(
-                            ["ip", "neigh", "show", ipv4_gateway, "dev", iface_name_for_commands],
-                            capture_output=True, text=True, timeout=5
-                        )
-                        if neigh_check2.returncode == 0 and neigh_check2.stdout:
-                            # Extract MAC address from ARP entry
-                            mac_match = re.search(r'lladdr\s+([0-9a-fA-F:]{17})', neigh_check2.stdout)
-                            if mac_match:
-                                gateway_mac = mac_match.group(1)
-                                # Create permanent kernel-managed ARP entry
-                                subprocess.run([
-                                    "ip", "neigh", "replace", ipv4_gateway,
-                                    "lladdr", gateway_mac,
-                                    "dev", iface_name_for_commands,
-                                    "nud", "permanent"
-                                ], capture_output=True, text=True, timeout=5)
-                                logging.info(f"[DEVICE APPLY] ✅ Configured permanent kernel-managed ARP entry for gateway {ipv4_gateway} -> {gateway_mac}")
-                            else:
-                                logging.warning(f"[DEVICE APPLY] Could not extract MAC address from ARP entry for gateway {ipv4_gateway}")
-                    except Exception as arp_exc:
-                        logging.warning(f"[DEVICE APPLY] Error configuring gateway ARP entry: {arp_exc}")
+                    # Not kept for good: it can change, and a switch with EVPN
+                    # first gives the one of a device that is gone.
+                    mac_neighbors.find_gateway(ipv4_gateway, iface_name_for_commands)
                 else:
                     logging.warning(f"[DEVICE APPLY] Failed to add host route to IPv4 gateway: {gateway_host_route.stderr}")
                     result["ipv4_gateway_route_added"] = False
@@ -9061,53 +9025,7 @@ def apply_device():
                     logging.debug(f"[DEVICE APPLY] Added host route to IPv6 gateway {ipv6_gateway}/128 on {iface_name}")
                     result["ipv6_gateway_route_added"] = True
                     
-                    # CRITICAL: Ensure IPv6 gateway neighbor entry is kernel-managed, not zebra-managed
-                    try:
-                        # Check if neighbor entry exists and is zebra-managed
-                        neigh_check = subprocess.run(
-                            ["ip", "-6", "neigh", "show", ipv6_gateway, "dev", iface_name_for_commands],
-                            capture_output=True, text=True, timeout=5
-                        )
-                        if neigh_check.returncode == 0 and neigh_check.stdout:
-                            neigh_output = neigh_check.stdout.strip()
-                            # Check if it's zebra-managed or FAILED
-                            if "proto zebra" in neigh_output or "FAILED" in neigh_output:
-                                # Delete the zebra-managed/failed neighbor entry
-                                subprocess.run(
-                                    ["ip", "-6", "neigh", "del", ipv6_gateway, "dev", iface_name_for_commands],
-                                    capture_output=True, text=True, timeout=5
-                                )
-                                logging.info(f"[DEVICE APPLY] Deleted zebra-managed/failed IPv6 neighbor entry for gateway {ipv6_gateway}")
-                                time.sleep(0.2)  # Brief delay after deletion
-                        
-                        # Try to resolve IPv6 gateway MAC address via neighbor discovery
-                        nd_resolve = subprocess.run(
-                            ["ping6", "-c", "1", "-W", "1", ipv6_gateway],
-                            capture_output=True, text=True, timeout=3
-                        )
-                        
-                        # Check neighbor table again to get the MAC address
-                        neigh_check2 = subprocess.run(
-                            ["ip", "-6", "neigh", "show", ipv6_gateway, "dev", iface_name_for_commands],
-                            capture_output=True, text=True, timeout=5
-                        )
-                        if neigh_check2.returncode == 0 and neigh_check2.stdout:
-                            # Extract MAC address from neighbor entry
-                            mac_match = re.search(r'lladdr\s+([0-9a-fA-F:]{17})', neigh_check2.stdout)
-                            if mac_match:
-                                gateway_mac = mac_match.group(1)
-                                # Create permanent kernel-managed neighbor entry
-                                subprocess.run([
-                                    "ip", "-6", "neigh", "replace", ipv6_gateway,
-                                    "lladdr", gateway_mac,
-                                    "dev", iface_name_for_commands,
-                                    "nud", "permanent"
-                                ], capture_output=True, text=True, timeout=5)
-                                logging.info(f"[DEVICE APPLY] ✅ Configured permanent kernel-managed IPv6 neighbor entry for gateway {ipv6_gateway} -> {gateway_mac}")
-                            else:
-                                logging.warning(f"[DEVICE APPLY] Could not extract MAC address from IPv6 neighbor entry for gateway {ipv6_gateway}")
-                    except Exception as arp_exc:
-                        logging.warning(f"[DEVICE APPLY] Error configuring IPv6 gateway neighbor entry: {arp_exc}")
+                    mac_neighbors.find_gateway(ipv6_gateway, iface_name_for_commands)
                 else:
                     logging.warning(f"[DEVICE APPLY] Failed to add host route to IPv6 gateway: {gateway6_host_route.stderr}")
                     result["ipv6_gateway_route_added"] = False

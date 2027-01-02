@@ -176,6 +176,24 @@ def _cannot_start(rig, reason="Docker on the server does not answer"):
     rig.mgr.start_frr_container.side_effect = start
 
 
+@pytest.mark.parametrize("request_", [_apply, _start])
+def test_a_device_announces_its_addresses(rig, announced, request_):
+    """A switch with EVPN kept giving the MAC of the device that had this
+    address before, until it heard from the new one."""
+    request_(rig, ipv4="192.0.2.14", ipv6="2001:db8::14")
+    assert [told[1:] for told in announced] == [("192.0.2.14", "2001:db8::14")]
+    assert announced[0][0]
+
+
+def test_the_gateway_of_an_applied_device_is_looked_up_not_pinned(rig, monkeypatch):
+    import run_tgen_server as srv
+    asked = []
+    monkeypatch.setattr(srv.mac_neighbors, "find_gateway", lambda *args: asked.append(args))
+    _apply(rig, ipv4="192.0.2.14", ipv6="2001:db8::14", gateway="192.0.2.1",
+           ipv4_gateway="192.0.2.1", ipv6_gateway="2001:db8::1")
+    assert [gateway for gateway, _interface in asked] == ["192.0.2.1", "2001:db8::1"]
+
+
 def test_device_apply_names_the_container_that_did_not_start(rig):
     _cannot_start(rig)
     warnings, body = _apply(rig)
