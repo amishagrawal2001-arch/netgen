@@ -20823,7 +20823,7 @@ def dpdk_interfaces():
             "/opt/OSTG/resources/dpdk/dpdk/usertools/dpdk-devbind.py",
             "/usr/local/share/dpdk/usertools/dpdk-devbind.py",
             "/usr/share/dpdk/usertools/dpdk-devbind.py",
-            "/root/SURAJ/dpdk/usertools/dpdk-devbind.py"
+            "/opt/dpdk-build/usertools/dpdk-devbind.py"
         ]:
             if os.path.exists(path):
                 dpdk_devbind = path

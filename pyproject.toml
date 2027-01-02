@@ -8,7 +8,7 @@ version = "0.5.450"
 description = "OSTG Traffic Generator - Advanced Network Traffic Generation with BGP/OSPF Support"
 readme = "README.md"
 requires-python = ">=3.9"
-authors = [{ name = "Suraj Sharma", email = "suraj.sharma@example.com" }]
+authors = [{ name = "TRANSTEKK LLC" }]
 license = {text = "Proprietary, see the file LICENSE"}
 keywords = ["network", "traffic", "generator", "bgp", "ospf", "scapy", "flask", "gui"]
 classifiers = [
@@ -27,10 +27,10 @@ classifiers = [
 dynamic = ["dependencies"]
 
 [project.urls]
-Homepage = "https://github.com/surajsharma/ostg-trafficgen"
-Repository = "https://github.com/surajsharma/ostg-trafficgen"
-Issues = "https://github.com/surajsharma/ostg-trafficgen/issues"
-Documentation = "https://github.com/surajsharma/ostg-trafficgen#readme"
+Homepage = "https://github.com/amishagrawal2001-arch/netgen"
+Repository = "https://github.com/amishagrawal2001-arch/netgen"
+Issues = "https://github.com/amishagrawal2001-arch/netgen/issues"
+Documentation = "https://github.com/amishagrawal2001-arch/netgen#readme"
 
 [tool.setuptools.dynamic]
 dependencies = { file = ["requirements.txt"] }

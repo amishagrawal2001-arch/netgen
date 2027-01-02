@@ -1,5 +1,5 @@
 NetGen (also published as OSTG Traffic Generator)
-Copyright (c) 2024-2027 Suraj Sharma. All rights reserved.
+Copyright (c) 2024-2027 TRANSTEKK LLC. All rights reserved.
 
 
 1. NetGen's own code
@@ -13,10 +13,10 @@ Terms of Service give to its users.
 
 Customers and trial users
 
-If you have a paid NetGen license or a trial from the copyright holder, or from
-a seller the copyright holder has authorized, you may install the built client
-and server and use them, for personal or business work, while that license or
-trial is valid. This permission:
+If you have a paid NetGen license or a trial from TRANSTEKK LLC, or from a
+seller it has authorized, you may install the built client and server and use
+them, for personal or business work, while that license or trial is valid. This
+permission:
 
 - covers one person, with the client on one computer at a time, for each
   license or seat; you may move it to another computer;
@@ -52,7 +52,7 @@ NetGen's API and its own AI features, nor the rights to the code named in
 part 2.
 
 What was published before this text replaced the MIT License in this
-repository, including every version up to and including 0.5.449, was published
+repository, including every version up to and including 0.5.450, was published
 under the MIT License and stays under it. This text applies to what was added
 after that. The MIT License is at the end of this file.
 
@@ -76,7 +76,7 @@ sets terms for a built program that contains its code, those terms apply.
 
 MIT License
 
-Copyright (c) 2024 Suraj Sharma
+Copyright (c) 2024 TRANSTEKK LLC
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

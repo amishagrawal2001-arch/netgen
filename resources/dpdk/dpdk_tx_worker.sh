@@ -45,7 +45,7 @@ Options:
 
 Typical:
   ./build_tx_worker.sh --install-deps
-  ./build_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
+  ./build_tx_worker.sh --dpdk-tree /opt/dpdk-build
 EOF
 }
 

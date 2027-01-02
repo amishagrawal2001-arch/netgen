@@ -1557,7 +1557,7 @@ when Netgen is already installed and you just want to (re)do DPDK:
 ```bash
 sudo /opt/OSTG/resources/dpdk/install_dpdk.sh
 
-# Non-interactive (defaults: clones DPDK to ~/SURAJ/dpdk, 1024 hugepages):
+# Non-interactive (defaults: clones DPDK to /opt/dpdk-build, 1024 hugepages):
 sudo AUTO_MODE=1 /opt/OSTG/resources/dpdk/install_dpdk.sh
 
 # Apt-deps + tx_worker only, skip the meson DPDK build:
@@ -1570,7 +1570,7 @@ sudo DPDK_DIR=/opt/dpdk /opt/OSTG/resources/dpdk/install_dpdk.sh
 **What the installer does, in order**:
 
 1. **Preflight** — must be root, Linux only.
-2. **Detect DPDK source** at `~/SURAJ/dpdk`, `~/dpdk`, `/opt/dpdk`,
+2. **Detect DPDK source** at `/opt/dpdk-build`, `~/dpdk`, `/opt/dpdk`,
    or `/usr/src/dpdk`. If missing, offers to
    `git clone https://dpdk.org/git/dpdk` (v23.11) — **needs internet**.
 3. **apt install** — toolchain
@@ -1996,4 +1996,4 @@ For issues and questions:
 
 ## License
 
-NetGen is a commercial product: using it needs a license or a trial. See [LICENSE](LICENSE) for the terms. Versions up to 0.5.449 were published under the MIT License and stay under it. Code from other projects keeps its own license.
+NetGen is a commercial product of TRANSTEKK LLC: using it needs a license or a trial. See [LICENSE](LICENSE) for the terms. Versions up to 0.5.450 were published under the MIT License and stay under it. Code from other projects keeps its own license.

@@ -6187,7 +6187,7 @@ Fix: return HTTP 409 with `in_use_by: [device_ids]` unless
 - `tests/test_v05350_dhcp_high_bundle.py`: 18 tests
 
 Client + server change — `netgen-upgrade` on srv06 AND `git pull`
-in `/Users/surajsharma/dev/netgen`.
+in `~/dev/netgen`.
 
 ---
 
@@ -6238,7 +6238,7 @@ ARP-pending-with-a-configured-IP.
 - `tests/test_v05349_mac_and_dhcp_status.py`: 12 tests
 
 Client + server change — `netgen-upgrade` on srv06 AND
-`git pull` in `/Users/surajsharma/dev/netgen`.
+`git pull` in `~/dev/netgen`.
 
 ---
 
@@ -6271,7 +6271,7 @@ side needs no change.
 - `widgets/add_device_dialog.py`
 - `tests/test_v05348_auto_mac_generation.py`: 12 tests
 
-Client-side change — `git pull` in `/Users/surajsharma/dev/netgen`
+Client-side change — `git pull` in `~/dev/netgen`
 after `netgen-upgrade`.
 
 ---
@@ -6312,7 +6312,7 @@ above the block spells out WHY RA is required.
 - `utils/upstream_hints.py`
 - `tests/test_v05347_dhcpv6_ra_hint.py`: 11 tests
 
-Client-side change — `git pull` in `/Users/surajsharma/dev/netgen`
+Client-side change — `git pull` in `~/dev/netgen`
 after `netgen-upgrade` on srv06.
 
 ---
@@ -6442,7 +6442,7 @@ rejects NULL, accepts "").
 - `tests/test_v05344_dhcp_pool_v6_only.py`: 15 tests
 
 Client + server change — `netgen-upgrade` on srv06 AND
-`git pull` in `/Users/surajsharma/dev/netgen` on the client.
+`git pull` in `~/dev/netgen` on the client.
 
 ---
 
@@ -6465,7 +6465,7 @@ Fix: propagate `ipv4_on`/`ipv6_on` from `checked("ipv4_checkbox")`
 `dhcp_config["ipv4_enabled"]`/`["ipv6_enabled"]`. Same pattern
 already used by BGP/OSPF snapshot blocks.
 
-Client-side change — `git pull` in `/Users/surajsharma/dev/netgen`
+Client-side change — `git pull` in `~/dev/netgen`
 after `netgen-upgrade`.
 
 - `widgets/add_device_dialog.py`
@@ -6496,7 +6496,7 @@ unchanged (v4-wins-when-both-present).
 - `tests/test_v05342_dhcp_tab_v6_lease_fallback.py`: 7 tests
 
 Client-side change — after `netgen-upgrade` on srv06, also
-`git pull` in `/Users/surajsharma/dev/netgen` on the machine
+`git pull` in `~/dev/netgen` on the machine
 running the client.
 
 ---
@@ -28664,7 +28664,7 @@ set -euo pipefail
 
 …and line 23:
 ```bash
-DPDK_DIR="${DPDK_DIR:-$HOME/SURAJ/dpdk}"
+DPDK_DIR="${DPDK_DIR:-$HOME/<developer>/dpdk}"
 ```
 
 Under `set -u`, even the `${DPDK_DIR:-$HOME/...}` default-substitution
@@ -28676,8 +28676,8 @@ systemd starts services with a minimal environment. The
 so when `/api/admin/install_dpdk` calls `subprocess.Popen(["bash",
 script, "--auto"])`, the spawned bash has no `HOME` in env.
 
-Plus a separate code-hygiene issue: `$HOME/SURAJ/dpdk` is the
-original developer's local path (`SURAJ` was the dev's home
+Plus a separate code-hygiene issue: `$HOME/<developer>/dpdk` is the
+original developer's local path (`<developer>` was the dev's home
 directory name). Should never have been in production code; was
 slipping through because nobody had stepped through the script
 with strict-mode + no HOME until now.
@@ -28689,7 +28689,7 @@ with strict-mode + no HOME until now.
 ```bash
 # Defaults HOME if unset; safe under set -u.
 : "${HOME:=/root}"
-# v0.5.21: was "$HOME/SURAJ/dpdk" — stale dev path.
+# v0.5.21: was "$HOME/<developer>/dpdk" — stale dev path.
 DPDK_DIR="${DPDK_DIR:-/opt/dpdk-build}"
 ```
 
@@ -28751,7 +28751,7 @@ shipped.
 `tests/test_v0521_install_dpdk_home_unbound.py` pin:
 
 * Script has `: "${HOME:=/root}"` default
-* No `SURAJ` text in any active (non-comment) line of the script
+* No `<developer>` text in any active (non-comment) line of the script
 * `/opt/dpdk-build` is the new default DPDK source dir
 * Server's Popen env calls `env.setdefault("HOME", "/root")`
 
@@ -38092,7 +38092,7 @@ endpoint launched the stale one. Closes that loop.
   was the pre-fix version — grep for "mkdir -p" returned only
   the unrelated tx_worker line at 641, not the new line ~250
   block. /admin Install DPDK ran the stale script → identical
-  Step 3 "cd: /root/SURAJ: No such file or directory" failure
+  Step 3 "cd: /root/<developer>: No such file or directory" failure
   that 8c87de6 had explicitly fixed in the wheel.
 - After 0.2.14: Install DPDK click → resync from wheel runs
   first → fresh script with the fix → mkdir -p creates the
@@ -38112,15 +38112,15 @@ during the v0.2.12 lab rollout.
 
 ### Fixed — `install_dpdk.sh` parent-dir clone failure
 - Real failure on svl-hp-ai-srv02 from the /admin Install DPDK
-  button on a fresh box (no `$HOME/SURAJ/` pre-staged):
+  button on a fresh box (no `$HOME/<developer>/` pre-staged):
 
       Step 3: Cloning DPDK
-      [INFO] Cloning DPDK to: /root/SURAJ/dpdk
-      install_dpdk.sh: line 250: cd: /root/SURAJ: No such file or directory
+      [INFO] Cloning DPDK to: /root/<developer>/dpdk
+      install_dpdk.sh: line 250: cd: /root/<developer>: No such file or directory
       [install died here — git clone never ran]
 
 - `step_clone_dpdk` did `cd $(dirname $DPDK_DIR)` straight off, with
-  no `mkdir -p`. Worked fine on dev boxes where SURAJ/ already
+  no `mkdir -p`. Worked fine on dev boxes where <developer>/ already
   existed from earlier manual setup; failed silently on every new
   box.
 - Fix: `mkdir -p` the parent before cd, with a clear

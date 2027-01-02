@@ -4,7 +4,6 @@ Build Date: Wed Nov  5 11:23:04 PST 2025
 Wheel File: ostg_trafficgen-0.1.52-py3-none-any.whl
 Version: 0.1.52
 Python Version: Python 3.9.6
-Build Directory: /Users/surajsharma/Library/CloudStorage/OneDrive-JuniperNetworks,Inc/OSTG
 
 Files Modified (BGP Timer Fixes):
 - utils/frr_docker.py: Fixed command generation for BGP timers
