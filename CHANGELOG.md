@@ -4,6 +4,11 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+### Fixed
+
+- **A device that replaces another one at the same address reaches its gateway.** Switches with EVPN answer ARP themselves, and first gave the MAC address of the device that was gone. Apply kept that answer for good: the device showed "Resolved", but no packet arrived, until somebody deleted the entry on the server. The MAC address of the gateway is no longer pinned, for IPv4 and for IPv6. Devices that were applied before the upgrade lose the pinned entry with their next Apply.
+- **A device announces its addresses on Apply and on Start**, so switches and other hosts know its MAC address at once. Before, they only heard of it when the device sent something by itself, and RDMA tests and streams to it could go to the former one.
+
 ## [0.5.449] - 2027-01-02
 
 RDMA works beside a device without a VLAN, Apply of the protocols is faster,

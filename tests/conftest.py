@@ -124,6 +124,16 @@ def _modules_put_back():
                 setattr(sys.modules[package], attribute, module)
 
 
+@pytest.fixture(autouse=True)
+def announced(monkeypatch):
+    """[(interface, address, ...)] of Apply and Start. Without this a thread
+    would send packets, seconds later, in the middle of another test."""
+    from utils import mac_neighbors
+    told = []
+    monkeypatch.setattr(mac_neighbors, "announce", lambda *args: told.append(args))
+    return told
+
+
 # ──────────────────────────────────────────────────────────── path fixtures
 @pytest.fixture
 def project_root():
