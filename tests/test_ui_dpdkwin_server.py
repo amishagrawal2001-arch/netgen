@@ -171,9 +171,12 @@ def test_the_report_lists_such_a_card_once(server, report):  # noqa: F811
 # ---- streams on a card that DPDK has ----
 
 @pytest.fixture
-def traffic(server, monkeypatch):
+def traffic(server, monkeypatch, tmp_path):
     """start(card, stream ...) -> (code, answer); `launched` has the ids."""
     from types import SimpleNamespace
+    worker = tmp_path / "tx_worker"     # the one that a server builds itself
+    worker.touch(mode=0o755)
+    monkeypatch.setenv("TX_WORKER_BIN", str(worker))
     launched, ended = [], []
 
     def launch(stream, card, _gate=None):

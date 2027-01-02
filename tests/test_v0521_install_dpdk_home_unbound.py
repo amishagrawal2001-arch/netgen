@@ -8,7 +8,7 @@ tail):
 
 Root cause: the script has `set -euo pipefail` (line 9 — strict
 mode) + references `$HOME` on line 23 in the default for DPDK_DIR
-(`${DPDK_DIR:-$HOME/SURAJ/dpdk}`). Even though `:-` is the default
+(a folder below `$HOME`). Even though `:-` is the default
 substitution operator, the bare `$HOME` reference INSIDE the
 default expansion dies under `set -u` when HOME is unset.
 
@@ -16,8 +16,8 @@ systemd services start with a minimal environment. The
 netgen-server.service unit doesn't `Environment="HOME=/root"`, so
 when /api/admin/install_dpdk spawns the script, HOME is missing.
 
-Plus a separate code-hygiene issue: `$HOME/SURAJ/dpdk` is a stale
-developer path (SURAJ = the original author's home dir name)
+Plus a separate code-hygiene issue: that default was a stale
+developer path, a folder in the original author's home,
 that's been in the code since v0.2.x. Should never have shipped to
 production.
 
@@ -65,26 +65,20 @@ def test_script_provides_default_for_home():
 
 
 def test_script_removes_stale_developer_path():
-    """The legacy default `$HOME/SURAJ/dpdk` is a developer's local
-    path that shouldn't be in production code. v0.5.21 swaps it
-    for /opt/dpdk-build (matches the project's OPT-prefix
-    convention: /opt/netgen-server, /opt/OSTG)."""
-    src = _SCRIPT.read_text()
-    # SURAJ path must not be the active default anywhere.
-    # Comments referencing the historical name for changelog
-    # context are allowed (they help future grepping), but the
-    # path must not appear in an unquoted reference position.
-    # Specifically: it must not appear as `"$HOME/SURAJ/dpdk"`
-    # in a context that's NOT inside a comment line.
-    for line in src.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith("#"):
-            continue  # comment — historical reference allowed
-        assert "SURAJ" not in line, (
-            f"Stale developer path 'SURAJ' still present in active "
-            f"line:\n  {line!r}\n"
+    """The legacy default was a developer's own folder below $HOME,
+    which shouldn't be in production code. v0.5.21 swaps it for
+    /opt/dpdk-build (matches the project's OPT-prefix convention:
+    /opt/netgen-server, /opt/OSTG). `$HOME/dpdk` itself is fine: the
+    script looks there for a DPDK that is already present."""
+    own_folder = re.compile(r"(?:\$HOME|\$\{HOME\}|~|/root|/home/\w+)/[^/\s\"']+/dpdk\b")
+    for line in _SCRIPT.read_text().splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        assert not own_folder.search(line), (
+            f"Stale developer path in active line:\n  {line!r}\n"
             f"Should be replaced with /opt/dpdk-build."
         )
+    assert own_folder.search('DPDK_DIR="${DPDK_DIR:-$HOME/somebody/dpdk}"')
 
 
 def test_script_uses_opt_dpdk_build_as_default():

@@ -122,7 +122,7 @@ sudo ./dpdk_tx_worker.sh --install-deps
 #### **Build Using Existing DPDK:**
 ```bash
 # Using DPDK build tree
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
+sudo ./dpdk_tx_worker.sh --dpdk-tree /opt/dpdk-build
 
 # Using pkg-config directory
 sudo ./dpdk_tx_worker.sh --dpdk-pc-dir /usr/local/lib/x86_64-linux-gnu/pkgconfig
@@ -130,7 +130,7 @@ sudo ./dpdk_tx_worker.sh --dpdk-pc-dir /usr/local/lib/x86_64-linux-gnu/pkgconfig
 
 #### **Build and Install:**
 ```bash
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk --install
+sudo ./dpdk_tx_worker.sh --dpdk-tree /opt/dpdk-build --install
 ```
 
 ### **Output:**

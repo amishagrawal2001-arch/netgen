@@ -127,7 +127,7 @@ sudo ./install_dpdk.sh
 [✓] Disk space OK: 50GB available
 [✓] Network connectivity OK
 [INFO] Searching for DPDK source...
-[✓] DPDK source detected: /root/SURAJ/dpdk
+[✓] DPDK source detected: /opt/dpdk-build
 [INFO] This will install: build-essential, meson, ninja-build...
 Install dependencies? [Y/n]: y
 [INFO] Running dependency installation...
@@ -150,7 +150,7 @@ sudo ./install_dpdk.sh --dpdk-dir /opt/dpdk
 ### Example 4: Automated Installation
 
 ```bash
-sudo ./install_dpdk.sh --auto --dpdk-dir ~/SURAJ/dpdk
+sudo ./install_dpdk.sh --auto --dpdk-dir /opt/dpdk-build
 ```
 
 ## Command Line Options
@@ -217,7 +217,7 @@ sudo ./install_dpdk.sh
 ### Silent Installation (for scripts)
 
 ```bash
-sudo ./install_dpdk.sh --auto --dpdk-dir ~/SURAJ/dpdk 2>&1 | tee install.log
+sudo ./install_dpdk.sh --auto --dpdk-dir /opt/dpdk-build 2>&1 | tee install.log
 ```
 
 ### Partial Installation

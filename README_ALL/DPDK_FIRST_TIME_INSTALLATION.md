@@ -202,7 +202,7 @@ git checkout v23.11
 
 **Solution:** Make sure DPDK is installed:
 ```bash
-cd ~/SURAJ/dpdk/build
+cd /opt/dpdk-build/build
 sudo ninja install
 ```
 

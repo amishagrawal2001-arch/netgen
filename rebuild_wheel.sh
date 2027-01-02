@@ -153,7 +153,6 @@ Build Date: $(date)
 Wheel File: $WHEEL_FILE
 Version: $VERSION
 Python Version: $(python3 --version)
-Build Directory: $(pwd)
 
 Files Modified (BGP Timer Fixes):
 - utils/frr_docker.py: Fixed command generation for BGP timers

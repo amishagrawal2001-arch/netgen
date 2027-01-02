@@ -136,7 +136,7 @@ More in [DPDK_BIND_SCRIPT_USAGE.md](DPDK_BIND_SCRIPT_USAGE.md).
 ./build_tx_worker.sh --install-deps
 
 # or, use your local DPDK
-./build_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
+./build_tx_worker.sh --dpdk-tree /opt/dpdk-build
 ```
 
 **Run examples**
@@ -165,8 +165,8 @@ sudo ./tx_worker/build/tx_worker -l 1-2 -n 4 -a 0000:22:00.0 -- \
 
 Manual:
 ```bash
-git clone https://github.com/DPDK/dpdk.git ~/SURAJ/dpdk
-cd ~/SURAJ/dpdk
+git clone https://github.com/DPDK/dpdk.git ~/dpdk
+cd ~/dpdk
 meson setup build -Dexamples=all
 ninja -C build
 ```
