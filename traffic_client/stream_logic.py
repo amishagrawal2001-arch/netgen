@@ -799,8 +799,8 @@ class TrafficGenClientStreamLogic:
         stream_by_id = {}  # { stream_id: stream_obj }
         row_by_id = {}  # { stream_id: row_index }
         sid_to_port = {}  # { stream_id: port_label }
-        no_dpdk = license_gate.why_locked(license_gate.DPDK)
-        need_dpdk = []  # names of those that the license does not let start
+        my_license = license_gate.licenses.load()
+        unlicensed = {}  # {what the license lacks: names of the streams that use it}
 
         # 2) collect and prepare payloads
         for row_idx in selected_row_indices:
@@ -873,8 +873,9 @@ class TrafficGenClientStreamLogic:
             if not enabled:
                 disabled_streams.append((port_key, stream_name))
                 continue
-            if no_dpdk and license_gate.uses_dpdk(matched_stream):
-                need_dpdk.append(f"{stream_name}  —  {port_key}")
+            lacks = license_gate.lacking(matched_stream, my_license)
+            if lacks:
+                unlicensed.setdefault(lacks, []).append(f"{stream_name}  —  {port_key}")
                 continue
 
             # ensure id/interface
@@ -950,8 +951,7 @@ class TrafficGenClientStreamLogic:
                 self, "Disabled Streams Skipped",
                 f"These streams were not started, because they are not enabled:\n\n{skipped}"
                 "\n\nTick them in the Enabled column, then start them again.")
-        if need_dpdk:
-            license_gate.streams_need_dpdk(self, need_dpdk)
+        license_gate.not_started(self, unlicensed)
 
         # 4) send to servers and update UI
         any_started = False  # <-- track if anything actually started
@@ -1935,8 +1935,8 @@ class TrafficGenClientStreamLogic:
             sid_to_port = {}  # { stream_id: port_label }
             unknown_ports = set()  # ports in self.streams but not in the current UI
             not_sent = {}  # { why streams of the table were left out: their names }
-            no_dpdk = license_gate.why_locked(license_gate.DPDK)
-            need_dpdk = []  # names of those that the license does not let start
+            my_license = license_gate.licenses.load()
+            unlicensed = {}  # {what the license lacks: names of the streams that use it}
 
             # --- Collect & prepare payloads ---
             for port_label, stream_list in self.streams.items():
@@ -1990,8 +1990,9 @@ class TrafficGenClientStreamLogic:
                     if not server_online:
                         not_sent.setdefault(f"TG {tx_tg_id} is offline", []).append(name)
                         continue
-                    if no_dpdk and license_gate.uses_dpdk(s):
-                        need_dpdk.append(f"{name}  —  {port_label}")
+                    lacks = license_gate.lacking(s, my_license)
+                    if lacks:
+                        unlicensed.setdefault(lacks, []).append(f"{name}  —  {port_label}")
                         continue
 
                     # Ensure id/interface
@@ -2077,8 +2078,7 @@ class TrafficGenClientStreamLogic:
                     f"These streams were not started, because they are not enabled:\n\n{msg}"
                     "\n\nTick them in the Enabled column, then start them again."
                 )
-            if need_dpdk:
-                license_gate.streams_need_dpdk(self, need_dpdk)
+            license_gate.not_started(self, unlicensed)
 
             # (Optional) Log stale/unknown ports — don't show a modal dialog
             if unknown_ports:
@@ -2714,14 +2714,16 @@ class TrafficGenClientStreamLogic:
                     for s in streams_to_stop:
                         s.pop("_was_running", None)
                 
-                no_dpdk = [s for s in running_streams if license_gate.uses_dpdk(s)] \
-                    if license_gate.why_locked(license_gate.DPDK) else []
-                if no_dpdk:
-                    running_streams = [s for s in running_streams if s not in no_dpdk]
-                    not_sent.update(s["stream_id"] for s in no_dpdk)
+                my_license, unlicensed = license_gate.licenses.load(), {}
+                for s in running_streams:
+                    unlicensed.setdefault(license_gate.lacking(s, my_license), []).append(s)
+                running_streams = unlicensed.pop("", [])
+                for lacks, its in unlicensed.items():
+                    not_sent.update(s["stream_id"] for s in its)
                     self._apply_errors.append(
-                        f"{_names_of(no_dpdk)} on {port_label}: not changed, still running as before. "
-                        f"{license_gate.why_locked(license_gate.DPDK)} {license_gate.NOT_STARTED}")
+                        f"{_names_of(its)} on {port_label}: not changed, still running as before. "
+                        f"{license_gate.why_locked(lacks, my_license)}"
+                        + (f" {license_gate.NOT_STARTED}" if lacks == license_gate.DPDK else ""))
 
                 # A PCAP file that the server does not have yet, such as one
                 # that was chosen in Edit, goes there first.

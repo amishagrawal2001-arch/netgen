@@ -108,10 +108,11 @@ BUNDLED_PUBKEY_PATH = (
 )
 
 
-DPDK, AI = "dpdk", "ai"
+DPDK, AI, RDMA, RFC2544 = "dpdk", "ai", "rdma_blast", "rfc2544"
 
 # What a license can leave out, and what the user knows it as.
 SOLD_SEPARATELY = {DPDK: "DPDK", AI: "Netgen AI"}
+NAMES = {**SOLD_SEPARATELY, RDMA: "RDMA", RFC2544: "RFC 2544"}
 
 # What needs a valid license.
 GATED_FEATURES = (
@@ -397,10 +398,12 @@ def verify_jwt(token: str,
         )
     try:
         # We do our own exp check to produce a friendlier reason,
-        # so verify with the built-in exp checker DISABLED.
+        # so verify with the built-in exp checker DISABLED. Nor is a
+        # license refused because it was signed a moment ago: the clock
+        # of this computer can be behind that of the license server.
         payload = _jwt.decode(
             token, pem, algorithms=["RS256"],
-            options={"verify_exp": False, "verify_aud": False},
+            options={"verify_exp": False, "verify_aud": False, "verify_iat": False},
         )
     except _jwt.InvalidSignatureError:
         return License(jwt_token=token, reason="invalid signature")
@@ -826,12 +829,40 @@ def is_feature_licensed(feature: str,
     return license.is_feature_licensed(feature)
 
 
+def shown(token: str) -> License:
+    """The license that somebody on another computer shows, see proof()"""
+    return _maybe_grace(verify_jwt(token, allow_fingerprint_mismatch=True))
+
+
+def proof() -> str:
+    """The license of this computer as a netgen server can check it: signed.
+    "" when there is none, such as in the trial."""
+    signed = ""
+    online = _online_license()
+    if online is not None and online.is_valid:
+        from utils import license_online
+        signed = license_online.proof()
+    signed = signed or _discover_license_source() or ""
+    return signed if _JWT_STRUCTURE_RE.match(signed) else ""
+
+
+def needed_by(stream: Dict[str, Any]) -> List[str]:
+    """What this stream uses of NAMES: RDMA, or DPDK to send or to count it"""
+    from utils.dpdk_tx_worker import should_use_dpdk
+    from utils.rdma_stream_engine import should_use_rdma
+    if should_use_rdma(stream):
+        return [RDMA]
+    counted = str(stream.get("rx_engine") or "").strip().lower() == DPDK and stream.get(
+        "flow_tracking_enabled", True)
+    return [DPDK] if should_use_dpdk(stream) or counted else []
+
+
 def why_locked(feature: str, license: Optional[License] = None) -> str:
-    """Why DPDK or Netgen AI can't be used, "" when the license includes it"""
+    """Why one of NAMES can't be used, "" when the license includes it"""
     lic = license or load()
     if lic.is_feature_licensed(feature):
         return ""
-    name = SOLD_SEPARATELY[feature]
+    name = NAMES[feature]
     if lic.is_valid:
         return f"Your license does not include {name}."
     if lic.reason == "no license":

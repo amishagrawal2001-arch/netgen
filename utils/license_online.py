@@ -9,7 +9,10 @@ The Tyllink license server (tyllink-be) is the same one NexTerm uses:
 
 Signing in and checking in can answer with `features`, a list such as
 ["dpdk", "ai"]: what the license includes of utils.license.SOLD_SEPARATELY.
-Without it the license includes everything.
+Without it the license includes everything. They can also answer with
+`license_proof`: the license as the netgen servers can check it, signed like
+an offline activation code and with the same claims (utils.license), valid for
+some days. The client sends it along, see utils.server_login.
 
 `server` is the API root, e.g. http://127.0.0.1:8000/api/v1. Signing in takes
 a seat on the user's NetGen license for this computer (its device
@@ -222,6 +225,7 @@ def _store(email: str, server: str, data: Dict[str, Any]) -> Dict[str, Any]:
         "start_date": data.get("start_date"),
         "end_date": data.get("end_date"),
         "features": data.get("features"),
+        "license_proof": data.get("license_proof"),
         "access_token": data.get("access_token"),
         "refresh_token": data.get("refresh_token"),
         "last_ok_at": _now().isoformat(),
@@ -295,6 +299,8 @@ def heartbeat() -> Tuple[str, str]:
             s["start_date"] = data["start_date"]
         if "features" in data:          # DPDK or Netgen AI bought since then, or ended
             s["features"] = data["features"]
+        if data.get("license_proof"):
+            s["license_proof"] = data["license_proof"]
         _write_session(s)
         return "ok", ""
     code = data.get("reason_code")
@@ -335,6 +341,11 @@ def sign_out() -> str:
 
 
 # ── as a License ─────────────────────────────────────────────────
+
+def proof() -> str:
+    """The signed license of the session, "" when the license server sends none"""
+    return str((_read_session() or {}).get("license_proof") or "").strip()
+
 
 def load_session_license() -> Optional[License]:
     """The signed-in license as a `License`, or None when not signed in.

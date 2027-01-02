@@ -89,14 +89,14 @@ def test_signing_out_unlocks_nothing():
 
 
 @pytest.mark.parametrize("stream, uses", [
-    ({"engine": "scapy"}, False), ({}, False), ({"engine": "rdma"}, False),
-    ({"engine": "dpdk"}, True), ({"dpdk_enable": True}, True),
-    ({"protocol_selection": {"engine": "dpdk"}}, True),
-    ({"engine": "scapy", "rx_engine": "dpdk"}, True), ({"engine": "scapy", "rx_engine": "scapy"}, False)])
-def test_which_streams_need_dpdk(stream, uses):
-    pytest.importorskip("PyQt5")
-    from widgets.license_gate import uses_dpdk
-    assert uses_dpdk(stream) is uses
+    ({"engine": "scapy"}, []), ({}, []), ({"engine": "rdma"}, ["rdma_blast"]),
+    ({"protocol_selection": {"engine": "rdma"}, "rx_engine": "dpdk"}, ["rdma_blast"]),
+    ({"engine": "dpdk"}, ["dpdk"]), ({"dpdk_enable": True}, ["dpdk"]),
+    ({"protocol_selection": {"engine": "dpdk"}}, ["dpdk"]),
+    ({"engine": "scapy", "rx_engine": "dpdk"}, ["dpdk"]), ({"engine": "scapy", "rx_engine": "scapy"}, []),
+    ({"engine": "scapy", "rx_engine": "dpdk", "flow_tracking_enabled": False}, [])])
+def test_what_a_stream_needs(stream, uses):
+    assert licenses.needed_by(stream) == uses
 
 
 def test_the_command_line_says_what_is_included(capsys):
@@ -158,6 +158,21 @@ buy("dpdk"); SAID.clear(); {click}; pump(.4); say(all=sent("start"), none=SAID)
     assert "two  —  TG 0 - Port: ens1f0np0\nthree  —  TG 1 - Port: ens2f0np0" in more and "Scapy" in more
     assert sorted(x for _n, ids in out["all"] for x in ids) == ["a1", "a2", "b1", "b2", "b3"]
     assert out["none"] == []
+
+
+def test_an_rdma_stream_needs_any_valid_license():
+    out = run("""
+T.selectAll(); w.start_stream(); pump(.4); say(sent=sent("start"), said=SAID)
+for s in SERVERS: s.asked.clear()
+SAID.clear(); buy(); w.start_stream(); pump(.4); say(all=sent("start"), none=SAID)
+""", """
+STREAMS["TG 0 - Port: ens1f0np0"][1].update(engine="rdma")
+write_session(); os.remove(TMP + '/.netgen/trial.json')
+""")
+    assert out["sent"] == [[0, ["a1"]], [1, ["b1", "b2", "b3"]]]
+    (text, more, _buttons), = out["said"]
+    assert text == "RDMA needs a license." and "because they use RDMA:\ntwo  —  TG 0" in more and "Scapy" not in more
+    assert sorted(x for _n, ids in out["all"] for x in ids) == ["a1", "a2", "b1", "b2", "b3"] and out["none"] == []
 
 
 def test_apply_leaves_a_stream_as_it_runs():

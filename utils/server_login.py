@@ -1,11 +1,12 @@
-"""The login token for each netgen server, added at one place.
+"""The login token for each netgen server, and the license of the user, added
+at one place.
 
 install() is called once, by the client. After it every request of the
 `requests` package gets the token, also those of a requests.Session, but only
 when it goes to a server that the user added: same scheme, host and port.
 Nothing else gets one: not GitHub, not an AI service, not another program on
-the same computer. `requests` drops the header when a server redirects to
-another host.
+the same computer. The same for the license, which goes along with what can
+start something. Both are dropped when a server redirects to another host.
 """
 from __future__ import annotations
 
@@ -16,9 +17,12 @@ import re
 import requests
 from urllib3.util import parse_url
 
+from utils.server_license import HEADER
+
 _PORTS = {"http": 80, "https": 443}
 _servers = {}       # (scheme, host, port) -> its own token, or ""
 _removed = {}       # tokens of removed servers: never sent, for a way back
+_license = [lambda: ""]     # says the signed license, see utils.server_license
 
 # In a header, `requests` refuses these with an error text that contains the
 # whole token, and that text would end in a log.
@@ -105,9 +109,23 @@ def _with_token(headers, url):
     return {**rest, "Authorization": f"Bearer {token}"}
 
 
-def install() -> None:
-    """Every request of this program carries the token of its server."""
-    prepare = requests.Session.prepare_request
+def _with_license(headers, method, url):
+    if str(method).upper() not in ("POST", "PUT") or _origin(url) not in _servers:
+        return headers
+    try:
+        signed = _license[0]()
+    except Exception as exc:  # noqa: BLE001 - the server says what it lacks
+        logger.warning(f"The license can't be read: {exc}")
+        signed = ""
+    return {**(headers or {}), HEADER: signed} if signed else headers
+
+
+def install(license=None) -> None:
+    """Every request of this program carries the token of its server.
+    license: a function that says the signed license, or "" """
+    if license is not None:
+        _license[0] = license
+    prepare, login_there = requests.Session.prepare_request, requests.Session.rebuild_auth
     if getattr(prepare, "adds_server_login", False):
         return
     fault = fault_in(os.environ.get("NETGEN_AUTH_TOKEN"))
@@ -116,8 +134,15 @@ def install() -> None:
 
     # Runs once for each request and not again for a redirect.
     def prepare_request(self, request):
-        request.headers = _with_token(request.headers, request.url)
+        request.headers = _with_license(
+            _with_token(request.headers, request.url), request.method, request.url)
         return prepare(self, request)
+
+    def rebuild_auth(self, redirected, response):
+        if self.should_strip_auth(response.request.url, redirected.url):
+            redirected.headers.pop(HEADER, None)
+        return login_there(self, redirected, response)
 
     prepare_request.adds_server_login = True
     requests.Session.prepare_request = prepare_request
+    requests.Session.rebuild_auth = rebuild_auth

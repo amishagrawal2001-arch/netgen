@@ -48,6 +48,7 @@ from utils import host_packages as _host_packages
 from utils import systemd_scope as _systemd_scope
 from utils import hugepages as _hugepages
 from utils import own_calls
+from utils import license as licenses, server_license
 from utils import packet_captures, pcap_files
 from utils.other_sites import from_browser as _from_browser
 from utils.other_sites import other_site as _other_site
@@ -746,12 +747,32 @@ def require_role(required: str):
             role = _role_for_request()
             if role is None or _ROLE_RANK[role] < required_rank:
                 return _role_too_low(required)
-            return fn(*args, **kwargs)
+            return _not_licensed() or fn(*args, **kwargs)
 
         _wrapped.required_role = required
         return _wrapped
 
     return _decorator
+
+
+def _shown_license():
+    scheme, _, presented = request.headers.get("Authorization", "").partition(" ")
+    if scheme == "Bearer" and own_calls.is_own(presented.strip(), request.remote_addr):
+        return server_license.OWN_CALL
+    return request.headers.get(server_license.HEADER, "")
+
+
+def _not_licensed():
+    """The refusal of a call that needs a license which is not there, or
+    None. Streams are refused one by one: _engine_or_refusal()."""
+    if not server_license.checked() or request.url_rule is None:
+        return None
+    why = server_license.why_not(server_license.needed_by_call(
+        request.url_rule.rule, request.method, request.get_json(silent=True)), _shown_license())
+    if not why:
+        return None
+    logging.warning(f"[LICENSE] {request.path} refused: {why}")
+    return jsonify({"ok": False, "error": why, "code": "LICENSE"}), 403
 
 
 def _changes_something():
@@ -1779,7 +1800,8 @@ def _engine_or_refusal(stream_data, interface, stream_name):
     entry of "refused_streams" for one that can't start. Sets where it is
     received."""
     engine = {"actual_engine": "scapy"}
-    why = _set_receiver(stream_data, interface)
+    why = _set_receiver(stream_data, interface) or server_license.why_not(
+        licenses.needed_by(stream_data), _shown_license())
     if not why:
         try:
             engine = _sending_engine(stream_data, interface)
@@ -2482,6 +2504,13 @@ if _AUTH_PROBLEM:
 @app.route("/api/ping", methods=["GET"])
 def ping():
     return jsonify({"status": "ok"}), 200
+
+
+@app.route("/api/license", methods=["GET"])
+@require_role("viewer")
+def api_license():
+    """The license of this server itself, for those who show none."""
+    return jsonify(server_license.state())
 
 
 @app.route("/api/health", methods=["GET"])
@@ -3994,7 +4023,7 @@ def _address_called():
 def api_receive_ticket():
     """For a client whose stream comes from another server: with the ticket
     that one can have it counted here, and nothing else."""
-    return jsonify({"ticket": far_receivers.ticket(), "at": _address_called()})
+    return jsonify({"ticket": far_receivers.ticket(_shown_license()), "at": _address_called()})
 
 
 def _with_ticket(fn):
@@ -4036,6 +4065,9 @@ def api_receive_start(ticket):
     from utils.dpdk_tx_worker import _iface_to_bdf
     if interface not in psutil.net_if_stats() and not _iface_to_bdf(interface):
         raise NotCounted(f"There is no port {interface}")
+    why = server_license.why_not(licenses.needed_by(stream), far_receivers.license_of(ticket))
+    if why:
+        raise NotCounted(why)
     return far_receivers.start(
         ticket, stream, interface, "dpdk" if body.get("sent_by") == "dpdk" else "scapy")
 
@@ -26303,6 +26335,12 @@ def api_admin_health():
     out["reboot_needed"] = _reasons is not None
     out["reboot_reasons"] = _reasons or []
 
+    if server_license.checked():
+        try:
+            out["license"] = server_license.state()
+        except Exception as exc:
+            logging.warning(f"[LICENSE] state not readable: {exc}")
+
     service = checks["service"] or {
         "active": None, "since_iso": None, "pid": None,
         "uptime_sec": None, "mem_mb": None,
@@ -29011,6 +29049,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       <div class="row"><span class="label">Running</span><span class="value" id="p-svc-running-ver">…</span></div>
       <div class="row"><span class="label">Up for</span><span class="value" id="p-svc-uptime">…</span></div>
       <div class="row"><span class="label">Memory used by netgen</span><span class="value" id="p-svc-pid">…</span></div>
+      <div class="row" id="lic-row" title="For those who show no license of their own, such as scripts" hidden><span class="label">License of this server</span><span class="value" id="p-svc-license">…</span></div>
       <div class="actions">
         <button type="button" id="btn-restart-server" class="secondary" data-change>Restart netgen</button>
       </div>
@@ -30126,6 +30165,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       setHtml($('p-svc-running-ver'), escapeHtml(versionText(d) || 'not known')
         + (pending ? '<br>' + tone('warn', disk && disk !== running ? `${disk} is installed. Restart netgen to use it.` : 'A new build is installed. Restart netgen to use it.') : ''));
       setText($('p-svc-uptime'), s.uptime_sec != null ? duration(s.uptime_sec) : 'not known');
+      const lic = d.license || {};
+      $('lic-row').hidden = !lic.checked;
+      setHtml($('p-svc-license'), lic.valid || !lic.until ? escapeHtml(lic.text) : tone('warn', lic.text));
       setText($('p-svc-pid'), `${s.mem_mb != null ? sizeMb(s.mem_mb) : 'not known'}${s.pid ? ` (process ${s.pid})` : ''}`);
     }
 

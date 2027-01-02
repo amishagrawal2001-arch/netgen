@@ -1069,6 +1069,10 @@ on GitHub</a>.</p>
   <tr><th colspan="3" style="background:#eff6ff; color:#1d4ed8;">Health, monitors &amp; bulk ops (§16–§17)</th></tr>
   <tr><td class="method">GET</td> <td><code>/api/health</code></td>
       <td><strong>Auth-exempt.</strong> Structured health probe — for k8s / HAProxy / Consul.</td></tr>
+  <tr><td class="method">GET</td> <td><code>/api/license</code></td>
+      <td>License of the server itself, for calls without the header
+          <code>X-Netgen-License</code>: DPDK, RDMA, RFC 2544 and Netgen AI need one
+          where the server checks it.</td></tr>
   <tr><td class="method">GET</td> <td><code>/api/monitors/health</code></td>
       <td>Aggregated background-monitor status (ARP / BGP / OSPF / ISIS / DHCP) + staleness.</td></tr>
   <tr><td class="method">POST</td><td><code>/api/dhcp/monitor/force-check</code></td>

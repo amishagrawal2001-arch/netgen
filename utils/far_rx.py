@@ -70,10 +70,11 @@ class Receivers:
     def __init__(self, tracker, count: Callable, finish: Callable, read: Callable):
         self.tracker, self._count, self._finish, self._read = tracker, count, finish, read
         self._tickets: Dict[str, float] = {}
+        self._licenses: Dict[str, str] = {}     # {ticket: of the client that asked for it}
         self._rows: Dict[str, Dict[str, Any]] = {}      # {stream id: }
         self._lock = threading.Lock()
 
-    def ticket(self) -> str:
+    def ticket(self, license: str = "") -> str:
         now = time.monotonic()
         with self._lock:
             for old in sorted(self._tickets, key=self._tickets.get)[:-MOST_TICKETS + 1]:
@@ -82,7 +83,14 @@ class Receivers:
                 del self._tickets[old]
             new = secrets.token_urlsafe(24)
             self._tickets[new] = now
+            self._licenses = {t: of for t, of in self._licenses.items() if t in self._tickets}
+            self._licenses[new] = license
         return new
+
+    def license_of(self, ticket: str) -> str:
+        """The sending server has none of its own to show"""
+        with self._lock:
+            return self._licenses.get(ticket, "")
 
     def knows(self, ticket: Any) -> bool:
         with self._lock:

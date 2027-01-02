@@ -1,13 +1,13 @@
 """DPDK and Netgen AI can be sold separately. What a license leaves out is not
 grey, which would not say why: it says so when it is chosen."""
-from typing import Iterable
+from typing import Dict, List
 
 from PyQt5.QtCore import QThread, QUrl
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import QMessageBox
 
 from utils import license as licenses
-from utils.license import AI, DPDK, SOLD_SEPARATELY, why_locked  # noqa: F401 - AI, DPDK: for those who ask
+from utils.license import AI, DPDK, NAMES, why_locked  # noqa: F401 - AI, DPDK: for those who ask
 from utils.wait_for_worker import run_and_wait
 
 
@@ -24,7 +24,7 @@ class _CheckIn(QThread):
 
 
 def may_use(window, feature: str, about: str = "") -> bool:
-    """Whether the license includes DPDK or AI. If not, a message says why and
+    """Whether the license includes this, one of NAMES. If not, a message says why and
     what to do about it. about: what does not happen without it."""
     from utils import license_online
     told = ""
@@ -32,7 +32,7 @@ def may_use(window, feature: str, about: str = "") -> bool:
         why = why_locked(feature)
         if not why:
             return True
-        name, signed_in = SOLD_SEPARATELY[feature], license_online.has_session()
+        name, signed_in = NAMES[feature], license_online.has_session()
         box = QMessageBox(QMessageBox.Information, f"{name}: Not in Your License", why, parent=window)
         box.setInformativeText("\n\n".join(filter(None, (
             about, told,
@@ -68,16 +68,16 @@ def may_use(window, feature: str, about: str = "") -> bool:
             return False
 
 
-def uses_dpdk(stream: dict) -> bool:
-    """Whether DPDK sends this stream or counts it"""
-    from utils.dpdk_tx_worker import should_use_dpdk
-    return should_use_dpdk(stream) or str(stream.get("rx_engine") or "").strip().lower() == DPDK
+def lacking(stream: dict, mine: licenses.License) -> str:
+    """What this stream uses, DPDK or RDMA, and my license does not include, or "" """
+    return next((one for one in licenses.needed_by(stream) if why_locked(one, mine)), "")
 
 
 NOT_STARTED = "With Scapy as the engine they can be started: Edit Stream, tab Engine, Send with and Count with."
 
 
-def streams_need_dpdk(window, names: Iterable[str]) -> None:
-    """These streams were not started, because the license has no DPDK."""
-    may_use(window, DPDK, "These streams were not started, because they use DPDK:\n"
-            + "\n".join(names) + f"\n\n{NOT_STARTED}")
+def not_started(window, left_out: Dict[str, List[str]]) -> None:
+    """The names of the streams that were not started, by what they lack."""
+    for feature, names in left_out.items():
+        may_use(window, feature, f"These streams were not started, because they use {NAMES[feature]}:\n"
+                + "\n".join(names) + (f"\n\n{NOT_STARTED}" if feature == DPDK else ""))
