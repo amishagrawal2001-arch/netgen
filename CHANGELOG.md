@@ -4,6 +4,11 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+## [0.5.450] - 2027-01-02
+
+A new device at the address of a removed one reaches its gateway. Only the
+servers need this version.
+
 ### Fixed
 
 - **A device that replaces another one at the same address reaches its gateway.** Switches with EVPN answer ARP themselves, and first gave the MAC address of the device that was gone. Apply kept that answer for good: the device showed "Resolved", but no packet arrived, until somebody deleted the entry on the server. The MAC address of the gateway is no longer pinned, for IPv4 and for IPv6. Devices that were applied before the upgrade lose the pinned entry with their next Apply.
