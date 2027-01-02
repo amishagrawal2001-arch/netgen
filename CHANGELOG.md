@@ -4,6 +4,11 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+## [0.5.448] - 2027-01-02
+
+The server checks the license too, and a license can leave out DPDK and Netgen
+AI. Upgrade the client and the servers together.
+
 ### Added
 
 - **A license can leave out DPDK, Netgen AI, or both.** It then names what it includes. A license that names nothing, as all of them until now, includes both, and so does a trial. What is not included says so when it is chosen, and offers to ask the license server again. Streams that use DPDK are not started then, and say so. Help → License Status… and `netgen-cli license status` show what the license includes.
