@@ -17,6 +17,11 @@ The keys
     The secret is never part of netgen. Whoever gets the key of one release can
     open that release, and no other.
 
+    The license server only gives the key of a package that the client has: the
+    client tells it the salt and the key_check of the header, and nobody who
+    does not have the key can make a key_check. So no license can collect the
+    keys of later releases, to use them after it has ended.
+
 The file, called like the package with ".locked" behind it
     "NGPKG1\\n", 4 bytes: length of the header, the header (JSON), the parts.
 
@@ -31,6 +36,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -45,6 +51,7 @@ _MAGIC = b"NGPKG1\n"
 _PART = 1024 * 1024
 _TAG = 16
 _MAX_HEADER = 4096
+START = len(_MAGIC) + 4 + _MAX_HEADER       # the header is in the first so many bytes
 _MAX_SIZE = 4 * 1024 ** 3
 _VERSION_RX = re.compile(r"[0-9]+(?:\.[0-9]+)+")
 # The name becomes a path on this computer and on a server.
@@ -172,6 +179,11 @@ def read_header(path: str) -> Header:
     checked again with the key, when it is opened."""
     with open(path, "rb") as f:
         return _header(f)
+
+
+def header_in(start: bytes) -> Header:
+    """The same from the first START bytes, while the rest is on its way."""
+    return _header(io.BytesIO(start))
 
 
 def _header(f) -> Header:

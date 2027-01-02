@@ -264,14 +264,16 @@ def ask_github(timeout=(5, 10)):
 def download(release: ServerRelease, dest: str,
              progress: Optional[Callable[[int, int], None]] = None,
              should_stop: Optional[Callable[[], bool]] = None,
-             timeout=(10, 15)) -> None:
+             timeout=(10, 15),
+             started: Optional[Callable[[bytes], None]] = None) -> None:
     """Download the package to ``dest`` and check its size and sha256.
 
     Follows redirects itself so that every hop is https. ``dest`` is
     removed when anything goes wrong or ``should_stop()`` turns true.
+    ``started`` gets the start of a locked package, and can end the download.
     """
     try:
-        _download(release, dest, progress, should_stop or (lambda: False), timeout)
+        _download(release, dest, progress, should_stop or (lambda: False), timeout, started)
     except BaseException:
         try:
             os.unlink(dest)
@@ -280,7 +282,7 @@ def download(release: ServerRelease, dest: str,
         raise
 
 
-def _download(release, dest, progress, should_stop, timeout) -> None:
+def _download(release, dest, progress, should_stop, timeout, started) -> None:
     import requests
     response = None
     try:
@@ -309,7 +311,7 @@ def _download(release, dest, progress, should_stop, timeout) -> None:
                 f"GitHub did not give the package (HTTP {response.status_code}).")
 
         digest = hashlib.sha256()
-        done = 0
+        done, start = 0, b""
         with open(dest, "wb") as f:
             for chunk in response.iter_content(256 * 1024):
                 if should_stop():
@@ -319,6 +321,11 @@ def _download(release, dest, progress, should_stop, timeout) -> None:
                     break
                 f.write(chunk)
                 digest.update(chunk)
+                if started is not None:
+                    start += chunk
+                    if len(start) >= package_lock.START or done == release.size:
+                        started(start)
+                        started = None
                 if progress:
                     progress(done, release.size)
         if done != release.size or digest.hexdigest() != release.sha256:
@@ -350,11 +357,25 @@ def fetch(release: ServerRelease, dest: str,
     if not release.locked:
         download(release, dest, progress, should_stop)
         return release
-    key = _key_for(release.version)     # first: without it the download is for nothing
+    from utils import license_online
+    if not license_online.has_session():
+        raise CantOpen(license_online.SIGN_IN_FIRST)
+    key = []
+
+    def started(start: bytes) -> None:      # without the key the rest is for nothing
+        try:
+            header = package_lock.header_in(start)
+        except package_lock.BadPackage as e:
+            raise CantOpen(str(e)) from e
+        if (header.version, header.name) != (release.version, release.plain_name):
+            raise CantOpen("The package does not contain what its name says.",
+                           f"{release.name}: {header.name}")
+        key.append(_key_for(header))
+
     locked = dest + package_lock.ENDING
     try:
-        download(release, locked, progress, should_stop)
-        return _open(locked, key, dest, release, None, should_stop)
+        download(release, locked, progress, should_stop, started=started)
+        return _open(locked, key[0], dest, release, None, should_stop)
     finally:
         try:
             os.unlink(locked)
@@ -362,9 +383,9 @@ def fetch(release: ServerRelease, dest: str,
             pass
 
 
-def _key_for(version: str) -> bytes:
+def _key_for(header: package_lock.Header) -> bytes:
     from utils import license_online
-    key, why = license_online.package_key(version)
+    key, why = license_online.package_key(header)
     if key is None:
         raise CantOpen(why)
     return key
@@ -374,10 +395,6 @@ def _open(locked: str, key: bytes, dest: str, release: ServerRelease,
           progress, should_stop) -> ServerRelease:
     try:
         said = package_lock.unlock(locked, key, dest, progress, should_stop)
-        if (said.version, said.name) != (release.version, release.plain_name):
-            os.unlink(dest)
-            raise CantOpen("The package does not contain what its name says.",
-                           f"{release.name}: {said.name}")
     except package_lock.Stopped as e:
         raise DownloadStopped() from e
     except package_lock.WrongKey as e:
@@ -464,11 +481,12 @@ class LockedFile(SharedDownload):
     def __init__(self, path: str):
         super().__init__()
         self._file = path
+        self._said: Optional[package_lock.Header] = None
 
     def look_up(self) -> ServerRelease:
         if self.release is None:
             try:
-                said = package_lock.read_header(self._file)
+                said = self._said = package_lock.read_header(self._file)
             except package_lock.BadPackage as e:
                 raise CantOpen(str(e)) from e
             except OSError as e:
@@ -479,7 +497,7 @@ class LockedFile(SharedDownload):
         return self.release
 
     def _get(self, path: str, told, should_stop) -> ServerRelease:
-        return _open(self._file, _key_for(self.release.version), path, self.release, told, should_stop)
+        return _open(self._file, _key_for(self._said), path, self.release, told, should_stop)
 
 
 class _Turn:

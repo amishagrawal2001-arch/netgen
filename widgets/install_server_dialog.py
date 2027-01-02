@@ -3151,7 +3151,7 @@ class InstallServerDialog(QDialog):
         """A locked package opens with the key for the user's license. Who is
         not signed in can do that here. False when it can't be opened."""
         from utils import license_online
-        if license_online.can_ask_for_keys(version):
+        if license_online.has_session():
             return True
         box = QMessageBox(QMessageBox.Information, "Sign in first", (
             f"The package of netgen v{version} is locked, and your license opens it. "
@@ -3164,13 +3164,12 @@ class InstallServerDialog(QDialog):
         if box.clickedButton() is sign_in:
             from widgets.license_activation_dialog import LicenseActivationDialog
             done = LicenseActivationDialog(self).exec_()
-            if license_online.can_ask_for_keys(version):
+            if license_online.has_session():
                 return True
             if done:    # a trial was started, or an offline license pasted
                 QMessageBox.warning(self, "Still locked", (
                     f"This license works, but it does not open the package of netgen v{version}. "
-                    "Sign in with your Tyllink account, or ask for an offline license that "
-                    "includes this version."))
+                    "Sign in with your Tyllink account for that."))
         return False
 
     def _set_upgrade_busy(self, busy: bool) -> None:
@@ -4161,7 +4160,7 @@ class InstallServerDialog(QDialog):
         locked = self._locked_version()
         if locked:      # it may not have been known yet when Install was clicked
             from utils import license_online
-            if not license_online.can_ask_for_keys(locked):
+            if not license_online.has_session():
                 self._cancel_pending_install()
                 self._append_log(f"[check] [ERROR] {license_online.SIGN_IN_FIRST}\n")
                 self._not_started(license_online.SIGN_IN_FIRST)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -94,17 +95,21 @@ def test_a_locked_file_on_this_computer(locked):
 
 @pytest.mark.parametrize("state, words", [
     ({"refuse": "LICENSE_EXPIRED"}, online.explain("LICENSE_EXPIRED")),
-    ({"versions": set()}, "The license server has no key for this version yet."),
+    ({"secret": b"x" * 32}, "The license server has no key for this package."),
     ({"answer": (503, {})}, "The license server is busy (HTTP 503)."),
     ({"answer": (200, {"status": "VALID", "key": package_lock.key_text(b"x" * 32)})},
      "a key that does not open this package")])
 def test_without_the_key_nothing_is_installed(locked, state, words):
     locked.license.__dict__.update(state)
-    got = locked.run(release=locked.release)
+    got_parts = []
+    locked.web.on_chunk = lambda: got_parts.append(1)
+    locked.web.payload += b"x" * 500_000        # the key is asked for long before its end
+    got = locked.run(release=replace(locked.release, size=len(locked.web.payload),
+                                     sha256=hashlib.sha256(locked.web.payload).hexdigest()))
     assert got.ok == [False] and locked.server.untouched() and locked.server.copied == []
     assert words in got.worker.failure_reason, got.worker.failure_reason
     if "does not open" not in words:
-        assert locked.web.calls == [], "no download for nothing"
+        assert len(got_parts) == 1, "no download for nothing"
     _no_package_left(locked)
 
 
@@ -126,6 +131,7 @@ def test_a_package_of_another_version_under_this_name(locked, tmp_path):
     got = locked.run(release=release)
     assert got.ok == [False] and locked.server.untouched()
     assert got.worker.failure_reason == "The package does not contain what its name says."
+    assert locked.license.asked == []
     _no_package_left(locked)
 
 
@@ -284,7 +290,8 @@ _LOCKED_WHEEL = _GITHUB + _LOCKED + r"""
 DATA = b'PK the wheel itself' * 1000
 on_github = locked_file('ostg_trafficgen-1.1.0-py3-none-any.whl', DATA)
 WHEEL = replace(WHEEL, name=WHEEL.name + '.locked', locked=True); wheel_answers[:] = [WHEEL]
-def download(release, dest, progress=None, should_stop=None, timeout=None):
+def download(release, dest, progress=None, should_stop=None, timeout=None, started=None):
+    started(open(on_github, 'rb').read(package_lock.START))
     fetched.append(dest); progress(release.size, release.size)
     open(dest, 'wb').write(open(on_github, 'rb').read())
 sr.download = download

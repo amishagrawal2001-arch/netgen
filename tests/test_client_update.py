@@ -213,9 +213,11 @@ class GitHub:
              "browser_download_url": f"{sr.DOWNLOAD_ROOT}/v{self.version}/{name}"}
             for name, data in self.files.items()]}
 
-    def download(self, release, target, progress, should_stop):
+    def download(self, release, target, progress, should_stop, started=None):
         if should_stop and should_stop():
             raise sr.DownloadStopped()
+        if started:
+            started(self.files[release.name])
         Path(target).write_bytes(self.files[release.name])
         if progress:
             progress(release.size, release.size)
@@ -358,11 +360,15 @@ def test_a_locked_python_package(github, tmp_path, monkeypatch):
     data = plain.read_bytes()
     github.files[plain.name + ".locked"] = open(package_lock.lock(str(plain), key), "rb").read()
     how = cu.PythonPackage(tmp_path)
-    monkeypatch.setattr(license_online, "package_key", lambda version: (None, "Your license has ended."))
+    monkeypatch.setattr(license_online, "has_session", lambda: False)
+    with pytest.raises(cu.UpdateError, match="Sign in with your Tyllink account first"):
+        how.prepare(how.look())
+    monkeypatch.setattr(license_online, "has_session", lambda: True)
+    monkeypatch.setattr(license_online, "package_key", lambda header: (None, "Your license has ended."))
     with pytest.raises(cu.UpdateError, match="Your license has ended."):
         how.prepare(how.look())
     assert ran == []
-    monkeypatch.setattr(license_online, "package_key", lambda version: (key, "") if version == "0.5.9" else 1 / 0)
+    monkeypatch.setattr(license_online, "package_key", lambda header: (key, "") if header.version == "0.5.9" else 1 / 0)
     new = how.prepare(how.look())
     assert new.name == plain.name and new.read_bytes() == data and str(new) in ran[0]
     assert [f.name for f in new.parent.iterdir()] == [plain.name]

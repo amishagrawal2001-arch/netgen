@@ -15,7 +15,7 @@ EMAIL, PASSWORD = "pat@example.com", "pretend"
 
 class LicenseServer:
     def __init__(self, **state):
-        self.versions = {"0.5.428", "1.1.0", "1.2.3"}   # those that it knows
+        self.secret = SECRET            # of the release build
         self.refuse = ""                # a reason_code, for every key
         self.answer = None              # (status, body) instead of a key
         self.tokens = 0                 # the newest access token is acc-<tokens>
@@ -73,13 +73,13 @@ class LicenseServer:
         if self.answer:
             return self.answer
         if token != f"acc-{self.tokens}":
-            return 401, {"status": "INVALID", "reason_code": "SESSION_EXPIRED"}
+            return 200, {"status": "INVALID", "reason_code": "SESSION_EXPIRED", "key": None}
         if body.get("license_id") != "LIC-1" or body.get("device_id") != "dev-1":
-            return 403, {"status": "INVALID", "reason_code": "DEVICE_MISMATCH"}
+            return 200, {"status": "INVALID", "reason_code": "DEVICE_MISMATCH", "key": None}
         if self.refuse:
-            return 403, {"status": "INVALID", "reason_code": self.refuse}
-        if body.get("version") not in self.versions:
-            return 404, {"status": "INVALID", "reason_code": "PACKAGE_NOT_FOUND"}
+            return 200, {"status": "INVALID", "reason_code": self.refuse, "key": None}
+        key = package_lock.release_key(self.secret, body["version"])
+        if package_lock._key_check(key, bytes.fromhex(body["salt"])) != body["key_check"]:
+            return 200, {"status": "INVALID", "reason_code": "PACKAGE_NOT_FOUND", "key": None}
         self.keys += 1
-        return 200, {"status": "VALID",
-                     "key": package_lock.key_text(package_lock.release_key(SECRET, body["version"]))}
+        return 200, {"status": "VALID", "reason_code": None, "key": package_lock.key_text(key)}
