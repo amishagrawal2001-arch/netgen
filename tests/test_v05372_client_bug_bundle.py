@@ -73,7 +73,7 @@ def test_all_edited_files_ast_parse():
 
 def test_c1_client_installs_the_login_once():
     src = _read("run_tgen_client.py")
-    assert "server_login.install()" in src
+    assert src.count("server_login.install(") == 1
     assert "setattr(_rq" not in src         # no second place that adds it
 
 
