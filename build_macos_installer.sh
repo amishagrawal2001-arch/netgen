@@ -618,7 +618,7 @@ For issues and questions:
 
 ## 📄 License
 
-MIT License - See LICENSE file for details
+Commercial product. See the file LICENSE in the NetGen repository for the terms.
 
 ---
 **OSTG Traffic Generator v${OSTG_VERSION}**  

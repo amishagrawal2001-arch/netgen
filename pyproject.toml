@@ -9,7 +9,7 @@ description = "OSTG Traffic Generator - Advanced Network Traffic Generation with
 readme = "README.md"
 requires-python = ">=3.9"
 authors = [{ name = "Suraj Sharma", email = "suraj.sharma@example.com" }]
-license = {text = "MIT"}
+license = {text = "Proprietary, see the file LICENSE"}
 keywords = ["network", "traffic", "generator", "bgp", "ospf", "scapy", "flask", "gui"]
 classifiers = [
     "Development Status :: 4 - Beta",

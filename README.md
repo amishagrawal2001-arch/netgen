@@ -1996,4 +1996,4 @@ For issues and questions:
 
 ## License
 
-This project is open source. Please refer to the license file for details.
+NetGen is a commercial product: using it needs a license or a trial. See [LICENSE](LICENSE) for the terms. Versions up to 0.5.449 were published under the MIT License and stay under it. Code from other projects keeps its own license.

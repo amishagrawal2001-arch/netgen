@@ -1,3 +1,79 @@
+NetGen (also published as OSTG Traffic Generator)
+Copyright (c) 2024-2027 Suraj Sharma. All rights reserved.
+
+
+1. NetGen's own code
+
+The code written for NetGen belongs to the copyright holder. Except as
+"Customers and trial users" below allows, nobody may use, copy, change,
+publish, distribute, sublicense or sell it, as source code or as a built
+program, without written permission from the copyright holder. That this
+repository can be seen on GitHub gives no rights beyond those that GitHub's
+Terms of Service give to its users.
+
+Customers and trial users
+
+If you have a paid NetGen license or a trial from the copyright holder, or from
+a seller the copyright holder has authorized, you may install the built client
+and server and use them, for personal or business work, while that license or
+trial is valid. This permission:
+
+- covers one person, with the client on one computer at a time, for each
+  license or seat; you may move it to another computer;
+- lets you install the server on the machines that you or your organisation
+  control, for use by people who have a license or trial, and by your own
+  scripts with a license key or trial activated on that server;
+- covers only the features that your license or trial includes;
+- lets an organisation give each seat it has paid for to one of its own users,
+  including contractors who work for it;
+- lets you make the copies needed to install the programs and back them up;
+- lets you change the example scripts that come with NetGen for your own use;
+- doesn't cover the rest of the source code, and can't be sold, rented or
+  passed on to others;
+- ends when the license or trial ends, or if you break these terms.
+
+The restrictions below apply to customers and trial users too.
+
+Without separate written permission from the copyright holder, nobody may:
+
+- decompile, disassemble or otherwise reverse engineer the programs, or work
+  out their source code or how they work inside, by hand or with any tool,
+  including tools that use artificial intelligence (AI);
+- give the code or the programs to an AI tool in order to copy, translate,
+  rewrite or rebuild NetGen or any part of it;
+- use the code or the programs to train, test or improve an AI model, or put
+  them into a data set made for that;
+- remove or get around the license check or the encryption of a package, or
+  help others to do so.
+
+This applies to the source code and to the installed programs alike. It does
+not limit what the law allows and no license can forbid, nor the use of
+NetGen's API and its own AI features, nor the rights to the code named in
+part 2.
+
+What was published before this text replaced the MIT License in this
+repository, including every version up to and including 0.5.449, was published
+under the MIT License and stays under it. This text applies to what was added
+after that. The MIT License is at the end of this file.
+
+If another file in this repository says something else about the license of
+NetGen's own code, this file applies.
+
+NetGen's own code is provided "as is", without warranty of any kind, and the
+copyright holder is not liable for any damage that comes from its use, as far
+as the law allows and unless a written agreement says otherwise.
+
+
+2. Code from other projects
+
+NetGen uses and comes with code from other projects, among them PyQt5, Qt,
+Scapy and Paramiko. That code stays under its own licenses. Nothing in part 1
+takes away or limits a right that those licenses give you. Where one of them
+sets terms for a built program that contains its code, those terms apply.
+
+
+3. The license of the earlier versions
+
 MIT License
 
 Copyright (c) 2024 Suraj Sharma
