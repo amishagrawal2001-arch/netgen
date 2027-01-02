@@ -75,3 +75,30 @@ del w, d; gc.collect(); sys.exit(0)
 ''', DEVICES)
     assert out["took"] < 2.5
     assert out["sent"] == ["/api/bgp/cleanup" if deletes else "/api/device/apply"]
+
+
+@pytest.mark.parametrize("slug", ["bgp", "ospf", "isis"])
+def test_an_apply_sends_five_devices_at_a_time(slug):
+    """They went one after the other: with route pools, ten seconds for each.
+    The results are still listed in the order of the devices."""
+    names = [f"n{i}" for i in range(7)]
+    out = run_devices(f"slug, NAMES = {slug!r}, {names}" + '''
+import threading
+GATE, NOW, MOST = threading.Lock(), [], []
+def slow(r):
+    with GATE:
+        NOW.append(1); MOST.append(len(NOW))
+    time.sleep(.5 if len(MOST) == 1 else .2)        # the first one answers late
+    with GATE:
+        NOW.pop()
+    return 500, {"error": "no room"}
+SERVERS[0].answers[("POST", f"/api/device/{slug}/configure")] = slow
+getattr(d, f"apply_{slug}_configurations")(); told()
+say(most=max(MOST), sent=len(MOST), said=str(BOXES[-1]))
+''', f'''
+has(SERVERS[0], *(row(n, protocols=["BGP", "OSPF", "IS-IS"], isis_config=ISIS, ospf_config=OSPF, bgp_config=BGP)
+                  for n in {names}))
+''')
+    assert (out["most"], out["sent"]) == (5, 7)
+    places = [out["said"].index(name) for name in names]
+    assert places == sorted(places) and out["said"].count("no room") == 7

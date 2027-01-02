@@ -506,6 +506,18 @@ def _tell_deleted(tab, protocol, device, box, outcome, reason):
             + (f"\n\nClick {apply} to finish removing it from this client." if marked else ""))
 
 
+def apply_to_all(apply_one, devices):
+    """apply_one(device) gives {"results": lines, "success_count", ...}: the
+    sums of all devices, in their order. Five at a time, like the Apply of the
+    devices: with route pools the server needs some ten seconds for each."""
+    wait_for_turn(devices)
+    total = {"results": [], "success_count": 0, "failed_count": 0, "devices": []}
+    for part in side_by_side(apply_one, devices, at_once=5):
+        for key, value in (part or {}).items():
+            total[key] += value
+    return total
+
+
 def remove_protocol_from_devices(tab, protocol, devices, server_url):
     """Finish the pending removals: {"results": lines, "success_count",
     "failed_count"}. A device whose server did not confirm stays pending, so
@@ -2354,29 +2366,28 @@ class BGPHandler:
             
             def run(self):
                 """Run BGP apply operations in background thread."""
-                applied = {"results": [], "success_count": 0, "failed_count": 0,
-                           "devices": []}   # (device, families applied, its edits) of each success
                 tab = self.parent_handler.parent
 
-                def failed(device_name, reason, removed=()):
-                    applied["results"].append(failed_apply_line(device_name, "BGP", reason, removed))
-                    applied["failed_count"] += 1
-                    logger.error(f"Failed to apply BGP for {device_name}: {reason}")
-        
-                # Handle BGP application
-                wait_for_turn(self.devices_to_apply_bgp)
-                for device_info in self.devices_to_apply_bgp:
+                def apply_one(device_info):
+                    applied = {"results": [], "success_count": 0, "failed_count": 0,
+                               "devices": []}   # (device, families applied, its edits) of a success
+
+                    def failed(device_name, reason, removed=()):
+                        applied["results"].append(failed_apply_line(device_name, "BGP", reason, removed))
+                        applied["failed_count"] += 1
+                        logger.error(f"Failed to apply BGP for {device_name}: {reason}")
+
                     device_name = device_info.get("Device Name", "Unknown")
                     device_id = device_info.get("device_id")
                     
                     if not device_id:
                         failed(device_name, "missing device ID")
-                        continue
+                        return applied
                     
                     no_server = tab.isis_handler._no_server(device_info)
                     if no_server:
                         failed(device_name, no_server)
-                        continue
+                        return applied
 
                     # Its own server: another one can not confirm a removal
                     server_url = tab.isis_handler._isis_server_url(device_info, self.server_url)
@@ -2473,6 +2484,9 @@ class BGPHandler:
                             
                     except Exception as e:
                         failed(device_name, request_error_reason(e), removed_afs)
+                    return applied
+
+                applied = apply_to_all(apply_one, self.devices_to_apply_bgp)
 
                 removed = remove_protocol_from_devices(
                     tab, "BGP", self.devices_to_remove_bgp, self.server_url)

@@ -17,12 +17,12 @@ import logging
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING, ospf_status_from_row
 from utils.devices_tab_bgp import (
-    FAMILIES, REMOVED_FAMILIES, active_families, add_pending_removal_row, agrees_to_all, attached_pools,
-    config_to_send, delete_protocol, delete_rows, failed_apply_line, forget_removed, is_pending_removal,
+    FAMILIES, REMOVED_FAMILIES, active_families, add_pending_removal_row, agrees_to_all, apply_to_all,
+    attached_pools, config_to_send, delete_protocol, delete_rows, failed_apply_line, forget_removed, is_pending_removal,
     list_removed_families, protocol_applied, protocol_config, real_config, remove_protocol_from_devices,
     say_already_marked, say_marked_for_removal, selected_families, show_apply_results, split_apply,
     store_protocol_config, with_route_pools)
-from utils.devices_tab_background import in_background, wait_for_turn
+from utils.devices_tab_background import in_background
 from utils.devices_tab_icons import (
     delete_key, fresh_status, row_to_add_to, same_on_right_click)
 from utils.devices_tab_rows import (
@@ -2125,30 +2125,29 @@ class OSPFHandler:
             
             def run(self):
                 """Run OSPF apply operations in background thread."""
-                applied = {"results": [], "success_count": 0, "failed_count": 0,
-                           "devices": []}   # (device, families applied, its edits) of each success
                 tab = self.parent_handler.parent
 
-                def failed(device_name, reason, removed=()):
-                    applied["results"].append(
-                        failed_apply_line(device_name, "OSPF", reason, removed))
-                    applied["failed_count"] += 1
-                    logger.error(f"Failed to apply OSPF for {device_name}: {reason}")
-                
-                # Handle OSPF application
-                wait_for_turn(self.devices_to_apply_ospf)
-                for device_info in self.devices_to_apply_ospf:
+                def apply_one(device_info):
+                    applied = {"results": [], "success_count": 0, "failed_count": 0,
+                               "devices": []}   # (device, families applied, its edits) of a success
+
+                    def failed(device_name, reason, removed=()):
+                        applied["results"].append(
+                            failed_apply_line(device_name, "OSPF", reason, removed))
+                        applied["failed_count"] += 1
+                        logger.error(f"Failed to apply OSPF for {device_name}: {reason}")
+
                     device_name = device_info.get("Device Name", "Unknown")
                     device_id = device_info.get("device_id")
                     
                     if not device_id:
                         failed(device_name, "missing device ID")
-                        continue
+                        return applied
                         
                     no_server = tab.isis_handler._no_server(device_info)
                     if no_server:
                         failed(device_name, no_server)
-                        continue
+                        return applied
 
                     # Its own server: another one can not confirm a removal
                     server_url = tab.isis_handler._isis_server_url(device_info, self.server_url)
@@ -2294,7 +2293,10 @@ class OSPFHandler:
                             
                     except Exception as e:
                         failed(device_name, request_error_reason(e), removed_afs)
-                
+                    return applied
+
+                applied = apply_to_all(apply_one, self.devices_to_apply_ospf)
+
                 removed = remove_protocol_from_devices(
                     tab, "OSPF", self.devices_to_remove_ospf, self.server_url)
                 
