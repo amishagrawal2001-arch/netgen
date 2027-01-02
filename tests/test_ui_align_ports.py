@@ -185,6 +185,23 @@ say(text=text, colours=[look(head), look(beside)],
     assert out["colours"][0] == out["colours"][1]
 
 
+def test_new_streams_take_the_mac_that_the_card_has_now():
+    """A device without a VLAN gives the card its own MAC. The client kept that
+    one when the device was gone, and streams went to a MAC that nobody has."""
+    out = run(HELP + '''
+from utils.stream_ports import mac_in
+server = w.server_interfaces[0]; seen = []
+for its, mtu in (("02:77:48:24:fe:78", 9000), ("02:00:00:00:00:31", 1500), ("", 1500)):
+    ports = [dict(one, mac_address=its, mtu=mtu) if one["name"] == "ens1f0np0" else one for one in cards(0)]
+    SERVERS[0].answers["/api/interfaces"] = ports; pump(.3); w.show_port_states(server, ports)
+    seen.append([mac_in(w.server_interfaces, "TG 0 - ens1f0np0"),
+                 next(one["mtu"] for one in server["interfaces"] if one["name"] == "ens1f0np0")])
+say(seen=seen)
+''')
+    # Without an answer, for example while DPDK has the card, the last one stays
+    assert out["seen"] == [["02:77:48:24:fe:78", 9000], ["02:00:00:00:00:31", 1500], ["02:00:00:00:00:31", 1500]]
+
+
 def test_the_tree_follows_the_ports_of_the_server():
     """The tunnel of a device stayed in the tree when the device was gone, and
     a new port only came with a refresh by hand."""

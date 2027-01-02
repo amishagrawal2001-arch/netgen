@@ -2420,6 +2420,13 @@ class TrafficGenClientServerSection():
             kept = [p for p in server["interfaces"] if p.get("name") in shown
                     and p.get("name") not in there and self._has_port(server_item, p["name"])]
             server["interfaces"] = ports + kept
+            return
+        # A device without a VLAN gives the card its MAC, and the card gets its
+        # own one back when the device goes. New streams take the one from here.
+        now = {port["name"]: port for port in ports}
+        for port in server.get("interfaces") or ():
+            port.update({fact: value for fact, value in now[port["name"]].items()
+                         if value not in (None, "")})     # a port at DPDK says less
 
     @staticmethod
     def _has_port(server_item, name):

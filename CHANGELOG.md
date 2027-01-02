@@ -15,6 +15,7 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 ### Fixed
 
 - **Blast a RDMA Flow works again while a device without a VLAN is on the card**, when both servers are in the same management network. The sending end was started inside the routing table of that device, from where the other server's management address can't be reached. The test then ended after ten seconds with "No answer from …", and a firewall got the blame.
+- **New streams take the MAC address that the card has now.** A device without a VLAN gives the card its own MAC, and the card gets its real one back when the device is removed. The client did not notice, and Add Stream offered the MAC of the device that was gone. Such packets only arrive where the switches flood them.
 
 ## [0.5.448] - 2027-01-02
 
