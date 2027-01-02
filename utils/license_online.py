@@ -7,6 +7,10 @@ The Tyllink license server (tyllink-be) is the same one NexTerm uses:
     POST {server}/licenses/heartbeat    check in; returns a fresh token pair
     POST {server}/licenses/deactivate   sign out (frees the seat)
 
+Signing in and checking in can answer with `features`, a list such as
+["dpdk", "ai"]: what the license includes of utils.license.SOLD_SEPARATELY.
+Without it the license includes everything.
+
 `server` is the API root, e.g. http://127.0.0.1:8000/api/v1. Signing in takes
 a seat on the user's NetGen license for this computer (its device
 fingerprint); signing in on another computer moves the seat there and this one
@@ -217,6 +221,7 @@ def _store(email: str, server: str, data: Dict[str, Any]) -> Dict[str, Any]:
         "license_type": data.get("license_type"),
         "start_date": data.get("start_date"),
         "end_date": data.get("end_date"),
+        "features": data.get("features"),
         "access_token": data.get("access_token"),
         "refresh_token": data.get("refresh_token"),
         "last_ok_at": _now().isoformat(),
@@ -288,6 +293,8 @@ def heartbeat() -> Tuple[str, str]:
             s["end_date"] = data["end_date"]
         if data.get("start_date"):
             s["start_date"] = data["start_date"]
+        if "features" in data:          # DPDK or Netgen AI bought since then, or ended
+            s["features"] = data["features"]
         _write_session(s)
         return "ok", ""
     code = data.get("reason_code")
@@ -358,4 +365,5 @@ def load_session_license() -> Optional[License]:
         start_date=_date(s.get("start_date")), end_date=end,
         is_valid=valid, reason=reason,
         notes=[f"Signed in as {s.get('email', '')}."] if valid else [],
+        features=_license.named_features(s.get("features")),
     )

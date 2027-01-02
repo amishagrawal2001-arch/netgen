@@ -30,6 +30,7 @@ from utils.stream_input import (
 )
 from utils import udp_ports
 from utils.dpdk_tx_worker import dpdk_compatibility_check, dpdk_leaves_out
+from utils.license import DPDK, why_locked
 from utils.rdma_stream_engine import PERFTEST_PORT, peer_command, split_peer
 from utils import pcap
 from utils.devices_tab_background import in_background
@@ -6158,6 +6159,12 @@ class AddStreamDialog(QDialog):
             "What counts the packets that arrive at the RX port.\n"
             "Scapy: works on every port, up to about 1 million packets per second.\n"
             "DPDK: up to the speed of a fast card. The server needs rx_worker.")
+        # What the license leaves out can't be chosen. A stored stream shows it still.
+        self._no_dpdk = why_locked(DPDK)
+        for box in (self.engine_combo, self.rx_engine_combo) if self._no_dpdk else ():
+            row = box.findData("dpdk")
+            box.setItemText(row, "DPDK (not in your license)")
+            box.model().item(row).setEnabled(False)
         self._engine_hint = self._hint()
         grid.addWidget(self._engine_hint, 1, 1, 1, 4)
         # v0.5.114: a yellow line when DPDK shall count where the
@@ -6457,10 +6464,14 @@ class AddStreamDialog(QDialog):
             ("RDMA sends a test of its own: protocols, size, rate and duration of this "
              "stream are not used, and loss is not measured.",)
             if engine == "rdma" else
+            (f"{self._no_dpdk} This stream can't be started. Choose Scapy.", True)
+            if self._no_dpdk and "dpdk" in (engine, self.rx_engine_combo.currentData()) else
             (f"DPDK has {these(held)}, so Scapy can't send there. "
-             + ("Unbind the card." if cannot else "Choose DPDK here, or unbind the card."), True)
+             + ("Unbind the card." if cannot or self._no_dpdk else
+                "Choose DPDK here, or unbind the card."), True)
             if engine == "scapy" and held else
-            ("Scapy sends through the kernel, which is slow. Use DPDK for high rates.",)
+            ("Scapy sends through the kernel, which is slow. "
+             + (f"DPDK is for high rates. {self._no_dpdk}" if self._no_dpdk else "Use DPDK for high rates."),)
             if engine == "scapy" else
             (f"This stream can't be sent on {these(held)}, because DPDK has the card. {cannot}.", True)
             if cannot and held else
@@ -6550,7 +6561,7 @@ class AddStreamDialog(QDialog):
     def _refresh_dpdk_readiness_banner(self):
         """The yellow lines: what DPDK needs on the servers of the TX ports."""
         lines = []
-        for tg, status in self._dpdk_status.items():
+        for tg, status in () if self._no_dpdk else self._dpdk_status.items():
             its_ports = [self._name_of(port) for port in self.chosen_ports() if split_port(port)[0] == tg]
             text = status and its_ports and dpdk_warning(
                 status, f"TG {tg}, the server of {these(its_ports)}")
@@ -8178,7 +8189,8 @@ class AddStreamDialog(QDialog):
             return
         self._ask_about_dpdk(self.chosen_ports())   # early, so that it is there for a template
         if self._template_wants_dpdk:
-            engine = self._engine_by_user or ("scapy" if self._without_dpdk() else "dpdk")
+            engine = self._engine_by_user or (
+                "scapy" if self._no_dpdk or self._without_dpdk() else "dpdk")
             if engine != self.engine_combo.currentData():
                 self._count_for(engine)
                 self._filling = True
@@ -8196,7 +8208,8 @@ class AddStreamDialog(QDialog):
         why = ""
         if self._template_wants_dpdk and self.engine_combo.currentData() == "scapy":
             without = self._without_dpdk()
-            why = (f"Sent with Scapy: {' and '.join(without)} {'has' if len(without) == 1 else 'have'} "
+            why = (f"Sent with Scapy. {self._no_dpdk} " if self._no_dpdk else
+                   f"Sent with Scapy: {' and '.join(without)} {'has' if len(without) == 1 else 'have'} "
                    "no DPDK. " if without else "Sent with Scapy, as you chose. DPDK is faster. ")
         self._traffic_template_summary.setText(why + meta["summary"])
 

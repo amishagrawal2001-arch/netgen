@@ -364,6 +364,8 @@ def cmd_license_status(args) -> int:
           f"{result.expiry.isoformat(timespec='seconds') if result.expiry else '?'}")
     print(f"days_remaining:   {days if days is not None else '?'}")
     print(f"in_grace_period:  {result.in_grace_period()}")
+    print("includes:         " + (", ".join(
+        name for one, name in _lic.SOLD_SEPARATELY.items() if result.is_feature_licensed(one)) or "-"))
     print(f"fingerprint:      {_lic.machine_fingerprint()}")
     return 0 if result.is_valid else 1
 

@@ -16,6 +16,7 @@ from utils.dpdk_orchestrator import (
     is_management_card, is_nvidia_card, with_true_iommu,
 )
 from utils.server_errors import body_reason
+from widgets import license_gate
 
 logger = logging.getLogger(__name__)
 
@@ -224,6 +225,8 @@ class TrafficGenClientDPDKMenuActions():
         dialog, and lets it drive the survey → plan → run → bind
         sequence. One server at a time.
         """
+        if not license_gate.may_use(self, license_gate.DPDK):
+            return
         server, server_url = self._resolve_single_server_for_dpdk("Setup DPDK")
         if not server_url:
             return
@@ -267,6 +270,8 @@ class TrafficGenClientDPDKMenuActions():
         Qt still owns their windows; we prune the list on close so
         long-running sessions don't accumulate stale references.
         """
+        if not license_gate.may_use(self, license_gate.DPDK):
+            return
         server, server_url = self._resolve_single_server_for_dpdk(
             "Blast a Flow",
         )
@@ -462,6 +467,8 @@ class TrafficGenClientDPDKMenuActions():
         explained step-by-step with Skip / Edit affordances at each
         page. Recommended for operators new to DPDK setup.
         """
+        if not license_gate.may_use(self, license_gate.DPDK):
+            return
         server, server_url = self._resolve_single_server_for_dpdk(
             "Quick Start Wizard",
         )
@@ -1082,6 +1089,8 @@ class TrafficGenClientDPDKMenuActions():
     
     def bind_interface_to_dpdk(self):
         """Bind an interface to DPDK — pre-checks IOMMU before opening the picker."""
+        if not license_gate.may_use(self, license_gate.DPDK):
+            return
         server = self._one_selected_server("Bind Interface")
         if server is None:
             return
@@ -1331,6 +1340,8 @@ class TrafficGenClientDPDKMenuActions():
     
     def load_vfio_modules(self):
         """Load VFIO kernel modules on selected server(s)."""
+        if not license_gate.may_use(self, license_gate.DPDK):
+            return
         server = self._one_selected_server("Load VFIO Modules")
         if server is None:
             return

@@ -35,6 +35,9 @@ class TrafficGenClientAIMenuActions:
 
     @staticmethod
     def open_ai(client, tab="", device=None, server="", name=""):
+        from widgets import license_gate
+        if not license_gate.may_use(client, license_gate.AI):
+            return
         try:
             from widgets.ai_window import open_for
             open_for(client, tab, device, server, name)
@@ -44,7 +47,10 @@ class TrafficGenClientAIMenuActions:
 
     @staticmethod
     def open_ai_settings(client):
+        from widgets import license_gate
         from widgets.ai_settings_dialog import AISettingsDialog
+        if not license_gate.may_use(client, license_gate.AI):
+            return
         AISettingsDialog(client).exec_()
         window = getattr(client, "_ai_window", None)
         if window is not None:

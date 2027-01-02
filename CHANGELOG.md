@@ -4,8 +4,13 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+### Added
+
+- **A license can leave out DPDK, Netgen AI, or both.** It then names what it includes. A license that names nothing, as all of them until now, includes both, and so does a trial. What is not included says so when it is chosen, and offers to ask the license server again. Streams that use DPDK are not started then, and say so. Help → License Status… and `netgen-cli license status` show what the license includes.
+
 ### Changed
 
+- DPDK streams, the setup of DPDK in the client and Netgen AI need a valid license. So far only Blast a Flow did.
 - **The Disks card of the server console says what its numbers mean.** A percentage is what is free ("11% free"), a bar shows what is taken. Only the bare number stood beside the bar, so the two seemed to contradict each other.
 - A disk that is kept in a file, for example a `/tmp` of its own, says so and names the file: what is in it takes nothing from the main disk.
 - **The install guides are right again**, in the client (Help → Install Guide…) and in `INSTALL.md`. They told of buttons, menus and options that no longer exist, and that the client brings the server package along.

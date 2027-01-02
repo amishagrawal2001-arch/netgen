@@ -19,6 +19,7 @@ Flow:
            billing_type = PAID | TRIAL
            start_date, end_date              # entitlement bounds
            device_fingerprint_hash | null    # optional device lock
+           features                          # optional, see below
            iat, exp, jti
     2. Customer receives the JWT (email attachment, etc.).
     3. Customer opens the netgen client → activation dialog →
@@ -35,8 +36,11 @@ copied from the operator's tlink-license-server installation
 that file + reship whenever the operator rotates the server
 keypair.
 
-Tier model (MVP): any valid netgen JWT unlocks every gated
-feature. `billing_type` distinguishes PAID vs TRIAL for display
+DPDK and Netgen AI can be sold separately: a license that names its
+features, such as `"features": ["dpdk"]`, includes only those of the
+two that it names. One without that list includes both, as do all
+licenses from before it, and trials. Everything else comes with any
+valid license. `billing_type` distinguishes PAID vs TRIAL for display
 only — behaviour is identical.
 """
 from __future__ import annotations
@@ -52,7 +56,7 @@ import socket
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -104,13 +108,18 @@ BUNDLED_PUBKEY_PATH = (
 )
 
 
-# The licensed features. Any valid netgen JWT unlocks all four.
-# See CHANGELOG for the tier-model tradeoff we chose (single tier).
+DPDK, AI = "dpdk", "ai"
+
+# What a license can leave out, and what the user knows it as.
+SOLD_SEPARATELY = {DPDK: "DPDK", AI: "Netgen AI"}
+
+# What needs a valid license.
 GATED_FEATURES = (
     "dpdk_blast",
     "rdma_blast",
     "rdma_topology",
     "rfc2544",
+    *SOLD_SEPARATELY,
 )
 
 
@@ -145,6 +154,8 @@ class License:
     # Any human-facing warnings we want to surface — e.g. "Trial"
     # vs "Paid", or "expires in 5 days".
     notes: List[str] = field(default_factory=list)
+    # Which of SOLD_SEPARATELY it includes, None: it doesn't say, so both
+    features: Optional[FrozenSet[str]] = None
 
     def is_trial(self) -> bool:
         return self.billing_type == BILLING_TRIAL
@@ -168,7 +179,13 @@ class License:
         # require a valid license.
         if feature not in GATED_FEATURES:
             return True
-        return self.is_valid
+        return self.is_valid and {"dpdk_blast": DPDK}.get(
+            feature, feature) not in self.left_out()
+
+    def left_out(self) -> List[str]:
+        """Those of SOLD_SEPARATELY that this license does not include"""
+        return [] if self.features is None else [
+            one for one in SOLD_SEPARATELY if one not in self.features]
 
 
 # ── machine fingerprint ──────────────────────────────────────────
@@ -339,6 +356,13 @@ def _parse_iso_date(v: Any) -> Optional[_dt.date]:
         return None
 
 
+def named_features(said: Any) -> Optional[FrozenSet[str]]:
+    """The list of a license or of the license server, None without one"""
+    if not isinstance(said, (list, tuple, set, frozenset)):
+        return None
+    return frozenset(str(one).strip().lower() for one in said)
+
+
 def verify_jwt(token: str,
                pubkey_pem: Optional[str] = None,
                allow_fingerprint_mismatch: bool = False,
@@ -417,6 +441,7 @@ def verify_jwt(token: str,
         is_valid=(reason == "ok"),
         reason=reason,
         notes=notes,
+        features=named_features(payload.get("features")),
     )
     return lic
 
@@ -723,6 +748,7 @@ def _maybe_grace(lic: License) -> License:
             f"under a {GRACE_PERIOD_DAYS}-day grace period — "
             f"renew within {grace_left} day(s) to avoid lockout."
         ],
+        features=lic.features,
     )
 
 
@@ -798,6 +824,19 @@ def is_feature_licensed(feature: str,
     if license is None:
         license = load()
     return license.is_feature_licensed(feature)
+
+
+def why_locked(feature: str, license: Optional[License] = None) -> str:
+    """Why DPDK or Netgen AI can't be used, "" when the license includes it"""
+    lic = license or load()
+    if lic.is_feature_licensed(feature):
+        return ""
+    name = SOLD_SEPARATELY[feature]
+    if lic.is_valid:
+        return f"Your license does not include {name}."
+    if lic.reason == "no license":
+        return f"{name} needs a license."
+    return f"{name} needs a valid license: {lic.reason}."
 
 
 def tooltip_for_locked_feature(feature: str,

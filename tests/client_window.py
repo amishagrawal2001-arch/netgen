@@ -174,6 +174,8 @@ import utils.path_utils as _paths
 _paths.get_ostg_data_directory = lambda: TMP
 from utils import uncaught
 uncaught.install()
+from utils import license as _license
+_license.start_trial()          # as a new user has it: DPDK and Netgen AI need a license
 from traffic_client.main import TrafficGeneratorClient
 SERVERS = [Server()]
 '''
