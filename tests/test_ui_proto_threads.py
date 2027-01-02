@@ -102,3 +102,18 @@ has(SERVERS[0], *(row(n, protocols=["BGP", "OSPF", "IS-IS"], isis_config=ISIS, o
     assert (out["most"], out["sent"]) == (5, 7)
     places = [out["said"].index(name) for name in names]
     assert places == sorted(places) and out["said"].count("no room") == 7
+
+
+def test_an_apply_names_the_device_that_it_cannot_handle():
+    """The thread of such a device ended, and the results did not have it."""
+    from utils.devices_tab_bgp import apply_to_all
+
+    def apply_one(device):
+        if device["Device Name"] == "n1":
+            raise ValueError("odd config")
+        return {"results": [f"ok {device['Device Name']}"], "success_count": 1, "failed_count": 0}
+
+    total = apply_to_all(apply_one, [{"Device Name": f"n{i}"} for i in range(3)])
+    assert (total["success_count"], total["failed_count"]) == (2, 1)
+    assert total["results"][::2] == ["ok n0", "ok n2"]
+    assert total["results"][1].startswith("❌ n1: ") and "odd config" in total["results"][1]

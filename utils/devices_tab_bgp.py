@@ -510,10 +510,18 @@ def apply_to_all(apply_one, devices):
     """apply_one(device) gives {"results": lines, "success_count", ...}: the
     sums of all devices, in their order. Five at a time, like the Apply of the
     devices: with route pools the server needs some ten seconds for each."""
+    def one(device):
+        try:
+            return apply_one(device)
+        except Exception as e:  # noqa: BLE001 - else its thread ends, and nobody hears of this device
+            name = device.get("Device Name", "Unknown")
+            logger.exception(f"Apply of {name} failed")
+            return {"results": [f"❌ {name}: {request_error_reason(e)}"], "failed_count": 1}
+
     wait_for_turn(devices)
     total = {"results": [], "success_count": 0, "failed_count": 0, "devices": []}
-    for part in side_by_side(apply_one, devices, at_once=5):
-        for key, value in (part or {}).items():
+    for part in side_by_side(one, devices, at_once=5):
+        for key, value in part.items():
             total[key] += value
     return total
 
