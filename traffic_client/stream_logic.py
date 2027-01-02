@@ -17,6 +17,7 @@ from utils.pcap import for_today
 from utils.server_errors import response_reason
 from utils.stream_ports import counted_elsewhere, for_server, split_port
 from utils.wait_for_worker import run_and_wait
+from widgets import license_gate
 
 
 def _normalize_interface(text: str) -> str:
@@ -798,6 +799,8 @@ class TrafficGenClientStreamLogic:
         stream_by_id = {}  # { stream_id: stream_obj }
         row_by_id = {}  # { stream_id: row_index }
         sid_to_port = {}  # { stream_id: port_label }
+        my_license = license_gate.licenses.load()
+        unlicensed = {}  # {what the license lacks: names of the streams that use it}
 
         # 2) collect and prepare payloads
         for row_idx in selected_row_indices:
@@ -869,6 +872,10 @@ class TrafficGenClientStreamLogic:
             
             if not enabled:
                 disabled_streams.append((port_key, stream_name))
+                continue
+            lacks = license_gate.lacking(matched_stream, my_license)
+            if lacks:
+                unlicensed.setdefault(lacks, []).append(f"{stream_name}  —  {port_key}")
                 continue
 
             # ensure id/interface
@@ -944,6 +951,7 @@ class TrafficGenClientStreamLogic:
                 self, "Disabled Streams Skipped",
                 f"These streams were not started, because they are not enabled:\n\n{skipped}"
                 "\n\nTick them in the Enabled column, then start them again.")
+        license_gate.not_started(self, unlicensed)
 
         # 4) send to servers and update UI
         any_started = False  # <-- track if anything actually started
@@ -1927,6 +1935,8 @@ class TrafficGenClientStreamLogic:
             sid_to_port = {}  # { stream_id: port_label }
             unknown_ports = set()  # ports in self.streams but not in the current UI
             not_sent = {}  # { why streams of the table were left out: their names }
+            my_license = license_gate.licenses.load()
+            unlicensed = {}  # {what the license lacks: names of the streams that use it}
 
             # --- Collect & prepare payloads ---
             for port_label, stream_list in self.streams.items():
@@ -1979,6 +1989,10 @@ class TrafficGenClientStreamLogic:
                         continue
                     if not server_online:
                         not_sent.setdefault(f"TG {tx_tg_id} is offline", []).append(name)
+                        continue
+                    lacks = license_gate.lacking(s, my_license)
+                    if lacks:
+                        unlicensed.setdefault(lacks, []).append(f"{name}  —  {port_label}")
                         continue
 
                     # Ensure id/interface
@@ -2064,6 +2078,7 @@ class TrafficGenClientStreamLogic:
                     f"These streams were not started, because they are not enabled:\n\n{msg}"
                     "\n\nTick them in the Enabled column, then start them again."
                 )
+            license_gate.not_started(self, unlicensed)
 
             # (Optional) Log stale/unknown ports — don't show a modal dialog
             if unknown_ports:
@@ -2699,6 +2714,17 @@ class TrafficGenClientStreamLogic:
                     for s in streams_to_stop:
                         s.pop("_was_running", None)
                 
+                my_license, unlicensed = license_gate.licenses.load(), {}
+                for s in running_streams:
+                    unlicensed.setdefault(license_gate.lacking(s, my_license), []).append(s)
+                running_streams = unlicensed.pop("", [])
+                for lacks, its in unlicensed.items():
+                    not_sent.update(s["stream_id"] for s in its)
+                    self._apply_errors.append(
+                        f"{_names_of(its)} on {port_label}: not changed, still running as before. "
+                        f"{license_gate.why_locked(lacks, my_license)}"
+                        + (f" {license_gate.NOT_STARTED}" if lacks == license_gate.DPDK else ""))
+
                 # A PCAP file that the server does not have yet, such as one
                 # that was chosen in Edit, goes there first.
                 for s in list(running_streams):

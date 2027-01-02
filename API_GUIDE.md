@@ -140,6 +140,21 @@ Every endpoint that changes something has a role. Reading needs any valid token.
 
 **A setting with a mistake** (unreadable JSON, an unknown role, an empty token, or `$(...)` that nobody ran) does not open the server. If no usable token is left, every call except `/api/health` returns HTTP 503 with `"code": "LOGIN_SETTINGS"` until the setting is corrected and the server is restarted.
 
+### License
+
+DPDK, RDMA, RFC 2544 and Netgen AI need a license or the free trial. The server checks that for calls that start one of them: streams, `/api/rdma/perftest/start`, `/api/admin/dpdk/rx/start`, `/api/rfc2544/start` and the calls of the AI. To stop, to read and to set up needs none.
+
+What counts is the license that comes with the call in the header `X-Netgen-License: <license key>`. The client sends it by itself. Without one it is that of the server:
+
+- a license key for this server, good for scripts: `netgen-cli license fingerprint` says what the key has to be issued for, `netgen-cli license activate --token <key>` activates it. An installed server has the program at `/opt/netgen-server/netgen-venv/bin/netgen-cli`.
+- else a free trial of 60 days, which begins by itself with the first use.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/license` | The license of the server itself: `valid`, `trial`, `text`, `until`, `includes`, `fingerprint`. |
+
+A call that is refused returns HTTP 403 with `"code": "LICENSE"` and the reason. Streams are refused one by one, as always: HTTP 409 with `refused_streams`. An RFC 2544 test uses DPDK unless it says `"dpdk_enable": false`.
+
 ### Names of the server (`NETGEN_ALLOWED_HOSTS`)
 
 Without a login, a **browser** that opens the server under a full name the server does not know gets HTTP 403 with `"code": "UNKNOWN_NAME"`, because another website could be behind that name. Addresses, short names and the server's own full name always work, and so do `curl`, scripts and the client. For another name, such as a DNS alias, set `NETGEN_ALLOWED_HOSTS=tgen.example.com` (more names with a comma) for the `netgen-server` service and restart it.

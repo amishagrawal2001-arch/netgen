@@ -19,6 +19,7 @@ Flow:
            billing_type = PAID | TRIAL
            start_date, end_date              # entitlement bounds
            device_fingerprint_hash | null    # optional device lock
+           features                          # optional, see below
            iat, exp, jti
     2. Customer receives the JWT (email attachment, etc.).
     3. Customer opens the netgen client → activation dialog →
@@ -35,8 +36,11 @@ copied from the operator's tlink-license-server installation
 that file + reship whenever the operator rotates the server
 keypair.
 
-Tier model (MVP): any valid netgen JWT unlocks every gated
-feature. `billing_type` distinguishes PAID vs TRIAL for display
+DPDK and Netgen AI can be sold separately: a license that names its
+features, such as `"features": ["dpdk"]`, includes only those of the
+two that it names. One without that list includes both, as do all
+licenses from before it, and trials. Everything else comes with any
+valid license. `billing_type` distinguishes PAID vs TRIAL for display
 only — behaviour is identical.
 """
 from __future__ import annotations
@@ -52,7 +56,7 @@ import socket
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -104,13 +108,19 @@ BUNDLED_PUBKEY_PATH = (
 )
 
 
-# The licensed features. Any valid netgen JWT unlocks all four.
-# See CHANGELOG for the tier-model tradeoff we chose (single tier).
+DPDK, AI, RDMA, RFC2544 = "dpdk", "ai", "rdma_blast", "rfc2544"
+
+# What a license can leave out, and what the user knows it as.
+SOLD_SEPARATELY = {DPDK: "DPDK", AI: "Netgen AI"}
+NAMES = {**SOLD_SEPARATELY, RDMA: "RDMA", RFC2544: "RFC 2544"}
+
+# What needs a valid license.
 GATED_FEATURES = (
     "dpdk_blast",
     "rdma_blast",
     "rdma_topology",
     "rfc2544",
+    *SOLD_SEPARATELY,
 )
 
 
@@ -145,6 +155,8 @@ class License:
     # Any human-facing warnings we want to surface — e.g. "Trial"
     # vs "Paid", or "expires in 5 days".
     notes: List[str] = field(default_factory=list)
+    # Which of SOLD_SEPARATELY it includes, None: it doesn't say, so both
+    features: Optional[FrozenSet[str]] = None
 
     def is_trial(self) -> bool:
         return self.billing_type == BILLING_TRIAL
@@ -168,7 +180,13 @@ class License:
         # require a valid license.
         if feature not in GATED_FEATURES:
             return True
-        return self.is_valid
+        return self.is_valid and {"dpdk_blast": DPDK}.get(
+            feature, feature) not in self.left_out()
+
+    def left_out(self) -> List[str]:
+        """Those of SOLD_SEPARATELY that this license does not include"""
+        return [] if self.features is None else [
+            one for one in SOLD_SEPARATELY if one not in self.features]
 
 
 # ── machine fingerprint ──────────────────────────────────────────
@@ -339,9 +357,17 @@ def _parse_iso_date(v: Any) -> Optional[_dt.date]:
         return None
 
 
+def named_features(said: Any) -> Optional[FrozenSet[str]]:
+    """The list of a license or of the license server, None without one"""
+    if not isinstance(said, (list, tuple, set, frozenset)):
+        return None
+    return frozenset(str(one).strip().lower() for one in said)
+
+
 def verify_jwt(token: str,
                pubkey_pem: Optional[str] = None,
                allow_fingerprint_mismatch: bool = False,
+               types: Sequence[str] = ("offline",),
                ) -> License:
     """Verify a raw JWT string and return a resolved License.
 
@@ -351,6 +377,9 @@ def verify_jwt(token: str,
     Set `allow_fingerprint_mismatch=True` for diagnostics dialogs
     that want to display a JWT's contents even when it's bound to
     a different machine.
+
+    `types`: an activation code is "offline". "proof" is what the
+    license server sends for shown(), and nobody can activate it.
     """
     if not token:
         return License(reason="no license")
@@ -373,10 +402,12 @@ def verify_jwt(token: str,
         )
     try:
         # We do our own exp check to produce a friendlier reason,
-        # so verify with the built-in exp checker DISABLED.
+        # so verify with the built-in exp checker DISABLED. Nor is a
+        # license refused because it was signed a moment ago: the clock
+        # of this computer can be behind that of the license server.
         payload = _jwt.decode(
             token, pem, algorithms=["RS256"],
-            options={"verify_exp": False, "verify_aud": False},
+            options={"verify_exp": False, "verify_aud": False, "verify_iat": False},
         )
     except _jwt.InvalidSignatureError:
         return License(jwt_token=token, reason="invalid signature")
@@ -387,7 +418,7 @@ def verify_jwt(token: str,
         return License(jwt_token=token,
                        reason=f"JWT decode failed: {exc}")
 
-    reason = _check_payload(payload, allow_fingerprint_mismatch)
+    reason = _check_payload(payload, allow_fingerprint_mismatch, types)
     # Extract common fields regardless of validity so the UI can
     # display "expired since X" or "wrong product" with context.
     exp_ts = payload.get("exp")
@@ -417,15 +448,17 @@ def verify_jwt(token: str,
         is_valid=(reason == "ok"),
         reason=reason,
         notes=notes,
+        features=named_features(payload.get("features")),
     )
     return lic
 
 
 def _check_payload(payload: Dict[str, Any],
-                   allow_fingerprint_mismatch: bool) -> str:
+                   allow_fingerprint_mismatch: bool,
+                   types: Sequence[str] = ("offline",)) -> str:
     """Return "ok" if the payload passes every semantic check,
     otherwise a human-friendly reason string."""
-    if payload.get("typ") != "offline":
+    if payload.get("typ") not in types:
         return f"unexpected token type ({payload.get('typ')!r})"
     if payload.get("product_code") != PRODUCT_CODE:
         got = payload.get("product_code")
@@ -723,6 +756,7 @@ def _maybe_grace(lic: License) -> License:
             f"under a {GRACE_PERIOD_DAYS}-day grace period — "
             f"renew within {grace_left} day(s) to avoid lockout."
         ],
+        features=lic.features,
     )
 
 
@@ -798,6 +832,48 @@ def is_feature_licensed(feature: str,
     if license is None:
         license = load()
     return license.is_feature_licensed(feature)
+
+
+def shown(token: str) -> License:
+    """The license that somebody on another computer shows, see proof()"""
+    return _maybe_grace(verify_jwt(
+        token, allow_fingerprint_mismatch=True, types=("offline", "proof")))
+
+
+def proof() -> str:
+    """The license of this computer as a netgen server can check it: signed.
+    "" when there is none, such as in the trial."""
+    signed = ""
+    online = _online_license()
+    if online is not None and online.is_valid:
+        from utils import license_online
+        signed = license_online.proof()
+    signed = signed or _discover_license_source() or ""
+    return signed if _JWT_STRUCTURE_RE.match(signed) else ""
+
+
+def needed_by(stream: Dict[str, Any]) -> List[str]:
+    """What this stream uses of NAMES: RDMA, or DPDK to send or to count it"""
+    from utils.dpdk_tx_worker import should_use_dpdk
+    from utils.rdma_stream_engine import should_use_rdma
+    if should_use_rdma(stream):
+        return [RDMA]
+    counted = str(stream.get("rx_engine") or "").strip().lower() == DPDK and stream.get(
+        "flow_tracking_enabled", True)
+    return [DPDK] if should_use_dpdk(stream) or counted else []
+
+
+def why_locked(feature: str, license: Optional[License] = None) -> str:
+    """Why one of NAMES can't be used, "" when the license includes it"""
+    lic = license or load()
+    if lic.is_feature_licensed(feature):
+        return ""
+    name = NAMES[feature]
+    if lic.is_valid:
+        return f"Your license does not include {name}."
+    if lic.reason == "no license":
+        return f"{name} needs a license."
+    return f"{name} needs a valid license: {lic.reason}."
 
 
 def tooltip_for_locked_feature(feature: str,

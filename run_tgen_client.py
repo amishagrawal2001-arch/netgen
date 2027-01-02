@@ -74,8 +74,8 @@ def launch(server_url: str, fullscreen: bool, server_explicitly_provided: bool =
 
     # A server can ask for a login (NETGEN_AUTH_TOKEN). Its token goes with
     # every request to that server, and to no other host.
-    from utils import server_login
-    server_login.install()
+    from utils import license as licenses, server_login
+    server_login.install(license=licenses.proof)
 
     # v0.5.183: license gate. If the user has no cached license, or
     # the cached one has expired / been tampered with, show the

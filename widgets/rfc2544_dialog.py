@@ -31,6 +31,7 @@ from PyQt5.QtWidgets import (
 # v0.3.0: reuse the v0.2.96 Stream-dialog pure-function validators
 # for the MAC + IPv4 fields. Live red-border feedback on textChanged
 # + a backstop check at _on_start time.
+from utils.license import DPDK, why_locked
 from utils.server_errors import body_reason, login_problem
 from utils.stream_input import validate_mac, validate_ipv4
 from utils.stream_ports import split_port
@@ -241,6 +242,12 @@ class Rfc2544Dialog(QDialog):
 
         self.dpdk_checkbox = QCheckBox("Use DPDK tx_worker (recommended)")
         self.dpdk_checkbox.setChecked(True)
+        self._no_dpdk = why_locked(DPDK)
+        if self._no_dpdk:
+            self.dpdk_checkbox.setText("Use DPDK (not in your license)")
+            self.dpdk_checkbox.setToolTip(f"{self._no_dpdk} Scapy sends the test, which is slower.")
+            self.dpdk_checkbox.setChecked(False)
+            self.dpdk_checkbox.setEnabled(False)
 
         self.latency_checkbox = QCheckBox(
             "Capture latency (RFC 2544 §26.2)"
@@ -749,8 +756,10 @@ class Rfc2544Dialog(QDialog):
                     "<code>max_no_drop_pps = 0</code> — a wall of "
                     "dashes after 60+ minutes of test time.<br><br>"
                     "<b>Three sensible paths:</b><br>"
-                    "1. <b>Enable DPDK</b> (the checkbox you unchecked) — "
-                    "requires DPDK installed on the target.<br>"
+                    + ("1. <b>Add DPDK to your license</b>, see Help → License Status….<br>"
+                       if self._no_dpdk else
+                       "1. <b>Enable DPDK</b> (the checkbox you unchecked) — "
+                       "requires DPDK installed on the target.<br>") +
                     "2. <b>Run only on a slow link</b> where Scapy can "
                     "actually reach line rate (1 G + 1518 B = ~82 kpps; "
                     "Scapy handles that).<br>"
@@ -778,7 +787,7 @@ class Rfc2544Dialog(QDialog):
             "mac_dst": self.mac_dst_field.text().strip(),
             "ip_src": self.ip_src_field.text().strip(),
             "ip_dst": self.ip_dst_field.text().strip(),
-            "dpdk_enable": self.dpdk_checkbox.isChecked(),
+            "dpdk_enable": self.dpdk_checkbox.isChecked() and not self._no_dpdk,
             "capture_latency": self.latency_checkbox.isChecked(),
         }
         if far:

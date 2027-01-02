@@ -449,6 +449,9 @@ class TrafficGenClientMenuAction():
             if callable(status_bar) and status_bar() is not None:
                 status_bar().showMessage(text, 15000)
             return
+        from widgets import license_gate
+        if license_gate.why_locked(license_gate.DPDK):
+            return      # nobody asked, and it could not be used
 
         installed = data.get("dpdk_installed") and data.get("tx_worker_exists")
         slower = (

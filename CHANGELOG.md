@@ -4,8 +4,15 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ## [Unreleased]
 
+### Added
+
+- **A license can leave out DPDK, Netgen AI, or both.** It then names what it includes. A license that names nothing, as all of them until now, includes both, and so does a trial. What is not included says so when it is chosen, and offers to ask the license server again. Streams that use DPDK are not started then, and say so. Help → License Status… and `netgen-cli license status` show what the license includes.
+
+- **The server checks the license too.** Everybody who reaches a server can use its API without the client. Now a server starts DPDK, RDMA, RFC 2544 and Netgen AI only with a license or in a free trial: the client sends its signed license along, scripts use a license key of the server, and without either the server has a free trial of 60 days, which begins with the first use. What runs goes on, and to stop, to read and to set up needs no license. Scapy streams and devices need none. `GET /api/license` and the server console say what the server has.
+
 ### Changed
 
+- DPDK streams, RDMA streams, the setup of DPDK in the client and Netgen AI need a valid license. So far only Blast a Flow and the RDMA tests did.
 - **The Disks card of the server console says what its numbers mean.** A percentage is what is free ("11% free"), a bar shows what is taken. Only the bare number stood beside the bar, so the two seemed to contradict each other.
 - A disk that is kept in a file, for example a `/tmp` of its own, says so and names the file: what is in it takes nothing from the main disk.
 - **The install guides are right again**, in the client (Help → Install Guide…) and in `INSTALL.md`. They told of buttons, menus and options that no longer exist, and that the client brings the server package along.
@@ -16,6 +23,8 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 ### Fixed
 
+- An installed server and a client that was installed as a Python package could not check a license key: the public key was missing in the package.
+- A license key was refused when it had been made seconds ago and the clock of the computer was behind.
 - On a busy server a DPDK receiver without memory for frames above 1518 bytes could be used for a stream of such frames, which then all looked lost. Its first count was read before its message. Now the message is waited for, and the kernel counts these streams.
 
 ## [0.5.447] - 2027-01-01

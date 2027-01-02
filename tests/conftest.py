@@ -32,6 +32,15 @@ if not os.environ.get("NETGEN_TEST_HOME"):
     atexit.register(shutil.rmtree, os.environ["NETGEN_TEST_HOME"], ignore_errors=True)
 os.environ["HOME"] = os.environ["NETGEN_TEST_HOME"]
 
+# DPDK and Netgen AI need a license. Here it is the trial, as for a new user.
+try:
+    from utils import license as _license
+except ImportError:
+    pass
+else:
+    if _license.can_start_trial():
+        _license.start_trial()
+
 # No test may start a container on the computer that it runs on: with the
 # netgen-frr image there, one of them started a real privileged one.
 if not os.environ.get("NETGEN_TEST_DOCKER"):

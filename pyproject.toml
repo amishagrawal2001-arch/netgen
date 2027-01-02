@@ -55,7 +55,8 @@ py-modules = ["multithreaded_traffic_gen", "run_tgen_client", "run_tgen_server",
 # resources/icons/, sweeping in everything regardless of what we set
 # on those subpackages. Keep this entry empty/marker-only; the real
 # data lives in the subpackages.
-"resources" = ["__init__.py"]
+# The public key too: without it an installed server can check no license.
+"resources" = ["__init__.py", "license/*.pem"]
 "resources.icons" = ["**/*"]
 # resources.dpdk: enumerate explicit globs rather than "**/*". The
 # tx_worker/build/ subtree is a per-host artifact rebuilt by

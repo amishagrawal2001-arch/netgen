@@ -261,6 +261,8 @@ class TrafficGeneratorClient(
             try:
                 self.license_chip.clicked.connect(
                     self.show_license_dialog)
+                self.license_chip.signed_out.connect(
+                    lambda _why: self._refresh_licensed_actions())
             except Exception as _e:
                 logging.debug(
                     f"[MAIN] License chip click wiring failed: {_e}")
@@ -2062,7 +2064,10 @@ class TrafficGeneratorClient(
             TrafficGenClientAIMenuActions.open_ai(self)
 
     def show_install_ai(self):
+        from widgets import license_gate
         from widgets.ai_install_dialog import install_ai
+        if not license_gate.may_use(self, license_gate.AI):
+            return
         install_ai(self)
 
     def show_about_dialog(self):
@@ -2409,8 +2414,8 @@ class TrafficGeneratorClient(
         after Help → License Status… closes so a mid-session
         Deactivate flips menus back to disabled without a restart.
 
-        Uses `is_feature_licensed(...)` — the tier logic collapses
-        to a single "activated?" check in the JWT-based scheme.
+        Uses `is_feature_licensed(...)`. What a valid license leaves
+        out is not grey: choosing it says so, see license_gate.
         Kept as a defence-in-depth even though the startup blocking
         dialog already prevents a stray unlicensed session."""
         from utils.license import (
@@ -2427,7 +2432,7 @@ class TrafficGeneratorClient(
         for action, feature in pairs:
             if action is None:
                 continue
-            unlocked = is_feature_licensed(feature, lic)
+            unlocked = lic.is_valid or is_feature_licensed(feature, lic)
             action.setEnabled(unlocked)
             if unlocked:
                 original = action.property("_licensed_tooltip")
@@ -2439,6 +2444,9 @@ class TrafficGeneratorClient(
                         "_licensed_tooltip", action.toolTip())
                 action.setToolTip(
                     tooltip_for_locked_feature(feature, lic))
+        window = getattr(self, "_ai_window", None)
+        if window is not None and not is_feature_licensed("ai", lic):
+            window.close()
 
     def show_capabilities_guide(self):
         """Open the Supported Features / Capabilities Guide from the

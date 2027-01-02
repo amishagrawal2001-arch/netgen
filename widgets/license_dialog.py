@@ -25,7 +25,7 @@ _BUY_URL = _os.environ.get(
 )
 
 from utils.license import (
-    License, load as load_license,
+    SOLD_SEPARATELY, License, load as load_license,
     machine_fingerprint, remove as remove_license,
 )
 from utils.wide_form import WideForm
@@ -182,16 +182,12 @@ class LicenseDialog(QDialog):
         if self._online and lic.email:
             self._email_val.setText(f"{lic.email} (signed in)")
 
-        if lic.is_valid:
-            self._features_label.setText(
-                "Unlocked features: DPDK Blast, RDMA Blast, "
-                "RDMA Topology, RFC 2544."
-            )
-        else:
-            self._features_label.setText(
-                "Locked features: DPDK Blast, RDMA Blast, "
-                "RDMA Topology, RFC 2544."
-            )
+        missing = [SOLD_SEPARATELY[one] for one in lic.left_out()] if lic.is_valid else []
+        names = [name for name in (*SOLD_SEPARATELY.values(), "RDMA Blast", "RDMA Topology", "RFC 2544")
+                 if name not in missing]
+        self._features_label.setText(
+            f"{'Unlocked' if lic.is_valid else 'Locked'} features: {', '.join(names)}."
+            + (f"<br><b>Not in this license:</b> {' and '.join(missing)}." if missing else ""))
         # v0.5.184: when running under a trial, promote Activate to
         # the primary CTA so the operator sees "here's where I paste
         # my paid key" without hunting. Also highlight it if we're

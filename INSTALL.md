@@ -62,7 +62,7 @@ A trial can be upgraded to a paid license at any time: **Help → License Status
 
 The bottom-of-window pill shows the current state (✓ Licensed / ⏱ Trial · N days left / ⛔ Grace period / ⛔ Unlicensed). A top-of-window banner appears when you're ≤7 days from expiry.
 
-Non-gated features (scapy streams, admin console, DPDK setup, RDMA setup) always work regardless of license state. Gated features: **DPDK Blast, RDMA Blast, RDMA Topology, RFC 2544**.
+Scapy streams, the server console and RDMA setup work with any license state. **DPDK, Netgen AI, RDMA Blast, RDMA Topology and RFC 2544** need a valid license. DPDK and Netgen AI can be sold separately: **Help → License Status…** says what yours includes.
 
 For headless/CI use, activate from the shell with `netgen-cli license activate --token <JWT>`.
 
