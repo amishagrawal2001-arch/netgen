@@ -8,7 +8,7 @@ All notable changes to OSTG / Netgen Traffic Generator will be documented in thi
 
 - **A license can leave out DPDK, Netgen AI, or both.** It then names what it includes. A license that names nothing, as all of them until now, includes both, and so does a trial. What is not included says so when it is chosen, and offers to ask the license server again. Streams that use DPDK are not started then, and say so. Help → License Status… and `netgen-cli license status` show what the license includes.
 
-- **The server can check the license too.** Everybody who reaches a server can use its API without the client. Now a server can refuse to start DPDK, RDMA, RFC 2544 and Netgen AI without a license: the client sends its signed license along, scripts use a license key of the server, and without either the server has a free trial of 60 days, which begins with the first use. What runs goes on, and to stop, to read and to set up needs no license. **This check is off in this version**, because the license server does not sign the license of those who sign in yet. `NETGEN_LICENSE_CHECK=on` for the service turns it on. `GET /api/license` and the server console say what the server has.
+- **The server checks the license too.** Everybody who reaches a server can use its API without the client. Now a server starts DPDK, RDMA, RFC 2544 and Netgen AI only with a license or in a free trial: the client sends its signed license along, scripts use a license key of the server, and without either the server has a free trial of 60 days, which begins with the first use. What runs goes on, and to stop, to read and to set up needs no license. Scapy streams and devices need none. `GET /api/license` and the server console say what the server has.
 
 ### Changed
 

@@ -33,7 +33,6 @@ def nothing_here(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     home.mkdir()
     (home / "used").touch()
-    monkeypatch.setenv(check.SETTING, "on")
     return home
 
 
@@ -58,21 +57,11 @@ def start_streams(headers=None, **engines):
     return refused
 
 
-def test_the_check_is_off_until_licenses_can_be_shown(monkeypatch, wire):
-    """Nobody who signs in could show one yet, so nothing may be refused"""
-    monkeypatch.delenv(check.SETTING)
-    assert check.CHECKED is False and not check.checked()
-    assert check.why_not(["dpdk", "ai"]) == ""
-    assert "license" not in str(post("/api/rdma/perftest/start")[1]).lower()
-    assert not start_streams(one={"engine": "dpdk"})
-    assert call("get", "/api/license")[1]["checked"] is False
-
-
-def test_the_setting_cannot_turn_it_off(monkeypatch):
-    monkeypatch.setattr(check, "CHECKED", True)
+def test_no_setting_turns_the_check_off(monkeypatch):
+    """There was one while the license server signed nothing"""
     for said in ("0", "off", "false", ""):
-        monkeypatch.setenv(check.SETTING, said)
-        assert check.checked()
+        monkeypatch.setenv("NETGEN_LICENSE_CHECK", said)
+        assert check.why_not(["dpdk"]).startswith("DPDK needs a license")
 
 
 @pytest.mark.parametrize("path, name", [
@@ -346,10 +335,10 @@ def test_the_client_hands_its_license_over():
 
 
 @pytest.mark.parametrize("said, shown", [
-    ({"checked": False, "text": "None yet."}, [True, "None yet.", ""]), (None, [True, "", ""]),
-    ({"checked": True, "valid": True, "until": "2099-01-01", "text": "Free trial, until 1 Jan 2099"},
+    ({"text": "None yet."}, [False, "None yet.", ""]), (None, [True, "", ""]),
+    ({"valid": True, "until": "2099-01-01", "text": "Free trial, until 1 Jan 2099"},
      [False, "Free trial, until 1 Jan 2099", ""]),
-    ({"checked": True, "valid": False, "until": "2026-01-01", "text": "The free trial ended on 1 Jan 2026"},
+    ({"valid": False, "until": "2026-01-01", "text": "The free trial ended on 1 Jan 2026"},
      [False, "The free trial ended on 1 Jan 2026", "t-warn"])])
 def test_the_console_says_what_the_server_has(said, shown):
     from tests._admin_page import health, run_page

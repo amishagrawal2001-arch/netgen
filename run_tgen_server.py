@@ -765,7 +765,7 @@ def _shown_license():
 def _not_licensed():
     """The refusal of a call that needs a license which is not there, or
     None. Streams are refused one by one: _engine_or_refusal()."""
-    if not server_license.checked() or request.url_rule is None:
+    if request.url_rule is None:
         return None
     why = server_license.why_not(server_license.needed_by_call(
         request.url_rule.rule, request.method, request.get_json(silent=True)), _shown_license())
@@ -26335,11 +26335,10 @@ def api_admin_health():
     out["reboot_needed"] = _reasons is not None
     out["reboot_reasons"] = _reasons or []
 
-    if server_license.checked():
-        try:
-            out["license"] = server_license.state()
-        except Exception as exc:
-            logging.warning(f"[LICENSE] state not readable: {exc}")
+    try:
+        out["license"] = server_license.state()
+    except Exception as exc:
+        logging.warning(f"[LICENSE] state not readable: {exc}")
 
     service = checks["service"] or {
         "active": None, "since_iso": None, "pid": None,
@@ -30166,7 +30165,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         + (pending ? '<br>' + tone('warn', disk && disk !== running ? `${disk} is installed. Restart netgen to use it.` : 'A new build is installed. Restart netgen to use it.') : ''));
       setText($('p-svc-uptime'), s.uptime_sec != null ? duration(s.uptime_sec) : 'not known');
       const lic = d.license || {};
-      $('lic-row').hidden = !lic.checked;
+      $('lic-row').hidden = !lic.text;
       setHtml($('p-svc-license'), lic.valid || !lic.until ? escapeHtml(lic.text) : tone('warn', lic.text));
       setText($('p-svc-pid'), `${s.mem_mb != null ? sizeMb(s.mem_mb) : 'not known'}${s.pid ? ` (process ${s.pid})` : ''}`);
     }

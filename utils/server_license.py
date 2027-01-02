@@ -13,7 +13,6 @@ uninstall needs no license.
 """
 import datetime as dt
 import logging
-import os
 import sys
 import threading
 from pathlib import Path
@@ -26,12 +25,6 @@ logger = logging.getLogger(__name__)
 
 HEADER = "X-Netgen-License"
 
-# Off until the license server sends the signed license ("license_proof", see
-# license_online): without it nobody who signs in could show one. The setting
-# can turn the check on before that, for a test, and never off.
-CHECKED = False
-SETTING = "NETGEN_LICENSE_CHECK"
-
 _STARTS = {"/api/rdma/perftest/start": RDMA, "/api/admin/dpdk/rx/start": DPDK,
            "/api/rfc2544/start": RFC2544}
 
@@ -41,10 +34,6 @@ _trial_lock = threading.Lock()
 # starts its streams so, and was checked when it began. Not a text, which
 # somebody could send.
 OWN_CALL = object()
-
-
-def checked() -> bool:
-    return CHECKED or os.environ.get(SETTING, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def needed_by_call(rule: str, method: str, body: Any) -> List[str]:
@@ -83,7 +72,7 @@ def why_not(features: Iterable[str], shown: Any = "") -> str:
     """Why these can't be used, as text for the user, or "". shown: the
     license that came with the request, or OWN_CALL"""
     features = list(features)
-    if not features or not checked() or shown is OWN_CALL:
+    if not features or shown is OWN_CALL:
         return ""
     theirs = licenses.shown(shown)
     lic = theirs if theirs.is_valid else _of_this_server()
@@ -117,7 +106,7 @@ def state() -> Dict[str, Any]:
                 "uses DPDK, RDMA, RFC 2544 or Netgen AI.")
     else:
         text = f"The free trial ended on {_day(until)}" if trial and until else f"Not valid: {lic.reason}"
-    return {"checked": checked(), "valid": lic.is_valid, "trial": trial, "text": text,
+    return {"valid": lic.is_valid, "trial": trial, "text": text,
             "until": until.isoformat() if until else None,
             "includes": [name for one, name in NAMES.items() if lic.is_feature_licensed(one)],
             "fingerprint": licenses.machine_fingerprint()}

@@ -142,7 +142,7 @@ Every endpoint that changes something has a role. Reading needs any valid token.
 
 ### License
 
-DPDK, RDMA, RFC 2544 and Netgen AI need a license or the free trial. The server can check that for calls that start one of them: streams, `/api/rdma/perftest/start`, `/api/admin/dpdk/rx/start`, `/api/rfc2544/start` and the calls of the AI. To stop, to read and to set up needs none. This version checks it only with `NETGEN_LICENSE_CHECK=on` in the environment of the `netgen-server` service.
+DPDK, RDMA, RFC 2544 and Netgen AI need a license or the free trial. The server checks that for calls that start one of them: streams, `/api/rdma/perftest/start`, `/api/admin/dpdk/rx/start`, `/api/rfc2544/start` and the calls of the AI. To stop, to read and to set up needs none.
 
 What counts is the license that comes with the call in the header `X-Netgen-License: <license key>`. The client sends it by itself. Without one it is that of the server:
 
@@ -151,7 +151,7 @@ What counts is the license that comes with the call in the header `X-Netgen-Lice
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/license` | The license of the server itself: `checked`, `valid`, `trial`, `text`, `until`, `includes`, `fingerprint`. |
+| GET | `/api/license` | The license of the server itself: `valid`, `trial`, `text`, `until`, `includes`, `fingerprint`. |
 
 A call that is refused returns HTTP 403 with `"code": "LICENSE"` and the reason. Streams are refused one by one, as always: HTTP 409 with `refused_streams`. An RFC 2544 test uses DPDK unless it says `"dpdk_enable": false`.
 
